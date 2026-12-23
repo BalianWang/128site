@@ -225,14 +225,8 @@ func printStartupBanner() {
 
 func writeStartupBanner(w io.Writer) {
 	fmt.Fprintln(w, ansiBrightMag+"╔══════════════════════════════════════════════════════════════════════╗"+ansiReset)
-	fmt.Fprintln(w, ansiBrightMag+"║                      🚀 Dujiao-Next 启动中                  	      ║"+ansiReset)
+	fmt.Fprintln(w, ansiBrightMag+"║                          🚀 128PLUS 启动中                           ║"+ansiReset)
 	fmt.Fprintln(w, ansiBrightMag+"╚══════════════════════════════════════════════════════════════════════╝"+ansiReset)
-	fmt.Fprintln(w, ansiCyan+"██████╗ ██╗   ██╗     ██╗ █████╗  ██████╗      ███╗   ██╗███████╗██╗  ██╗████████╗"+ansiReset)
-	fmt.Fprintln(w, ansiCyan+"██╔══██╗██║   ██║     ██║██╔══██╗██╔═══██╗     ████╗  ██║██╔════╝╚██╗██╔╝╚══██╔══╝"+ansiReset)
-	fmt.Fprintln(w, ansiCyan+"██║  ██║██║   ██║     ██║███████║██║   ██║     ██╔██╗ ██║█████╗   ╚███╔╝    ██║   "+ansiReset)
-	fmt.Fprintln(w, ansiCyan+"██║  ██║██║   ██║██   ██║██╔══██║██║   ██║     ██║╚██╗██║██╔══╝   ██╔██╗    ██║   "+ansiReset)
-	fmt.Fprintln(w, ansiCyan+"██████╔╝╚██████╔╝╚█████╔╝██║  ██║╚██████╔╝     ██║ ╚████║███████╗██╔╝ ██╗   ██║   "+ansiReset)
-	fmt.Fprintln(w, ansiCyan+"╚═════╝  ╚═════╝  ╚════╝ ╚═╝  ╚═╝ ╚═════╝      ╚═╝  ╚═══╝╚══════╝╚═╝  ╚═╝   ╚═╝   "+ansiReset)
 	fmt.Fprintln(w, ansiGreen+ansiBold+"Open Source Repositories"+ansiReset)
 	fmt.Fprintln(w, ansiBlue+"• Organization:  https://github.com/dujiao-next"+ansiReset)
 	fmt.Fprintln(w, ansiBlue+"• Main:    		 https://github.com/dujiao-next/dujiao-next"+ansiReset)

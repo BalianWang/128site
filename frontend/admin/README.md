@@ -1,4 +1,4 @@
-# Dujiao-Next Admin
+# 128PLUS Admin
 
 The management console for operating products, orders, users, payment channels, and system settings.
 

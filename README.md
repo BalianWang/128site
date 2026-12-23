@@ -1,6 +1,6 @@
-# Dujiao-Next
+# 128PLUS
 
-Dujiao-Next is a digital goods e-commerce platform. This repository contains the complete
+128PLUS is a digital goods e-commerce platform. This repository contains the complete
 application: the Go backend, the customer storefront, and the admin panel.
 
 ## ❤️ Brand Partners (Sponsors)
