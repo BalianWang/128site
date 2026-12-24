@@ -1,0 +1,242 @@
+package application
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"context"
+
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+	"github.com/dujiao-next/internal/crypto"
+)
+
+var (
+	// ErrChallengeInvalid 挑战未知、已消费、过期、绑定订单 / 版本 / 代次 / 目标不符。
+	ErrChallengeInvalid = errors.New("recharge challenge invalid")
+	// ErrGrantTargetMismatch 上游授权目标与本单联系方式不一致。
+	ErrGrantTargetMismatch = errors.New("recharge grant target mismatch")
+	// ErrAuthorizationUnavailable 上游授权能力未配置或暂不可用，保持停卖。
+	ErrAuthorizationUnavailable = errors.New("recharge authorization unavailable")
+)
+
+// challengeTTL 是一次性挑战有效期；过期即拒，不可续用。
+const challengeTTL = 10 * time.Minute
+
+// AuthorizeOptions 是授权编排服务的构造参数。
+type AuthorizeOptions struct {
+	Store    gptcontract.Store
+	Merchant gptcontract.Merchant
+	Reader   gptcontract.OrderSnapshotReader
+	Secret   string
+	Now      func() time.Time
+}
+
+// AuthorizeService 编排一次性挑战签发、受限授权预览与确认排队。
+// 事务内不访问上游；上游核验在事务外完成，确认时锁内重验挑战、访问权、目标、实收与版本。
+type AuthorizeService struct {
+	store    gptcontract.Store
+	merchant gptcontract.Merchant
+	reader   gptcontract.OrderSnapshotReader
+	now      func() time.Time
+	aesKey   []byte
+	indexKey []byte
+}
+
+// NewAuthorizeService 构造授权编排服务；Secret 派生联系方式加密密钥与挑战 / 目标摘要密钥。
+func NewAuthorizeService(opts AuthorizeOptions) *AuthorizeService {
+	now := opts.Now
+	if now == nil {
+		now = time.Now().UTC
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(opts.Secret) + "|contact-index"))
+	return &AuthorizeService{
+		store:    opts.Store,
+		merchant: opts.Merchant,
+		reader:   opts.Reader,
+		now:      now,
+		aesKey:   crypto.DeriveKey(opts.Secret),
+		indexKey: sum[:],
+	}
+}
+
+// StartAuthorization 为已付持单用户签发一次性挑战，绑定订单、访问版本、提交代次与到期时间。
+func (s *AuthorizeService) StartAuthorization(_ context.Context, orderID uint, actor gptcontract.Actor) (gptcontract.Challenge, error) {
+	task, err := s.ownedPaidTask(orderID, actor)
+	if err != nil {
+		return gptcontract.Challenge{}, err
+	}
+
+	buf := make([]byte, 16) // 128 位挑战随机量
+	if _, err := rand.Read(buf); err != nil {
+		return gptcontract.Challenge{}, err
+	}
+	challengeID := hex.EncodeToString(buf)
+	now := s.now()
+	digest := s.challengeDigest(task.ID, task.AccessVersion, task.AttemptNo, challengeID)
+	expiresAt := now.Add(challengeTTL)
+
+	if err := s.store.IssueChallenge(task.ID, task.Version, digest, expiresAt, now); err != nil {
+		return gptcontract.Challenge{}, ErrAccessDenied
+	}
+	return gptcontract.Challenge{
+		ID:            challengeID,
+		OrderID:       orderID,
+		AccessVersion: task.AccessVersion,
+		AttemptNo:     task.AttemptNo,
+		ExpiresAt:     expiresAt,
+	}, nil
+}
+
+// PreviewGrant 事务外核验受限授权引用，只返回脱敏目标；目标不符拒绝，不绑定引用。
+func (s *AuthorizeService) PreviewGrant(ctx context.Context, orderID uint, actor gptcontract.Actor, ref string) (gptcontract.MaskedTarget, error) {
+	task, err := s.ownedPaidTask(orderID, actor)
+	if err != nil {
+		return gptcontract.MaskedTarget{}, err
+	}
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return gptcontract.MaskedTarget{}, ErrChallengeInvalid
+	}
+
+	grant, err := s.merchant.VerifyGrant(ctx, ref)
+	if err != nil {
+		if errors.Is(err, gptcontract.ErrMerchantGrantNotConfigured) || errors.Is(err, gptcontract.ErrMerchantNotConfigured) {
+			return gptcontract.MaskedTarget{}, ErrAuthorizationUnavailable
+		}
+		return gptcontract.MaskedTarget{}, ErrAuthorizationUnavailable
+	}
+
+	contact, err := s.decryptContact(task)
+	if err != nil {
+		return gptcontract.MaskedTarget{}, ErrAccessDenied
+	}
+	grant.Target.Digest = s.targetDigest(grant.Target.Email)
+	if err := grant.Valid(s.now(), s.targetDigest(contact)); err != nil {
+		return gptcontract.MaskedTarget{}, ErrGrantTargetMismatch
+	}
+
+	ciphertext, err := crypto.Encrypt(s.aesKey, ref)
+	if err != nil {
+		return gptcontract.MaskedTarget{}, ErrAccessDenied
+	}
+	if err := s.store.BindGrantPreview(task.ID, task.Version, ciphertext, grant.Target.Digest, grant.ExpiresAt, s.now()); err != nil {
+		return gptcontract.MaskedTarget{}, ErrAccessDenied
+	}
+	return grant.Target, nil
+}
+
+// ConfirmGrant 锁内重验挑战、访问权、目标、实收与版本，同事务消费挑战并入队。
+// 确认时不得替换引用或目标；过期、找回、换号或退款已撤销旧挑战。
+func (s *AuthorizeService) ConfirmGrant(_ context.Context, orderID uint, actor gptcontract.Actor, challengeID string) error {
+	task, err := s.loadOwned(orderID, actor)
+	if err != nil {
+		return err
+	}
+	// 已确认入队的单挑战已消费；重放挑战按无效挑战拒绝，而非访问权拒绝。
+	if task.Status == gptdomain.StatusQueued {
+		return ErrChallengeInvalid
+	}
+	if task.Status != gptdomain.StatusAwaitingAuth || task.FrozenReason != "" {
+		return ErrAccessDenied
+	}
+	if err := s.requireAttributed(orderID); err != nil {
+		return err
+	}
+	challengeID = strings.TrimSpace(challengeID)
+	if challengeID == "" {
+		return ErrChallengeInvalid
+	}
+	now := s.now()
+	if task.GrantRefCiphertext == "" || task.GrantExpiresAt == nil || !task.GrantExpiresAt.After(now) {
+		return ErrChallengeInvalid
+	}
+
+	contact, err := s.decryptContact(task)
+	if err != nil {
+		return ErrChallengeInvalid
+	}
+	digest := s.challengeDigest(task.ID, task.AccessVersion, task.AttemptNo, challengeID)
+	ok, err := s.store.ConsumeChallenge(task.ID, task.Version, digest, s.targetDigest(contact), now)
+	if err != nil || !ok {
+		return ErrChallengeInvalid
+	}
+
+	claimed, err := s.store.Claim(task.ID, task.Version, gptdomain.StatusAwaitingAuth, gptdomain.StatusQueued, now)
+	if err != nil || !claimed {
+		return ErrChallengeInvalid
+	}
+	return nil
+}
+
+// ownedPaidTask 复核访问权、任务状态、冻结与已归属实收；任一不满足返回 ErrAccessDenied。
+func (s *AuthorizeService) ownedPaidTask(orderID uint, actor gptcontract.Actor) (*gptdomain.Task, error) {
+	task, err := s.loadOwned(orderID, actor)
+	if err != nil {
+		return nil, err
+	}
+	if task.Status != gptdomain.StatusAwaitingAuth || task.FrozenReason != "" {
+		return nil, ErrAccessDenied
+	}
+	if err := s.requireAttributed(orderID); err != nil {
+		return nil, err
+	}
+	return task, nil
+}
+
+func (s *AuthorizeService) loadOwned(orderID uint, actor gptcontract.Actor) (*gptdomain.Task, error) {
+	if orderID == 0 || actor.BrowserDigest == "" || actor.TenantID == "" {
+		return nil, ErrAccessDenied
+	}
+	task, err := s.store.GetTaskByParentOrderID(orderID)
+	if err != nil || task == nil {
+		return nil, ErrAccessDenied
+	}
+	if task.TenantID != actor.TenantID || task.BrowserDigest != actor.BrowserDigest || task.AccessVersion != actor.AccessVersion {
+		return nil, ErrAccessDenied
+	}
+	return task, nil
+}
+
+func (s *AuthorizeService) requireAttributed(orderID uint) error {
+	receipt, err := s.store.GetAttributedReceipt(orderID)
+	if err != nil || receipt == nil {
+		return ErrAccessDenied
+	}
+	if s.reader != nil {
+		snapshot, err := s.reader.GetRechargeOrderSnapshot(orderID)
+		if err != nil || snapshot.BizType != "gpt_recharge" {
+			return ErrAccessDenied
+		}
+	}
+	return nil
+}
+
+func (s *AuthorizeService) decryptContact(task *gptdomain.Task) (string, error) {
+	if task.ContactCiphertext == "" {
+		return "", ErrAccessDenied
+	}
+	contact, err := crypto.Decrypt(s.aesKey, task.ContactCiphertext)
+	if err != nil {
+		return "", err
+	}
+	return ContactNormalize(contact), nil
+}
+
+func (s *AuthorizeService) challengeDigest(taskID uint, accessVersion uint64, attemptNo int, challengeID string) string {
+	mac := hmac.New(sha256.New, s.indexKey)
+	fmt.Fprintf(mac, "%d|%d|%d|%s", taskID, accessVersion, attemptNo, challengeID)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *AuthorizeService) targetDigest(email string) string {
+	mac := hmac.New(sha256.New, s.indexKey)
+	mac.Write([]byte(ContactNormalize(email)))
+	return hex.EncodeToString(mac.Sum(nil))
+}

@@ -77,7 +77,13 @@ func (s *Store) TransferOnRecovery(id uint, expectedVersion uint64, targetDigest
 			"access_version":      expectedVersion + 1,
 			"recovery_digest":     nil,
 			"recovery_expires_at": nil,
-			"updated_at":          now,
+			// 找回转移作废旧挑战与在途授权引用，旧设备无法再确认旧单。
+			"challenge_digest":     nil,
+			"challenge_expires_at": nil,
+			"target_digest":        nil,
+			"grant_ref_ciphertext": "",
+			"grant_expires_at":     nil,
+			"updated_at":           now,
 		})
 	if result.Error != nil {
 		return false, result.Error

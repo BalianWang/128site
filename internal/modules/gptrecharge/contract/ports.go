@@ -38,6 +38,17 @@ type Store interface {
 	CreateReceipt(receipt *domain.Receipt) error
 	// GetReceiptByTrade 按收款渠道、商户号与渠道交易号查询实收记录；不存在返回 (nil, nil)。
 	GetReceiptByTrade(provider, merchantAccount, channelTradeNo string) (*domain.Receipt, error)
+
+	// IssueChallenge 在事务内签发一次性挑战；条件含版本、状态、冻结与在途状态，
+	// 覆盖旧挑战摘要与到期时间；不匹配时影响行数为 0。
+	IssueChallenge(id uint, expectedVersion uint64, challengeDigest string, expiresAt time.Time, now time.Time) error
+	// BindGrantPreview 事务内绑定已预览授权引用密文、目标摘要与授权期限；
+	// 条件含版本、状态、冻结与在途挑战；不匹配时影响行数为 0。
+	BindGrantPreview(id uint, expectedVersion uint64, grantCiphertext, targetDigest string, grantExpiresAt time.Time, now time.Time) error
+	// ConsumeChallenge 条件复核挑战摘要、到期时间与目标摘要后消费挑战；命中一行返回 true。
+	ConsumeChallenge(id uint, expectedVersion uint64, challengeDigest, targetDigest string, now time.Time) (bool, error)
+	// GetAttributedReceipt 按履约父单查询已归属实收；不存在返回 (nil, nil)。
+	GetAttributedReceipt(fulfillmentOrderID uint) (*domain.Receipt, error)
 }
 
 // RechargeTx 由已绑定事务的工作单元实现，用于在既有订单/支付事务内

@@ -1,0 +1,135 @@
+package contract
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+// 上游订单状态原值，逐字对应 merchant-api.md「订单查询」状态表。
+const (
+	// MerchantStatusPending 排队中，继续查询。
+	MerchantStatusPending = "pending"
+	// MerchantStatusProcessing 处理中，继续查询。
+	MerchantStatusProcessing = "processing"
+	// MerchantStatusChecking 核验中，继续查询。
+	MerchantStatusChecking = "checking"
+	// MerchantStatusPendingVerification 订阅结果待核验：不能按成功或失败处理，禁止重复创建充值订单。
+	MerchantStatusPendingVerification = "pending_verification"
+	// MerchantStatusSuccess 订阅成功，停止轮询。
+	MerchantStatusSuccess = "success"
+	// MerchantStatusFailed 订单失败或取消，停止轮询该订单。
+	MerchantStatusFailed = "failed"
+)
+
+// 商户端口错误。生产装配缺配置时返回 ErrMerchantNotConfigured，保持停卖，
+// 绝不返回假成功；托管授权接口未获供应商契约前返回 ErrMerchantGrantNotConfigured。
+var (
+	ErrMerchantNotConfigured      = errors.New("recharge merchant not configured")
+	ErrMerchantGrantNotConfigured  = errors.New("recharge hosted grant endpoint not configured")
+	ErrMerchantRejected            = errors.New("recharge merchant rejected request")
+	ErrMerchantProtocol            = errors.New("recharge merchant protocol error")
+)
+
+// Merchant 是上游充值商户的履约端口。适配器位于 infrastructure/merchant，
+// 应用层不感知具体 HTTP 线协议。
+type Merchant interface {
+	// VerifyGrant 按受限授权引用核验上游授权（签发方、受众、目标、一次性挑战与有效期）。
+	// 上游契约尚未提供托管授权接口；生产实现必须返回 ErrMerchantGrantNotConfigured。
+	VerifyGrant(ctx context.Context, ref string) (Grant, error)
+	// Create 以 card_key 模式向上游创建充值订单；仅受理成功返回 Accepted。
+	Create(ctx context.Context, input CreateInput) (Accepted, error)
+	// Query 按上游 UUID 批量查询；未匹配项跳过，按 UUID 映射，缺项 / 重复 / 未知项独立处理，不串单。
+	Query(ctx context.Context, ids []string) ([]Result, error)
+}
+
+// Challenge 是服务端签发的一次性授权挑战：绑定订单、访问版本、提交代次与到期时间。
+// 明文挑战 ID 仅本次返回，库中只存摘要；确认时锁内重验，消费后不可复用。
+type Challenge struct {
+	ID            string
+	OrderID       uint
+	AccessVersion uint64
+	AttemptNo     int
+	ExpiresAt     time.Time
+}
+
+// MaskedTarget 是授权目标的脱敏视图；Digest 为服务端比对用的目标摘要，
+// 不回传完整登录凭据。
+type MaskedTarget struct {
+	Email     string
+	AccountID string
+	Digest    string
+}
+
+// Grant 是上游受限授权引用的核验结果。真实授权线协议未确认前不绑定猜测字段。
+type Grant struct {
+	Ref         string
+	Target      MaskedTarget
+	IssuedAt    time.Time
+	ExpiresAt   time.Time
+	ChallengeID string
+}
+
+// Valid 校验授权在 now 仍有效，且目标摘要与期望一致；空引用、过期、目标不符一律拒绝。
+// expectedDigest 为空时只校验授权自身完整性。
+func (g Grant) Valid(now time.Time, expectedDigest string) error {
+	if g.Ref == "" || g.Target.Digest == "" {
+		return ErrMerchantRejected
+	}
+	if !g.ExpiresAt.After(now) {
+		return ErrMerchantRejected
+	}
+	if expectedDigest != "" && g.Target.Digest != expectedDigest {
+		return ErrMerchantRejected
+	}
+	return nil
+}
+
+// CreateInput 创建上游充值订单输入。首发仅 card_key 模式，
+// 不含地区、planType、银行卡等直充字段。
+type CreateInput struct {
+	MerchantID     string
+	IdempotencyKey string
+	CardKey        string
+	Email          string
+	AccountID      string
+}
+
+// Accepted 是上游受理回执；受理只代表已建单，最终结果以查询为准。
+type Accepted struct {
+	UpstreamUUID string
+	CardKey      string
+	OrderType    string
+}
+
+// Result 是上游订单查询结果；未匹配项不出现在结果切片中。
+type Result struct {
+	UpstreamUUID      string
+	OrderType         string
+	CardKey           string
+	Email             string
+	PlanType          string
+	Status            string
+	PaymentConfirmed  bool
+	VerificationState string
+	FailureReason     string
+	RetryBatchNo      string
+	RetryAttempt      int
+}
+
+// IsDeliverable 仅 success 且支付确认可交付；pending_verification 及一切中间 / 失败态绝不交付。
+func (r Result) IsDeliverable() bool {
+	return r.Status == MerchantStatusSuccess && r.PaymentConfirmed
+}
+
+// NeedsManualReview 待核验待人工、失败或未知状态需要人工介入。
+func (r Result) NeedsManualReview() bool {
+	switch r.Status {
+	case MerchantStatusPendingVerification, MerchantStatusFailed, MerchantStatusChecking:
+		return true
+	case MerchantStatusSuccess, MerchantStatusPending, MerchantStatusProcessing:
+		return false
+	default:
+		return true
+	}
+}

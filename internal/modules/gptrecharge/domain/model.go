@@ -40,10 +40,20 @@ type Task struct {
 	ContactIndex      string `gorm:"type:varchar(128);index" json:"-"`
 	Contact           string `gorm:"-" json:"-"`
 	// FrozenReason 争议/冻结原因；空字符串表示未冻结。
-	FrozenReason string     `gorm:"type:varchar(255);not null;default:''" json:"frozen_reason,omitempty"`
-	CreatedAt    time.Time  `gorm:"index" json:"created_at"`
-	UpdatedAt    time.Time  `gorm:"index" json:"updated_at"`
-	DeletedAt    *time.Time `gorm:"index" json:"-"`
+	FrozenReason string `gorm:"type:varchar(255);not null;default:''" json:"frozen_reason,omitempty"`
+	// ChallengeDigest 一次性授权挑战摘要；NULL 表示无在途挑战。
+	ChallengeDigest *string `gorm:"type:varchar(128)" json:"-"`
+	// ChallengeExpiresAt 挑战有效期截止；NULL 表示无在途挑战。
+	ChallengeExpiresAt *time.Time `gorm:"index" json:"-"`
+	// TargetDigest 已预览授权的目标账号摘要；确认时与挑战绑定目标复核。
+	TargetDigest *string `gorm:"type:varchar(128)" json:"-"`
+	// GrantRefCiphertext 受限授权引用 AES-256-GCM 密文；空表示未绑定授权。
+	GrantRefCiphertext string `gorm:"type:text;not null;default:''" json:"-"`
+	// GrantExpiresAt 上游授权有效期截止；NULL 表示无在途授权。
+	GrantExpiresAt *time.Time `gorm:"index" json:"-"`
+	CreatedAt      time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt      time.Time  `gorm:"index" json:"updated_at"`
+	DeletedAt      *time.Time `gorm:"index" json:"-"`
 }
 
 // TableName 指定表名。
