@@ -73,6 +73,9 @@ type Config struct {
 	Method       string `json:"method"`              // 支付方式（v2 method）
 	Device       string `json:"device"`              // 设备类型（v1 device）
 	CheckPayerIP bool   `json:"check_payer_ip"`      // 异步通知成功时是否主动查单校验支付IP与下单IP一致
+	// HTTPClient 为可选自定义 HTTP 客户端；JSON 配置解析时为空，走默认严格客户端。
+	// 仅测试装配可程序化注入，生产配置不接受、也不序列化此字段。
+	HTTPClient *http.Client `json:"-"`
 }
 
 // QueryInput 易支付订单查询输入
@@ -255,7 +258,7 @@ func createV1(ctx context.Context, cfg *Config, input CreateInput, payType strin
 	params["sign_type"] = cfg.SignType
 
 	endpoint := buildEndpoint(cfg.GatewayURL, cfg.APIPath)
-	respBytes, err := postForm(ctx, endpoint, params)
+	respBytes, err := postForm(ctx, cfg, endpoint, params)
 	if err != nil {
 		return nil, ErrRequestFailed
 	}
@@ -385,7 +388,7 @@ func createV2(ctx context.Context, cfg *Config, input CreateInput, payType strin
 	params["sign_type"] = cfg.SignType
 
 	endpoint := buildEndpoint(cfg.GatewayURL, cfg.APIPath)
-	respBytes, err := postForm(ctx, endpoint, params)
+	respBytes, err := postForm(ctx, cfg, endpoint, params)
 	if err != nil {
 		return nil, ErrRequestFailed
 	}
@@ -514,7 +517,7 @@ func queryV2(ctx context.Context, cfg *Config, input QueryInput) (*QueryResult, 
 	params["sign_type"] = signType
 
 	endpoint := buildEndpoint(cfg.GatewayURL, epayQueryPathV2)
-	respBytes, err := postForm(ctx, endpoint, params)
+	respBytes, err := postForm(ctx, cfg, endpoint, params)
 	if err != nil {
 		return nil, ErrRequestFailed
 	}
@@ -580,7 +583,7 @@ func queryV1(ctx context.Context, cfg *Config, input QueryInput) (*QueryResult, 
 	}
 
 	endpoint := buildEndpoint(cfg.GatewayURL, epayQueryPathV1)
-	respBytes, err := getURL(ctx, endpoint, params)
+	respBytes, err := getURL(ctx, cfg, endpoint, params)
 	if err != nil {
 		return nil, ErrRequestFailed
 	}
@@ -769,7 +772,7 @@ func newRedirectResult(endpoint, payType string, params map[string]string) *Crea
 	}
 }
 
-func postForm(ctx context.Context, endpoint string, params map[string]string) ([]byte, error) {
+func postForm(ctx context.Context, cfg *Config, endpoint string, params map[string]string) ([]byte, error) {
 	values := url.Values{}
 	for k, v := range params {
 		if v == "" {
@@ -782,10 +785,10 @@ func postForm(ctx context.Context, endpoint string, params map[string]string) ([
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	return doRequest(req)
+	return doRequest(req, resolveHTTPClient(cfg))
 }
 
-func getURL(ctx context.Context, endpoint string, params map[string]string) ([]byte, error) {
+func getURL(ctx context.Context, cfg *Config, endpoint string, params map[string]string) ([]byte, error) {
 	parsed, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, err
@@ -802,21 +805,29 @@ func getURL(ctx context.Context, endpoint string, params map[string]string) ([]b
 	if err != nil {
 		return nil, err
 	}
-	return doRequest(req)
+	return doRequest(req, resolveHTTPClient(cfg))
 }
 
-func doRequest(req *http.Request) ([]byte, error) {
+// defaultEpayHTTPClient 是生产默认客户端：10 秒超时，不跟随网关重定向。
+var defaultEpayHTTPClient = &http.Client{
+	Timeout: 10 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+func resolveHTTPClient(cfg *Config) *http.Client {
+	if cfg != nil && cfg.HTTPClient != nil {
+		return cfg.HTTPClient
+	}
+	return defaultEpayHTTPClient
+}
+
+func doRequest(req *http.Request, client *http.Client) ([]byte, error) {
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("Accept-Language", epayHeaderAcceptLanguage)
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		// 不跟随网关重定向：签名参数与付款事实只能来自原站首次响应。
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

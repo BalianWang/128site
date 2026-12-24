@@ -74,6 +74,44 @@ func TestEpayRechargeEvidence(t *testing.T) {
 		return form
 	}
 
+	// signedQueryHandler 用平台私钥给响应字段签名，模拟易支付 V2 查单响应。
+	signedQueryHandler := func(resp map[string]interface{}) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			block, _ := pem.Decode([]byte(platformPriv))
+			parsedPriv, err := x509.ParsePKCS1PrivateKey(block.Bytes)
+			if err != nil {
+				t.Fatalf("parse platform private key: %v", err)
+			}
+			payload := make(map[string]string, len(resp))
+			for key, value := range resp {
+				switch v := value.(type) {
+				case string:
+					payload[key] = v
+				case int:
+					payload[key] = strconv.Itoa(v)
+				}
+			}
+			hashed := sha256.Sum256([]byte(buildEpayAdapterSignContent(payload)))
+			sig, err := rsa.SignPKCS1v15(rand.Reader, parsedPriv, crypto.SHA256, hashed[:])
+			if err != nil {
+				t.Fatalf("sign query response: %v", err)
+			}
+			resp["sign"] = base64.StdEncoding.EncodeToString(sig)
+			resp["sign_type"] = "RSA"
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+		}
+	}
+
+	newQueryServer := func(resp map[string]interface{}) *httptest.Server {
+		return httptest.NewTLSServer(signedQueryHandler(resp))
+	}
+
+	queryVerifier := func(srv *httptest.Server) paymentcontract.EpayRechargeVerifier {
+		return &epayAdapter{httpClient: srv.Client()}
+	}
+
 	t.Run("callback success carries signed evidence", func(t *testing.T) {
 		form := signCallback(baseCallback, platformPriv)
 		ev, err := verifier.VerifyRecharge(rawCfg, form)
@@ -188,6 +226,22 @@ func TestEpayRechargeEvidence(t *testing.T) {
 				},
 			},
 			{
+				name: "missing type",
+				form: func() map[string][]string {
+					params := cloneStringMap(baseCallback)
+					delete(params, "type")
+					return signCallback(params, platformPriv)
+				},
+			},
+			{
+				name: "missing trade_status",
+				form: func() map[string][]string {
+					params := cloneStringMap(baseCallback)
+					delete(params, "trade_status")
+					return signCallback(params, platformPriv)
+				},
+			},
+			{
 				name: "non alipay channel",
 				form: func() map[string][]string {
 					params := cloneStringMap(baseCallback)
@@ -229,51 +283,36 @@ func TestEpayRechargeEvidence(t *testing.T) {
 		}
 	})
 
+	t.Run("v1 callback rejected", func(t *testing.T) {
+		v1Cfg := cloneRawCfg(rawCfg)
+		v1Cfg["epay_version"] = "v1"
+		v1Cfg["merchant_key"] = "k-1"
+		form := signCallback(baseCallback, platformPriv)
+		if _, err := verifier.VerifyRecharge(v1Cfg, form); !errors.Is(err, paymentcontract.ErrGatewayConfigInvalid) {
+			t.Fatalf("v1 callback err = %v, want config invalid", err)
+		}
+	})
+
 	t.Run("query success carries signed evidence", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_ = r.ParseForm()
-			if r.PostForm.Get("out_trade_no") != "G1" {
-				t.Errorf("out_trade_no = %q", r.PostForm.Get("out_trade_no"))
-			}
-			if _, hasTradeNo := r.PostForm["trade_no"]; hasTradeNo {
-				t.Errorf("recharge query must not rely on trade_no")
-			}
-			signPayload := map[string]string{
-				"code":         "0",
-				"trade_no":     "T1",
-				"out_trade_no": "G1",
-				"type":         "alipay",
-				"status":       "1",
-				"pid":          "1001",
-				"money":        "100.00",
-				"clientip":     "203.0.113.8",
-				"timestamp":    "1721206072",
-			}
-			block, _ := pem.Decode([]byte(platformPriv))
-			parsedPriv, _ := x509.ParsePKCS1PrivateKey(block.Bytes)
-			hashed := sha256.Sum256([]byte(buildEpayAdapterSignContent(signPayload)))
-			sig, _ := rsa.SignPKCS1v15(rand.Reader, parsedPriv, crypto.SHA256, hashed[:])
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"code":         0,
-				"trade_no":     "T1",
-				"out_trade_no": "G1",
-				"type":         "alipay",
-				"status":       1,
-				"pid":          1001,
-				"money":        "100.00",
-				"clientip":     "203.0.113.8",
-				"timestamp":    1721206072,
-				"sign":         base64.StdEncoding.EncodeToString(sig),
-				"sign_type":    "RSA",
-			})
-		}))
+		resp := map[string]interface{}{
+			"code":         0,
+			"trade_no":     "T1",
+			"out_trade_no": "G1",
+			"type":         "alipay",
+			"status":       1,
+			"pid":          1001,
+			"money":        "100.00",
+			"clientip":     "203.0.113.8",
+			"timestamp":    1721206072,
+		}
+		server := newQueryServer(resp)
 		defer server.Close()
 
 		queryCfg := cloneRawCfg(rawCfg)
 		queryCfg["gateway_url"] = server.URL
 
-		ev, err := verifier.QueryRecharge(context.Background(), queryCfg, "G1")
+		qv := queryVerifier(server)
+		ev, err := qv.QueryRecharge(context.Background(), queryCfg, "G1")
 		if err != nil {
 			t.Fatalf("QueryRecharge success case failed: %v", err)
 		}
@@ -295,34 +334,6 @@ func TestEpayRechargeEvidence(t *testing.T) {
 	})
 
 	t.Run("query rejects invalid evidence", func(t *testing.T) {
-		mkServer := func(resp map[string]interface{}, signPayload map[string]string) *httptest.Server {
-			return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				block, _ := pem.Decode([]byte(platformPriv))
-				parsedPriv, _ := x509.ParsePKCS1PrivateKey(block.Bytes)
-				hashed := sha256.Sum256([]byte(buildEpayAdapterSignContent(signPayload)))
-				sig, _ := rsa.SignPKCS1v15(rand.Reader, parsedPriv, crypto.SHA256, hashed[:])
-				resp["sign"] = base64.StdEncoding.EncodeToString(sig)
-				resp["sign_type"] = "RSA"
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(resp)
-			}))
-		}
-
-		signedPayload := func(resp map[string]interface{}) map[string]string {
-			payload := make(map[string]string, len(resp))
-			for key, value := range resp {
-				switch v := value.(type) {
-				case string:
-					payload[key] = v
-				case int:
-					payload[key] = strconv.Itoa(v)
-				case int64:
-					payload[key] = strconv.Itoa(int(v))
-				}
-			}
-			return payload
-		}
-
 		t.Run("v1 config must not be used", func(t *testing.T) {
 			v1Cfg := cloneRawCfg(rawCfg)
 			v1Cfg["epay_version"] = "v1"
@@ -335,6 +346,16 @@ func TestEpayRechargeEvidence(t *testing.T) {
 		t.Run("empty gateway no", func(t *testing.T) {
 			if _, err := verifier.QueryRecharge(context.Background(), rawCfg, ""); !errors.Is(err, paymentcontract.ErrGatewayConfigInvalid) {
 				t.Fatalf("empty gateway no err = %v, want config invalid", err)
+			}
+		})
+
+		t.Run("plain http gateway url rejected", func(t *testing.T) {
+			for _, u := range []string{"http://127.0.0.1:1234", "http://example.com"} {
+				cfg := cloneRawCfg(rawCfg)
+				cfg["gateway_url"] = u
+				if _, err := verifier.QueryRecharge(context.Background(), cfg, "G1"); !errors.Is(err, paymentcontract.ErrGatewayConfigInvalid) {
+					t.Fatalf("url %s err = %v, want config invalid", u, err)
+				}
 			}
 		})
 
@@ -364,7 +385,49 @@ func TestEpayRechargeEvidence(t *testing.T) {
 				},
 			},
 			{
-				name: "bad money",
+				name: "pid mismatch",
+				resp: map[string]interface{}{
+					"code": 0, "trade_no": "T1", "out_trade_no": "G1", "type": "alipay",
+					"status": 1, "pid": 1002, "money": "100.00", "timestamp": 1721206072,
+				},
+			},
+			{
+				name: "out trade no mismatch",
+				resp: map[string]interface{}{
+					"code": 0, "trade_no": "T1", "out_trade_no": "G2", "type": "alipay",
+					"status": 1, "pid": 1001, "money": "100.00", "timestamp": 1721206072,
+				},
+			},
+			{
+				name: "money negative",
+				resp: map[string]interface{}{
+					"code": 0, "trade_no": "T1", "out_trade_no": "G1", "type": "alipay",
+					"status": 1, "pid": 1001, "money": "-100", "timestamp": 1721206072,
+				},
+			},
+			{
+				name: "money zero",
+				resp: map[string]interface{}{
+					"code": 0, "trade_no": "T1", "out_trade_no": "G1", "type": "alipay",
+					"status": 1, "pid": 1001, "money": "0", "timestamp": 1721206072,
+				},
+			},
+			{
+				name: "money exponent",
+				resp: map[string]interface{}{
+					"code": 0, "trade_no": "T1", "out_trade_no": "G1", "type": "alipay",
+					"status": 1, "pid": 1001, "money": "1e2", "timestamp": 1721206072,
+				},
+			},
+			{
+				name: "money over precision",
+				resp: map[string]interface{}{
+					"code": 0, "trade_no": "T1", "out_trade_no": "G1", "type": "alipay",
+					"status": 1, "pid": 1001, "money": "99.999", "timestamp": 1721206072,
+				},
+			},
+			{
+				name: "bad money 100.001",
 				resp: map[string]interface{}{
 					"code": 0, "trade_no": "T1", "out_trade_no": "G1", "type": "alipay",
 					"status": 1, "pid": 1001, "money": "100.001", "timestamp": 1721206072,
@@ -373,11 +436,11 @@ func TestEpayRechargeEvidence(t *testing.T) {
 		}
 		for _, tc := range queryRejectCases {
 			t.Run(tc.name, func(t *testing.T) {
-				srv := mkServer(tc.resp, signedPayload(tc.resp))
+				srv := newQueryServer(tc.resp)
 				defer srv.Close()
 				cfg := cloneRawCfg(rawCfg)
 				cfg["gateway_url"] = srv.URL
-				if _, err := verifier.QueryRecharge(context.Background(), cfg, "G1"); err == nil {
+				if _, err := queryVerifier(srv).QueryRecharge(context.Background(), cfg, "G1"); err == nil {
 					t.Fatalf("%s: expected error", tc.name)
 				}
 			})

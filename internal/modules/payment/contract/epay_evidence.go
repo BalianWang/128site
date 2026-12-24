@@ -14,6 +14,10 @@ const (
 
 // EpayEvidence 是易支付充值收款的可核验证据。所有字段均为字符串，
 // AmountRaw 保留网关返回的原始十进制文本，不在适配器层做四舍五入或浮点转换。
+//
+// Status 语义随 Source 不同：Source=callback 时是网关回调原始状态串；
+// Source=query 时是适配器合成的已付成功标记（不是网关原始状态）。
+// 下游不得跨来源比对 Status 字段，是否履约以 Source 无关的收款事实为准。
 type EpayEvidence struct {
 	MerchantID     string
 	GatewayOrderNo string

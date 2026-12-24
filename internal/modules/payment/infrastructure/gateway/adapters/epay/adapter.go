@@ -26,7 +26,10 @@ import (
 // epayAdapter 是 epay 网关的 paymentcontract.GatewayProvider + paymentcontract.GatewayCallbackVerifier + paymentcontract.GatewayPayerIPChecker 实现。
 // epay 不在管理端通用 CapturePayment 中走 GatewayCapturer，callback 是同步 form POST（不是 JSON webhook），
 // 所以**不**实现 paymentcontract.GatewayCapturer 和 paymentcontract.GatewayWebhooker。
-type epayAdapter struct{}
+type epayAdapter struct {
+	// httpClient 仅测试装配可程序化注入；生产 NewEpayAdapter() 留空，走 epay 默认严格客户端。
+	httpClient *http.Client
+}
 
 // NewEpayAdapter 实例化 epay adapter。
 func NewEpayAdapter() paymentcontract.GatewayProvider { return &epayAdapter{} }

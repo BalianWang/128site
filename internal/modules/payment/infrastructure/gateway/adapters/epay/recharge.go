@@ -26,7 +26,7 @@ const rechargeEvidenceCurrency = "CNY"
 const rechargeQueryStatusPaid = 1
 
 // VerifyRecharge 实现 paymentcontract.EpayRechargeVerifier。
-// 只认已验签、归属正确、支付宝通道、TRADE_SUCCESS / TRADE_FINISHED 的回调；
+// 只认 V2 RSA 验签、归属正确、支付宝通道、TRADE_SUCCESS / TRADE_FINISHED 的回调；
 // 字段缺失、通道不符、状态未知、金额非法或存在重复/歧义字段时只返回错误，
 // 证据进待核，不产生履约资格。
 func (a *epayAdapter) VerifyRecharge(raw jsonmap.JSON, form map[string][]string) (paymentcontract.EpayEvidence, error) {
@@ -37,6 +37,10 @@ func (a *epayAdapter) VerifyRecharge(raw jsonmap.JSON, form map[string][]string)
 	if err := epay.ValidateConfig(cfg); err != nil {
 		return paymentcontract.EpayEvidence{}, mapEpayError(err)
 	}
+	if cfg.EpayVersion != epay.VersionV2 {
+		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge callback requires v2", paymentcontract.ErrGatewayConfigInvalid)
+	}
+	cfg.HTTPClient = a.httpClient
 
 	if err := rejectRechargeAmbiguousForm(form); err != nil {
 		return paymentcontract.EpayEvidence{}, err
@@ -103,6 +107,7 @@ func (a *epayAdapter) QueryRecharge(ctx context.Context, raw jsonmap.JSON, gatew
 	if err := requireRechargeGatewayURL(cfg.GatewayURL); err != nil {
 		return paymentcontract.EpayEvidence{}, err
 	}
+	cfg.HTTPClient = a.httpClient
 
 	res, err := epay.QueryOrder(ctx, cfg, epay.QueryInput{OutTradeNo: gatewayNo})
 	if err != nil {
@@ -165,26 +170,12 @@ func validateRechargeAmount(raw string) error {
 	return nil
 }
 
-// requireRechargeGatewayURL 限定服务端查单请求只发往 HTTPS 原站；
-// 仅本机回环地址允许 http，用于本地签名模拟联调。
+// requireRechargeGatewayURL 限定服务端查单请求只发往 HTTPS 原站，不提供任何
+// 回环或明文豁免；本地联调由测试装配注入信任自签证书的客户端对接 TLS 测试服务。
 func requireRechargeGatewayURL(rawURL string) error {
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return fmt.Errorf("%w: epay gateway url invalid", paymentcontract.ErrGatewayConfigInvalid)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.Scheme != "https" {
+		return fmt.Errorf("%w: epay gateway url must be https", paymentcontract.ErrGatewayConfigInvalid)
 	}
-	if parsed.Scheme == "https" {
-		return nil
-	}
-	if parsed.Scheme == "http" && isLoopbackHost(parsed.Hostname()) {
-		return nil
-	}
-	return fmt.Errorf("%w: epay gateway url must be https", paymentcontract.ErrGatewayConfigInvalid)
-}
-
-func isLoopbackHost(host string) bool {
-	switch host {
-	case "localhost", "127.0.0.1", "::1":
-		return true
-	}
-	return false
+	return nil
 }
