@@ -78,6 +78,7 @@ func flowTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
 	require.NoError(t, db.AutoMigrate(
 		&orderdomain.Order{},
 		&orderdomain.OrderItem{},
+		&orderdomain.OrderRefundRecord{},
 		&cardsecretdomain.Secret{},
 		&paymentdomain.PaymentChannel{},
 		&paymentdomain.Payment{},
