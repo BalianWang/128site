@@ -1,0 +1,37 @@
+package contract
+
+import (
+	"context"
+
+	"github.com/dujiao-next/internal/shared/jsonmap"
+)
+
+// 易支付充值证据来源。
+const (
+	EpayEvidenceSourceCallback = "callback"
+	EpayEvidenceSourceQuery    = "query"
+)
+
+// EpayEvidence 是易支付充值收款的可核验证据。所有字段均为字符串，
+// AmountRaw 保留网关返回的原始十进制文本，不在适配器层做四舍五入或浮点转换。
+type EpayEvidence struct {
+	MerchantID     string
+	GatewayOrderNo string
+	TradeNo        string
+	PaymentType    string
+	AmountRaw      string
+	Currency       string
+	Source         string
+	Status         string
+}
+
+// EpayRechargeVerifier 是充值专用的易支付验款能力。两条路径都只在验签、归属、
+// 支付方式与状态校验通过后产出证据；证据不完整或存在歧义时返回错误，进入待核，
+// 不得自动履约或退款。
+type EpayRechargeVerifier interface {
+	// VerifyRecharge 校验同步/异步回调表单，产出充值收款证据。
+	VerifyRecharge(raw jsonmap.JSON, form map[string][]string) (EpayEvidence, error)
+	// QueryRecharge 按网关单号主动查单（复用 V2 /api/pay/query，不依赖第三方交易号），
+	// 产出充值收款证据。
+	QueryRecharge(ctx context.Context, raw jsonmap.JSON, gatewayNo string) (EpayEvidence, error)
+}

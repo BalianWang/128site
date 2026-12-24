@@ -83,10 +83,13 @@ type QueryInput struct {
 
 // QueryResult 易支付订单查询结果
 type QueryResult struct {
-	TradeNo  string
-	Status   int
-	Money    string
-	ClientIP string
+	TradeNo     string
+	Status      int
+	Money       string
+	ClientIP    string
+	MerchantID  string
+	OutTradeNo  string
+	ChannelType string
 }
 
 // CreateInput 易支付下单输入
@@ -551,10 +554,13 @@ func queryV2(ctx context.Context, cfg *Config, input QueryInput) (*QueryResult, 
 		return nil, ErrResponseInvalid
 	}
 	return &QueryResult{
-		TradeNo:  strings.TrimSpace(parseJSONString(raw["trade_no"])),
-		Status:   status,
-		Money:    strings.TrimSpace(parseJSONString(raw["money"])),
-		ClientIP: strings.TrimSpace(parseJSONString(raw["clientip"])),
+		TradeNo:     strings.TrimSpace(parseJSONString(raw["trade_no"])),
+		Status:      status,
+		Money:       strings.TrimSpace(parseJSONString(raw["money"])),
+		ClientIP:    strings.TrimSpace(parseJSONString(raw["clientip"])),
+		MerchantID:  strings.TrimSpace(parseJSONString(raw["pid"])),
+		OutTradeNo:  strings.TrimSpace(parseJSONString(raw["out_trade_no"])),
+		ChannelType: strings.TrimSpace(parseJSONString(raw["type"])),
 	}, nil
 }
 
@@ -609,10 +615,13 @@ func queryV1(ctx context.Context, cfg *Config, input QueryInput) (*QueryResult, 
 		clientIP = strings.TrimSpace(parseJSONString(raw["ip"]))
 	}
 	return &QueryResult{
-		TradeNo:  strings.TrimSpace(parseJSONString(raw["trade_no"])),
-		Status:   status,
-		Money:    strings.TrimSpace(parseJSONString(raw["money"])),
-		ClientIP: clientIP,
+		TradeNo:     strings.TrimSpace(parseJSONString(raw["trade_no"])),
+		Status:      status,
+		Money:       strings.TrimSpace(parseJSONString(raw["money"])),
+		ClientIP:    clientIP,
+		MerchantID:  strings.TrimSpace(parseJSONString(raw["pid"])),
+		OutTradeNo:  strings.TrimSpace(parseJSONString(raw["out_trade_no"])),
+		ChannelType: strings.TrimSpace(parseJSONString(raw["type"])),
 	}, nil
 }
 
@@ -801,7 +810,13 @@ func doRequest(req *http.Request) ([]byte, error) {
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("Accept-Language", epayHeaderAcceptLanguage)
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		// 不跟随网关重定向：签名参数与付款事实只能来自原站首次响应。
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

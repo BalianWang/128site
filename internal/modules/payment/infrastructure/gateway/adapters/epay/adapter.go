@@ -31,11 +31,13 @@ type epayAdapter struct{}
 // NewEpayAdapter 实例化 epay adapter。
 func NewEpayAdapter() paymentcontract.GatewayProvider { return &epayAdapter{} }
 
-// 编译期断言 epayAdapter 实现了 paymentcontract.GatewayProvider、GatewayCallbackVerifier 和 GatewayPayerIPChecker。
+// 编译期断言 epayAdapter 实现了 paymentcontract.GatewayProvider、GatewayCallbackVerifier、
+// GatewayPayerIPChecker 和 EpayRechargeVerifier。
 var (
 	_ paymentcontract.GatewayProvider         = (*epayAdapter)(nil)
 	_ paymentcontract.GatewayCallbackVerifier = (*epayAdapter)(nil)
 	_ paymentcontract.GatewayPayerIPChecker   = (*epayAdapter)(nil)
+	_ paymentcontract.EpayRechargeVerifier    = (*epayAdapter)(nil)
 )
 
 // Type 返回 provider 标识。
