@@ -117,6 +117,40 @@ func TestRechargeSchema(t *testing.T) {
 		if err := db.Create(&unattached).Error; err != nil {
 			t.Fatalf("receipt without fulfillment_order_id (NULL) must be allowed: %v", err)
 		}
+
+		// 渠道退款流水号唯一；未登记退款号（NULL）的收款行可多行并存。
+		refunded := domain.Receipt{
+			Provider:        "epay",
+			MerchantAccount: "merchant-001",
+			ChannelTradeNo:  "trade-005",
+			ChannelRefundNo: ptr("refund-001"),
+			Amount:          money.FromDecimal(decimal.NewFromInt(100)),
+			Currency:        "CNY",
+		}
+		if err := db.Create(&refunded).Error; err != nil {
+			t.Fatalf("create refunded receipt failed: %v", err)
+		}
+		dupRefund := domain.Receipt{
+			Provider:        "epay",
+			MerchantAccount: "merchant-001",
+			ChannelTradeNo:  "trade-006",
+			ChannelRefundNo: ptr("refund-001"),
+			Amount:          money.FromDecimal(decimal.NewFromInt(100)),
+			Currency:        "CNY",
+		}
+		if err := db.Create(&dupRefund).Error; err == nil {
+			t.Fatal("duplicate channel_refund_no must violate the unique constraint")
+		}
+		noRefundNo := domain.Receipt{
+			Provider:        "epay",
+			MerchantAccount: "merchant-001",
+			ChannelTradeNo:  "trade-007",
+			Amount:          money.FromDecimal(decimal.NewFromInt(100)),
+			Currency:        "CNY",
+		}
+		if err := db.Create(&noRefundNo).Error; err != nil {
+			t.Fatalf("receipt without channel_refund_no (NULL) must be allowed: %v", err)
+		}
 	})
 
 	t.Run("task_unique_child_order_request_key_upstream_uuid_pending_slot", func(t *testing.T) {
@@ -185,6 +219,76 @@ func TestRechargeSchema(t *testing.T) {
 		}
 		if err := db.Create(&nullSlot).Error; err != nil {
 			t.Fatalf("task without pending_slot (NULL) must be allowed: %v", err)
+		}
+
+		// 商户内幂等键组合唯一；不同商户或不同键允许并存，两个 NULL 幂等键也可并存。
+		idemTask := domain.Task{
+			TenantID:       "main",
+			ChildOrderID:   2006,
+			RequestKey:     "req-006",
+			Status:         domain.StatusPendingPayment,
+			MerchantID:     ptr[uint](7),
+			IdempotencyKey: ptr("idem-001"),
+			Version:        0,
+		}
+		if err := db.Create(&idemTask).Error; err != nil {
+			t.Fatalf("create idempotent task failed: %v", err)
+		}
+		dupIdem := domain.Task{
+			TenantID:       "main",
+			ChildOrderID:   2007,
+			RequestKey:     "req-007",
+			Status:         domain.StatusPendingPayment,
+			MerchantID:     ptr[uint](7),
+			IdempotencyKey: ptr("idem-001"),
+			Version:        0,
+		}
+		if err := db.Create(&dupIdem).Error; err == nil {
+			t.Fatal("same merchant_id + idempotency_key must violate the composite unique constraint")
+		}
+		otherMerchant := domain.Task{
+			TenantID:       "main",
+			ChildOrderID:   2008,
+			RequestKey:     "req-008",
+			Status:         domain.StatusPendingPayment,
+			MerchantID:     ptr[uint](8),
+			IdempotencyKey: ptr("idem-001"),
+			Version:        0,
+		}
+		if err := db.Create(&otherMerchant).Error; err != nil {
+			t.Fatalf("same idempotency_key on another merchant must be allowed: %v", err)
+		}
+		otherKey := domain.Task{
+			TenantID:       "main",
+			ChildOrderID:   2009,
+			RequestKey:     "req-009",
+			Status:         domain.StatusPendingPayment,
+			MerchantID:     ptr[uint](7),
+			IdempotencyKey: ptr("idem-002"),
+			Version:        0,
+		}
+		if err := db.Create(&otherKey).Error; err != nil {
+			t.Fatalf("another idempotency_key on the same merchant must be allowed: %v", err)
+		}
+		nullIdemOne := domain.Task{
+			TenantID:     "main",
+			ChildOrderID: 2010,
+			RequestKey:   "req-010",
+			Status:       domain.StatusPendingPayment,
+			Version:      0,
+		}
+		if err := db.Create(&nullIdemOne).Error; err != nil {
+			t.Fatalf("task without idempotency_key (NULL) must be allowed: %v", err)
+		}
+		nullIdemTwo := domain.Task{
+			TenantID:     "main",
+			ChildOrderID: 2011,
+			RequestKey:   "req-011",
+			Status:       domain.StatusPendingPayment,
+			Version:      0,
+		}
+		if err := db.Create(&nullIdemTwo).Error; err != nil {
+			t.Fatalf("second task without idempotency_key (NULL) must coexist: %v", err)
 		}
 	})
 
@@ -318,6 +422,65 @@ func TestRechargeSchema(t *testing.T) {
 		}
 		if reloaded.Status != domain.StatusQueued || reloaded.Version != 2 {
 			t.Fatalf("status = %s version = %d, want queued/2", reloaded.Status, reloaded.Version)
+		}
+	})
+
+	t.Run("claim_event_write_failure_rolls_back_whole_transaction", func(t *testing.T) {
+		task := domain.Task{
+			TenantID:     "main",
+			ChildOrderID: 2201,
+			RequestKey:   "req-rollback-001",
+			Status:       domain.StatusPendingPayment,
+			AttemptNo:    0,
+			Version:      0,
+		}
+		if err := db.Create(&task).Error; err != nil {
+			t.Fatalf("create rollback source task failed: %v", err)
+		}
+
+		// 触发器拒绝事件表写入，模拟事件追加必然失败的会话。
+		if err := db.Exec(
+			"CREATE TRIGGER reject_gpt_event_insert BEFORE INSERT ON gpt_recharge_events " +
+				"BEGIN SELECT RAISE(ABORT, 'injected event write failure'); END",
+		).Error; err != nil {
+			t.Fatalf("create failure-injection trigger: %v", err)
+		}
+
+		store := gormstore.New(db)
+		now := time.Now().UTC()
+		ok, err := store.Claim(task.ID, 0, domain.StatusPendingPayment, domain.StatusAwaitingAuth, now)
+		if err == nil {
+			t.Fatal("expected event write failure to propagate as an error")
+		}
+		if ok {
+			t.Fatal("failed claim must not report winner")
+		}
+
+		var reloaded domain.Task
+		if err := db.First(&reloaded, task.ID).Error; err != nil {
+			t.Fatalf("reload rollback task failed: %v", err)
+		}
+		if reloaded.Status != domain.StatusPendingPayment || reloaded.Version != 0 {
+			t.Fatalf("task must roll back to pending_payment/0, got %s/%d", reloaded.Status, reloaded.Version)
+		}
+		var eventCount int64
+		if err := db.Model(&domain.Event{}).Where("task_id = ?", task.ID).Count(&eventCount).Error; err != nil {
+			t.Fatalf("count events after failed claim failed: %v", err)
+		}
+		if eventCount != 0 {
+			t.Fatalf("failed claim must not persist an event, got %d", eventCount)
+		}
+	})
+
+	t.Run("claim_missing_task_returns_false_without_error", func(t *testing.T) {
+		store := gormstore.New(db)
+		now := time.Now().UTC()
+		ok, err := store.Claim(999999, 0, domain.StatusPendingPayment, domain.StatusAwaitingAuth, now)
+		if err != nil {
+			t.Fatalf("missing task claim must not return error: %v", err)
+		}
+		if ok {
+			t.Fatal("missing task claim must not report winner")
 		}
 	})
 }

@@ -20,7 +20,7 @@ type Task struct {
 	Reason         string     `gorm:"type:varchar(255)" json:"reason,omitempty"`
 	AttemptNo      int        `gorm:"not null;default:0" json:"attempt_no"`
 	IdempotencyKey *string    `gorm:"type:varchar(64);uniqueIndex:idx_gpt_tasks_merchant_idem,priority:2" json:"idempotency_key,omitempty"`
-	MerchantID     *uint      `gorm:"index;uniqueIndex:idx_gpt_tasks_merchant_idem,priority:1" json:"merchant_id,omitempty"`
+	MerchantID     *uint      `gorm:"uniqueIndex:idx_gpt_tasks_merchant_idem,priority:1" json:"merchant_id,omitempty"`
 	UpstreamUUID   *string    `gorm:"type:varchar(80);uniqueIndex" json:"upstream_uuid,omitempty"`
 	PendingSlot    *string    `gorm:"type:varchar(128);uniqueIndex" json:"pending_slot,omitempty"`
 	NextActionAt   *time.Time `gorm:"index" json:"next_action_at"`

@@ -32,8 +32,6 @@ func (s *Store) BindTx(tx *gorm.DB) contract.Store {
 
 // Claim 在同一事务内完成状态条件更新与事件追加：先按版本与当前状态
 // 条件更新，受影响行数必须恰好为 1，随后追加事件；任一步失败整体回滚。
-// Claim 在同一事务内完成状态条件更新与事件追加：先按版本与当前状态
-// 条件更新，受影响行数必须恰好为 1，随后追加事件；任一步失败整体回滚。
 func (s *Store) Claim(id uint, version uint64, from, to domain.Status, now time.Time) (bool, error) {
 	if !domain.CanTransition(from, to) {
 		return false, nil
@@ -42,7 +40,7 @@ func (s *Store) Claim(id uint, version uint64, from, to domain.Status, now time.
 	claimed := false
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		var task domain.Task
-		if err := tx.First(&task, id).Error; err != nil {
+		if err := tx.Where("deleted_at IS NULL").First(&task, id).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return nil
 			}
