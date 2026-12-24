@@ -317,6 +317,8 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 	}
 	now := time.Now()
 	expiresAt := now.Add(time.Duration(expireMinutes) * time.Minute)
+	// 站点币种属于全局设置，必须在事务外解析，事务内不访问全局连接。
+	currency := resolveSiteCurrency(s.settingService)
 
 	var parent *orderdomain.Order
 	replay := false
@@ -388,7 +390,6 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			}
 		}
 
-		currency := resolveSiteCurrency(s.settingService)
 		total := unitPrice.Mul(decimal.NewFromInt(1)).Round(2)
 
 		parentOrder := &orderdomain.Order{
@@ -473,6 +474,10 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			UpdatedAt:     now,
 		}
 		if err := rechargeStore.CreateTask(task); err != nil {
+			// 并发竞争撞请求键/占位唯一索引：类型化为占位冲突，由上层按冲突或幂等回放处理。
+			if errors.Is(err, gptcontract.ErrSlotConflict) {
+				return ErrRechargeSlotConflict
+			}
 			return err
 		}
 		parent = parentOrder
@@ -484,7 +489,21 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 
 	if !replay {
 		if err := s.queueClient.EnqueueTimeoutCancel(parent.ID, time.Duration(expireMinutes)*time.Minute); err != nil {
-			return nil, err
+			// 入队失败会留下孤儿订单与预留卡：复用专用关单路径补偿（释放确切卡、清占位、
+			// 关任务、父子单 canceled），避免卡长期泄漏；补偿失败仅记录日志，上层按队列不可用返回。
+			logger.Errorw("recharge_order_enqueue_timeout_cancel_failed",
+				"order_id", parent.ID,
+				"error", err,
+			)
+			if full, fetchErr := s.orderStore.GetByID(parent.ID); fetchErr == nil && full != nil {
+				if cancelErr := s.cancelOrderWithChildren(full, false); cancelErr != nil {
+					logger.Errorw("recharge_order_timeout_rollback_cancel_failed",
+						"order_id", parent.ID,
+						"error", cancelErr,
+					)
+				}
+			}
+			return nil, ErrQueueUnavailable
 		}
 	}
 	return s.orderStore.GetByID(parent.ID)

@@ -809,6 +809,29 @@ func (r *Store) CountOrderItemsByProduct(productID uint) (int64, error) {
 	return count, nil
 }
 
+// CountActiveOrderItemsByProduct 统计商品下未终态订单项数量；终态口径与取消/退款/交付/完成一致。
+func (r *Store) CountActiveOrderItemsByProduct(productID uint) (int64, error) {
+	if productID == 0 {
+		return 0, errors.New("invalid product id")
+	}
+	terminalStatuses := []string{
+		constants.OrderStatusCanceled,
+		constants.OrderStatusRefunded,
+		constants.OrderStatusDelivered,
+		constants.OrderStatusCompleted,
+	}
+	var count int64
+	err := r.db.Table("order_items AS oi").
+		Joins("JOIN orders AS o ON o.id = oi.order_id").
+		Where("oi.deleted_at IS NULL AND o.deleted_at IS NULL AND oi.product_id = ?", productID).
+		Where("o.status NOT IN ?", terminalStatuses).
+		Count(&count).Error
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
 // UpdateFields 通用字段更新(供事务内/外使用,无 status 校验逻辑)。
 // 配合 WithTx 使用以保证事务内写操作走 repo 层,不破坏 service-repo 分层。
 func (r *Store) UpdateFields(id uint, updates map[string]interface{}) error {

@@ -61,7 +61,7 @@ func TestSyncSingleProductSKUMultipleRowsKeepsSingleActive(t *testing.T) {
 	}
 
 	targetPrice := decimal.RequireFromString("88.88")
-	if err := service.syncSingleProductSKU(repo, nil, productID, "", targetPrice, decimal.Zero, stockPtr(5)); err != nil {
+	if err := service.syncSingleProductSKU(repo, nil, nil, productID, "", targetPrice, decimal.Zero, stockPtr(5)); err != nil {
 		t.Fatalf("sync single sku failed: %v", err)
 	}
 
@@ -117,7 +117,7 @@ func TestSyncSingleProductSKURenamesSurvivorToDefault(t *testing.T) {
 	}
 
 	targetPrice := decimal.RequireFromString("12.34")
-	if err := service.syncSingleProductSKU(repo, nil, productID, "", targetPrice, decimal.Zero, stockPtr(7)); err != nil {
+	if err := service.syncSingleProductSKU(repo, nil, nil, productID, "", targetPrice, decimal.Zero, stockPtr(7)); err != nil {
 		t.Fatalf("sync single sku failed: %v", err)
 	}
 
@@ -166,7 +166,7 @@ func TestSyncSingleProductSKURejectsRemovingSKUWithCardSecretStock(t *testing.T)
 	}
 
 	cardSecrets := &memoryCardSecretRepo{available: map[uint]int64{withStock.ID: 3}}
-	err := service.syncSingleProductSKU(repo, cardSecrets, productID, constants.FulfillmentTypeAuto, decimal.NewFromInt(10), decimal.Zero, stockPtr(0))
+	err := service.syncSingleProductSKU(repo, cardSecrets, nil, productID, constants.FulfillmentTypeAuto, decimal.NewFromInt(10), decimal.Zero, stockPtr(0))
 	if !errors.Is(err, productcontract.ErrProductSKUHasCardSecretStock) {
 		t.Fatalf("expected ErrProductSKUHasCardSecretStock, got %v", err)
 	}
@@ -183,11 +183,16 @@ func TestSyncSingleProductSKURejectsRemovingSKUWithCardSecretStock(t *testing.T)
 
 type memoryCardSecretRepo struct {
 	available map[uint]int64
+	recharge  int64
 }
 
 func (repo *memoryCardSecretRepo) CountByProduct(_ uint, skuID uint) (int64, int64, int64, error) {
 	available := repo.available[skuID]
 	return available, available, 0, nil
+}
+
+func (repo *memoryCardSecretRepo) CountRechargeSecrets(uint) (int64, error) {
+	return repo.recharge, nil
 }
 
 func TestSyncSingleProductSKUNoActivePrefersDefaultCode(t *testing.T) {
@@ -227,7 +232,7 @@ func TestSyncSingleProductSKUNoActivePrefersDefaultCode(t *testing.T) {
 	}
 
 	targetPrice := decimal.RequireFromString("19.90")
-	if err := service.syncSingleProductSKU(repo, nil, productID, "", targetPrice, decimal.Zero, stockPtr(6)); err != nil {
+	if err := service.syncSingleProductSKU(repo, nil, nil, productID, "", targetPrice, decimal.Zero, stockPtr(6)); err != nil {
 		t.Fatalf("sync single sku failed: %v", err)
 	}
 
@@ -385,7 +390,7 @@ func TestSyncSingleProductSKUSingleModeClearsSurvivingAffiliateRate(t *testing.T
 	}
 
 	targetPrice := decimal.NewFromInt(20)
-	if err := service.syncSingleProductSKU(repo, nil, productID, "", targetPrice, decimal.Zero, stockPtr(5)); err != nil {
+	if err := service.syncSingleProductSKU(repo, nil, nil, productID, "", targetPrice, decimal.Zero, stockPtr(5)); err != nil {
 		t.Fatalf("sync single sku failed: %v", err)
 	}
 

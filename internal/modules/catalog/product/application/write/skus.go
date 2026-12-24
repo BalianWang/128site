@@ -3,6 +3,8 @@ package productwrite
 import (
 	"strings"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 
 	"github.com/dujiao-next/internal/constants"
@@ -23,6 +25,7 @@ import (
 func (s *WriteService) syncSingleProductSKU(
 	skuRepo SKURepository,
 	cardSecretRepo CardSecretStockRepository,
+	orderRepo RechargeOrderRepository,
 	productID uint,
 	fulfillmentType string,
 	priceAmount decimal.Decimal,
@@ -31,6 +34,10 @@ func (s *WriteService) syncSingleProductSKU(
 ) error {
 	if skuRepo == nil || productID == 0 {
 		return nil
+	}
+	if strings.TrimSpace(fulfillmentType) == constants.FulfillmentTypeGPTRecharge {
+		// 充值商品必须保留显式套餐规格（PLUS/PRO5/PRO20/PRO50），禁止回落为单规格 DEFAULT 行。
+		return productcontract.ErrProductSKUInvalid
 	}
 	skus, err := skuRepo.ListByProduct(productID, false)
 	if err != nil {
@@ -180,6 +187,12 @@ func (s *WriteService) normalizeProductSKUInputs(inputs []ProductSKUInput, fulfi
 		if skuCode == "" {
 			return nil, decimal.Zero, 0, productcontract.ErrProductSKUInvalid
 		}
+		if fulfillmentType == constants.FulfillmentTypeGPTRecharge {
+			// 充值商品仅允许首发四个套餐编码；白名单只在充值商品内生效，普通商品编码不变。
+			if _, ok := gptcontract.NormalizeSKUCode(skuCode); !ok {
+				return nil, decimal.Zero, 0, productcontract.ErrProductSKUInvalid
+			}
+		}
 		codeKey := strings.ToLower(skuCode)
 		if _, exists := seenCode[codeKey]; exists {
 			return nil, decimal.Zero, 0, productcontract.ErrProductSKUInvalid
@@ -289,6 +302,7 @@ func minActiveCostPrice(skus []normalizedProductSKU) decimal.Decimal {
 func (s *WriteService) applyProductSKUsWithStockGuard(
 	skuRepo SKURepository,
 	cardSecretRepo CardSecretStockRepository,
+	orderRepo RechargeOrderRepository,
 	productID uint,
 	fulfillmentType string,
 	rows []normalizedProductSKU,
@@ -305,6 +319,9 @@ func (s *WriteService) applyProductSKUsWithStockGuard(
 	for _, row := range existingRows {
 		existingByID[row.ID] = row
 		existingByCode[strings.ToLower(strings.TrimSpace(row.SKUCode))] = row
+	}
+	if err := s.ensureRechargeBindingSafe(orderRepo, cardSecretRepo, productID, fulfillmentType, existingRows, rows); err != nil {
+		return err
 	}
 	if err := s.ensureAutoSKUCardSecretStockSafe(cardSecretRepo, productID, fulfillmentType, existingRows, rows, existingByID, existingByCode); err != nil {
 		return err
@@ -440,4 +457,89 @@ func derefStock(value *int) int {
 		return 0
 	}
 	return *value
+}
+
+// ensureRechargeTypeSwitchLocked 充值商品存在内部库存或在途订单时，禁止把商品用途切换出/切入充值类型。
+func (s *WriteService) ensureRechargeTypeSwitchLocked(
+	cardSecretRepo CardSecretStockRepository,
+	orderRepo RechargeOrderRepository,
+	productID uint,
+) error {
+	if cardSecretRepo == nil || productID == 0 {
+		return nil
+	}
+	secrets, err := cardSecretRepo.CountRechargeSecrets(productID)
+	if err != nil {
+		return err
+	}
+	var activeOrders int64
+	if orderRepo != nil {
+		activeOrders, err = orderRepo.CountActiveOrderItemsByProduct(productID)
+		if err != nil {
+			return err
+		}
+	}
+	if secrets == 0 && activeOrders == 0 {
+		return nil
+	}
+	return productcontract.ErrProductRechargeBindingLocked
+}
+
+// ensureRechargeBindingSafe 充值商品存在内部库存或在途订单时，禁止改绑 SKU 集合或编码：
+// 本次保留下来的行必须与既有行一一对应（ID 与编码均不变），删除、改名、新增规格一律拒绝。
+// 库存与在途订单均为空，或商品不是充值商品时放行。
+func (s *WriteService) ensureRechargeBindingSafe(
+	orderRepo RechargeOrderRepository,
+	cardSecretRepo CardSecretStockRepository,
+	productID uint,
+	fulfillmentType string,
+	existingRows []productdomain.ProductSKU,
+	rows []normalizedProductSKU,
+) error {
+	if cardSecretRepo == nil || productID == 0 || strings.TrimSpace(fulfillmentType) != constants.FulfillmentTypeGPTRecharge {
+		return nil
+	}
+	secrets, err := cardSecretRepo.CountRechargeSecrets(productID)
+	if err != nil {
+		return err
+	}
+	var activeOrders int64
+	if orderRepo != nil {
+		activeOrders, err = orderRepo.CountActiveOrderItemsByProduct(productID)
+		if err != nil {
+			return err
+		}
+	}
+	if secrets == 0 && activeOrders == 0 {
+		return nil
+	}
+
+	existingByID := make(map[uint]productdomain.ProductSKU, len(existingRows))
+	existingByCode := make(map[string]productdomain.ProductSKU, len(existingRows))
+	for _, row := range existingRows {
+		existingByID[row.ID] = row
+		existingByCode[strings.ToLower(strings.TrimSpace(row.SKUCode))] = row
+	}
+	kept := make(map[uint]struct{}, len(rows))
+	for _, row := range rows {
+		if row.ID > 0 {
+			existing, ok := existingByID[row.ID]
+			if !ok || !strings.EqualFold(existing.SKUCode, row.SKUCode) {
+				return productcontract.ErrProductRechargeBindingLocked
+			}
+			kept[existing.ID] = struct{}{}
+			continue
+		}
+		existing, ok := existingByCode[strings.ToLower(strings.TrimSpace(row.SKUCode))]
+		if !ok {
+			return productcontract.ErrProductRechargeBindingLocked
+		}
+		kept[existing.ID] = struct{}{}
+	}
+	for _, existing := range existingRows {
+		if _, ok := kept[existing.ID]; !ok {
+			return productcontract.ErrProductRechargeBindingLocked
+		}
+	}
+	return nil
 }

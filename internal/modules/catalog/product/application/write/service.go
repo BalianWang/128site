@@ -41,13 +41,21 @@ type PaymentChannelStoresitory interface {
 // CardSecretStockRepository 是修改自动发货 SKU 前所需的库存保护端口。
 type CardSecretStockRepository interface {
 	CountByProduct(productID, skuID uint) (int64, int64, int64, error)
+	// CountRechargeSecrets 统计商品下未删除的充值内部卡数量。
+	CountRechargeSecrets(productID uint) (int64, error)
+}
+
+// RechargeOrderRepository 是充值商品改绑前的在途订单存在性预检端口。
+type RechargeOrderRepository interface {
+	CountActiveOrderItemsByProduct(productID uint) (int64, error)
 }
 
 // TransactionRepositories 是一次商品写事务内绑定的仓储集合。
 type TransactionRepositories struct {
-	Products    ProductRepository
-	SKUs        SKURepository
-	CardSecrets CardSecretStockRepository
+	Products       ProductRepository
+	SKUs           SKURepository
+	CardSecrets    CardSecretStockRepository
+	RechargeOrders RechargeOrderRepository
 }
 
 // UnitOfWork 隐藏具体数据库和事务对象，不向 Application 暴露 GORM。
@@ -61,6 +69,7 @@ type Options struct {
 	SKUs            SKURepository
 	Categories      CategoryRepository
 	PaymentChannels PaymentChannelStoresitory
+	Orders          RechargeOrderRepository
 	Transactions    UnitOfWork
 }
 
@@ -70,6 +79,7 @@ type WriteService struct {
 	skus            SKURepository
 	categories      CategoryRepository
 	paymentChannels PaymentChannelStoresitory
+	orders          RechargeOrderRepository
 	transactions    UnitOfWork
 }
 
@@ -80,6 +90,7 @@ func NewWriteService(options Options) *WriteService {
 		skus:            options.SKUs,
 		categories:      options.Categories,
 		paymentChannels: options.PaymentChannels,
+		orders:          options.Orders,
 		transactions:    options.Transactions,
 	}
 }

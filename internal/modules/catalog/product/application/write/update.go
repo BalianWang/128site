@@ -106,6 +106,7 @@ func (s *WriteService) Update(id string, input CreateProductInput) (*productdoma
 	if product.IsMapped {
 		fulfillmentType = constants.FulfillmentTypeUpstream
 	}
+	previousFulfillmentType := product.FulfillmentType
 	product.FulfillmentType = fulfillmentType
 	if fulfillmentType == constants.FulfillmentTypeManual {
 		normalizedSchemaJSON, err := manualform.NormalizeSchema(jsonmap.JSON(input.ManualFormSchemaJSON))
@@ -160,11 +161,18 @@ func (s *WriteService) Update(id string, input CreateProductInput) (*productdoma
 		productRepo := repositories.Products
 		skuRepo := repositories.SKUs
 		cardSecretRepo := repositories.CardSecrets
-		if len(normalizedSKUs) > 0 {
-			if err := s.applyProductSKUsWithStockGuard(skuRepo, cardSecretRepo, product.ID, fulfillmentType, normalizedSKUs); err != nil {
+		// 用途切换涉及充值商品时，若仍有内部库存或在途订单，禁止改绑商品用途。
+		if previousFulfillmentType != fulfillmentType &&
+			(previousFulfillmentType == constants.FulfillmentTypeGPTRecharge || fulfillmentType == constants.FulfillmentTypeGPTRecharge) {
+			if err := s.ensureRechargeTypeSwitchLocked(cardSecretRepo, repositories.RechargeOrders, product.ID); err != nil {
 				return err
 			}
-		} else if err := s.syncSingleProductSKU(skuRepo, cardSecretRepo, product.ID, fulfillmentType, priceAmount, product.CostPriceAmount.Decimal, singleSKUStock); err != nil {
+		}
+		if len(normalizedSKUs) > 0 {
+			if err := s.applyProductSKUsWithStockGuard(skuRepo, cardSecretRepo, repositories.RechargeOrders, product.ID, fulfillmentType, normalizedSKUs); err != nil {
+				return err
+			}
+		} else if err := s.syncSingleProductSKU(skuRepo, cardSecretRepo, repositories.RechargeOrders, product.ID, fulfillmentType, priceAmount, product.CostPriceAmount.Decimal, singleSKUStock); err != nil {
 			return err
 		}
 		// SKU 落库之后才处理批发价：此时的规格集合才是最终形态。

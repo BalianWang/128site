@@ -32,6 +32,8 @@ type Repository interface {
 	BatchUpdateStatus(ids []uint, status string, updatedAt time.Time) (int64, error)
 	BatchDeleteByIDs(ids []uint) (int64, error)
 	CountByProduct(productID, skuID uint) (int64, int64, int64, error)
+	// CountRechargeSecrets 统计商品下未删除的充值内部卡数量；普通卡用途为空，不计入普通库存。
+	CountRechargeSecrets(productID uint) (int64, error)
 	CountAvailable(productID, skuID uint) (int64, error)
 	CountAvailableByProductIDs(productIDs []uint) (map[uint]int64, error)
 	CountReserved(productID, skuID uint) (int64, error)

@@ -58,6 +58,7 @@ type MappingStore interface {
 
 type OrderReader interface {
 	CountOrderItemsByProduct(productID uint) (int64, error)
+	CountActiveOrderItemsByProduct(productID uint) (int64, error)
 }
 
 // Dependencies 是 Product 三组应用用例的装配依赖。
@@ -87,17 +88,20 @@ type productWriteUnitOfWork struct {
 	products    ProductStore
 	skus        SKUStore
 	cardSecrets CardSecretStore
+	orders      OrderReader
 }
 
 func newProductWriteUnitOfWork(
 	products ProductStore,
 	skus SKUStore,
 	cardSecrets CardSecretStore,
+	orders OrderReader,
 ) productwrite.UnitOfWork {
 	return &productWriteUnitOfWork{
 		products:    products,
 		skus:        skus,
 		cardSecrets: cardSecrets,
+		orders:      orders,
 	}
 }
 
@@ -118,9 +122,10 @@ func (unit *productWriteUnitOfWork) WithinTransaction(fn func(repositories produ
 			cardSecrets = unit.cardSecrets.BindTx(tx)
 		}
 		return fn(productwrite.TransactionRepositories{
-			Products:    unit.products.BindTx(tx),
-			SKUs:        skus,
-			CardSecrets: cardSecrets,
+			Products:       unit.products.BindTx(tx),
+			SKUs:           skus,
+			CardSecrets:    cardSecrets,
+			RechargeOrders: unit.orders,
 		})
 	})
 }
@@ -217,7 +222,8 @@ func New(dependencies Dependencies) Services {
 		SKUs:            dependencies.SKUs,
 		Categories:      dependencies.Categories,
 		PaymentChannels: dependencies.PaymentChannels,
-		Transactions:    newProductWriteUnitOfWork(dependencies.Products, dependencies.SKUs, dependencies.CardSecrets),
+		Orders:          dependencies.Orders,
+		Transactions:    newProductWriteUnitOfWork(dependencies.Products, dependencies.SKUs, dependencies.CardSecrets, dependencies.Orders),
 	})
 	return Services{Read: read, Admin: admin, Write: write}
 }

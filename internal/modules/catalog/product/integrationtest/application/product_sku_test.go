@@ -9,6 +9,7 @@ import (
 	productwrite "github.com/dujiao-next/internal/modules/catalog/product/application/write"
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
+	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 
 	categorydomain "github.com/dujiao-next/internal/modules/catalog/category/domain"
 	productgormstore "github.com/dujiao-next/internal/modules/catalog/product/store/gormstore"
@@ -17,6 +18,7 @@ import (
 	"github.com/dujiao-next/internal/shared/jsonmap"
 	"github.com/dujiao-next/internal/shared/money"
 	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 )
 
 func TestProductServiceUpdateRejectsDisablingAutoSKUWithCardSecretStock(t *testing.T) {
@@ -267,5 +269,263 @@ func TestProductServiceUpdateWithoutStockKeepsReservedSKUStock(t *testing.T) {
 	db.First(&reloaded, single.ID)
 	if reloaded.ManualStockTotal != 7 {
 		t.Fatalf("multi spec: expected live stock 7 kept, got %d", reloaded.ManualStockTotal)
+	}
+}
+
+func rechargeSKUInputs(codes ...string) []productwrite.ProductSKUInput {
+	inputs := make([]productwrite.ProductSKUInput, 0, len(codes))
+	for i, code := range codes {
+		code := code
+		inputs = append(inputs, productwrite.ProductSKUInput{
+			SKUCode:     code,
+			PriceAmount: decimal.NewFromInt(10),
+			IsActive:    boolPtr(true),
+			SortOrder:   i + 1,
+		})
+	}
+	return inputs
+}
+
+func boolPtr(value bool) *bool { return &value }
+
+func createRechargeTestProduct(t *testing.T, db *gorm.DB, slug string, codes ...string) productdomain.Product {
+	t.Helper()
+	category := categorydomain.Category{
+		Slug:     slug + "-category",
+		NameJSON: jsonmap.JSON{"zh-CN": slug + "-category"},
+	}
+	if err := db.Create(&category).Error; err != nil {
+		t.Fatalf("create category failed: %v", err)
+	}
+	product := productdomain.Product{
+		CategoryID:      category.ID,
+		Slug:            slug,
+		TitleJSON:       jsonmap.JSON{"zh-CN": slug},
+		PriceAmount:     money.FromDecimal(decimal.NewFromInt(10)),
+		PurchaseType:    constants.ProductPurchaseGuest,
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		IsActive:        true,
+	}
+	if err := db.Create(&product).Error; err != nil {
+		t.Fatalf("create recharge product failed: %v", err)
+	}
+	for _, code := range codes {
+		sku := productdomain.ProductSKU{
+			ProductID:      product.ID,
+			SKUCode:        code,
+			PriceAmount:    money.FromDecimal(decimal.NewFromInt(10)),
+			IsActive:       true,
+			SpecValuesJSON: jsonmap.JSON{},
+		}
+		if err := db.Create(&sku).Error; err != nil {
+			t.Fatalf("create sku %s failed: %v", code, err)
+		}
+	}
+	return product
+}
+
+func insertRechargeSecret(t *testing.T, db *gorm.DB, productID, skuID uint) {
+	t.Helper()
+	secret := cardsecretdomain.Secret{
+		ProductID: productID,
+		SKUID:     skuID,
+		Secret:    "recharge-secret-1",
+		Status:    cardsecretdomain.StatusAvailable,
+		Purpose:   cardsecretdomain.PurposeRecharge,
+	}
+	if err := db.Create(&secret).Error; err != nil {
+		t.Fatalf("create recharge secret failed: %v", err)
+	}
+}
+
+func insertActiveOrderItem(t *testing.T, db *gorm.DB, productID, skuID uint, status string) {
+	t.Helper()
+	order := orderdomain.Order{
+		OrderNo:          "ORD-RECHARGE-" + strconv.FormatUint(uint64(productID), 10) + "-" + status,
+		Status:           status,
+		OriginalAmount:   money.FromDecimal(decimal.NewFromInt(10)),
+		TotalAmount:      money.FromDecimal(decimal.NewFromInt(10)),
+		OnlinePaidAmount: money.FromDecimal(decimal.NewFromInt(10)),
+	}
+	if err := db.Create(&order).Error; err != nil {
+		t.Fatalf("create order failed: %v", err)
+	}
+	item := orderdomain.OrderItem{
+		OrderID:    order.ID,
+		ProductID:  productID,
+		SKUID:      skuID,
+		TitleJSON:  jsonmap.JSON{"zh-CN": "recharge"},
+		Quantity:   1,
+		UnitPrice:  money.FromDecimal(decimal.NewFromInt(10)),
+		TotalPrice: money.FromDecimal(decimal.NewFromInt(10)),
+	}
+	if err := db.Create(&item).Error; err != nil {
+		t.Fatalf("create order item failed: %v", err)
+	}
+}
+
+// 充值商品只能使用四个首发套餐编码，非法编码创建被拒。
+func TestRechargeProductRejectsUnsupportedSKUCode(t *testing.T) {
+	svc, db := newProductServiceForTest(t)
+	category := categorydomain.Category{
+		Slug:     "recharge-illegal-category",
+		NameJSON: jsonmap.JSON{"zh-CN": "recharge-illegal-category"},
+	}
+	if err := db.Create(&category).Error; err != nil {
+		t.Fatalf("create category failed: %v", err)
+	}
+
+	_, err := svc.Write.Create(productwrite.CreateProductInput{
+		CategoryID:      category.ID,
+		Slug:            "recharge-illegal-sku",
+		TitleJSON:       map[string]interface{}{"zh-CN": "recharge-illegal-sku"},
+		PriceAmount:     decimal.NewFromInt(10),
+		PurchaseType:    constants.ProductPurchaseGuest,
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		SKUs:            rechargeSKUInputs("INVALID"),
+	})
+	if err != productcontract.ErrProductSKUInvalid {
+		t.Fatalf("want ErrProductSKUInvalid, got %v", err)
+	}
+}
+
+// 存在内部库存时，禁止删除/改名/新增充值规格。
+func TestRechargeProductLockedByInternalSecret(t *testing.T) {
+	svc, db := newProductServiceForTest(t)
+	product := createRechargeTestProduct(t, db, "recharge-stock-locked", "PLUS", "PRO5")
+
+	var sku productdomain.ProductSKU
+	if err := db.Where("product_id = ? AND sku_code = ?", product.ID, "PLUS").First(&sku).Error; err != nil {
+		t.Fatalf("load plus sku failed: %v", err)
+	}
+	insertRechargeSecret(t, db, product.ID, sku.ID)
+
+	// 删掉 PLUS 只留 PRO5：有内部库存必须拒绝。
+	_, err := svc.Write.Update(strconv.FormatUint(uint64(product.ID), 10), productwrite.CreateProductInput{
+		CategoryID:      product.CategoryID,
+		Slug:            product.Slug,
+		TitleJSON:       map[string]interface{}{"zh-CN": product.Slug},
+		PriceAmount:     decimal.NewFromInt(10),
+		PurchaseType:    constants.ProductPurchaseGuest,
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		SKUs:            rechargeSKUInputs("PRO5"),
+		IsActive:        boolPtr(true),
+	})
+	if err != productcontract.ErrProductRechargeBindingLocked {
+		t.Fatalf("want ErrProductRechargeBindingLocked, got %v", err)
+	}
+
+	// 改编码 PLUS -> PRO50：同样拒绝。
+	_, err = svc.Write.Update(strconv.FormatUint(uint64(product.ID), 10), productwrite.CreateProductInput{
+		CategoryID:      product.CategoryID,
+		Slug:            product.Slug,
+		TitleJSON:       map[string]interface{}{"zh-CN": product.Slug},
+		PriceAmount:     decimal.NewFromInt(10),
+		PurchaseType:    constants.ProductPurchaseGuest,
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		SKUs:            rechargeSKUInputs("PRO50", "PRO5"),
+		IsActive:        boolPtr(true),
+	})
+	if err != productcontract.ErrProductRechargeBindingLocked {
+		t.Fatalf("want ErrProductRechargeBindingLocked, got %v", err)
+	}
+}
+
+// 存在在途订单时禁止改绑；已取消的终态订单不计入在途。
+func TestRechargeProductLockedByActiveOrder(t *testing.T) {
+	svc, db := newProductServiceForTest(t)
+	product := createRechargeTestProduct(t, db, "recharge-order-locked", "PLUS")
+
+	var sku productdomain.ProductSKU
+	if err := db.Where("product_id = ? AND sku_code = ?", product.ID, "PLUS").First(&sku).Error; err != nil {
+		t.Fatalf("load plus sku failed: %v", err)
+	}
+	insertActiveOrderItem(t, db, product.ID, sku.ID, constants.OrderStatusPendingPayment)
+
+	_, err := svc.Write.Update(strconv.FormatUint(uint64(product.ID), 10), productwrite.CreateProductInput{
+		CategoryID:      product.CategoryID,
+		Slug:            product.Slug,
+		TitleJSON:       map[string]interface{}{"zh-CN": product.Slug},
+		PriceAmount:     decimal.NewFromInt(10),
+		PurchaseType:    constants.ProductPurchaseGuest,
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		SKUs:            rechargeSKUInputs("PRO5"),
+		IsActive:        boolPtr(true),
+	})
+	if err != productcontract.ErrProductRechargeBindingLocked {
+		t.Fatalf("want ErrProductRechargeBindingLocked, got %v", err)
+	}
+
+	// 终态（已取消）订单不构成在途，改绑放行。
+	if err := db.Model(&orderdomain.Order{}).
+		Where("order_no = ?", "ORD-RECHARGE-"+strconv.FormatUint(uint64(product.ID), 10)+"-"+constants.OrderStatusPendingPayment).
+		Update("status", constants.OrderStatusCanceled).Error; err != nil {
+		t.Fatalf("cancel order failed: %v", err)
+	}
+	_, err = svc.Write.Update(strconv.FormatUint(uint64(product.ID), 10), productwrite.CreateProductInput{
+		CategoryID:      product.CategoryID,
+		Slug:            product.Slug,
+		TitleJSON:       map[string]interface{}{"zh-CN": product.Slug},
+		PriceAmount:     decimal.NewFromInt(10),
+		PurchaseType:    constants.ProductPurchaseGuest,
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		SKUs:            rechargeSKUInputs("PRO5"),
+		IsActive:        boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("recharge product without active stock/order should rebind, got %v", err)
+	}
+}
+
+// 无内部库存且无在途订单时，充值商品规格可正常调整；普通商品行为不变。
+func TestRechargeProductRebindAllowedWhenEmpty(t *testing.T) {
+	svc, db := newProductServiceForTest(t)
+	product := createRechargeTestProduct(t, db, "recharge-free", "PLUS")
+
+	updated, err := svc.Write.Update(strconv.FormatUint(uint64(product.ID), 10), productwrite.CreateProductInput{
+		CategoryID:      product.CategoryID,
+		Slug:            product.Slug,
+		TitleJSON:       map[string]interface{}{"zh-CN": product.Slug},
+		PriceAmount:     decimal.NewFromInt(10),
+		PurchaseType:    constants.ProductPurchaseGuest,
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		SKUs:            rechargeSKUInputs("PRO20"),
+		IsActive:        boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("recharge product without stock/order should rebind, got %v", err)
+	}
+	if len(updated.SKUs) != 1 || updated.SKUs[0].SKUCode != "PRO20" {
+		t.Fatalf("unexpected rebinded SKUs: %+v", updated.SKUs)
+	}
+
+	// 普通手动商品：同样改绑规格不受充值守卫影响。
+	ordinary := productdomain.Product{
+		CategoryID:      product.CategoryID,
+		Slug:            "ordinary-manual",
+		TitleJSON:       jsonmap.JSON{"zh-CN": "ordinary-manual"},
+		PriceAmount:     money.FromDecimal(decimal.NewFromInt(20)),
+		PurchaseType:    constants.ProductPurchaseGuest,
+		FulfillmentType: constants.FulfillmentTypeManual,
+		IsActive:        true,
+	}
+	if err := db.Create(&ordinary).Error; err != nil {
+		t.Fatalf("create ordinary product failed: %v", err)
+	}
+	_, err = svc.Write.Update(strconv.FormatUint(uint64(ordinary.ID), 10), productwrite.CreateProductInput{
+		CategoryID:      ordinary.CategoryID,
+		Slug:            ordinary.Slug,
+		TitleJSON:       map[string]interface{}{"zh-CN": ordinary.Slug},
+		PriceAmount:     decimal.NewFromInt(20),
+		PurchaseType:    constants.ProductPurchaseGuest,
+		FulfillmentType: constants.FulfillmentTypeManual,
+		ManualStockTotal: func() *int {
+			value := constants.ManualStockUnlimited
+			return &value
+		}(),
+		IsActive: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("ordinary product behavior changed, got %v", err)
 	}
 }

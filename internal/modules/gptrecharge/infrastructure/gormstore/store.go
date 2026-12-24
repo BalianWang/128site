@@ -2,10 +2,12 @@ package gormstore
 
 import (
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	"github.com/dujiao-next/internal/modules/gptrecharge/domain"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"gorm.io/gorm"
 )
@@ -87,7 +89,28 @@ func (s *Store) CreateTask(task *domain.Task) error {
 	if task == nil {
 		return errors.New("recharge task is nil")
 	}
-	return s.db.Create(task).Error
+	if err := s.db.Create(task).Error; err != nil {
+		if isUniqueViolation(err) {
+			return contract.ErrSlotConflict
+		}
+		return err
+	}
+	return nil
+}
+
+// isUniqueViolation 识别跨方言唯一索引冲突（PG 23505 / MySQL 1062 / SQLite UNIQUE 约束）。
+func isUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == "23505"
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "unique constraint failed") ||
+		strings.Contains(message, "duplicate entry") ||
+		strings.Contains(message, "duplicate key")
 }
 
 // GetTaskByRequestKey 按站点 + 请求键查询任务；不存在返回 (nil, nil)。

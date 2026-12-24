@@ -50,6 +50,9 @@ type Store interface {
 	ListAdmin(filter ListFilter) ([]orderdomain.Order, int64, error)
 	UpdateStatus(id uint, status string, updates map[string]interface{}) error
 	CountOrderItemsByProduct(productID uint) (int64, error)
+	// CountActiveOrderItemsByProduct 统计商品下未终态（未取消/未退款/未交付/未完成）订单项数量，
+	// 用于商品改绑前的在途订单存在性预检。
+	CountActiveOrderItemsByProduct(productID uint) (int64, error)
 	CountPendingByUserID(userID uint) (int64, error)
 	LockRiskKeys(keys []string) error
 	CountPendingGuestByRiskIP(riskIP string) (int64, error)

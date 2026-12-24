@@ -220,6 +220,51 @@ func TestRechargeCheckout(t *testing.T) {
 		}
 	})
 
+	t.Run("enqueue_failure_compensates_order_and_card", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-plus-enqueue-fail")
+		f.queue.failErr = errors.New("queue down")
+
+		_, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-enqueue-fail", "buyer@example.com"))
+		if !errors.Is(err, ErrQueueUnavailable) {
+			t.Fatalf("want ErrQueueUnavailable, got %v", err)
+		}
+
+		var orders []orderdomain.Order
+		if err := f.db.Find(&orders).Error; err != nil {
+			t.Fatalf("load orders failed: %v", err)
+		}
+		if len(orders) != 2 {
+			t.Fatalf("expected parent+child preserved for compensation, got %d", len(orders))
+		}
+		for _, order := range orders {
+			if order.Status != constants.OrderStatusCanceled {
+				t.Fatalf("compensated order %d status = %s, want canceled", order.ID, order.Status)
+			}
+		}
+
+		cards := f.reservedCards(t)
+		if len(cards) != 0 {
+			t.Fatalf("compensation must release reserved card, got %d reserved", len(cards))
+		}
+		var available int64
+		if err := f.db.Model(&cardsecretdomain.Secret{}).
+			Where("status = ?", cardsecretdomain.StatusAvailable).Count(&available).Error; err != nil {
+			t.Fatalf("count available cards failed: %v", err)
+		}
+		if available != 1 {
+			t.Fatalf("released card must be available, got %d", available)
+		}
+
+		var task gptdomain.Task
+		if err := f.db.First(&task).Error; err != nil {
+			t.Fatalf("load task failed: %v", err)
+		}
+		if task.Status != gptdomain.StatusClosed {
+			t.Fatalf("compensated task status = %s, want closed", task.Status)
+		}
+	})
+
 	t.Run("slot_conflict_distinct_request_key_rejected", func(t *testing.T) {
 		f := newRechargeFixture(t, 15, nil, nil)
 		f.addInternalCard(t, "PLUS", "fp-plus-1")
@@ -490,6 +535,37 @@ func TestRechargeCheckout(t *testing.T) {
 		cards := f.reservedCards(t)
 		if len(cards) != 1 {
 			t.Fatalf("frozen order must keep reserved card, got %d", len(cards))
+		}
+	})
+
+	t.Run("child_biz_type_tamper_freezes_cancel", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-plus-2")
+
+		order, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-freeze-biztype", "buyer@example.com"))
+		if err != nil {
+			t.Fatalf("checkout failed: %v", err)
+		}
+		child := order.Children[0]
+
+		// 仓储写路径已拒绝 biz_type 变更；这里绕过仓储直接改库，模拟结构层外的用途篡改，
+		// 关单锁内复核必须冻结。
+		if err := f.db.Model(&orderdomain.Order{}).
+			Where("id = ?", child.ID).
+			Update("biz_type", "").Error; err != nil {
+			t.Fatalf("tamper child biz_type failed: %v", err)
+		}
+
+		_, err = f.svc.CancelOrder(order.ID, 0)
+		if !errors.Is(err, ErrRechargeFrozen) {
+			t.Fatalf("expected ErrRechargeFrozen, got %v", err)
+		}
+		var reloaded orderdomain.Order
+		if err := f.db.First(&reloaded, order.ID).Error; err != nil {
+			t.Fatalf("reload order failed: %v", err)
+		}
+		if reloaded.Status != constants.OrderStatusPendingPayment {
+			t.Fatalf("frozen order must stay pending, got %s", reloaded.Status)
 		}
 	})
 
