@@ -66,11 +66,10 @@ export interface GptReceiptLike {
   channel_refund_no?: string | null
 }
 
-/** 可发起退款认领：attributed/exception 且尚无在途认领、未进入退款终态。 */
+/** 可发起退款认领：attributed/exception 且尚无在途认领。 */
 export function canBeginRefund(receipt: GptReceiptLike | null | undefined): boolean {
   if (!receipt) return false
   if (!RECEIPT_DISPOSITIONS.includes(receipt.disposition as any)) return false
-  if (REFUND_DISPOSITIONS.includes(receipt.disposition as any)) return false
   return !receipt.refund_request_no
 }
 
@@ -83,12 +82,10 @@ export function canConfirmRefund(receipt: GptReceiptLike | null | undefined): bo
 
 /**
  * 冲正入口仅对异常款（未归属收款行）显示；已归属款不展示。
- * 已退款 / 已冲正 / 已解冻的收款行不再提供冲正入口。
  */
 export function canReverseReceipt(receipt: GptReceiptLike | null | undefined): boolean {
   if (!receipt) return false
-  if (receipt.disposition !== 'exception') return false
-  return !REFUND_DISPOSITIONS.includes(receipt.disposition as any)
+  return receipt.disposition === 'exception'
 }
 
 /** 未决退款解冻仅允许在 refund_pending 状态提交。 */

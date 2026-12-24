@@ -32,6 +32,9 @@ const { t } = useI18n()
 
 const can = (key: string) => auth.hasPermission(key)
 
+const orderFrozen = (order: RechargeTaskItem | null | undefined) => Boolean(order?.frozen_reason)
+const receiptFrozen = (receipt: RechargeReceiptItem | null | undefined) => Boolean(receipt?.task?.frozen_reason)
+
 const loadingOrders = ref(true)
 const loadingReceipts = ref(true)
 const orders = ref<RechargeTaskItem[]>([])
@@ -140,7 +143,7 @@ const openReview = (order: RechargeTaskItem) => {
 }
 
 const submitReview = async () => {
-  if (!reviewTarget.value || reviewBusy.value) return
+  if (!reviewTarget.value || reviewBusy.value || orderFrozen(reviewTarget.value)) return
   reviewBusy.value = true
   actionError.value = ''
   try {
@@ -158,7 +161,7 @@ const submitReview = async () => {
 }
 
 const handleQuery = async (order: RechargeTaskItem) => {
-  if (busyAction.value) return
+  if (busyAction.value || orderFrozen(order)) return
   busyAction.value = `query:${order.id}`
   actionError.value = ''
   try {
@@ -203,9 +206,48 @@ const resetProofForm = (receipt: RechargeReceiptItem, mode: ProofMode) => {
   actionError.value = ''
 }
 
-const openConfirmRefund = (receipt: RechargeReceiptItem) => resetProofForm(receipt, 'confirm')
-const openReversal = (receipt: RechargeReceiptItem) => resetProofForm(receipt, 'reversal')
-const openResolve = (receipt: RechargeReceiptItem) => resetProofForm(receipt, 'resolve')
+const openProofWithConfirm = async (receipt: RechargeReceiptItem, mode: ProofMode) => {
+  if (busyAction.value || receiptFrozen(receipt)) return
+  busyAction.value = `proof:${mode}:${receipt.id}`
+  actionError.value = ''
+  const title =
+    mode === 'confirm'
+      ? t('admin.gptRecharge.refund.confirmTitle')
+      : mode === 'resolve'
+        ? t('admin.gptRecharge.resolve.title')
+        : t('admin.gptRecharge.actions.reversal')
+  const warning =
+    mode === 'confirm'
+      ? t('admin.gptRecharge.refund.confirmWarning')
+      : mode === 'resolve'
+        ? t('admin.gptRecharge.resolve.warning')
+        : t('admin.gptRecharge.reversal.warning')
+  const confirmText =
+    mode === 'confirm'
+      ? t('admin.gptRecharge.actions.confirmRefund')
+      : mode === 'resolve'
+        ? t('admin.gptRecharge.actions.resolve')
+        : t('admin.gptRecharge.actions.reversal')
+  let confirmed = false
+  try {
+    confirmed = await confirmAction({
+      title,
+      description: [{ text: warning, tone: 'danger' }],
+      confirmText,
+      variant: 'destructive',
+    })
+  } catch {
+    busyAction.value = null
+    return
+  }
+  busyAction.value = null
+  if (!confirmed) return
+  resetProofForm(receipt, mode)
+}
+
+const openConfirmRefund = (receipt: RechargeReceiptItem) => openProofWithConfirm(receipt, 'confirm')
+const openReversal = (receipt: RechargeReceiptItem) => openProofWithConfirm(receipt, 'reversal')
+const openResolve = (receipt: RechargeReceiptItem) => openProofWithConfirm(receipt, 'resolve')
 
 const proofValidation = () => {
   const missing: string[] = []
@@ -258,7 +300,7 @@ const submitProof = async () => {
 }
 
 const handleBeginRefund = async (receipt: RechargeReceiptItem) => {
-  if (busyAction.value) return
+  if (busyAction.value || receiptFrozen(receipt)) return
   busyAction.value = `begin-refund:${receipt.id}`
   actionError.value = ''
   let confirmed = false
@@ -291,21 +333,10 @@ const handleBeginRefund = async (receipt: RechargeReceiptItem) => {
   }
 }
 
-const handleReverse = async (receipt: RechargeReceiptItem) => {
-  if (busyAction.value) return
-  const confirmed = await confirmAction({
-    title: t('admin.gptRecharge.actions.reversal'),
-    description: [{ text: t('admin.gptRecharge.reversal.warning'), tone: 'danger' }],
-    confirmText: t('admin.gptRecharge.actions.reversal'),
-    variant: 'destructive',
-  })
-  if (!confirmed) return
-  openReversal(receipt)
-}
-
 // ── 展示辅助 ────────────────────────────────────────────────────────────────
 
-const statusLabel = (status: string) => t(`admin.gptRecharge.status.${status}`)
+const statusLabel = (status: string) =>
+  status ? t(`admin.gptRecharge.status.${status}`) : t('admin.gptRecharge.status.unknown')
 const dispositionLabel = (disposition: string) =>
   t(`admin.gptRecharge.disposition.${disposition}`)
 
@@ -433,7 +464,7 @@ onMounted(() => {
                     v-if="can(permissionKeys.orderQuery)"
                     size="xs"
                     variant="outline"
-                    :disabled="busyAction !== null"
+                    :disabled="busyAction !== null || orderFrozen(order)"
                     @click="handleQuery(order)"
                   >
                     {{ t('admin.gptRecharge.actions.query') }}
@@ -442,6 +473,7 @@ onMounted(() => {
                     v-if="can(permissionKeys.orderReview) && isSettleEligible(order.status)"
                     size="xs"
                     variant="secondary"
+                    :disabled="orderFrozen(order)"
                     @click="openReview(order)"
                   >
                     {{ t('admin.gptRecharge.actions.review') }}
@@ -479,6 +511,7 @@ onMounted(() => {
           </div>
           <div class="w-full md:w-56">
             <Input
+              id="gpt-receipt-trade-no"
               v-model="receiptFilters.trade_no"
               :placeholder="t('admin.gptRecharge.filter.tradeNo')"
               @update:modelValue="handleReceiptSearch"
@@ -486,9 +519,9 @@ onMounted(() => {
           </div>
           <div class="flex w-full flex-col gap-2 md:w-auto md:flex-row md:flex-wrap md:items-center">
             <span class="text-xs text-muted-foreground whitespace-nowrap">{{ t('admin.gptRecharge.filter.createdRange') }}</span>
-            <Input v-model="receiptFilters.created_from" type="datetime-local" class="h-9 w-full md:w-auto" @update:modelValue="handleReceiptSearch" />
+            <Input id="gpt-receipt-created-from" v-model="receiptFilters.created_from" type="datetime-local" class="h-9 w-full md:w-auto" @update:modelValue="handleReceiptSearch" />
             <span class="hidden text-muted-foreground md:inline">-</span>
-            <Input v-model="receiptFilters.created_to" type="datetime-local" class="h-9 w-full md:w-auto" @update:modelValue="handleReceiptSearch" />
+            <Input id="gpt-receipt-created-to" v-model="receiptFilters.created_to" type="datetime-local" class="h-9 w-full md:w-auto" @update:modelValue="handleReceiptSearch" />
           </div>
         </div>
       </div>
@@ -530,7 +563,7 @@ onMounted(() => {
                     v-if="can(permissionKeys.refundBegin) && canBeginRefund(receipt)"
                     size="xs"
                     variant="outline"
-                    :disabled="busyAction !== null"
+                    :disabled="busyAction !== null || receiptFrozen(receipt)"
                     @click="handleBeginRefund(receipt)"
                   >
                     {{ t('admin.gptRecharge.actions.beginRefund') }}
@@ -539,6 +572,7 @@ onMounted(() => {
                     v-if="can(permissionKeys.refundConfirm) && canConfirmRefund(receipt)"
                     size="xs"
                     variant="secondary"
+                    :disabled="receiptFrozen(receipt)"
                     @click="openConfirmRefund(receipt)"
                   >
                     {{ t('admin.gptRecharge.actions.confirmRefund') }}
@@ -547,8 +581,8 @@ onMounted(() => {
                     v-if="can(permissionKeys.reversal) && canReverseReceipt(receipt)"
                     size="xs"
                     variant="outline"
-                    :disabled="busyAction !== null"
-                    @click="handleReverse(receipt)"
+                    :disabled="busyAction !== null || receiptFrozen(receipt)"
+                    @click="openReversal(receipt)"
                   >
                     {{ t('admin.gptRecharge.actions.reversal') }}
                   </Button>
@@ -556,6 +590,7 @@ onMounted(() => {
                     v-if="can(permissionKeys.resolveUnpaid) && canResolveUnpaid(receipt.task)"
                     size="xs"
                     variant="outline"
+                    :disabled="receiptFrozen(receipt)"
                     @click="openResolve(receipt)"
                   >
                     {{ t('admin.gptRecharge.actions.resolve') }}
@@ -582,6 +617,9 @@ onMounted(() => {
           <DialogTitle>{{ t('admin.gptRecharge.actions.detail') }}</DialogTitle>
         </DialogHeader>
         <div v-if="detailOrder" class="space-y-3">
+          <div v-if="detailOrder.frozen_reason" role="alert" class="rounded-xl border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">
+            {{ t('admin.gptRecharge.detail.frozenReason') }}: {{ detailOrder.frozen_reason }}
+          </div>
           <div class="grid grid-cols-2 gap-3 text-sm">
             <div>
               <span class="text-muted-foreground">{{ t('admin.gptRecharge.table.orderNo') }}</span>

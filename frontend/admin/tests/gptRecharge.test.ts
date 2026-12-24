@@ -240,6 +240,7 @@ const granted = new Set<string>()
 vi.mock('../src/stores/auth', () => ({
   useAdminAuthStore: () => ({
     isSuper: false,
+    permissions: [...granted],
     hasPermission: (permission: string) => granted.has(permission),
   }),
 }))
@@ -248,6 +249,7 @@ vi.mock('../src/utils/confirm', () => ({ confirmAction: vi.fn() }))
 vi.mock('../src/utils/notify', () => ({ notifyError: vi.fn(), notifySuccess: vi.fn(), notifyInfo: vi.fn() }))
 
 import { confirmAction } from '../src/utils/confirm'
+import { messages } from '../src/i18n'
 import GptRecharge from '../src/views/admin/GptRecharge.vue'
 
 const fixtureOrders = [
@@ -285,6 +287,24 @@ const fixtureOrders = [
     currency: 'CNY',
     next_action_at: null,
     created_at: '2026-12-25T07:05:00Z',
+    events: [],
+  },
+  {
+    id: 103,
+    parent_order_id: 14,
+    child_order_id: 15,
+    order_no: 'RGP-103',
+    sku: 'PLUS',
+    contact: '137****2222',
+    status: 'manual_review',
+    reason: '',
+    attempt_no: 1,
+    upstream_uuid: 'uuid-3',
+    frozen_reason: '上游风控冻结',
+    amount: '100.00',
+    currency: 'CNY',
+    next_action_at: null,
+    created_at: '2026-12-25T07:06:00Z',
     events: [],
   },
 ]
@@ -336,8 +356,42 @@ const fixtureReceipts = [
     evidence_source: 'callback',
     proof_kind: 'signed',
     audit_reason: '',
-    task: { status: 'refund_pending', attempt_no: 1 },
+    task: { status: 'refund_pending', attempt_no: 1, frozen_reason: '' },
     created_at: '2026-12-25T07:03:00Z',
+  },
+  {
+    id: 204,
+    provider: 'epay',
+    merchant_account: 'M-1',
+    channel_trade_no: 'T-FRZ-BEGIN',
+    gateway_order_no: 'GP-4',
+    disposition: 'attributed',
+    amount: '100.00',
+    currency: 'CNY',
+    refund_request_no: null,
+    channel_refund_no: null,
+    evidence_source: 'callback',
+    proof_kind: 'signed',
+    audit_reason: '',
+    task: { status: 'manual_review', attempt_no: 1, frozen_reason: '上游风控冻结' },
+    created_at: '2026-12-25T07:04:00Z',
+  },
+  {
+    id: 205,
+    provider: 'epay',
+    merchant_account: 'M-1',
+    channel_trade_no: 'T-FRZ-PEND',
+    gateway_order_no: 'GP-5',
+    disposition: 'exception',
+    amount: '50.00',
+    currency: 'CNY',
+    refund_request_no: 'RGP-RFD-205-abc',
+    channel_refund_no: null,
+    evidence_source: 'callback',
+    proof_kind: 'signed',
+    audit_reason: '',
+    task: { status: 'refund_pending', attempt_no: 1, frozen_reason: '上游风控冻结' },
+    created_at: '2026-12-25T07:05:00Z',
   },
 ]
 
@@ -372,8 +426,31 @@ function buttonIn(row: HTMLElement | undefined, label: string): HTMLButtonElemen
   return [...row.querySelectorAll('button')].find((b) => b.textContent?.includes(label)) as HTMLButtonElement | undefined
 }
 
+async function fillProofDialog(includeTermination: boolean) {
+  await vi.waitFor(() => {
+    if (!document.body.querySelector('[role="dialog"]')) throw new Error('proof dialog not open')
+  })
+  const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement
+  const evidenceInput = dialog.querySelector<HTMLTextAreaElement>('#gpt-proof-evidence')!
+  evidenceInput.value = 'EPAY-REF-1'
+  evidenceInput.dispatchEvent(new Event('input', { bubbles: true }))
+  const verifiedInput = dialog.querySelector<HTMLInputElement>('input[type="datetime-local"]')!
+  verifiedInput.value = '2026-12-25T08:00'
+  verifiedInput.dispatchEvent(new Event('input', { bubbles: true }))
+  if (includeTermination) {
+    const terminationInput = dialog.querySelector<HTMLInputElement>('#gpt-proof-termination-ref')!
+    terminationInput.value = 'EPAY-TERM-9'
+    terminationInput.dispatchEvent(new Event('input', { bubbles: true }))
+    dialog.querySelector<HTMLElement>('[role="checkbox"]')!.click()
+  }
+  await nextTick()
+  return dialog
+}
+
 const listOrdersCall = () =>
   [...api.get.mock.calls].filter(([path]) => path === '/admin/gpt-recharge/orders').at(-1)
+const listReceiptsCall = () =>
+  [...api.get.mock.calls].filter(([path]) => path === '/admin/gpt-recharge/receipts').at(-1)
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -437,7 +514,9 @@ describe('gpt recharge admin page', () => {
     await switchToReceipts()
     const pendingRow = rowFor('T-PEND')
     buttonIn(pendingRow, 'admin.gptRecharge.actions.resolve')!.click()
-    await nextTick()
+    await vi.waitFor(() => {
+      if (!document.body.querySelector('[role="dialog"]')) throw new Error('proof dialog not open')
+    })
 
     const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement
     const submitBtn = [...dialog.querySelectorAll('button')].find((b) =>
@@ -501,5 +580,196 @@ describe('gpt recharge admin page', () => {
     await switchToReceipts()
     buttonIn(rowFor('T-ATT'), 'admin.gptRecharge.actions.beginRefund')!.click()
     await vi.waitFor(() => expect(root.textContent).toContain('recharge refund already in flight'))
+  })
+
+  it('freezes order actions: query and review are disabled and do not post', async () => {
+    granted.add(permissionKeys.orderQuery)
+    granted.add(permissionKeys.orderReview)
+    mountPage()
+    await flush()
+    const frozenRow = rowFor('RGP-103')
+    const queryBtn = buttonIn(frozenRow, 'admin.gptRecharge.actions.query')!
+    const reviewBtn = buttonIn(frozenRow, 'admin.gptRecharge.actions.review')!
+    expect(queryBtn.disabled).toBe(true)
+    expect(reviewBtn.disabled).toBe(true)
+    queryBtn.click()
+    reviewBtn.click()
+    await nextTick()
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/orders/103/query', expect.anything())
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/orders/103/review', expect.anything())
+  })
+
+  it('freezes receipt fund actions: eligible buttons stay disabled and do not post', async () => {
+    granted.add(permissionKeys.refundBegin)
+    granted.add(permissionKeys.refundConfirm)
+    granted.add(permissionKeys.reversal)
+    granted.add(permissionKeys.resolveUnpaid)
+    mountPage()
+    await flush()
+    await switchToReceipts()
+
+    const frozenBeginRow = rowFor('T-FRZ-BEGIN')
+    const beginBtn = buttonIn(frozenBeginRow, 'admin.gptRecharge.actions.beginRefund')!
+    expect(beginBtn.disabled).toBe(true)
+    beginBtn.click()
+    await nextTick()
+
+    const frozenPendingRow = rowFor('T-FRZ-PEND')
+    for (const label of ['confirmRefund', 'reversal', 'resolve'] as const) {
+      const btn = buttonIn(frozenPendingRow, `admin.gptRecharge.actions.${label}`)!
+      expect(btn.disabled).toBe(true)
+      btn.click()
+    }
+    await nextTick()
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/204/begin-refund', expect.anything())
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/205/confirm-refund', expect.anything())
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/205/reversal', expect.anything())
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/205/resolve-unpaid-refund', expect.anything())
+  })
+
+  it('confirm refund declines without posting when the admin cancels the confirmation', async () => {
+    granted.add(permissionKeys.refundConfirm)
+    vi.mocked(confirmAction).mockResolvedValueOnce(false)
+    mountPage()
+    await flush()
+    await switchToReceipts()
+    buttonIn(rowFor('T-PEND'), 'admin.gptRecharge.actions.confirmRefund')!.click()
+    await nextTick()
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/203/confirm-refund', expect.anything())
+  })
+
+  it('unfreeze declines without posting when the admin cancels the confirmation', async () => {
+    granted.add(permissionKeys.resolveUnpaid)
+    vi.mocked(confirmAction).mockResolvedValueOnce(false)
+    mountPage()
+    await flush()
+    await switchToReceipts()
+    buttonIn(rowFor('T-PEND'), 'admin.gptRecharge.actions.resolve')!.click()
+    await nextTick()
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/203/resolve-unpaid-refund', expect.anything())
+  })
+
+  it('confirm refund submits only once despite repeated submit clicks', async () => {
+    granted.add(permissionKeys.refundConfirm)
+    mountPage()
+    await flush()
+    await switchToReceipts()
+    buttonIn(rowFor('T-PEND'), 'admin.gptRecharge.actions.confirmRefund')!.click()
+    await nextTick()
+    await fillProofDialog(false)
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement
+    const submitBtn = [...dialog.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('admin.common.confirm'),
+    ) as HTMLButtonElement
+    submitBtn.click()
+    submitBtn.click()
+    await vi.waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith('/admin/gpt-recharge/receipts/203/confirm-refund', expect.anything()),
+    )
+    expect(api.post.mock.calls.filter(([p]) => p === '/admin/gpt-recharge/receipts/203/confirm-refund')).toHaveLength(1)
+  })
+
+  it('reversal submits only once despite repeated submit clicks', async () => {
+    granted.add(permissionKeys.reversal)
+    mountPage()
+    await flush()
+    await switchToReceipts()
+    buttonIn(rowFor('T-EXC'), 'admin.gptRecharge.actions.reversal')!.click()
+    await nextTick()
+    await fillProofDialog(false)
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement
+    const submitBtn = [...dialog.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('admin.common.confirm'),
+    ) as HTMLButtonElement
+    submitBtn.click()
+    submitBtn.click()
+    await vi.waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith('/admin/gpt-recharge/receipts/202/reversal', expect.anything()),
+    )
+    expect(api.post.mock.calls.filter(([p]) => p === '/admin/gpt-recharge/receipts/202/reversal')).toHaveLength(1)
+  })
+
+  it('unfreeze submits only once despite repeated submit clicks', async () => {
+    granted.add(permissionKeys.resolveUnpaid)
+    mountPage()
+    await flush()
+    await switchToReceipts()
+    buttonIn(rowFor('T-PEND'), 'admin.gptRecharge.actions.resolve')!.click()
+    await nextTick()
+    await fillProofDialog(true)
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement
+    const submitBtn = [...dialog.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('admin.common.confirm'),
+    ) as HTMLButtonElement
+    submitBtn.click()
+    submitBtn.click()
+    await vi.waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith('/admin/gpt-recharge/receipts/203/resolve-unpaid-refund', expect.anything()),
+    )
+    expect(api.post.mock.calls.filter(([p]) => p === '/admin/gpt-recharge/receipts/203/resolve-unpaid-refund')).toHaveLength(1)
+  })
+
+  it('passes receipt filters through to the receipts API', async () => {
+    mountPage()
+    await flush()
+    await switchToReceipts()
+
+    const card = root.querySelector('#gpt-receipt-trade-no')!.closest('.rounded-xl') as HTMLElement
+    const trigger = card.querySelector('button[aria-haspopup="listbox"], [role="combobox"]') as HTMLButtonElement
+    trigger.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Enter' }))
+    await nextTick()
+    const option = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')].find((o) =>
+      o.textContent?.includes('exception'),
+    ) as HTMLElement
+    option.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Enter' }))
+    await nextTick()
+
+    const tradeInput = card.querySelector<HTMLInputElement>('#gpt-receipt-trade-no')!
+    tradeInput.value = 'T-EXC'
+    tradeInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+
+    const fromInput = card.querySelector<HTMLInputElement>('#gpt-receipt-created-from')!
+    const toInput = card.querySelector<HTMLInputElement>('#gpt-receipt-created-to')!
+    fromInput.value = '2026-12-01T00:00'
+    toInput.value = '2026-12-25T23:59'
+    fromInput.dispatchEvent(new Event('input', { bubbles: true }))
+    toInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+
+    expect(listReceiptsCall()![1]).toEqual(
+      expect.objectContaining({
+        params: expect.objectContaining({
+          disposition: 'exception',
+          trade_no: 'T-EXC',
+          created_from: '2026-12-01T00:00',
+          created_to: '2026-12-25T23:59',
+        }),
+      }),
+    )
+  })
+})
+
+function flattenKeys(node: unknown, prefix: string, acc: Set<string>): void {
+  if (node && typeof node === 'object') {
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      flattenKeys(v, prefix ? `${prefix}.${k}` : k, acc)
+    }
+  } else {
+    acc.add(prefix)
+  }
+}
+
+describe('i18n locale parity', () => {
+  it('zh-CN / zh-TW / en-US expose the same key set', () => {
+    const locales = Object.keys(messages)
+    const sets = locales.map((locale) => {
+      const acc = new Set<string>()
+      flattenKeys(messages[locale], '', acc)
+      return [...acc].sort()
+    })
+    for (let i = 1; i < sets.length; i += 1) {
+      expect(sets[i]).toEqual(sets[0])
+    }
   })
 })

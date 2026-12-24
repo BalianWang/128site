@@ -1,6 +1,6 @@
 import { createI18n } from 'vue-i18n'
 
-const messages = {
+export const messages = {
   'zh-CN': {
     adminApiTokens: {
       "rotate": "轮换",
@@ -1061,15 +1061,22 @@ const messages = {
         },
         detail: {
           timeline: '处理时间线',
+          frozenReason: '冻结原因',
         },
         refund: {
           beginTitle: '确认申请原路退款？',
           beginWarning: '退款为不可逆操作，请核对实收、已退与历史尝试后再提交。',
           beginConfirm: '确认申请退款',
           fullOnly: '首发仅支持全额原路退款，不提供部分退款。',
+          confirmTitle: '确认凭渠道证据退款到账？',
+          confirmWarning: '确认退款到账为不可逆收口动作，请核对渠道回执、退款流水号与历史尝试后再提交。',
         },
         reversal: {
           warning: '冲正为不可逆操作，仅登记渠道外部退款 / 冲正证据，不改动历史成功交付。',
+        },
+        resolve: {
+          title: '确认解冻未决退款？',
+          warning: '解冻为不可逆收口动作，请核对渠道终止证据与未退核实引用后再提交。',
         },
         review: {
           attempt: '当前提交代次',
@@ -1095,6 +1102,7 @@ const messages = {
           refund_pending: '退款待核',
           succeeded: '已成功',
           closed: '已关闭',
+          unknown: '未知状态',
         },
         disposition: {
           attributed: '已归属',
@@ -5929,15 +5937,22 @@ const messages = {
         },
         detail: {
           timeline: '處理時間線',
+          frozenReason: '凍結原因',
         },
         refund: {
           beginTitle: '確認申請原路退款？',
           beginWarning: '退款為不可逆操作，請核對實收、已退與歷史嘗試後再提交。',
           beginConfirm: '確認申請退款',
           fullOnly: '首發僅支持全額原路退款，不提供部分退款。',
+          confirmTitle: '確認憑渠道證據退款到賬？',
+          confirmWarning: '確認退款到賬為不可逆收口動作，請核對渠道回執、退款流水號與歷史嘗試後再提交。',
         },
         reversal: {
           warning: '沖正為不可逆操作，僅登記渠道外部退款 / 沖正證據，不改動歷史成功交付。',
+        },
+        resolve: {
+          title: '確認解凍未決退款？',
+          warning: '解凍為不可逆收口動作，請核對渠道終止證據與未退核實引用後再提交。',
         },
         review: {
           attempt: '當前提交代次',
@@ -5963,6 +5978,7 @@ const messages = {
           refund_pending: '退款待核',
           succeeded: '已成功',
           closed: '已關閉',
+          unknown: '未知狀態',
         },
         disposition: {
           attributed: '已歸屬',
@@ -10797,15 +10813,22 @@ const messages = {
         },
         detail: {
           timeline: 'Timeline',
+          frozenReason: 'Frozen reason',
         },
         refund: {
           beginTitle: 'Confirm original-route refund?',
           beginWarning: 'Refunds are irreversible. Verify the receipt, prior refunds and attempt history before submitting.',
           beginConfirm: 'Request refund',
           fullOnly: 'Only full original-route refunds are supported in this release; partial refunds are not available.',
+          confirmTitle: 'Confirm refund credited via channel evidence?',
+          confirmWarning: 'Confirming a refund credit is an irreversible closing action. Verify the channel receipt, refund reference and attempt history before submitting.',
         },
         reversal: {
           warning: 'Reversal is irreversible. It only records external channel refund / reversal evidence; historical successful deliveries are not changed.',
+        },
+        resolve: {
+          title: 'Confirm unfreezing the pending refund?',
+          warning: 'Unfreezing is an irreversible closing action. Verify the channel termination evidence and non-payment reference before submitting.',
         },
         review: {
           attempt: 'Current attempt',
@@ -10831,6 +10854,7 @@ const messages = {
           refund_pending: 'Refund pending',
           succeeded: 'Succeeded',
           closed: 'Closed',
+          unknown: 'Unknown status',
         },
         disposition: {
           attributed: 'Attributed',
