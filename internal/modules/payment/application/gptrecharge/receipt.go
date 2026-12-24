@@ -2,6 +2,8 @@ package gptrecharge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"strconv"
 	"strings"
@@ -32,11 +34,13 @@ var (
 
 // ApplyRechargeReceipt 在同一事务内完成证据复核、实收归属或可信异常登记。
 // 回调（验签）与查单（key 鉴权）两条证据路径共用本方法与同一记账事务。
+// 验签通过但缺交易号 / 无法归单 / 歧义的可信通知，先落待核证据行（指纹去重、
+// 不产生 attributed 收款行），再按原哨兵拒绝。
 func (s *Service) ApplyRechargeReceipt(ctx context.Context, evidence paymentcontract.EpayEvidence) (*paymentdomain.Payment, error) {
 	if !s.cfg.Enabled {
 		return nil, ErrRechargeDisabled
 	}
-	if err := validateRechargeReceiptEvidence(evidence); err != nil {
+	if err := validateRechargeReceiptFacts(evidence); err != nil {
 		return nil, err
 	}
 
@@ -48,12 +52,22 @@ func (s *Service) ApplyRechargeReceipt(ctx context.Context, evidence paymentcont
 	attempt, err := lookup.FindRechargeAttempt(evidence.GatewayOrderNo)
 	if err != nil {
 		if errors.Is(err, paymentcontract.ErrRechargeAttemptAmbiguous) {
+			_ = s.recordPendingEvidence(evidence, "ambiguous")
 			return nil, ErrRechargeAttemptAmbiguous
 		}
 		return nil, ErrRechargeUpdateFailed
 	}
 	if attempt == nil {
+		if err := s.recordPendingEvidence(evidence, "unmatched"); err != nil {
+			return nil, err
+		}
 		return nil, ErrRechargeAttemptNotFound
+	}
+	if strings.TrimSpace(evidence.TradeNo) == "" {
+		if err := s.recordPendingEvidence(evidence, "missing_trade_no"); err != nil {
+			return nil, err
+		}
+		return nil, ErrRechargeReceiptInvalid
 	}
 
 	var applied *paymentdomain.Payment
@@ -70,6 +84,111 @@ func (s *Service) ApplyRechargeReceipt(ctx context.Context, evidence paymentcont
 		return nil
 	})
 	return applied, err
+}
+
+// recordPendingEvidence 落一条待核证据行：脱敏（只保留渠道 / 商户 / 网关单号 / 金额 /
+// 币种 / 证据等级，不存付款人联系方式或 IP），按证据指纹去重；重复通知不重复落行。
+// 待核行 disposition 为 pending_evidence，绝不参与实收归属或退款判断。
+func (s *Service) recordPendingEvidence(evidence paymentcontract.EpayEvidence, reason string) error {
+	channelTradeNo := strings.TrimSpace(evidence.TradeNo)
+	if channelTradeNo == "" {
+		channelTradeNo = "FP:" + evidenceFingerprint(evidence)
+	}
+	return s.paymentStore.WithinTransaction(func(tx paymentcontract.Transaction) error {
+		rechargePort, ok := any(tx).(gptcontract.RechargeTx)
+		if !ok {
+			return ErrRechargeTxAdapterMissing
+		}
+		recharge := rechargePort.Recharge()
+		existing, err := recharge.GetReceiptByTrade(constants.PaymentProviderEpay, strings.TrimSpace(evidence.MerchantID), channelTradeNo)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			return nil
+		}
+		amount, err := decimal.NewFromString(strings.TrimSpace(evidence.AmountRaw))
+		if err != nil {
+			return ErrRechargeReceiptInvalid
+		}
+		receipt := gptdomain.Receipt{
+			Provider:        constants.PaymentProviderEpay,
+			MerchantAccount: strings.TrimSpace(evidence.MerchantID),
+			ChannelTradeNo:  channelTradeNo,
+			GatewayOrderNo:  strings.TrimSpace(evidence.GatewayOrderNo),
+			Amount:          money.FromDecimal(amount),
+			Currency:        strings.TrimSpace(evidence.Currency),
+			EvidenceSource:  evidence.Source,
+			ProofKind:       evidence.ProofKind,
+			Disposition:     gptdomain.ReceiptDispositionPendingEvidence,
+			AuditReason:     reason,
+		}
+		return recharge.CreateReceipt(&receipt)
+	})
+}
+
+// evidenceFingerprint 由规范化后的证据字段计算短指纹；缺交易号时作为去重键使用。
+// 不包含付款人联系方式 / IP 等敏感字段。
+func evidenceFingerprint(evidence paymentcontract.EpayEvidence) string {
+	fields := []string{
+		strings.TrimSpace(evidence.MerchantID),
+		strings.TrimSpace(evidence.GatewayOrderNo),
+		strings.TrimSpace(evidence.TradeNo),
+		strings.TrimSpace(evidence.AmountRaw),
+		strings.TrimSpace(evidence.Currency),
+		strings.TrimSpace(evidence.PaymentType),
+		strings.TrimSpace(evidence.Source),
+		strings.TrimSpace(evidence.ProofKind),
+		strings.TrimSpace(evidence.Status),
+	}
+	sum := sha256.Sum256([]byte(strings.Join(fields, "|")))
+	return hex.EncodeToString(sum[:16])
+}
+
+// orphanRecoveryPageSize 孤儿回收单页主键游标步长。
+const orphanRecoveryPageSize = 50
+
+// RecoverOrphanReceipts 补偿扫描：回收"支付已 Success 但无 attributed 收款行"的孤儿
+// 充值支付。按主键游标分页、幂等可重入：归属成功后 attributed 收款行存在，下一轮扫描
+// 自动排除；归属失败保持原状，下轮重试。Redis 不参与本扫描，归属事务外不持有 Redis 句柄。
+func (s *Service) RecoverOrphanReceipts(ctx context.Context) error {
+	if !s.cfg.Enabled {
+		return nil
+	}
+	lookup, ok := any(s.paymentStore).(paymentcontract.RechargePaymentLookup)
+	if !ok {
+		return ErrRechargeLookupMissing
+	}
+	afterID := uint(0)
+	for {
+		page, err := lookup.ListOrphanRechargePayments(afterID, orphanRecoveryPageSize)
+		if err != nil {
+			return err
+		}
+		for i := range page {
+			payment := &page[i]
+			afterID = payment.ID
+			if s.verifier == nil {
+				continue
+			}
+			raw := jsonmap.JSON{
+				"merchant_id":  payment.ProviderPayload["merchant_id"],
+				"epay_version": payment.ProviderPayload["epay_version"],
+				"gateway_url":  s.cfg.MerchantBaseURL,
+			}
+			evidence, err := s.verifier.QueryRecharge(ctx, raw, payment.GatewayOrderNo)
+			if err != nil {
+				continue
+			}
+			if _, err := s.ApplyRechargeReceipt(ctx, evidence); err != nil {
+				continue
+			}
+		}
+		if len(page) < orphanRecoveryPageSize {
+			break
+		}
+	}
+	return nil
 }
 
 // RecheckRechargePayment 按既有支付尝试的持久化网关单号主动查单并复用实收事务。
@@ -149,10 +268,11 @@ func (s *Service) RecheckRechargePaymentByOrder(ctx context.Context, orderID uin
 	return s.RecheckRechargePayment(ctx, targetID)
 }
 
-func validateRechargeReceiptEvidence(evidence paymentcontract.EpayEvidence) error {
+// validateRechargeReceiptFacts 校验证据除交易号以外的硬事实：商户 / 网关单号 / 支付类型 /
+// 金额 / 币种 / 证据等级 / 状态。交易号允许为空——缺交易号的可信通知先落待核证据行。
+func validateRechargeReceiptFacts(evidence paymentcontract.EpayEvidence) error {
 	if strings.TrimSpace(evidence.MerchantID) == "" ||
 		strings.TrimSpace(evidence.GatewayOrderNo) == "" ||
-		strings.TrimSpace(evidence.TradeNo) == "" ||
 		strings.TrimSpace(evidence.PaymentType) == "" ||
 		strings.TrimSpace(evidence.AmountRaw) == "" ||
 		strings.TrimSpace(evidence.Currency) == "" ||
@@ -283,6 +403,23 @@ func (s *Service) applyReceiptInTx(
 	switch {
 	case lockedPayment.Status == constants.PaymentStatusSuccess:
 		if existing == nil {
+			// 无本交易号实收行：先区分孤儿支付（Success 但无任何 attributed 实收行，
+			// 补同一归属事务）与迟到重复款（已有首笔归属，另落异常行）。
+			receipts, err := rechargeStore.ListReceiptsByOrderID(parent.ID)
+			if err != nil {
+				return nil, ErrRechargeUpdateFailed
+			}
+			hasAttributed := false
+			for _, r := range receipts {
+				if r != nil && r.Disposition == gptdomain.ReceiptDispositionAttributed {
+					hasAttributed = true
+					break
+				}
+			}
+			if !hasAttributed {
+				return s.recordAttributed(tx, rechargeStore, lockedPayment, parent, lockedChild, task,
+					evidence, amount, currency)
+			}
 			// 同网关单号第二笔不同交易号，原单已归属：重复款登记异常。
 			return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
 				evidence, amount, currency, constants.PaymentExceptionRechargeDuplicate, true, nil)

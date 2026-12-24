@@ -62,8 +62,10 @@ func (a *epayAdapter) VerifyRecharge(raw jsonmap.JSON, form map[string][]string)
 	tradeStatus := gatewaycommon.FormValue(form, "trade_status")
 	moneyRaw := gatewaycommon.FormValue(form, "money")
 
+	// trade_no 允许为空：缺渠道交易号的可信通知由服务层落待核证据行（指纹去重），
+	// 不在适配器层提前拒绝；其余字段为回调硬事实。
 	switch "" {
-	case pid, outTradeNo, tradeNo, payType, tradeStatus, moneyRaw:
+	case pid, outTradeNo, payType, tradeStatus, moneyRaw:
 		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge callback missing required field", paymentcontract.ErrGatewayResponseInvalid)
 	}
 	if !strings.EqualFold(payType, constants.PaymentChannelTypeAlipay) {

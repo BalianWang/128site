@@ -105,6 +105,30 @@ func (r *Store) FindRechargeAttempt(gatewayNo string) (*paymentdomain.Payment, e
 	return &rows[0], nil
 }
 
+// ListOrphanRechargePayments 按主键游标分页列出已成功但尚无 attributed 收款行的充值
+// 支付。订单 biz_type 限定 gpt_recharge；attributed 收款行按 fulfillment_order_id
+// 匹配父订单。孤儿判定与归属都在数据库内完成，不回退按最新记录挑选。
+func (r *Store) ListOrphanRechargePayments(afterID uint, limit int) ([]paymentdomain.Payment, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	var rows []paymentdomain.Payment
+	err := r.db.Model(&paymentdomain.Payment{}).
+		Joins("JOIN orders o ON o.id = payments.order_id").
+		Where("payments.deleted_at IS NULL AND o.deleted_at IS NULL").
+		Where("o.biz_type = ?", constants.FulfillmentTypeGPTRecharge).
+		Where("payments.status = ?", constants.PaymentStatusSuccess).
+		Where("NOT EXISTS (SELECT 1 FROM gpt_recharge_receipts r WHERE r.fulfillment_order_id = payments.order_id AND r.disposition = ? AND r.deleted_at IS NULL)", "attributed").
+		Where("payments.id > ?", afterID).
+		Order("payments.id ASC").
+		Limit(limit).
+		Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
 // GetLatestByProviderRef 根据第三方流水号获取最新支付记录
 func (r *Store) GetLatestByProviderRef(providerRef string) (*paymentdomain.Payment, error) {
 	providerRef = strings.TrimSpace(providerRef)

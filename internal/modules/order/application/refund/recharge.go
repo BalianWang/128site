@@ -17,6 +17,8 @@ import (
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 	settingsapp "github.com/dujiao-next/internal/modules/settings/application"
 	"github.com/dujiao-next/internal/shared/money"
+
+	"github.com/shopspring/decimal"
 )
 
 // rechargePaymentReader 只读收款行绑定的该笔支付快照；禁止汇总整单其他支付。
@@ -89,8 +91,18 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 		_, _, _, gross := gptapplication.RefundSnapshot(
 			payment.Amount.Decimal, payment.FeeAmount.Decimal, payment.FeePolicy)
 
-		// 已退 + 在途不得超过该笔实收；首发仅全额，收款行不支持部分退款。
-		if gross.Decimal.GreaterThan(receipt.Amount.Decimal) {
+		// 累计口径：该收款行对应父单已退 + 其他在途退款 + 本次申请 ≤ 实收。
+		// 取数来源（不新增迁移）：已退 = 父单退款账本记录（本金 + 渠道手续费退款额）；
+		// 在途 = 同父单其他 RefundRequestNo 未释放的收款行实收；本次 = 当前快照 gross。
+		refundedGross, err := s.refundedGross(tx.Orders(), safeUint(receipt.OrderID))
+		if err != nil {
+			return err
+		}
+		inFlightGross, err := s.inFlightRefundGross(rs, safeUint(receipt.OrderID), receipt.ID)
+		if err != nil {
+			return err
+		}
+		if refundedGross.Add(inFlightGross).Add(gross.Decimal).GreaterThan(receipt.Amount.Decimal) {
 			return gptcontract.ErrRefundNotEligible
 		}
 
@@ -412,6 +424,45 @@ func (s *RechargeRefundService) boundPayment(receipt *gptdomain.Receipt) (*payme
 		return nil, gptcontract.ErrRefundProofInvalid
 	}
 	return payment, nil
+}
+
+// refundedGross 汇总父单已落账的充值退款总额（本金 + 渠道手续费退款额）；非充值类型记录不计入。
+func (s *RechargeRefundService) refundedGross(orders ordercontract.Store, orderID uint) (decimal.Decimal, error) {
+	if orderID == 0 {
+		return decimal.Zero, nil
+	}
+	records, err := orders.ListRefundRecordsByOrderIDs([]uint{orderID})
+	if err != nil {
+		return decimal.Zero, err
+	}
+	sum := decimal.Zero
+	for i := range records {
+		rec := &records[i]
+		if rec.Type != constants.OrderRefundTypeRecharge {
+			continue
+		}
+		sum = sum.Add(rec.Amount.Decimal).Add(rec.PaymentFeeRefundedAmount.Decimal)
+	}
+	return sum, nil
+}
+
+// inFlightRefundGross 汇总同父单其他在途退款收款行的实收；排除当前收款行自身。
+func (s *RechargeRefundService) inFlightRefundGross(rs gptcontract.Store, orderID uint, currentReceiptID uint) (decimal.Decimal, error) {
+	if orderID == 0 {
+		return decimal.Zero, nil
+	}
+	receipts, err := rs.ListReceiptsByOrderID(orderID)
+	if err != nil {
+		return decimal.Zero, err
+	}
+	sum := decimal.Zero
+	for _, r := range receipts {
+		if r == nil || r.ID == currentReceiptID || r.RefundRequestNo == nil {
+			continue
+		}
+		sum = sum.Add(r.Amount.Decimal)
+	}
+	return sum, nil
 }
 
 // assertClaimable 复核收款行尚未退款 / 冲正，也不在另一笔在途退款中。

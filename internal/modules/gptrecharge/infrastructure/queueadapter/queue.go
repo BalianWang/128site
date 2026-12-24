@@ -48,13 +48,12 @@ type CoordinatorConfig struct {
 	Window            time.Duration
 }
 
-// Coordinator 实现充值任务入队、共享外呼限流、共享心跳与队列 / 调度器状态判断。
+// Coordinator 实现充值任务入队、共享外呼限流、共享心跳与队列状态判断。
 // 所有 Redis 操作均在数据库事务之外；Redis 缺失时按不可用 fail-closed。
 type Coordinator struct {
 	client            Client
 	redis             redis.Cmdable
 	queueEnabled      bool
-	schedulerStarted  bool
 	submissionAllowed bool
 	env               string
 	queueName         string
@@ -195,16 +194,22 @@ func (c *Coordinator) LastAlive(ctx context.Context) (time.Time, error) {
 	return last, nil
 }
 
-// ---- 队列 / 调度器状态 ----
+// ---- 队列 / 限流状态 ----
 
 // QueueEnabled 队列配置是否启用。
 func (c *Coordinator) QueueEnabled() bool { return c.queueEnabled }
 
-// SchedulerStarted 调度器是否已在本进程成功启动。
-func (c *Coordinator) SchedulerStarted() bool { return c.schedulerStarted }
-
-// MarkSchedulerStarted 标记调度器已在本进程成功启动；由 Worker 启动流程调用。
-func (c *Coordinator) MarkSchedulerStarted() { c.schedulerStarted = true }
+// RateLimiterAvailable 共享限流（Redis）是否可达；Redis 缺失或 PING 失败返回 false。
+// 限流不可用时新收款 fail-closed，不把额度探测失败当作可用。
+func (c *Coordinator) RateLimiterAvailable(ctx context.Context) (bool, error) {
+	if c.redis == nil {
+		return false, errCoordinatorUnavailable
+	}
+	if err := c.redis.Ping(ctx).Err(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
 func (c *Coordinator) rateKey(egress string) string {
 	egress = strings.TrimSpace(egress)

@@ -260,6 +260,8 @@ func TestRechargeRefund(t *testing.T) {
 	t.Run("blocks_settlement_while_in_flight", TestRechargeRefundBlocksSettlementWhileInFlight)
 	t.Run("generic_refund_paths_rejected", TestRechargeRefundGenericPathsRejected)
 	t.Run("fee_update_rejected", TestRechargeRefundFeeUpdateRejected)
+	t.Run("frozen_task_refund_blocked", TestRechargeRefundFrozenTaskRefundBlocked)
+	t.Run("cumulative_refund_cap_blocks_second", TestRechargeRefundCumulativeCapBlocksSecond)
 }
 
 // 本金 100、买家另付 2 元手续费：原路退买家实付 102，手续费单列退还。
@@ -784,4 +786,105 @@ func TestRechargeRefundFeeUpdateRejected(t *testing.T) {
 	}); !errors.Is(err, ErrOrderStatusInvalid) {
 		t.Fatalf("fee update on recharge order must be rejected, got %v", err)
 	}
+}
+
+// 冻结任务（人工复核 / 渠道冲正）即使状态可达也不得进入退款：准入与退款迁移 CAS
+// 均带 frozen_reason 条件；拒绝后任务状态 / 冻结原因 / 收款行 / 收款行归属保持不变。
+func TestRechargeRefundFrozenTaskRefundBlocked(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		PaymentAmount: decimal.NewFromInt(100),
+		ReceiptAmount: decimal.NewFromInt(100),
+	})
+	task.FrozenReason = "manual_review"
+	if err := db.Save(task).Error; err != nil {
+		t.Fatalf("freeze task failed: %v", err)
+	}
+
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+		t.Fatalf("BeginRefund err = %v, want ErrRefundNotEligible", err)
+	}
+
+	refreshedTask := loadTask(t, db, task.ID)
+	if refreshedTask.FrozenReason == "" || refreshedTask.Status != gptdomain.StatusAwaitingAuth {
+		t.Fatalf("task status=%q frozen=%q, want awaiting_auth frozen", refreshedTask.Status, refreshedTask.FrozenReason)
+	}
+	refreshedReceipt := loadReceipt(t, db, receipt.ID)
+	if refreshedReceipt.RefundRequestNo != nil || refreshedReceipt.Disposition != gptdomain.ReceiptDispositionAttributed {
+		t.Fatalf("receipt disposition=%q refundNo=%v, want attributed without refund request", refreshedReceipt.Disposition, refreshedReceipt.RefundRequestNo)
+	}
+}
+
+// 累计超退口径：该收款行对应父单已退 + 其他在途退款 + 本次申请 ≤ 实收。
+// 已退 + 在途 > 实收 → 拒；已退 = 实收 → 拒再退。不新增迁移，已退取退款账本记录，
+// 在途取同父单其他未释放收款行。
+func TestRechargeRefundCumulativeCapBlocksSecond(t *testing.T) {
+	t.Run("refunded_plus_inflight_exceeds_received", func(t *testing.T) {
+		db := setupRechargeRefundDB(t)
+		fx := newRechargeRefundFixture(t, db)
+		parent, receipt, _ := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+			PaymentAmount: decimal.NewFromInt(100),
+			ReceiptAmount: decimal.NewFromInt(100),
+		})
+		now := time.Now().UTC().Truncate(time.Second)
+		// 已退本金 80 + 渠道手续费 2。
+		if err := db.Create(&orderdomain.OrderRefundRecord{
+			OrderID:                  parent.ID,
+			Type:                     constants.OrderRefundTypeRecharge,
+			Amount:                   money.FromDecimal(decimal.NewFromInt(80)),
+			PaymentFeeRefunded:       true,
+			PaymentFeeRefundedAmount: money.FromDecimal(decimal.NewFromInt(2)),
+			Currency:                 "CNY",
+			CreatedAt:                now,
+			UpdatedAt:                now,
+		}).Error; err != nil {
+			t.Fatalf("create refund record failed: %v", err)
+		}
+		// 同父单另一笔在途退款收款行（20）。
+		inFlightNo := "RGP-RFD-OTHER"
+		if err := db.Create(&gptdomain.Receipt{
+			Provider:        constants.PaymentProviderEpay,
+			MerchantAccount: "merchant-001",
+			ChannelTradeNo:  "RGP-TRADE-002",
+			GatewayOrderNo:  "RGP-GW-002",
+			OrderID:         &parent.ID,
+			Amount:          money.FromDecimal(decimal.NewFromInt(20)),
+			Currency:        "CNY",
+			Disposition:     gptdomain.ReceiptDispositionAttributed,
+			RefundRequestNo: &inFlightNo,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}).Error; err != nil {
+			t.Fatalf("create in-flight receipt failed: %v", err)
+		}
+
+		if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+			t.Fatalf("BeginRefund err = %v, want ErrRefundNotEligible (82 + 20 + 100 > 100)", err)
+		}
+	})
+
+	t.Run("refunded_equal_received_blocks_second_refund", func(t *testing.T) {
+		db := setupRechargeRefundDB(t)
+		fx := newRechargeRefundFixture(t, db)
+		parent, receipt, _ := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+			PaymentAmount: decimal.NewFromInt(100),
+			ReceiptAmount: decimal.NewFromInt(100),
+		})
+		now := time.Now().UTC().Truncate(time.Second)
+		if err := db.Create(&orderdomain.OrderRefundRecord{
+			OrderID:   parent.ID,
+			Type:      constants.OrderRefundTypeRecharge,
+			Amount:    money.FromDecimal(decimal.NewFromInt(100)),
+			Currency:  "CNY",
+			CreatedAt: now,
+			UpdatedAt: now,
+		}).Error; err != nil {
+			t.Fatalf("create refund record failed: %v", err)
+		}
+
+		if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+			t.Fatalf("BeginRefund err = %v, want ErrRefundNotEligible (100 + 100 > 100)", err)
+		}
+	})
 }

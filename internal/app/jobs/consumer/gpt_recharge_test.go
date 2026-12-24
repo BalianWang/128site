@@ -31,7 +31,7 @@ const testRechargeSecret = "test-recharge-jobs-secret-with-32-bytes-0123456789"
 type fakeRechargeCoordinator struct {
 	mu                sync.Mutex
 	queueEnabled      bool
-	schedulerStarted  bool
+	limiterAvailable  bool
 	submissionAllowed bool
 	slot              bool
 	slotErr           error
@@ -107,16 +107,10 @@ func (f *fakeRechargeCoordinator) QueueEnabled() bool {
 	return f.queueEnabled
 }
 
-func (f *fakeRechargeCoordinator) SchedulerStarted() bool {
+func (f *fakeRechargeCoordinator) RateLimiterAvailable(_ context.Context) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.schedulerStarted
-}
-
-func (f *fakeRechargeCoordinator) MarkSchedulerStarted() {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.schedulerStarted = true
+	return f.limiterAvailable, nil
 }
 
 func (f *fakeRechargeCoordinator) enqueuedKinds() []fakeRechargeEnqueue {
@@ -369,7 +363,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 
 	t.Run("queue_disabled_enqueue_returns_nil_but_sale_not_ready", func(t *testing.T) {
 		db := setupRechargeJobsDB(t)
-		coord := &fakeRechargeCoordinator{queueEnabled: false, schedulerStarted: true}
+		coord := &fakeRechargeCoordinator{queueEnabled: false, limiterAvailable: true}
 		svc := newReconcileService(db, coord, &fakeRechargeMerchant{}, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now)
 
 		// 队列禁用时入队返回 nil，但不得被当作可用。
@@ -381,9 +375,9 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		}
 	})
 
-	t.Run("scheduler_not_started_rejects_sale", func(t *testing.T) {
+	t.Run("limiter_unavailable_rejects_sale", func(t *testing.T) {
 		db := setupRechargeJobsDB(t)
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: false, aliveAt: now.Add(-30 * time.Second)}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: false, aliveAt: now.Add(-30 * time.Second)}
 		svc := newReconcileService(db, coord, &fakeRechargeMerchant{}, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now)
 
 		if err := svc.ReadyForSale(ctx); err == nil {
@@ -394,19 +388,19 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 	t.Run("heartbeat_stale_or_missing_rejects_sale", func(t *testing.T) {
 		db := setupRechargeJobsDB(t)
 
-		stale := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, aliveAt: now.Add(-4 * time.Minute)}
+		stale := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, aliveAt: now.Add(-4 * time.Minute)}
 		svcStale := newReconcileService(db, stale, &fakeRechargeMerchant{}, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now)
 		if err := svcStale.ReadyForSale(ctx); err == nil {
 			t.Fatalf("stale heartbeat must reject new sale")
 		}
 
-		missing := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true}
+		missing := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true}
 		svcMissing := newReconcileService(db, missing, &fakeRechargeMerchant{}, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now)
 		if err := svcMissing.ReadyForSale(ctx); err == nil {
 			t.Fatalf("missing heartbeat must reject new sale")
 		}
 
-		fresh := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, aliveAt: now.Add(-30 * time.Second)}
+		fresh := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, aliveAt: now.Add(-30 * time.Second)}
 		svcFresh := newReconcileService(db, fresh, &fakeRechargeMerchant{}, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now)
 		if err := svcFresh.ReadyForSale(ctx); err != nil {
 			t.Fatalf("fresh heartbeat must allow sale, got %v", err)
@@ -415,7 +409,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 
 	t.Run("heartbeat_read_failure_rejects_sale", func(t *testing.T) {
 		db := setupRechargeJobsDB(t)
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, lastAliveErr: errors.New("redis down")}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, lastAliveErr: errors.New("redis down")}
 		svc := newReconcileService(db, coord, &fakeRechargeMerchant{}, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now)
 		if err := svc.ReadyForSale(ctx); err == nil {
 			t.Fatalf("heartbeat read failure must reject new sale")
@@ -428,7 +422,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		queued := seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusQueued, merchantID: 1, nextAt: &due, updatedAt: now, childID: 11})
 		inFlight := seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusProcessing, uuid: "UP-1", merchantID: 1, nextAt: &due, updatedAt: now, childID: 12})
 
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, slot: true, aliveAt: now}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, slot: true, aliveAt: now}
 		merchant := &fakeRechargeMerchant{}
 		submitter := &fakeRechargeSubmitter{}
 		poller := &fakeRechargePoller{}
@@ -462,7 +456,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		leaseExpired := now.Add(-time.Minute)
 		stale := seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusSubmitting, nextAt: &leaseExpired, updatedAt: now.Add(-10 * time.Minute), childID: 21})
 
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, slot: true, aliveAt: now}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, slot: true, aliveAt: now}
 		submitter := &fakeRechargeSubmitter{}
 		svc := newReconcileService(db, coord, &fakeRechargeMerchant{}, submitter, &fakeRechargePoller{}, now)
 
@@ -492,7 +486,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		db := setupRechargeJobsDB(t)
 		stuck := seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusProcessing, uuid: "UP-STUCK", merchantID: 1, updatedAt: now.Add(-31 * time.Minute), childID: 31})
 
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, slot: true, aliveAt: now}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, slot: true, aliveAt: now}
 		svc := newReconcileService(db, coord, &fakeRechargeMerchant{}, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now)
 
 		if err := svc.Reconcile(ctx, now); err != nil {
@@ -517,7 +511,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 			uuid := fmt.Sprintf("UP-%d", i)
 			seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusProcessing, uuid: uuid, merchantID: 7, nextAt: &due, updatedAt: now, childID: 100 + i})
 		}
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, slot: true, aliveAt: now}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, slot: true, aliveAt: now}
 		merchant := &fakeRechargeMerchant{}
 		svc := newReconcileService(db, coord, merchant, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now)
 
@@ -543,7 +537,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		due := now.Add(-time.Minute)
 		task := seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusProcessing, uuid: "UP-QUOTA", merchantID: 1, nextAt: &due, updatedAt: now, childID: 41})
 
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, slot: false, aliveAt: now}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, slot: false, aliveAt: now}
 		merchant := &fakeRechargeMerchant{}
 		svc := newReconcileService(db, coord, merchant, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now)
 
@@ -570,7 +564,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		due := now.Add(-time.Minute)
 		task := seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusProcessing, uuid: "UP-RA", merchantID: 1, nextAt: &due, updatedAt: now, childID: 51})
 
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, slot: true, aliveAt: now}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, slot: true, aliveAt: now}
 		merchant := &fakeRechargeMerchant{err: &gptcontract.RetryAfterError{Delay: 20 * time.Second, Cause: errors.New("rate limited")}}
 		svc := newReconcileService(db, coord, merchant, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now)
 
@@ -594,7 +588,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		// Redis 断开：额度取失败、心跳读写失败；补偿扫描本身不依赖 Redis，仍须走完。
 		coord := &fakeRechargeCoordinator{
 			queueEnabled:     true,
-			schedulerStarted: true,
+			limiterAvailable: true,
 			slot:             false,
 			slotErr:          errors.New("redis down"),
 			aliveErr:         errors.New("redis down"),
@@ -620,7 +614,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusProcessing, uuid: "UP-V1", merchantID: 1, nextAt: &due, updatedAt: now, childID: 71})
 		seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusProcessing, uuid: "UP-V2", merchantID: 2, nextAt: &due, updatedAt: now, childID: 72})
 
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, slot: true, aliveAt: now}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, slot: true, aliveAt: now}
 		merchant := &fakeRechargeMerchant{}
 		resolver := &fakeVersionResolver{versions: map[uint]string{1: gptcontract.RechargeVersionV1, 2: gptcontract.RechargeVersionV2}}
 		svc := newReconcileService(db, coord, merchant, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now, resolver)
@@ -645,7 +639,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusProcessing, uuid: "UP-UNKNOWN", merchantID: 3, nextAt: &due, updatedAt: now, childID: 73})
 		seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusProcessing, uuid: "UP-ERR", merchantID: 4, nextAt: &due, updatedAt: now, childID: 74})
 
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, slot: true, aliveAt: now}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, slot: true, aliveAt: now}
 		merchant := &fakeRechargeMerchant{}
 		resolver := &fakeVersionResolver{versions: map[uint]string{3: "v9"}, err: errors.New("version lookup down")}
 		svc := newReconcileService(db, coord, merchant, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now, resolver)
@@ -673,7 +667,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		task := seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusQueued, merchantID: 1, nextAt: &due, updatedAt: now, childID: 81})
 		seedRechargeReceipt(t, db, *task.ParentOrderID, gptdomain.ReceiptDispositionAttributed)
 
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, slot: true, aliveAt: now}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, slot: true, aliveAt: now}
 		submitter := &fakeRechargeSubmitter{}
 		svc := newReconcileService(db, coord, &fakeRechargeMerchant{}, submitter, &fakeRechargePoller{}, now)
 
@@ -743,7 +737,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusProcessing, uuid: "UP-D1", merchantID: 1, nextAt: &due, updatedAt: now, childID: 91})
 		seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusProcessing, uuid: "UP-D2", merchantID: 1, nextAt: &due, updatedAt: now, childID: 92})
 
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, slot: true, aliveAt: now}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, slot: true, aliveAt: now}
 		merchant := &fakeRechargeMerchant{}
 		svc := newReconcileService(db, coord, merchant, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now)
 
@@ -764,7 +758,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		expired := now.Add(-time.Hour)
 		task := seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusQueued, merchantID: 1, nextAt: &due, updatedAt: now, childID: 93, grantExpiresAt: &expired})
 
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, slot: true, aliveAt: now}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, slot: true, aliveAt: now}
 		svc := newReconcileService(db, coord, &fakeRechargeMerchant{}, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now)
 
 		if err := svc.Reconcile(ctx, now); err != nil {
@@ -779,7 +773,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 
 	t.Run("whole_round_failure_does_not_write_heartbeat", func(t *testing.T) {
 		db := setupRechargeJobsDB(t)
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, aliveAt: now}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, aliveAt: now}
 		store := &failingStore{Store: gptgormstore.New(db, testRechargeSecret), err: errors.New("db down")}
 		svc := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
 			Store:       store,
@@ -805,7 +799,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		due := now.Add(-time.Minute)
 		seedRechargeTask(t, db, rechargeTaskSeed{status: gptdomain.StatusProcessing, uuid: "UP-ALERT", merchantID: 3, nextAt: &due, updatedAt: now, childID: 94})
 
-		coord := &fakeRechargeCoordinator{queueEnabled: true, schedulerStarted: true, slot: true, aliveAt: now}
+		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, slot: true, aliveAt: now}
 		resolver := &fakeVersionResolver{versions: map[uint]string{3: "v9"}}
 		svc := newReconcileService(db, coord, &fakeRechargeMerchant{}, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now, resolver)
 

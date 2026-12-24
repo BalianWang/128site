@@ -145,6 +145,10 @@ func (s stubRechargePayments) FindRechargeAttempt(gatewayOrderNo string) (*payme
 	return s.stubCallbackPayments[gatewayOrderNo], nil
 }
 
+func (s stubRechargePayments) ListOrphanRechargePayments(_ uint, _ int) ([]paymentdomain.Payment, error) {
+	return nil, nil
+}
+
 type stubCallbackChannels map[uint]*paymentdomain.PaymentChannel
 
 func (s stubCallbackChannels) GetByID(id uint) (*paymentdomain.PaymentChannel, error) {

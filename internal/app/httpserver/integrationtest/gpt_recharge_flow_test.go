@@ -173,7 +173,7 @@ func (a *flowAlerts) AlertRecharge(kind string, _ uint, _ int, _ string) {
 type flowCoordinator struct {
 	mu               sync.Mutex
 	queueEnabled     bool
-	schedulerStarted bool
+	limiterAvailable bool
 	submissionOn     bool
 	aliveAt          time.Time
 	aliveErr         error
@@ -214,9 +214,7 @@ func (c *flowCoordinator) LastAlive(_ context.Context) (time.Time, error) {
 
 func (c *flowCoordinator) QueueEnabled() bool { return c.queueEnabled }
 
-func (c *flowCoordinator) SchedulerStarted() bool { return c.schedulerStarted }
-
-func (c *flowCoordinator) MarkSchedulerStarted() { c.schedulerStarted = true }
+func (c *flowCoordinator) RateLimiterAvailable(_ context.Context) (bool, error) { return true, nil }
 
 // ---- 夹具 ----
 
@@ -1016,8 +1014,8 @@ func TestRechargeEndToEnd(t *testing.T) {
 		require.Equal(t, cardsecretdomain.StatusReserved, held[0].Status)
 	})
 
-	// 协调器 / 心跳闸门：Redis 断连、心跳过期、调度器停止、队列禁用均拒绝新收款；
-	// 已付 / 在途任务不受停卖影响仍可推进；心跳恢复后重新放行。
+	// 协调器 / 心跳闸门：Redis 断连、心跳过期、心跳从未写入、队列禁用与限流不可用均拒绝
+	// 新收款；已付 / 在途任务不受停卖影响仍可推进；心跳恢复后重新放行。
 	t.Run("sale_gate_coordinator_disconnect_recovery", func(t *testing.T) {
 		t.Parallel()
 		db, _ := flowTestDB(t)
@@ -1029,10 +1027,9 @@ func TestRechargeEndToEnd(t *testing.T) {
 		})
 		ctx := context.Background()
 
-		// 就绪：队列启用 + 调度器已启动 + 心跳新鲜。
-		coord.MarkSchedulerStarted()
+		// 就绪：队列启用 + 限流可达 + 心跳新鲜。
 		require.NoError(t, coord.MarkAlive(ctx))
-		require.NoError(t, reconcile.ReadyForSale(ctx), "fresh heartbeat with scheduler started must allow sale")
+		require.NoError(t, reconcile.ReadyForSale(ctx), "fresh heartbeat must allow sale")
 
 		// Redis 断连：心跳读取失败 → 拒绝新收款。
 		coord.aliveErr = errors.New("redis unavailable")
@@ -1052,19 +1049,16 @@ func TestRechargeEndToEnd(t *testing.T) {
 		coord.aliveAt = time.Now().UTC().Add(-10 * time.Minute)
 		require.ErrorIs(t, reconcile.ReadyForSale(ctx), gptapplication.ErrSaleStale)
 
-		// 调度器停止 → 拒绝新收款。
-		coord.schedulerStarted = false
-		coord.aliveAt = time.Now().UTC()
+		// 心跳从未写入（零值）→ 拒绝新收款。
+		coord.aliveAt = time.Time{}
 		require.ErrorIs(t, reconcile.ReadyForSale(ctx), gptapplication.ErrSaleNotReady)
 
 		// 队列禁用 → 拒绝新收款。
-		coord.schedulerStarted = true
 		coord.queueEnabled = false
 		require.ErrorIs(t, reconcile.ReadyForSale(ctx), gptapplication.ErrSaleDisabled)
 
-		// 恢复：队列启用 + 调度器启动 + 重新写心跳 → 重新放行。
+		// 恢复：队列启用 + 重新写心跳 → 重新放行。
 		coord.queueEnabled = true
-		coord.MarkSchedulerStarted()
 		require.NoError(t, coord.MarkAlive(ctx))
 		require.NoError(t, reconcile.ReadyForSale(ctx), "recovered heartbeat must reopen sale gate")
 	})

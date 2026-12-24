@@ -187,8 +187,9 @@ func (s *Store) FreezeReversal(task *gptdomain.Task, reason, evidenceRef string,
 	return true, nil
 }
 
-// ClaimRefundTransition 退款链路的任务状态 CAS：复核版本 / 原状态 / 未删除，命中一行
-// 推进到目标状态、版本 +1，并追加带经办人的事件。状态机不允许的迁移返回 (false, nil)。
+// ClaimRefundTransition 退款链路的任务状态 CAS：复核版本 / 原状态 / 未删除 / 未冻结，
+// 命中一行推进到目标状态、版本 +1，并追加带经办人的事件。冻结任务不参与退款迁移；
+// 状态机不允许的迁移返回 (false, nil)。
 func (s *Store) ClaimRefundTransition(task *gptdomain.Task, from, to gptdomain.Status, operator string, now time.Time) (bool, error) {
 	if task == nil || task.ID == 0 {
 		return false, nil
@@ -197,8 +198,8 @@ func (s *Store) ClaimRefundTransition(task *gptdomain.Task, from, to gptdomain.S
 		return false, nil
 	}
 	result := s.db.Model(&gptdomain.Task{}).
-		Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL",
-			task.ID, task.Version, string(from)).
+		Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL AND frozen_reason = ?",
+			task.ID, task.Version, string(from), "").
 		Updates(map[string]any{
 			"status":     string(to),
 			"version":    task.Version + 1,

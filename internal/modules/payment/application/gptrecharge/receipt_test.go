@@ -3,6 +3,7 @@ package gptrecharge
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -69,6 +70,15 @@ func loadTestTask(t *testing.T, db *gorm.DB, childOrderID uint) *gptdomain.Task 
 	t.Helper()
 	var task gptdomain.Task
 	if err := db.Where("child_order_id = ? AND deleted_at IS NULL", childOrderID).First(&task).Error; err != nil {
+		t.Fatalf("load task failed: %v", err)
+	}
+	return &task
+}
+
+func loadTestTaskByParent(t *testing.T, db *gorm.DB, parentOrderID uint) *gptdomain.Task {
+	t.Helper()
+	var task gptdomain.Task
+	if err := db.Where("parent_order_id = ? AND deleted_at IS NULL", parentOrderID).First(&task).Error; err != nil {
 		t.Fatalf("load task failed: %v", err)
 	}
 	return &task
@@ -665,4 +675,157 @@ func TestEpayRechargeReceipt(t *testing.T) {
 			t.Fatal("duplicate fulfillment_order_id must be rejected by unique index")
 		}
 	})
+}
+
+func countTestReceipts(t *testing.T, db *gorm.DB, disposition string) int64 {
+	t.Helper()
+	var count int64
+	q := db.Model(&gptdomain.Receipt{})
+	if disposition != "" {
+		q = q.Where("disposition = ?", disposition)
+	}
+	if err := q.Count(&count).Error; err != nil {
+		t.Fatalf("count receipts failed: %v", err)
+	}
+	return count
+}
+
+func loadTestReceiptByReason(t *testing.T, db *gorm.DB, reason string) *gptdomain.Receipt {
+	t.Helper()
+	var receipt gptdomain.Receipt
+	if err := db.Where("audit_reason = ? AND deleted_at IS NULL", reason).First(&receipt).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		t.Fatalf("load pending evidence receipt failed: %v", err)
+	}
+	return &receipt
+}
+
+// 验签通过但缺交易号的可信通知：先落待核证据行（脱敏、指纹去重），不产生 attributed
+// 收款行；重复通知不重复落行。
+func TestEpayRechargePendingEvidenceMissingTradeNo(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+	seedRechargeAttempt(t, db, orderID, channelID, "RGP-M1", constants.PaymentStatusInitiated, nil)
+	svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+
+	evidence := receiptEvidence("", "RGP-M1", "100.00",
+		paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)
+	if _, err := svc.ApplyRechargeReceipt(context.Background(), evidence); !errors.Is(err, ErrRechargeReceiptInvalid) {
+		t.Fatalf("err=%v, want ErrRechargeReceiptInvalid", err)
+	}
+
+	pending := loadTestReceiptByReason(t, db, "missing_trade_no")
+	if pending == nil {
+		t.Fatal("missing trade_no callback must persist a pending evidence row")
+	}
+	if pending.Disposition != gptdomain.ReceiptDispositionPendingEvidence {
+		t.Fatalf("disposition=%q, want pending_evidence", pending.Disposition)
+	}
+	if pending.PaymentID != nil || pending.OrderID != nil {
+		t.Fatalf("pending evidence must not bind payment/order: payment=%v order=%v", pending.PaymentID, pending.OrderID)
+	}
+	if !strings.HasPrefix(pending.ChannelTradeNo, "FP:") {
+		t.Fatalf("channel_trade_no=%q, want FP: fingerprint", pending.ChannelTradeNo)
+	}
+	if !pending.Amount.Decimal.Equal(decimal.NewFromInt(100)) {
+		t.Fatalf("amount=%s, want 100.00", pending.Amount.Decimal)
+	}
+	if countTestReceipts(t, db, gptdomain.ReceiptDispositionAttributed) != 0 {
+		t.Fatal("pending evidence must not produce attributed receipt")
+	}
+
+	// 指纹去重：重复通知只落一条待核行。
+	if _, err := svc.ApplyRechargeReceipt(context.Background(), evidence); !errors.Is(err, ErrRechargeReceiptInvalid) {
+		t.Fatalf("replay err=%v, want ErrRechargeReceiptInvalid", err)
+	}
+	if countTestReceipts(t, db, gptdomain.ReceiptDispositionPendingEvidence) != 1 {
+		t.Fatal("duplicate pending evidence must not create a second row")
+	}
+}
+
+// 验签通过但无法归单（网关单号无本地尝试）：先落待核证据行再拒绝，不产生实收归属。
+func TestEpayRechargePendingEvidenceUnmatched(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+
+	evidence := receiptEvidence("T-X", "RGP-M1-UNKNOWN", "100.00",
+		paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)
+	if _, err := svc.ApplyRechargeReceipt(context.Background(), evidence); !errors.Is(err, ErrRechargeAttemptNotFound) {
+		t.Fatalf("err=%v, want ErrRechargeAttemptNotFound", err)
+	}
+
+	pending := loadTestReceiptByReason(t, db, "unmatched")
+	if pending == nil {
+		t.Fatal("unmatched callback must persist a pending evidence row")
+	}
+	if pending.Disposition != gptdomain.ReceiptDispositionPendingEvidence {
+		t.Fatalf("disposition=%q, want pending_evidence", pending.Disposition)
+	}
+	if countTestReceipts(t, db, gptdomain.ReceiptDispositionAttributed) != 0 {
+		t.Fatal("unmatched evidence must not produce attributed receipt")
+	}
+}
+
+// 孤儿回收：支付已 Success 但无 attributed 收款行的记录，走同一归属事务落一条实收行
+// 并推进任务；重复扫描不重复归属；已正常归属的不被误处理。
+func TestEpayRechargeOrphanReceiptRecovery(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+	orphanID := seedRechargeAttempt(t, db, orderID, channelID, "RGP-ORPHAN", constants.PaymentStatusSuccess, nil)
+	verifier := &fakeVerifier{evidence: receiptEvidence("T-ORPHAN", "RGP-ORPHAN", "100.00",
+		paymentcontract.EpayEvidenceSourceQuery, paymentcontract.EpayProofQueryKeyAuthenticated)}
+	svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, verifier)
+
+	if err := svc.RecoverOrphanReceipts(context.Background()); err != nil {
+		t.Fatalf("orphan recovery failed: %v", err)
+	}
+	assertReceiptAttributed(t, db, orphanID, orderID, "T-ORPHAN")
+	if countTestReceipts(t, db, gptdomain.ReceiptDispositionAttributed) != 1 {
+		t.Fatal("orphan recovery must write exactly one attributed receipt")
+	}
+	task := loadTestTaskByParent(t, db, orderID)
+	if task.Status != gptdomain.StatusAwaitingAuth {
+		t.Fatalf("task status=%q, want awaiting_auth", task.Status)
+	}
+
+	// 幂等可重入：第二轮扫描该孤儿已有归属行，不再查询、不再落行。
+	queriedFirst := len(verifier.queried)
+	if err := svc.RecoverOrphanReceipts(context.Background()); err != nil {
+		t.Fatalf("second orphan recovery failed: %v", err)
+	}
+	if countTestReceipts(t, db, gptdomain.ReceiptDispositionAttributed) != 1 {
+		t.Fatal("second scan must not duplicate attributed receipt")
+	}
+	if len(verifier.queried) != queriedFirst {
+		t.Fatal("already attributed payment must not be re-queried")
+	}
+}
+
+// 已正常归属的支付不被孤儿扫描误处理：既有归属行保持不变。
+func TestEpayRechargeOrphanRecoverySkipsAttributed(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+	attemptID := seedRechargeAttempt(t, db, orderID, channelID, "RGP-OK", constants.PaymentStatusInitiated, nil)
+	svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+
+	callback := receiptEvidence("T-OK", "RGP-OK", "100.00",
+		paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)
+	if _, err := svc.ApplyRechargeReceipt(context.Background(), callback); err != nil {
+		t.Fatalf("attribution failed: %v", err)
+	}
+	before := countTestReceipts(t, db, gptdomain.ReceiptDispositionAttributed)
+
+	if err := svc.RecoverOrphanReceipts(context.Background()); err != nil {
+		t.Fatalf("orphan recovery failed: %v", err)
+	}
+	if countTestReceipts(t, db, gptdomain.ReceiptDispositionAttributed) != before {
+		t.Fatal("attributed payment must not be touched by orphan scan")
+	}
+	_ = attemptID
 }

@@ -17,10 +17,12 @@ const (
 )
 
 // Receipt 处置状态：attributed 为已归属有效实收；exception 为可信但未履约
-// （迟到、重复、金额异常、冻结差异），单独成行等待人工核实与原路退款。
+// （迟到、重复、金额异常、冻结差异），单独成行等待人工核实与原路退款；
+// pending_evidence 为验签通过但缺交易号 / 无法归单的待核证据行，不形成实收资格。
 const (
-	ReceiptDispositionAttributed = "attributed"
-	ReceiptDispositionException  = "exception"
+	ReceiptDispositionAttributed      = "attributed"
+	ReceiptDispositionException       = "exception"
+	ReceiptDispositionPendingEvidence = "pending_evidence"
 )
 
 // transitions 记录设计 §5 状态表中明确允许的下一步迁移。终态集合为空，
@@ -78,4 +80,23 @@ func CanTransition(from, to Status) bool {
 	}
 	_, allowed := next[to]
 	return allowed
+}
+
+// CanRequestRefund 判断 from 是否允许发起普通原路退款（进入 refund_pending）。
+// 可退款状态集合唯一由迁移表派生：存在指向 StatusRefundPending 的出边即可，
+// 应用层不再另罗列状态串，避免两处口径漂移。
+func CanRequestRefund(from Status) bool {
+	return CanTransition(from, StatusRefundPending)
+}
+
+// RefundEligibleStatuses 列出全部可发起退款的任务状态；仅供测试与视图枚举，
+// 真值来源仍是 CanRequestRefund 与迁移表。
+func RefundEligibleStatuses() []Status {
+	eligible := make([]Status, 0, len(transitions))
+	for from, next := range transitions {
+		if _, ok := next[StatusRefundPending]; ok {
+			eligible = append(eligible, from)
+		}
+	}
+	return eligible
 }

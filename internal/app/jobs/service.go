@@ -142,8 +142,6 @@ func (s *Service) Start(ctx context.Context) error {
 	if s.scheduler != nil {
 		if err := s.scheduler.Start(); err != nil {
 			logger.Warnw("scheduler_start_failed", "error", err)
-		} else if s.consumer != nil && s.consumer.GptCoordinator != nil {
-			s.consumer.GptCoordinator.MarkSchedulerStarted()
 		}
 	}
 	return s.server.Run(s.mux)

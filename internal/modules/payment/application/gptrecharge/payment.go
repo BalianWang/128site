@@ -352,7 +352,7 @@ func (s *Service) resolveChannel(tx paymentcontract.Transaction, onlineAmount de
 }
 
 // recoverAmbiguous 在外呼结果不明时按原单号查证；商户身份、金额币种与原尝试一致且
-// 状态确认已付才回写成功，否则保持处理中，不生成第二条链接。
+// 状态确认已付才走同一实收归属事务；否则保持处理中，不生成第二条链接。
 func (s *Service) recoverAmbiguous(ctx context.Context, attempt *paymentdomain.Payment) (paymentcontract.PaymentStart, error) {
 	if s.verifier == nil {
 		return toPaymentStart(attempt, true), nil
@@ -381,20 +381,16 @@ func (s *Service) recoverAmbiguous(ctx context.Context, attempt *paymentdomain.P
 		return toPaymentStart(attempt, true), nil
 	}
 
-	reloaded, err := s.paymentStore.GetByIDForUpdate(attempt.ID)
-	if err != nil || reloaded == nil {
+	// 查证已付：走与回调同一的实收归属事务，产生 attributed 收款行并推进任务；
+	// 不得只把支付标 Success。归属失败保持处理中，交由补偿扫描 / 主动查单重试。
+	if _, err := s.ApplyRechargeReceipt(ctx, evidence); err != nil {
+		return toPaymentStart(attempt, true), nil
+	}
+	latest, err := s.paymentStore.GetByID(attempt.ID)
+	if err != nil || latest == nil {
 		return paymentcontract.PaymentStart{}, ErrRechargeInvalid
 	}
-	if reloaded.Status != constants.PaymentStatusSuccess {
-		now := time.Now()
-		reloaded.Status = constants.PaymentStatusSuccess
-		reloaded.PaidAt = &now
-		reloaded.UpdatedAt = now
-		if err := s.paymentStore.Update(reloaded); err != nil {
-			return paymentcontract.PaymentStart{}, ErrRechargeInvalid
-		}
-	}
-	return toPaymentStart(reloaded, false), nil
+	return toPaymentStart(latest, false), nil
 }
 
 func toPaymentStart(p *paymentdomain.Payment, processing bool) paymentcontract.PaymentStart {

@@ -35,6 +35,9 @@ type Store interface {
 // 零条或多条均视为歧义拒绝，禁止回退按商城订单号或最新记录认领。
 type RechargePaymentLookup interface {
 	FindRechargeAttempt(gatewayNo string) (*paymentdomain.Payment, error)
+	// ListOrphanRechargePayments 按主键游标分页列出已成功但尚无 attributed 收款行的
+	// 充值支付；afterID 为上一页最后一条主键，limit 为页大小。
+	ListOrphanRechargePayments(afterID uint, limit int) ([]paymentdomain.Payment, error)
 }
 
 // ChannelStore 是支付渠道配置持久化端口。

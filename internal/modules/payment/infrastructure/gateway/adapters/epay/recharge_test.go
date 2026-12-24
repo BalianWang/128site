@@ -146,6 +146,22 @@ func TestEpayRechargeEvidence(t *testing.T) {
 		}
 	})
 
+	t.Run("callback missing trade_no accepted", func(t *testing.T) {
+		params := cloneStringMap(baseCallback)
+		delete(params, "trade_no")
+		form := signEpayV1AdapterCallbackForm(params, "k-1")
+		ev, err := verifier.VerifyRecharge(v1Cfg, form)
+		if err != nil {
+			t.Fatalf("missing trade_no must not be rejected at adapter layer: %v", err)
+		}
+		if ev.TradeNo != "" {
+			t.Fatalf("TradeNo = %q, want empty", ev.TradeNo)
+		}
+		if ev.GatewayOrderNo != "G1" || ev.AmountRaw != "100.00" {
+			t.Fatalf("identity/amount mismatch: %#v", ev)
+		}
+	})
+
 	t.Run("v2 rsa callback reserved path", func(t *testing.T) {
 		form := signV2Callback(baseCallback, platformPriv)
 		ev, err := verifier.VerifyRecharge(v2Cfg, form)
@@ -221,14 +237,6 @@ func TestEpayRechargeEvidence(t *testing.T) {
 				form: func() map[string][]string {
 					params := cloneStringMap(baseCallback)
 					delete(params, "out_trade_no")
-					return signEpayV1AdapterCallbackForm(params, "k-1")
-				},
-			},
-			{
-				name: "missing trade_no",
-				form: func() map[string][]string {
-					params := cloneStringMap(baseCallback)
-					delete(params, "trade_no")
 					return signEpayV1AdapterCallbackForm(params, "k-1")
 				},
 			},

@@ -10,21 +10,17 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-// refundEligibleStatuses 允许进入退款审核（refund_pending）的任务状态。
-// 已受理 / 待核验 / 结果不明 / 已成功 / 终态任务一律禁止普通退款。
-var refundEligibleStatuses = map[gptdomain.Status]struct{}{
-	gptdomain.StatusAwaitingAuth: {},
-	gptdomain.StatusQueued:       {},
-	gptdomain.StatusManualReview: {},
-}
-
 // RefundEligible 判断任务当前状态是否允许发起普通原路退款。
+// 可退款状态由 domain 迁移表派生（存在指向 refund_pending 的出边）；争议冻结中的
+// 任务即便状态可达也一律拒绝，冻结原因须在锁内复核。
 func RefundEligible(task *gptdomain.Task) bool {
 	if task == nil {
 		return false
 	}
-	_, ok := refundEligibleStatuses[task.Status]
-	return ok
+	if strings.TrimSpace(task.FrozenReason) != "" {
+		return false
+	}
+	return gptdomain.CanRequestRefund(task.Status)
 }
 
 // RefundSnapshot 按收款行绑定的该笔支付快照计算退款口径。

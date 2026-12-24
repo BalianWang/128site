@@ -50,16 +50,23 @@ type ReconcilePoller interface {
 	ApplyResults(ctx context.Context, results []gptcontract.Result) error
 }
 
+// OrphanReceiptRecovery 孤儿收款行回收窄端口；实现为支付充值服务。回收"支付已成功
+// 但无 attributed 收款行"的记录，归属事务与回调一致。
+type OrphanReceiptRecovery interface {
+	RecoverOrphanReceipts(ctx context.Context) error
+}
+
 // ReconcileOptions 补偿扫描服务构造参数。
 type ReconcileOptions struct {
-	Store       gptcontract.Store
-	Submitter   ReconcileSubmitter
-	Poller      ReconcilePoller
-	Merchant    gptcontract.Merchant
-	Coordinator gptcontract.RechargeCoordinator
-	Versions    gptcontract.RechargeVersionResolver
-	Alerts      gptcontract.AlertSink
-	Now         func() time.Time
+	Store          gptcontract.Store
+	Submitter      ReconcileSubmitter
+	Poller         ReconcilePoller
+	Merchant       gptcontract.Merchant
+	Coordinator    gptcontract.RechargeCoordinator
+	Versions       gptcontract.RechargeVersionResolver
+	Alerts         gptcontract.AlertSink
+	OrphanRecovery OrphanReceiptRecovery
+	Now            func() time.Time
 }
 
 // ReconcileService 周期补偿编排：过期租约回收、卡死转人工、到期任务入队与合并查询。
@@ -72,6 +79,7 @@ type ReconcileService struct {
 	coordinator gptcontract.RechargeCoordinator
 	versions    gptcontract.RechargeVersionResolver
 	alerts      gptcontract.AlertSink
+	orphan      OrphanReceiptRecovery
 	now         func() time.Time
 	rng         *rand.Rand
 }
@@ -90,6 +98,7 @@ func NewReconcileService(opts ReconcileOptions) *ReconcileService {
 		coordinator: opts.Coordinator,
 		versions:    opts.Versions,
 		alerts:      opts.Alerts,
+		orphan:      opts.OrphanRecovery,
 		now:         now,
 		rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
@@ -99,6 +108,14 @@ func NewReconcileService(opts ReconcileOptions) *ReconcileService {
 // 合并同商户同窗口的在途查询。扫描走完才刷新共享心跳；单项失败不中断整轮。
 func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 	now = now.UTC()
+
+	// 孤儿收款行回收：支付已成功但无 attributed 收款行的记录，按主键游标分页走同一
+	// 归属事务；幂等可重入，单项失败不中断整轮。
+	if s.orphan != nil {
+		if err := s.orphan.RecoverOrphanReceipts(ctx); err != nil {
+			s.alert("orphan_recovery_failed", nil, err)
+		}
+	}
 
 	// 过期租约：submitting 按未知请求处置，不恢复 queued、不重放建单。
 	afterID := uint(0)
@@ -191,7 +208,9 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 	return nil
 }
 
-// ReadyForSale 判断是否允许新收款：队列启用、调度器已启动、共享心跳新鲜可读。
+// ReadyForSale 判断是否允许新收款：队列启用、共享限流可达、共享心跳新鲜可读。
+// 判活只认共享 Redis 心跳（Worker 从未启动 / 心跳从未写入 / 心跳过期均被拒绝），
+// 不使用进程内调度器启动位——API 与 Worker 分进程时该内存位不是跨进程事实。
 // 任一不满足即拒绝新单与发起支付；回调、原单核查与售后保留不受影响。
 func (s *ReconcileService) ReadyForSale(ctx context.Context) error {
 	if s.coordinator == nil {
@@ -200,7 +219,8 @@ func (s *ReconcileService) ReadyForSale(ctx context.Context) error {
 	if !s.coordinator.QueueEnabled() {
 		return ErrSaleDisabled
 	}
-	if !s.coordinator.SchedulerStarted() {
+	limiterOK, err := s.coordinator.RateLimiterAvailable(ctx)
+	if err != nil || !limiterOK {
 		return ErrSaleNotReady
 	}
 	last, err := s.coordinator.LastAlive(ctx)

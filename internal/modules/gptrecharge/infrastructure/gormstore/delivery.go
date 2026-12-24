@@ -17,8 +17,14 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// settleInFlightStatuses 允许进入成功落账的在途任务状态。
+// settleInFlightStatuses 允许进入成功落账的在途任务状态（processing / verification）。
 var settleInFlightStatuses = []string{
+	string(gptdomain.StatusProcessing),
+	string(gptdomain.StatusVerification),
+}
+
+// reviewInFlightStatuses 允许转人工复核的在途状态（processing / verification）。
+var reviewInFlightStatuses = []string{
 	string(gptdomain.StatusProcessing),
 	string(gptdomain.StatusVerification),
 }
@@ -234,7 +240,7 @@ func (s *Store) MarkReviewAfterQuery(id uint, expectedVersion uint64, attemptNo 
 
 		result := tx.Model(&gptdomain.Task{}).
 			Where("id = ? AND version = ? AND attempt_no = ? AND status IN ? AND deleted_at IS NULL AND frozen_reason = ?",
-				id, expectedVersion, attemptNo, settleInFlightStatuses, "").
+				id, expectedVersion, attemptNo, reviewInFlightStatuses, "").
 			Updates(map[string]any{
 				"status":         string(gptdomain.StatusManualReview),
 				"version":        expectedVersion + 1,

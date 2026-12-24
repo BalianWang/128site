@@ -143,8 +143,9 @@ type RechargeTaskQueue interface {
 	EnqueueReconcile() error
 }
 
-// RechargeCoordinator 共享协调原语：任务入队、外呼额度、共享心跳与队列 / 调度器状态。
+// RechargeCoordinator 共享协调原语：任务入队、外呼额度、共享心跳与队列状态。
 // 所有 Redis 操作均在数据库事务之外；Redis 不可用时额度取失败保持排队、收款不依赖 Redis。
+// 判活只认共享心跳新鲜度，进程内调度器启动位不作为跨进程事实。
 type RechargeCoordinator interface {
 	RechargeTaskQueue
 	SubmitGate
@@ -154,10 +155,8 @@ type RechargeCoordinator interface {
 	LastAlive(ctx context.Context) (time.Time, error)
 	// QueueEnabled 队列配置是否启用。队列禁用时入队返回 nil，但不得被当作可用。
 	QueueEnabled() bool
-	// SchedulerStarted 调度器是否已在本进程成功启动。
-	SchedulerStarted() bool
-	// MarkSchedulerStarted 标记调度器已在本进程成功启动；Worker 启动流程调用。
-	MarkSchedulerStarted()
+	// RateLimiterAvailable 共享限流（Redis）是否可达；不可用时新收款 fail-closed。
+	RateLimiterAvailable(ctx context.Context) (bool, error)
 }
 
 // RechargeTx 由已绑定事务的工作单元实现，用于在既有订单/支付事务内
