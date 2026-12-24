@@ -70,6 +70,15 @@ type Store interface {
 	// task+attempt 去重，无论冻结 CAS 是否命中都落库；冻结用重读后的当前版本/状态 CAS。
 	// 不覆盖当前代次、UUID 与状态事实；返回是否冻结成功。
 	FreezeLateEvidence(id uint, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error)
+
+	// Settle 在上游确认成功后同一事务内完成落账：复核实收归属、状态 / 代次 / UUID / 持卡
+	// 与唯一交付，核销一张预留内部卡，写唯一安全交付，同步父子单并把任务推进到 succeeded。
+	// 终态、代次 / 版本 / 状态 / 冻结 / UUID 不符或前置事实不满足时返回 (false, nil)；
+	// 不重复核销、不重复交付。
+	Settle(taskID uint, expectedVersion uint64, attemptNo int, result Result, now time.Time) (bool, error)
+	// MarkReviewAfterQuery 把 processing / verification 任务按上游查询结果冻结到
+	// manual_review，保留脱敏证据；版本 / 状态 / 冻结不匹配返回 (false, nil)。
+	MarkReviewAfterQuery(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error)
 }
 
 // RechargeTx 由已绑定事务的工作单元实现，用于在既有订单/支付事务内

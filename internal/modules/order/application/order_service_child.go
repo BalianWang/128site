@@ -277,6 +277,11 @@ func (s *OrderService) UpdateOrderStatus(orderID uint, targetStatus string) (*or
 	if order == nil {
 		return nil, ErrOrderNotFound
 	}
+	// 充值专用订单禁止走通用手改状态：付款 / 履约 / 关闭均由专用链路驱动，
+	// 通用状态接口不得触发库存、交付或父子单副作用。
+	if order.BizType == constants.FulfillmentTypeGPTRecharge {
+		return nil, ErrOrderStatusInvalid
+	}
 
 	target := strings.TrimSpace(targetStatus)
 	if target == "" {

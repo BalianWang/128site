@@ -42,6 +42,7 @@ func TestOrderServiceTestsAreSplitByResponsibility(t *testing.T) {
 			"TestUpdateOrderStatusRejectsCancelingChildOrder",
 			"TestUpdateOrderStatusRejectsCancelingPaidParent",
 			"TestUpdateOrderStatusRejectsManualPaidTransition",
+			"TestUpdateOrderStatusRejectsRechargeOrder",
 			"TestCanCompleteParentOrder", "TestCanCompleteParentOrderRejectInvalidStatus",
 			"TestCanCompleteParentOrderRejectInvalidChild",
 		},

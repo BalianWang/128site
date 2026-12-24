@@ -237,3 +237,122 @@ func TestFulfillmentRejectedWhenRefundCommitsBeforeDeliveryTransaction(t *testin
 		})
 	}
 }
+
+// TestRechargeOrderRejectedByGenericFulfillment 充值专用订单不得经过通用人工 /
+// 自动交付路径：拒绝零交付、卡不变、父单不变；落账只走 gpt 专用结算事务。
+func TestRechargeOrderRejectedByGenericFulfillment(t *testing.T) {
+	db := setupFulfillmentServiceTestDB(t)
+	now := time.Now()
+	ten := money.FromDecimal(decimal.NewFromInt(100))
+
+	parent := &orderdomain.Order{
+		OrderNo: "RECHARGE-P", UserID: 1, Status: constants.OrderStatusPaid, Currency: "CNY",
+		OriginalAmount: ten, TotalAmount: ten, OnlinePaidAmount: ten,
+		BizType: constants.FulfillmentTypeGPTRecharge, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.Create(parent).Error; err != nil {
+		t.Fatalf("create parent order failed: %v", err)
+	}
+	child := &orderdomain.Order{
+		OrderNo: "RECHARGE-C", ParentID: &parent.ID, UserID: 1, Status: constants.OrderStatusPaid, Currency: "CNY",
+		OriginalAmount: ten, TotalAmount: ten, OnlinePaidAmount: ten,
+		BizType: constants.FulfillmentTypeGPTRecharge, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.Create(child).Error; err != nil {
+		t.Fatalf("create child order failed: %v", err)
+	}
+	if err := db.Create(&orderdomain.OrderItem{
+		OrderID: child.ID, ProductID: 100, SKUID: 1001, TitleJSON: jsonmap.JSON{"zh-CN": "PLUS"},
+		UnitPrice: ten, Quantity: 1, TotalPrice: ten, FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("create order item failed: %v", err)
+	}
+	card := &cardsecretdomain.Secret{
+		ProductID: 100, SKUID: 1001, Secret: "RECHARGE-SECRET", Status: cardsecretdomain.StatusReserved,
+		OrderID: &child.ID, Purpose: cardsecretdomain.PurposeRecharge, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.Create(card).Error; err != nil {
+		t.Fatalf("create secret failed: %v", err)
+	}
+
+	// fulfilling 子单同样走专用订单，普通人工 / 自动发货必须被拦截。
+	childFulfilling := &orderdomain.Order{
+		OrderNo: "RECHARGE-C-F", ParentID: &parent.ID, UserID: 1, Status: constants.OrderStatusFulfilling, Currency: "CNY",
+		OriginalAmount: ten, TotalAmount: ten, OnlinePaidAmount: ten,
+		BizType: constants.FulfillmentTypeGPTRecharge, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.Create(childFulfilling).Error; err != nil {
+		t.Fatalf("create fulfilling child order failed: %v", err)
+	}
+	if err := db.Create(&orderdomain.OrderItem{
+		OrderID: childFulfilling.ID, ProductID: 100, SKUID: 1002, TitleJSON: jsonmap.JSON{"zh-CN": "PLUS"},
+		UnitPrice: ten, Quantity: 1, TotalPrice: ten, FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		CreatedAt: now, UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("create fulfilling child order item failed: %v", err)
+	}
+	cardFulfilling := &cardsecretdomain.Secret{
+		ProductID: 100, SKUID: 1002, Secret: "RECHARGE-SECRET-F", Status: cardsecretdomain.StatusReserved,
+		OrderID: &childFulfilling.ID, Purpose: cardsecretdomain.PurposeRecharge, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.Create(cardFulfilling).Error; err != nil {
+		t.Fatalf("create fulfilling child secret failed: %v", err)
+	}
+
+	svc := New(Options{
+		OrderStore:       ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes"),
+		FulfillmentStore: fulfillmentgormstore.New(db),
+	})
+
+	// paid 子单：人工发货必须失败。
+	if _, err := svc.CreateManual(CreateManualInput{OrderID: child.ID, AdminID: 1, Payload: "manual content"}); !errors.Is(err, ErrOrderStatusInvalid) {
+		t.Fatalf("manual fulfill want ErrOrderStatusInvalid, got %v", err)
+	}
+	// paid 子单：自动发货同样必须失败。
+	if _, err := svc.CreateAuto(child.ID); err == nil {
+		t.Fatalf("auto fulfill must be rejected for recharge order")
+	}
+	// fulfilling 子单：人工发货必须失败。
+	if _, err := svc.CreateManual(CreateManualInput{OrderID: childFulfilling.ID, AdminID: 1, Payload: "manual content"}); !errors.Is(err, ErrOrderStatusInvalid) {
+		t.Fatalf("manual fulfill on fulfilling child want ErrOrderStatusInvalid, got %v", err)
+	}
+	// fulfilling 子单：自动发货同样必须失败。
+	if _, err := svc.CreateAuto(childFulfilling.ID); err == nil {
+		t.Fatalf("auto fulfill on fulfilling child must be rejected for recharge order")
+	}
+
+	for _, pair := range []struct {
+		child *orderdomain.Order
+		card  *cardsecretdomain.Secret
+	}{{child, card}, {childFulfilling, cardFulfilling}} {
+		var fulfillmentCount int64
+		if err := db.Model(&fulfillmentdomain.Fulfillment{}).Where("order_id = ?", pair.child.ID).Count(&fulfillmentCount).Error; err != nil {
+			t.Fatalf("count fulfillments failed: %v", err)
+		}
+		if fulfillmentCount != 0 {
+			t.Fatalf("expected no fulfillment for order %d, got %d", pair.child.ID, fulfillmentCount)
+		}
+		var cardAfter cardsecretdomain.Secret
+		if err := db.First(&cardAfter, pair.card.ID).Error; err != nil {
+			t.Fatalf("query secret failed: %v", err)
+		}
+		if cardAfter.Status != cardsecretdomain.StatusReserved {
+			t.Fatalf("card status want reserved got %s", cardAfter.Status)
+		}
+		var childAfter orderdomain.Order
+		if err := db.First(&childAfter, pair.child.ID).Error; err != nil {
+			t.Fatalf("query child failed: %v", err)
+		}
+		if childAfter.Status != pair.child.Status {
+			t.Fatalf("child status mutated: want %s got %s", pair.child.Status, childAfter.Status)
+		}
+	}
+	var parentAfter orderdomain.Order
+	if err := db.First(&parentAfter, parent.ID).Error; err != nil {
+		t.Fatalf("query parent failed: %v", err)
+	}
+	if parentAfter.Status != constants.OrderStatusPaid {
+		t.Fatalf("parent status want paid got %s", parentAfter.Status)
+	}
+}

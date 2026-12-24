@@ -1,0 +1,214 @@
+package application
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+)
+
+var (
+	// ErrPollNotReady 任务不存在、已终态、已冻结或未绑定上游 UUID，不参与本轮查询。
+	ErrPollNotReady = errors.New("recharge poll not ready")
+	// ErrSettleConflict 落账 CAS 未命中：并发竞争、旧代次或状态已被推进。
+	ErrSettleConflict = errors.New("recharge settle conflict")
+	// ErrSettleNoCard 本单没有预留内部卡，不能落账。
+	ErrSettleNoCard = errors.New("recharge settle reserved card missing")
+	// ErrSettleEvidenceMismatch 上游回包与本地受理事实（UUID / 卡密钥）不符。
+	ErrSettleEvidenceMismatch = errors.New("recharge settle evidence mismatch")
+)
+
+// 订阅核验子状态（merchant-api.md subscription_verification_state）。
+const (
+	verificationStateNeedsAttention = "needs_attention"
+	verificationStateFailed         = "failed"
+)
+
+// PollOptions 查询 / 落账编排服务的构造参数。
+type PollOptions struct {
+	Store    gptcontract.Store
+	Merchant gptcontract.Merchant
+	Cards    gptcontract.RechargeCardSource
+	Alerts   gptcontract.AlertSink
+	Now      func() time.Time
+}
+
+// PollService 按任务查询上游商户结果，并把可交付结果原子落账；不确定结果转人工复核。
+type PollService struct {
+	store    gptcontract.Store
+	merchant gptcontract.Merchant
+	cards    gptcontract.RechargeCardSource
+	alerts   gptcontract.AlertSink
+	now      func() time.Time
+}
+
+// NewPollService 构造查询 / 落账编排服务；缺省时钟取本地当前时间。
+func NewPollService(opts PollOptions) *PollService {
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &PollService{
+		store:    opts.Store,
+		merchant: opts.Merchant,
+		cards:    opts.Cards,
+		alerts:   opts.Alerts,
+		now:      now,
+	}
+}
+
+// Poll 按任务查询上游结果。只查询已绑定 UUID 的在途任务；缺项 / 重复 / 未知项
+// 独立处理，不串单。查询失败返回错误由调用方按重试策略处理，任务事实不被改写。
+func (s *PollService) Poll(ctx context.Context, taskID uint, attempt uint64) error {
+	now := s.now().UTC()
+	task, err := s.store.GetTaskByID(taskID)
+	if err != nil {
+		return err
+	}
+	if task == nil {
+		return ErrPollNotReady
+	}
+	if uint64(task.AttemptNo) != attempt {
+		return ErrStaleAttempt
+	}
+	if task.FrozenReason != "" {
+		return ErrPollNotReady
+	}
+	if task.Status != gptdomain.StatusProcessing && task.Status != gptdomain.StatusVerification {
+		return ErrPollNotReady
+	}
+	if task.UpstreamUUID == nil || strings.TrimSpace(*task.UpstreamUUID) == "" {
+		return ErrPollNotReady
+	}
+
+	results, err := s.merchant.Query(ctx, []string{strings.TrimSpace(*task.UpstreamUUID)})
+	if err != nil {
+		s.alert("query_failed", task, err.Error())
+		return err
+	}
+
+	result := matchResultByUUID(results, strings.TrimSpace(*task.UpstreamUUID))
+	if result == nil {
+		// 漏项：上游未回该单，保持在途，等待下一轮查询。
+		return nil
+	}
+	return s.dispatch(task, *result, now)
+}
+
+// Settle 复核本地受理事实后把上游成功结果原子落账；重复回包幂等，不二次核销 / 交付。
+func (s *PollService) Settle(taskID uint, attempt uint64, result gptcontract.Result) error {
+	now := s.now().UTC()
+	task, err := s.store.GetTaskByID(taskID)
+	if err != nil {
+		return err
+	}
+	if task == nil {
+		return ErrPollNotReady
+	}
+	if uint64(task.AttemptNo) != attempt {
+		return ErrStaleAttempt
+	}
+	if task.Status != gptdomain.StatusProcessing && task.Status != gptdomain.StatusVerification {
+		return ErrPollNotReady
+	}
+	if task.FrozenReason != "" {
+		return ErrPollNotReady
+	}
+	if task.UpstreamUUID == nil ||
+		strings.TrimSpace(*task.UpstreamUUID) != strings.TrimSpace(result.UpstreamUUID) {
+		return ErrSettleEvidenceMismatch
+	}
+
+	// 持卡事实复核：预留卡与受理快照卡密钥必须一致；不符转人工，不放卡。
+	card, err := s.cards.ReservedRechargeCard(task.ChildOrderID)
+	if err != nil {
+		s.alert("card_lookup_failed", task, err.Error())
+		return err
+	}
+	if card.CardID == 0 {
+		s.alert("settle_no_card", task, "reserved card missing")
+		return ErrSettleNoCard
+	}
+	if strings.TrimSpace(result.CardKey) != "" && result.CardKey != card.CardKey {
+		s.alert("card_key_mismatch", task, "result card key does not match reserved card")
+		_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
+			"card_key_mismatch", gptcontract.EvidenceMerchantQuery, now)
+		return ErrSettleEvidenceMismatch
+	}
+
+	ok, err := s.store.Settle(task.ID, task.Version, task.AttemptNo, result, now)
+	if err != nil {
+		s.alert("settle_failed", task, err.Error())
+		return err
+	}
+	if !ok {
+		return ErrSettleConflict
+	}
+	return nil
+}
+
+// dispatch 按上游状态分流：可交付落账；待核验 / 失败 / 未知转人工；中间态继续轮询。
+func (s *PollService) dispatch(task *gptdomain.Task, result gptcontract.Result, now time.Time) error {
+	switch {
+	case result.IsDeliverable():
+		return s.Settle(task.ID, uint64(task.AttemptNo), result)
+
+	case result.Status == gptcontract.MerchantStatusSuccess:
+		// 成功但支付未确认：不得落账，转人工核实，不按失败退款或重复充值。
+		return s.markReview(task, "success_unconfirmed", result.UpstreamUUID, now)
+
+	case result.Status == gptcontract.MerchantStatusFailed:
+		return s.markReview(task, "failed:"+strings.TrimSpace(result.FailureReason), result.UpstreamUUID, now)
+
+	case result.Status == gptcontract.MerchantStatusPendingVerification:
+		if result.VerificationState == verificationStateNeedsAttention ||
+			result.VerificationState == verificationStateFailed {
+			return s.markReview(task, "verification:"+result.VerificationState, result.UpstreamUUID, now)
+		}
+		// 仍在自动核验：processing → verification 停留，继续轮询。
+		if task.Status == gptdomain.StatusProcessing {
+			_, _ = s.store.Claim(task.ID, task.Version, gptdomain.StatusProcessing, gptdomain.StatusVerification, now)
+		}
+		return nil
+
+	case result.Status == gptcontract.MerchantStatusPending,
+		result.Status == gptcontract.MerchantStatusProcessing,
+		result.Status == gptcontract.MerchantStatusChecking:
+		return nil
+
+	default:
+		return s.markReview(task, "unknown:"+result.Status, result.UpstreamUUID, now)
+	}
+}
+
+func (s *PollService) markReview(task *gptdomain.Task, reason, evidenceRef string, now time.Time) error {
+	ok, err := s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo, reason, evidenceRef, now)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrSettleConflict
+	}
+	return nil
+}
+
+// matchResultByUUID 按上游 UUID 匹配结果；重复项只取首条，未知 / 缺项返回 nil，绝不串单。
+func matchResultByUUID(results []gptcontract.Result, uuid string) *gptcontract.Result {
+	for i := range results {
+		item := results[i]
+		if strings.TrimSpace(item.UpstreamUUID) == uuid {
+			return &item
+		}
+	}
+	return nil
+}
+
+func (s *PollService) alert(kind string, task *gptdomain.Task, detail string) {
+	if s.alerts == nil || task == nil {
+		return
+	}
+	s.alerts.AlertRecharge(kind, task.ID, task.AttemptNo, detail)
+}
