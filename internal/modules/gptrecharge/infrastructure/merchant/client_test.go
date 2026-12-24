@@ -142,13 +142,33 @@ func (f *fakeMerchant) Query(_ context.Context, ids []string) ([]gptcontract.Res
 }
 
 func newAuthorizeService(db *gorm.DB, m gptcontract.Merchant, now func() time.Time) *gptapplication.AuthorizeService {
+	return newAuthorizeServiceWithStore(gptgormstore.New(db, testMerchantSecret), m, now)
+}
+
+func newAuthorizeServiceWithStore(store gptcontract.Store, m gptcontract.Merchant, now func() time.Time) *gptapplication.AuthorizeService {
 	return gptapplication.NewAuthorizeService(gptapplication.AuthorizeOptions{
-		Store:  gptgormstore.New(db, testMerchantSecret),
+		Store:    store,
 		Merchant: m,
-		Reader: &fakeSnapshotReader{},
-		Secret: testMerchantSecret,
-		Now:    now,
+		Reader:   &fakeSnapshotReader{},
+		Secret:   testMerchantSecret,
+		Now:      now,
 	})
+}
+
+// flakyStore 前 N 次 ConsumeChallengeAndQueue 注入失败，模拟领取/事件写库失败；
+// 之后委托真实仓储，用于验证事务回滚后挑战保留、可重试成功。
+type flakyStore struct {
+	*gptgormstore.Store
+	failFirst int
+	calls     int
+}
+
+func (f *flakyStore) ConsumeChallengeAndQueue(id uint, expectedVersion uint64, challengeDigest, targetDigest string, now time.Time) (bool, error) {
+	f.calls++
+	if f.calls <= f.failFirst {
+		return false, errors.New("injected queue failure")
+	}
+	return f.Store.ConsumeChallengeAndQueue(id, expectedVersion, challengeDigest, targetDigest, now)
 }
 
 func TestMerchantEvidence(t *testing.T) {
@@ -346,8 +366,8 @@ func TestMerchantEvidence(t *testing.T) {
 
 		merch := &fakeMerchant{grants: map[string]gptcontract.Grant{
 			"ref-wrong": {
-				Ref:      "ref-wrong",
-				Target:   gptcontract.MaskedTarget{Email: "buyer@b.com", AccountID: "account-B", Digest: "digest-B"},
+				Ref:       "ref-wrong",
+				Target:    gptcontract.MaskedTarget{Email: "buyer@b.com", AccountID: "account-B", Digest: "digest-B"},
 				ExpiresAt: time.Now().Add(time.Hour),
 			},
 		}}
@@ -355,7 +375,7 @@ func TestMerchantEvidence(t *testing.T) {
 		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
 
 		_, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-wrong")
-		if !errors.Is(err, gptapplication.ErrGrantTargetMismatch) {
+		if !errors.Is(err, gptcontract.ErrGrantTargetMismatch) {
 			t.Fatalf("target mismatch must be rejected, got %v", err)
 		}
 		var reloaded gptdomain.Task
@@ -384,7 +404,7 @@ func TestMerchantEvidence(t *testing.T) {
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
 		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
 
-		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-expired"); !errors.Is(err, gptapplication.ErrGrantTargetMismatch) {
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-expired"); !errors.Is(err, gptcontract.ErrGrantExpired) {
 			t.Fatalf("expired grant must be rejected, got %v", err)
 		}
 		var reloaded gptdomain.Task
@@ -564,6 +584,214 @@ func TestMerchantEvidence(t *testing.T) {
 		}
 		if reloaded.GrantRefCiphertext == "" || reloaded.TargetDigest == nil || reloaded.GrantExpiresAt == nil {
 			t.Fatal("confirmed task must persist grant reference, target digest and expiry")
+		}
+	})
+
+	t.Run("create_rejects_empty_api_key", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		defer srv.Close()
+		_, err := gptmerchant.NewClient(gptmerchant.Config{BaseURL: srv.URL, APIKey: ""})
+		if !errors.Is(err, gptcontract.ErrMerchantNotConfigured) {
+			t.Fatalf("empty api key must be ErrMerchantNotConfigured, got %v", err)
+		}
+	})
+
+	t.Run("injected_client_cannot_bypass_redirect", func(t *testing.T) {
+		var markerHit int
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/third-party/orders/direct" {
+				w.Header().Set("Location", "/third-party/orders/marker")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			markerHit++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"order_no":"u-9","card_key":"PLUS-X","order_type":"card_key","status":"pending"}}`))
+		}))
+		defer srv.Close()
+
+		// 注入一个默认跟随重定向的客户端；构造时必须被加上禁跳转约束。
+		injected := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+		client, err := gptmerchant.NewClient(gptmerchant.Config{BaseURL: srv.URL, APIKey: "sk-test", HTTPClient: injected})
+		if err != nil {
+			t.Fatalf("new client failed: %v", err)
+		}
+		// 禁跳转下应停在 302，不跟随到 marker 端点。
+		if _, err := client.Create(ctx, gptcontract.CreateInput{CardKey: "PLUS-X", Email: "buyer@example.com"}); !errors.Is(err, gptcontract.ErrMerchantProtocol) {
+			t.Fatalf("non-2xx redirect must be protocol error, got %v", err)
+		}
+		if markerHit != 0 {
+			t.Fatalf("redirect target must not be followed, marker hits=%d", markerHit)
+		}
+	})
+
+	t.Run("query_rejects_batch_over_limit", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("over-limit query must not reach upstream")
+		}))
+		defer srv.Close()
+		client := newTestMerchantClient(t, srv.URL)
+		ids := make([]string, 101)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("uuid-%d", i)
+		}
+		_, err := client.Query(ctx, ids)
+		if !errors.Is(err, gptcontract.ErrMerchantRejected) {
+			t.Fatalf("over-limit query must be rejected, got %v", err)
+		}
+	})
+
+	t.Run("query_missing_first_uuid_does_not_cross_order", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				OrderNo []string `json:"order_no"`
+			}
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &req)
+			w.Header().Set("Content-Type", "application/json")
+			// 第一个 UUID 未匹配，上游跳过；只回第二、第三个。
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":    0,
+				"message": "success",
+				"data": []map[string]any{
+					{"order_no": req.OrderNo[1], "order_type": "card_key", "card_key": "PLUS-2", "email": "b@example.com", "status": "success", "payment_confirmed": true},
+					{"order_no": req.OrderNo[2], "order_type": "card_key", "card_key": "PLUS-3", "email": "c@example.com", "status": "processing", "payment_confirmed": false},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		client := newTestMerchantClient(t, srv.URL)
+		results, err := client.Query(ctx, []string{"uuid-missing", "uuid-2", "uuid-3"})
+		if err != nil {
+			t.Fatalf("query failed: %v", err)
+		}
+		if len(results) != 2 {
+			t.Fatalf("expected two entries, got %d: %+v", len(results), results)
+		}
+		if results[0].UpstreamUUID != "uuid-2" || results[1].UpstreamUUID != "uuid-3" {
+			t.Fatalf("first missing uuid must not be filled by another order, got %+v", results)
+		}
+		if results[0].CardKey != "PLUS-2" {
+			t.Fatalf("uuid-2 must map to PLUS-2, got %+v", results[0])
+		}
+	})
+
+	t.Run("authorize_preview_rejects_missing_account_id_as_uncomparable", func(t *testing.T) {
+		db := setupMerchantDB(t)
+		task := seedMerchantTask(t, db, struct {
+			contact   string
+			digest    string
+			status    gptdomain.Status
+			parentID  uint
+			childID   uint
+			accessVer uint64
+		}{contact: "buyer@a.com", digest: "digest-A", status: gptdomain.StatusAwaitingAuth, parentID: 3007, childID: 4007})
+
+		merch := &fakeMerchant{grants: map[string]gptcontract.Grant{
+			"ref-no-account": {Ref: "ref-no-account", Target: gptcontract.MaskedTarget{Email: "buyer@a.com", AccountID: ""}, ExpiresAt: time.Now().Add(time.Hour)},
+		}}
+		svc := newAuthorizeService(db, merch, time.Now().UTC)
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-no-account"); !errors.Is(err, gptcontract.ErrGrantUncomparable) {
+			t.Fatalf("missing account id must be ErrGrantUncomparable, got %v", err)
+		}
+		var reloaded gptdomain.Task
+		if err := db.First(&reloaded, task.ID).Error; err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		if reloaded.GrantRefCiphertext != "" || reloaded.TargetAccountID != nil {
+			t.Fatal("uncomparable target must not be bound")
+		}
+	})
+
+	t.Run("authorize_preview_rejects_same_email_different_account", func(t *testing.T) {
+		db := setupMerchantDB(t)
+		task := seedMerchantTask(t, db, struct {
+			contact   string
+			digest    string
+			status    gptdomain.Status
+			parentID  uint
+			childID   uint
+			accessVer uint64
+		}{contact: "buyer@a.com", digest: "digest-A", status: gptdomain.StatusAwaitingAuth, parentID: 3008, childID: 4008})
+
+		merch := &fakeMerchant{grants: map[string]gptcontract.Grant{
+			"ref-A": {Ref: "ref-A", Target: gptcontract.MaskedTarget{Email: "buyer@a.com", AccountID: "account-A"}, ExpiresAt: time.Now().Add(time.Hour)},
+			"ref-B": {Ref: "ref-B", Target: gptcontract.MaskedTarget{Email: "buyer@a.com", AccountID: "account-B"}, ExpiresAt: time.Now().Add(time.Hour)},
+		}}
+		svc := newAuthorizeService(db, merch, time.Now().UTC)
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+
+		if _, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor); err != nil {
+			t.Fatalf("start authorization failed: %v", err)
+		}
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-A"); err != nil {
+			t.Fatalf("preview A failed: %v", err)
+		}
+		// 同邮箱不同账号：第二次预览必须拒绝，且不得替换已绑定账号。
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-B"); !errors.Is(err, gptcontract.ErrGrantTargetMismatch) {
+			t.Fatalf("different account must be rejected, got %v", err)
+		}
+		var reloaded gptdomain.Task
+		if err := db.First(&reloaded, task.ID).Error; err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		if reloaded.TargetAccountID == nil || *reloaded.TargetAccountID != "account-A" {
+			t.Fatalf("stored account must remain account-A, got %+v", reloaded.TargetAccountID)
+		}
+	})
+
+	t.Run("authorize_confirm_rolls_back_when_queue_fails_and_can_retry", func(t *testing.T) {
+		db := setupMerchantDB(t)
+		task := seedMerchantTask(t, db, struct {
+			contact   string
+			digest    string
+			status    gptdomain.Status
+			parentID  uint
+			childID   uint
+			accessVer uint64
+		}{contact: "buyer@a.com", digest: "digest-A", status: gptdomain.StatusAwaitingAuth, parentID: 3009, childID: 4009})
+
+		merch := &fakeMerchant{grants: map[string]gptcontract.Grant{
+			"ref-ok": {Ref: "ref-ok", Target: gptcontract.MaskedTarget{Email: "buyer@a.com", AccountID: "account-A"}, ExpiresAt: time.Now().Add(time.Hour)},
+		}}
+		flaky := &flakyStore{Store: gptgormstore.New(db, testMerchantSecret), failFirst: 1}
+		svc := newAuthorizeServiceWithStore(flaky, merch, time.Now().UTC)
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+
+		challenge, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor)
+		if err != nil {
+			t.Fatalf("start authorization failed: %v", err)
+		}
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-ok"); err != nil {
+			t.Fatalf("preview grant failed: %v", err)
+		}
+
+		// 第一次确认：领取/事件写库注入失败；挑战必须保留，任务仍 awaiting_auth。
+		if err := svc.ConfirmGrant(ctx, *task.ParentOrderID, actor, challenge.ID); !errors.Is(err, gptapplication.ErrChallengeInvalid) {
+			t.Fatalf("injected failure must surface invalid challenge, got %v", err)
+		}
+		var reloaded gptdomain.Task
+		if err := db.First(&reloaded, task.ID).Error; err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		if reloaded.Status != gptdomain.StatusAwaitingAuth {
+			t.Fatalf("rolled-back confirm must stay awaiting_auth, status=%s", reloaded.Status)
+		}
+		if reloaded.ChallengeDigest == nil || reloaded.ChallengeExpiresAt == nil {
+			t.Fatal("challenge must survive rollback, digest/expiry missing")
+		}
+		// 重试：真实仓储成功入队。
+		if err := svc.ConfirmGrant(ctx, *task.ParentOrderID, actor, challenge.ID); err != nil {
+			t.Fatalf("retry confirm failed: %v", err)
+		}
+		if err := db.First(&reloaded, task.ID).Error; err != nil {
+			t.Fatalf("reload: %v", err)
+		}
+		if reloaded.Status != gptdomain.StatusQueued {
+			t.Fatalf("retry must queue, status=%s", reloaded.Status)
 		}
 	})
 }

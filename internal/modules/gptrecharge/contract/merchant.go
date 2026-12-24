@@ -26,9 +26,17 @@ const (
 // 绝不返回假成功；托管授权接口未获供应商契约前返回 ErrMerchantGrantNotConfigured。
 var (
 	ErrMerchantNotConfigured      = errors.New("recharge merchant not configured")
-	ErrMerchantGrantNotConfigured  = errors.New("recharge hosted grant endpoint not configured")
-	ErrMerchantRejected            = errors.New("recharge merchant rejected request")
-	ErrMerchantProtocol            = errors.New("recharge merchant protocol error")
+	ErrMerchantGrantNotConfigured = errors.New("recharge hosted grant endpoint not configured")
+	ErrMerchantRejected           = errors.New("recharge merchant rejected request")
+	ErrMerchantProtocol           = errors.New("recharge merchant protocol error")
+)
+
+// 授权核验分类错误，便于排障与分流。
+var (
+	ErrGrantInvalid        = errors.New("recharge grant invalid")
+	ErrGrantExpired        = errors.New("recharge grant expired")
+	ErrGrantTargetMismatch = errors.New("recharge grant target mismatch")
+	ErrGrantUncomparable   = errors.New("recharge grant target uncomparable")
 )
 
 // Merchant 是上游充值商户的履约端口。适配器位于 infrastructure/merchant，
@@ -70,17 +78,17 @@ type Grant struct {
 	ChallengeID string
 }
 
-// Valid 校验授权在 now 仍有效，且目标摘要与期望一致；空引用、过期、目标不符一律拒绝。
+// Valid 校验授权在 now 仍有效，且目标摘要与期望一致；空引用、过期、目标不符分别返回分类错误。
 // expectedDigest 为空时只校验授权自身完整性。
 func (g Grant) Valid(now time.Time, expectedDigest string) error {
 	if g.Ref == "" || g.Target.Digest == "" {
-		return ErrMerchantRejected
+		return ErrGrantInvalid
 	}
 	if !g.ExpiresAt.After(now) {
-		return ErrMerchantRejected
+		return ErrGrantExpired
 	}
 	if expectedDigest != "" && g.Target.Digest != expectedDigest {
-		return ErrMerchantRejected
+		return ErrGrantTargetMismatch
 	}
 	return nil
 }

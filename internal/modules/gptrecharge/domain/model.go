@@ -47,6 +47,8 @@ type Task struct {
 	ChallengeExpiresAt *time.Time `gorm:"index" json:"-"`
 	// TargetDigest 已预览授权的目标账号摘要；确认时与挑战绑定目标复核。
 	TargetDigest *string `gorm:"type:varchar(128)" json:"-"`
+	// TargetAccountID 已预览授权的目标账号 ID；账号级比对凭据，不落完整凭据。
+	TargetAccountID *string `gorm:"type:varchar(128)" json:"-"`
 	// GrantRefCiphertext 受限授权引用 AES-256-GCM 密文；空表示未绑定授权。
 	GrantRefCiphertext string `gorm:"type:text;not null;default:''" json:"-"`
 	// GrantExpiresAt 上游授权有效期截止；NULL 表示无在途授权。

@@ -81,6 +81,7 @@ func (s *Store) TransferOnRecovery(id uint, expectedVersion uint64, targetDigest
 			"challenge_digest":     nil,
 			"challenge_expires_at": nil,
 			"target_digest":        nil,
+			"target_account_id":    nil,
 			"grant_ref_ciphertext": "",
 			"grant_expires_at":     nil,
 			"updated_at":           now,

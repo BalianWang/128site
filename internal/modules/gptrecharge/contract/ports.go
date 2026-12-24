@@ -42,11 +42,12 @@ type Store interface {
 	// IssueChallenge 在事务内签发一次性挑战；条件含版本、状态、冻结与在途状态，
 	// 覆盖旧挑战摘要与到期时间；不匹配时影响行数为 0。
 	IssueChallenge(id uint, expectedVersion uint64, challengeDigest string, expiresAt time.Time, now time.Time) error
-	// BindGrantPreview 事务内绑定已预览授权引用密文、目标摘要与授权期限；
+	// BindGrantPreview 事务内绑定已预览授权引用密文、目标摘要、目标账号 ID 与授权期限；
 	// 条件含版本、状态、冻结与在途挑战；不匹配时影响行数为 0。
-	BindGrantPreview(id uint, expectedVersion uint64, grantCiphertext, targetDigest string, grantExpiresAt time.Time, now time.Time) error
-	// ConsumeChallenge 条件复核挑战摘要、到期时间与目标摘要后消费挑战；命中一行返回 true。
-	ConsumeChallenge(id uint, expectedVersion uint64, challengeDigest, targetDigest string, now time.Time) (bool, error)
+	BindGrantPreview(id uint, expectedVersion uint64, grantCiphertext, targetDigest, targetAccountID string, grantExpiresAt, now time.Time) error
+	// ConsumeChallengeAndQueue 在同一事务内复核并消费挑战、把任务从 awaiting_auth
+	// 领取到 queued 并追加事件；任一步失败整体回滚，挑战不被擦除。命中一行返回 true。
+	ConsumeChallengeAndQueue(id uint, expectedVersion uint64, challengeDigest, targetDigest string, now time.Time) (bool, error)
 	// GetAttributedReceipt 按履约父单查询已归属实收；不存在返回 (nil, nil)。
 	GetAttributedReceipt(fulfillmentOrderID uint) (*domain.Receipt, error)
 }

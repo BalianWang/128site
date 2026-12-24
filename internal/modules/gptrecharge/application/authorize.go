@@ -12,17 +12,15 @@ import (
 
 	"context"
 
+	"github.com/dujiao-next/internal/crypto"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
-	"github.com/dujiao-next/internal/crypto"
 )
 
 var (
 	// ErrChallengeInvalid 挑战未知、已消费、过期、绑定订单 / 版本 / 代次 / 目标不符。
 	ErrChallengeInvalid = errors.New("recharge challenge invalid")
-	// ErrGrantTargetMismatch 上游授权目标与本单联系方式不一致。
-	ErrGrantTargetMismatch = errors.New("recharge grant target mismatch")
-	// ErrAuthorizationUnavailable 上游授权能力未配置或暂不可用，保持停卖。
+	// ErrAuthorizationUnavailable 上游授权能力暂不可用（未配置之外的上游错误），保持停卖。
 	ErrAuthorizationUnavailable = errors.New("recharge authorization unavailable")
 )
 
@@ -107,8 +105,9 @@ func (s *AuthorizeService) PreviewGrant(ctx context.Context, orderID uint, actor
 
 	grant, err := s.merchant.VerifyGrant(ctx, ref)
 	if err != nil {
+		// 未配置与上游错误分开映射：未配置透传契约错误，上游暂不可用归为不可用。
 		if errors.Is(err, gptcontract.ErrMerchantGrantNotConfigured) || errors.Is(err, gptcontract.ErrMerchantNotConfigured) {
-			return gptcontract.MaskedTarget{}, ErrAuthorizationUnavailable
+			return gptcontract.MaskedTarget{}, err
 		}
 		return gptcontract.MaskedTarget{}, ErrAuthorizationUnavailable
 	}
@@ -117,16 +116,29 @@ func (s *AuthorizeService) PreviewGrant(ctx context.Context, orderID uint, actor
 	if err != nil {
 		return gptcontract.MaskedTarget{}, ErrAccessDenied
 	}
-	grant.Target.Digest = s.targetDigest(grant.Target.Email)
-	if err := grant.Valid(s.now(), s.targetDigest(contact)); err != nil {
-		return gptcontract.MaskedTarget{}, ErrGrantTargetMismatch
+	// 账号字段缺失或不可比对时冻结待人工，不放行。
+	accountID := strings.TrimSpace(grant.Target.AccountID)
+	if accountID == "" {
+		return gptcontract.MaskedTarget{}, gptcontract.ErrGrantUncomparable
+	}
+	// 已绑定目标后不得替换账号或目标摘要；同邮箱不同账号同样拒绝。
+	if task.TargetAccountID != nil && *task.TargetAccountID != accountID {
+		return gptcontract.MaskedTarget{}, gptcontract.ErrGrantTargetMismatch
+	}
+	grant.Target.Digest = s.targetDigest(grant.Target.Email, accountID)
+	if task.TargetDigest != nil && *task.TargetDigest != grant.Target.Digest {
+		return gptcontract.MaskedTarget{}, gptcontract.ErrGrantTargetMismatch
+	}
+	grant.Target.AccountID = accountID
+	if err := grant.Valid(s.now(), s.targetDigest(contact, accountID)); err != nil {
+		return gptcontract.MaskedTarget{}, err
 	}
 
 	ciphertext, err := crypto.Encrypt(s.aesKey, ref)
 	if err != nil {
 		return gptcontract.MaskedTarget{}, ErrAccessDenied
 	}
-	if err := s.store.BindGrantPreview(task.ID, task.Version, ciphertext, grant.Target.Digest, grant.ExpiresAt, s.now()); err != nil {
+	if err := s.store.BindGrantPreview(task.ID, task.Version, ciphertext, grant.Target.Digest, grant.Target.AccountID, grant.ExpiresAt, s.now()); err != nil {
 		return gptcontract.MaskedTarget{}, ErrAccessDenied
 	}
 	return grant.Target, nil
@@ -154,7 +166,7 @@ func (s *AuthorizeService) ConfirmGrant(_ context.Context, orderID uint, actor g
 		return ErrChallengeInvalid
 	}
 	now := s.now()
-	if task.GrantRefCiphertext == "" || task.GrantExpiresAt == nil || !task.GrantExpiresAt.After(now) {
+	if task.GrantRefCiphertext == "" || task.GrantExpiresAt == nil || !task.GrantExpiresAt.After(now) || task.TargetAccountID == nil {
 		return ErrChallengeInvalid
 	}
 
@@ -163,13 +175,10 @@ func (s *AuthorizeService) ConfirmGrant(_ context.Context, orderID uint, actor g
 		return ErrChallengeInvalid
 	}
 	digest := s.challengeDigest(task.ID, task.AccessVersion, task.AttemptNo, challengeID)
-	ok, err := s.store.ConsumeChallenge(task.ID, task.Version, digest, s.targetDigest(contact), now)
+	targetDigest := s.targetDigest(contact, *task.TargetAccountID)
+	// 消费挑战与状态领取在同一事务内完成；领取失败整体回滚，挑战保留可重试。
+	ok, err := s.store.ConsumeChallengeAndQueue(task.ID, task.Version, digest, targetDigest, now)
 	if err != nil || !ok {
-		return ErrChallengeInvalid
-	}
-
-	claimed, err := s.store.Claim(task.ID, task.Version, gptdomain.StatusAwaitingAuth, gptdomain.StatusQueued, now)
-	if err != nil || !claimed {
 		return ErrChallengeInvalid
 	}
 	return nil
@@ -235,8 +244,10 @@ func (s *AuthorizeService) challengeDigest(taskID uint, accessVersion uint64, at
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func (s *AuthorizeService) targetDigest(email string) string {
+func (s *AuthorizeService) targetDigest(email, accountID string) string {
 	mac := hmac.New(sha256.New, s.indexKey)
 	mac.Write([]byte(ContactNormalize(email)))
+	mac.Write([]byte("|"))
+	mac.Write([]byte(strings.TrimSpace(accountID)))
 	return hex.EncodeToString(mac.Sum(nil))
 }

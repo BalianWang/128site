@@ -9,7 +9,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// IssueChallenge 在事务内签发一次性挑战；条件复核版本、状态与冻结，
+// IssueChallenge 在事务内签发一次性挑战；条件复核版本、状态、冻结，
 // 覆盖旧挑战摘要与到期时间；受影响行数必须恰好为 1。
 func (s *Store) IssueChallenge(id uint, expectedVersion uint64, challengeDigest string, expiresAt time.Time, now time.Time) error {
 	if id == 0 || challengeDigest == "" {
@@ -21,9 +21,10 @@ func (s *Store) IssueChallenge(id uint, expectedVersion uint64, challengeDigest 
 		Updates(map[string]any{
 			"challenge_digest":     challengeDigest,
 			"challenge_expires_at": expiresAt,
-			"target_digest":       nil,
+			"target_digest":        nil,
+			"target_account_id":    nil,
 			"grant_ref_ciphertext": "",
-			"grant_expires_at":    nil,
+			"grant_expires_at":     nil,
 			"updated_at":           now,
 		})
 	if result.Error != nil {
@@ -35,10 +36,10 @@ func (s *Store) IssueChallenge(id uint, expectedVersion uint64, challengeDigest 
 	return nil
 }
 
-// BindGrantPreview 事务内绑定已预览授权引用密文、目标摘要与授权期限；
+// BindGrantPreview 事务内绑定已预览授权引用密文、目标摘要、目标账号 ID 与授权期限；
 // 条件复核版本、状态、冻结、在途挑战与挑战有效期；受影响行数必须恰好为 1。
-func (s *Store) BindGrantPreview(id uint, expectedVersion uint64, grantCiphertext, targetDigest string, grantExpiresAt time.Time, now time.Time) error {
-	if id == 0 || grantCiphertext == "" || targetDigest == "" {
+func (s *Store) BindGrantPreview(id uint, expectedVersion uint64, grantCiphertext, targetDigest, targetAccountID string, grantExpiresAt, now time.Time) error {
+	if id == 0 || grantCiphertext == "" || targetDigest == "" || targetAccountID == "" {
 		return errors.New("recharge grant preview missing input")
 	}
 	result := s.db.Model(&gptdomain.Task{}).
@@ -47,9 +48,10 @@ func (s *Store) BindGrantPreview(id uint, expectedVersion uint64, grantCiphertex
 			id, expectedVersion, string(gptdomain.StatusAwaitingAuth), "", now).
 		Updates(map[string]any{
 			"grant_ref_ciphertext": grantCiphertext,
-			"target_digest":         targetDigest,
-			"grant_expires_at":      grantExpiresAt,
-			"updated_at":            now,
+			"target_digest":        targetDigest,
+			"target_account_id":    targetAccountID,
+			"grant_expires_at":     grantExpiresAt,
+			"updated_at":           now,
 		})
 	if result.Error != nil {
 		return result.Error
@@ -60,25 +62,73 @@ func (s *Store) BindGrantPreview(id uint, expectedVersion uint64, grantCiphertex
 	return nil
 }
 
-// ConsumeChallenge 条件复核挑战摘要、到期时间与目标摘要后消费挑战；
-// 命中一行返回 true，并发竞争 / 版本过期 / 已消费 / 过期 / 目标不符返回 (false, nil)。
-func (s *Store) ConsumeChallenge(id uint, expectedVersion uint64, challengeDigest, targetDigest string, now time.Time) (bool, error) {
+// ConsumeChallengeAndQueue 在同一事务内复核挑战摘要、到期时间与目标摘要，消费挑战，
+// 并把任务从 awaiting_auth 领取到 queued、追加事件；任一步失败整体回滚，挑战不被擦除。
+// 并发竞争 / 版本过期 / 已消费 / 过期 / 目标不符返回 (false, nil)。
+func (s *Store) ConsumeChallengeAndQueue(id uint, expectedVersion uint64, challengeDigest, targetDigest string, now time.Time) (bool, error) {
 	if id == 0 || challengeDigest == "" || targetDigest == "" {
 		return false, nil
 	}
-	result := s.db.Model(&gptdomain.Task{}).
-		Where("id = ? AND version = ? AND status = ? AND frozen_reason = ? AND challenge_digest = ? "+
-			"AND challenge_expires_at IS NOT NULL AND challenge_expires_at > ? AND target_digest = ? AND deleted_at IS NULL",
-			id, expectedVersion, string(gptdomain.StatusAwaitingAuth), "", challengeDigest, now, targetDigest).
-		Updates(map[string]any{
-			"challenge_digest":      nil,
-			"challenge_expires_at": nil,
-			"updated_at":            now,
-		})
-	if result.Error != nil {
-		return false, result.Error
+
+	claimed := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var task gptdomain.Task
+		if err := tx.Where("deleted_at IS NULL").First(&task, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+
+		consume := tx.Model(&gptdomain.Task{}).
+			Where("id = ? AND version = ? AND status = ? AND frozen_reason = ? AND challenge_digest = ? "+
+				"AND challenge_expires_at IS NOT NULL AND challenge_expires_at > ? AND target_digest = ? AND deleted_at IS NULL",
+				id, expectedVersion, string(gptdomain.StatusAwaitingAuth), "", challengeDigest, now, targetDigest).
+			Updates(map[string]any{
+				"challenge_digest":     nil,
+				"challenge_expires_at": nil,
+				"updated_at":           now,
+			})
+		if consume.Error != nil {
+			return consume.Error
+		}
+		if consume.RowsAffected != 1 {
+			return nil
+		}
+
+		claim := tx.Model(&gptdomain.Task{}).
+			Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL",
+				id, expectedVersion, string(gptdomain.StatusAwaitingAuth)).
+			Updates(map[string]any{
+				"status":     string(gptdomain.StatusQueued),
+				"version":    expectedVersion + 1,
+				"updated_at": now,
+			})
+		if claim.Error != nil {
+			return claim.Error
+		}
+		if claim.RowsAffected != 1 {
+			return nil
+		}
+
+		event := gptdomain.Event{
+			TaskID:     id,
+			AttemptNo:  task.AttemptNo,
+			Event:      string(gptdomain.StatusQueued),
+			FromStatus: gptdomain.StatusAwaitingAuth,
+			ToStatus:   gptdomain.StatusQueued,
+			At:         now,
+		}
+		if err := tx.Create(&event).Error; err != nil {
+			return err
+		}
+		claimed = true
+		return nil
+	})
+	if err != nil {
+		return false, err
 	}
-	return result.RowsAffected == 1, nil
+	return claimed, nil
 }
 
 // GetAttributedReceipt 按履约父单查询已归属实收；不存在返回 (nil, nil)。

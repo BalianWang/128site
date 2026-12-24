@@ -33,11 +33,15 @@ type Client struct {
 	http    *http.Client
 }
 
-// NewClient 校验配置并构造客户端；BaseURL 必须是 HTTPS，缺配置返回 ErrMerchantNotConfigured。
+// maxQueryBatch 是商户契约允许的批量查询 UUID 上限。
+const maxQueryBatch = 100
+
+// NewClient 校验配置并构造客户端；BaseURL 必须是 HTTPS、APIKey 不得为空，
+// 缺配置返回 ErrMerchantNotConfigured。注入的客户端也会被强制加上超时与禁跳转约束。
 func NewClient(cfg Config) (*Client, error) {
 	base := strings.TrimSpace(cfg.BaseURL)
 	parsed, err := url.Parse(base)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || strings.TrimSpace(cfg.APIKey) == "" {
 		return nil, gptcontract.ErrMerchantNotConfigured
 	}
 	timeout := cfg.Timeout
@@ -52,6 +56,14 @@ func NewClient(cfg Config) (*Client, error) {
 				return http.ErrUseLastResponse
 			},
 		}
+	} else {
+		// 注入的客户端也不能绕过超时与禁重定向约束。
+		cloned := *httpClient
+		cloned.Timeout = timeout
+		cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		httpClient = &cloned
 	}
 	return &Client{
 		baseURL: strings.TrimRight(parsed.String(), "/"),
@@ -106,12 +118,16 @@ func (c *Client) Create(ctx context.Context, input gptcontract.CreateInput) (gpt
 }
 
 // Query 按上游 UUID 批量查询；未匹配项跳过，按 UUID 映射，缺项 / 重复 / 未知项独立处理，不串单。
+// 批量上限按契约校验，超限本端拒绝，不发出请求。
 func (c *Client) Query(ctx context.Context, ids []string) ([]gptcontract.Result, error) {
 	ordered := make([]string, 0, len(ids))
 	for _, id := range ids {
 		if id = strings.TrimSpace(id); id != "" {
 			ordered = append(ordered, id)
 		}
+	}
+	if len(ordered) > maxQueryBatch {
+		return nil, gptcontract.ErrMerchantRejected
 	}
 	if len(ordered) == 0 {
 		return nil, nil
@@ -123,32 +139,32 @@ func (c *Client) Query(ctx context.Context, ids []string) ([]gptcontract.Result,
 	}
 
 	var records []struct {
-		OrderNo          string `json:"order_no"`
-		OrderType        string `json:"order_type"`
-		CardKey          string `json:"card_key"`
-		Email            string `json:"email"`
-		PlanType         string `json:"plan_type"`
-		Status           string `json:"status"`
-		PaymentConfirmed bool   `json:"payment_confirmed"`
+		OrderNo           string `json:"order_no"`
+		OrderType         string `json:"order_type"`
+		CardKey           string `json:"card_key"`
+		Email             string `json:"email"`
+		PlanType          string `json:"plan_type"`
+		Status            string `json:"status"`
+		PaymentConfirmed  bool   `json:"payment_confirmed"`
 		VerificationState string `json:"subscription_verification_state"`
-		FailureReason    string `json:"failure_reason"`
-		RetryBatchNo     string `json:"retry_batch_no"`
-		RetryAttempt     int    `json:"retry_attempt"`
+		FailureReason     string `json:"failure_reason"`
+		RetryBatchNo      string `json:"retry_batch_no"`
+		RetryAttempt      int    `json:"retry_attempt"`
 	}
 	if err := json.Unmarshal(data, &records); err != nil {
 		// 单笔响应为对象；批量为数组。兼容对象形态，整体包一层。
 		var single struct {
-			OrderNo          string `json:"order_no"`
-			OrderType        string `json:"order_type"`
-			CardKey          string `json:"card_key"`
-			Email            string `json:"email"`
-			PlanType         string `json:"plan_type"`
-			Status           string `json:"status"`
-			PaymentConfirmed bool   `json:"payment_confirmed"`
+			OrderNo           string `json:"order_no"`
+			OrderType         string `json:"order_type"`
+			CardKey           string `json:"card_key"`
+			Email             string `json:"email"`
+			PlanType          string `json:"plan_type"`
+			Status            string `json:"status"`
+			PaymentConfirmed  bool   `json:"payment_confirmed"`
 			VerificationState string `json:"subscription_verification_state"`
-			FailureReason    string `json:"failure_reason"`
-			RetryBatchNo     string `json:"retry_batch_no"`
-			RetryAttempt     int    `json:"retry_attempt"`
+			FailureReason     string `json:"failure_reason"`
+			RetryBatchNo      string `json:"retry_batch_no"`
+			RetryAttempt      int    `json:"retry_attempt"`
 		}
 		if err2 := json.Unmarshal(data, &single); err2 != nil {
 			return nil, fmt.Errorf("%w: %v", gptcontract.ErrMerchantProtocol, err)
