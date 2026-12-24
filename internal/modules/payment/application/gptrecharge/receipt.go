@@ -123,6 +123,32 @@ func (s *Service) RecheckRechargePayment(ctx context.Context, paymentID uint) er
 	return err
 }
 
+// RecheckRechargePaymentByOrder 按父订单号定位最近一笔未成功支付尝试主动查单；
+// 已成功的历史尝试不重复查单。订单无在途尝试返回 ErrRechargeAttemptNotFound。
+func (s *Service) RecheckRechargePaymentByOrder(ctx context.Context, orderID uint) error {
+	if !s.cfg.Enabled {
+		return ErrRechargeDisabled
+	}
+	payments, err := s.paymentStore.ListByOrderID(orderID)
+	if err != nil {
+		return ErrRechargeInvalid
+	}
+	targetID := uint(0)
+	for i := range payments {
+		item := payments[i]
+		if item.Status == constants.PaymentStatusSuccess {
+			continue
+		}
+		if targetID == 0 || item.ID > targetID {
+			targetID = item.ID
+		}
+	}
+	if targetID == 0 {
+		return ErrRechargeAttemptNotFound
+	}
+	return s.RecheckRechargePayment(ctx, targetID)
+}
+
 func validateRechargeReceiptEvidence(evidence paymentcontract.EpayEvidence) error {
 	if strings.TrimSpace(evidence.MerchantID) == "" ||
 		strings.TrimSpace(evidence.GatewayOrderNo) == "" ||

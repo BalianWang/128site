@@ -178,7 +178,7 @@ func registerStorefrontRoutes(
 	// 订阅充值（GPT 代充）前台入口；未启用时 handler 为 nil，不注册。
 	gptRecharge := gptrechargebootstrap.New(c)
 	if gptRecharge.Storefront != nil && gptRecharge.Access != nil {
-		csrf := middleware.RechargeCsrfMiddleware(cfg.GptRecharge.AESSecret)
+		csrf := middleware.RechargeCsrfMiddleware(cfg.GptRecharge.CSRFTokenSecret(cfg.App.SecretKey))
 		rechargeLimiter := middleware.RateLimitMiddleware(redisClient, guestWriteRule, middleware.KeyByIP)
 		gpthttp.RegisterStorefrontRoutes(storefront, gptRecharge.Storefront, gptRecharge.Access, csrf, rechargeLimiter)
 	}

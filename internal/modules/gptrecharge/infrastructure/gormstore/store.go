@@ -63,6 +63,9 @@ func NewWithKeys(db *gorm.DB, keys Keys) *Store {
 	return s
 }
 
+// DB 返回底层数据库句柄，仅供测试与装配期只读校验使用。
+func (s *Store) DB() *gorm.DB { return s.db }
+
 // BindTx 将充值端口绑定到调用方已打开的事务，不向应用层暴露具体类型。
 func (s *Store) BindTx(tx *gorm.DB) contract.Store {
 	if tx == nil {

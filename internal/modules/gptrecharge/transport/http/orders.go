@@ -3,7 +3,6 @@ package gpthttp
 import (
 	"context"
 	"errors"
-	"strconv"
 	"strings"
 
 	"github.com/dujiao-next/internal/modules/gptrecharge/application"
@@ -29,6 +28,7 @@ type CheckoutOrderService interface {
 type RechargePaymentService interface {
 	StartRechargePayment(ctx context.Context, orderID uint, browserDigest []byte, accessVersion uint64) (paymentcontract.PaymentStart, error)
 	RecheckRechargePayment(ctx context.Context, paymentID uint) error
+	RecheckRechargePaymentByOrder(ctx context.Context, orderID uint) error
 }
 
 // AuthorizeService 授权编排用例窄端口。
@@ -170,10 +170,15 @@ func (h *StorefrontHandler) CreateOrder(c *gin.Context) {
 	})
 }
 
-// Pay 为充值父单发起（或复用）支付尝试。
+// Pay 为充值父单发起（或复用）支付尝试。停售时停止一切新收款，
+// 包括为既有未付订单发起支付；回调 / 查单 / 退款不过此闸。
 func (h *StorefrontHandler) Pay(c *gin.Context) {
-	if h.payments == nil {
+	if h.payments == nil || h.gate == nil {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
+		return
+	}
+	if err := h.gate.ReadyForSale(c.Request.Context()); err != nil {
+		ginutil.RespondError(c, 409, "error.recharge_not_ready", err)
 		return
 	}
 	order, ok := h.resolveOrder(c)
@@ -189,18 +194,18 @@ func (h *StorefrontHandler) Pay(c *gin.Context) {
 	response.Success(c, start)
 }
 
-// Recheck 按既有支付尝试主动查单；不生成第二条链接。
+// Recheck 按父订单号定位既有支付尝试主动查单；不生成第二条链接。
+// 入参为 order_no（字符串），不再按支付 ID 解析。
 func (h *StorefrontHandler) Recheck(c *gin.Context) {
 	if h.payments == nil {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
 		return
 	}
-	paymentID, err := strconv.ParseUint(strings.TrimSpace(c.Param("order_id")), 10, 64)
-	if err != nil {
-		ginutil.RespondError(c, response.CodeBadRequest, "error.order_not_found", nil)
+	order, ok := h.resolveOrder(c)
+	if !ok {
 		return
 	}
-	if err := h.payments.RecheckRechargePayment(c.Request.Context(), uint(paymentID)); err != nil {
+	if err := h.payments.RecheckRechargePaymentByOrder(c.Request.Context(), order.ID); err != nil {
 		h.mapPaymentError(c, err)
 		return
 	}

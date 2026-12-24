@@ -50,8 +50,18 @@ type GptRechargeConfig struct {
 	AESSecret           string `mapstructure:"aes_secret"`
 	ContactIndexSecret  string `mapstructure:"contact_index_secret"`
 	RecoveryCodeSecret  string `mapstructure:"recovery_code_secret"`
+	CSRFSecret          string `mapstructure:"csrf_secret"`
 	ChallengeTTLMinutes int    `mapstructure:"challenge_ttl_minutes"`
 	SubmitAllowed       bool   `mapstructure:"submit_allowed"`
+}
+
+// CSRFTokenSecret 返回 CSRF 令牌签名密钥；未独立配置时回落到通用应用密钥。
+// 回落仅为兼容既有部署，生产应在 gpt_recharge.csrf_secret 独立配置。
+func (c GptRechargeConfig) CSRFTokenSecret(appSecret string) string {
+	if secret := strings.TrimSpace(c.CSRFSecret); secret != "" {
+		return secret
+	}
+	return strings.TrimSpace(appSecret)
 }
 
 // AppConfig 应用级配置
@@ -499,6 +509,7 @@ func Load() *Config {
 	viper.SetDefault("gpt_recharge.aes_secret", "")
 	viper.SetDefault("gpt_recharge.contact_index_secret", "")
 	viper.SetDefault("gpt_recharge.recovery_code_secret", "")
+	viper.SetDefault("gpt_recharge.csrf_secret", "")
 	viper.SetDefault("gpt_recharge.challenge_ttl_minutes", 10)
 	viper.SetDefault("gpt_recharge.submit_allowed", false)
 	viper.SetDefault("reseller.enabled", false)

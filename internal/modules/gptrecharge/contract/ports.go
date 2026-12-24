@@ -102,6 +102,12 @@ type Store interface {
 	// MarkReviewAfterQuery 把 processing / verification 任务按上游查询结果冻结到
 	// manual_review，保留脱敏证据；版本 / 状态 / 冻结不匹配返回 (false, nil)。
 	MarkReviewAfterQuery(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error)
+	// RecordAdminReview 登记后台人工复核结论（原因 + 脱敏证据引用 + 经办人），
+	// 终态任务拒绝；不强制状态迁移，仅记录结论并追加事件。
+	RecordAdminReview(id uint, reason, evidenceRef, operator string, now time.Time) (bool, error)
+	// DecryptContactCiphertext 解密联系方式密文；仅后台授权审计留痕场景调用，
+	// 明文不落库、不进日志。密钥缺失或密文损坏返回错误。
+	DecryptContactCiphertext(ciphertext string) (string, error)
 
 	// GetTaskByUpstreamUUID 按上游 UUID 反查任务；不存在返回 (nil, nil)。
 	GetTaskByUpstreamUUID(uuid string) (*domain.Task, error)

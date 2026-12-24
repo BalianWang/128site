@@ -2,46 +2,78 @@ package integrationtest
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/dujiao-next/internal/app/container"
+	httpserver "github.com/dujiao-next/internal/app/httpserver"
 	"github.com/dujiao-next/internal/app/httpserver/middleware"
+	"github.com/dujiao-next/internal/authz"
 	"github.com/dujiao-next/internal/bootstrap/database/migrations"
 	gptrechargebootstrap "github.com/dujiao-next/internal/bootstrap/gptrecharge"
 	"github.com/dujiao-next/internal/config"
+	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
+	admindomain "github.com/dujiao-next/internal/modules/identity/admin/domain"
+	adminstore "github.com/dujiao-next/internal/modules/identity/admin/infrastructure/gormstore"
+	adminauthapp "github.com/dujiao-next/internal/modules/identity/adminauth/application"
+	"github.com/dujiao-next/internal/modules/identity/jwttoken"
+	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	"github.com/dujiao-next/internal/platform/database/gormdb"
 	"github.com/dujiao-next/internal/shared/csrf"
+	"github.com/dujiao-next/internal/shared/jsonmap"
 
 	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
 
 // rechargeAdminCase 一条后台授权矩阵用例：method/path 与放行角色。
 type rechargeAdminCase struct {
-	method   string
-	path     string
-	allowed  []string
-	denyOnly []string
+	method  string
+	path    string
+	allowed []string
 }
 
 func rechargeAdminCases() []rechargeAdminCase {
 	return []rechargeAdminCase{
-		{method: "GET", path: "/admin/gpt-recharge/orders", allowed: []string{"support", "integration", "finance"}},
-		{method: "GET", path: "/admin/gpt-recharge/orders/1", allowed: []string{"support", "integration", "finance"}},
-		{method: "POST", path: "/admin/gpt-recharge/orders/1/contact", allowed: []string{"support"}},
-		{method: "POST", path: "/admin/gpt-recharge/orders/1/query", allowed: []string{"integration"}},
-		{method: "POST", path: "/admin/gpt-recharge/orders/1/review", allowed: []string{"integration"}},
-		{method: "GET", path: "/admin/gpt-recharge/receipts", allowed: []string{"finance"}},
-		{method: "POST", path: "/admin/gpt-recharge/receipts/1/begin-refund", allowed: []string{"finance"}},
-		{method: "POST", path: "/admin/gpt-recharge/receipts/1/confirm-refund", allowed: []string{"finance"}},
-		{method: "POST", path: "/admin/gpt-recharge/receipts/1/reversal", allowed: []string{"finance"}},
-		{method: "POST", path: "/admin/gpt-recharge/receipts/1/resolve-unpaid-refund", allowed: []string{"finance"}},
+		{method: http.MethodGet, path: "/admin/gpt-recharge/orders", allowed: []string{"support", "integration", "finance"}},
+		{method: http.MethodGet, path: "/admin/gpt-recharge/orders/1", allowed: []string{"support", "integration", "finance"}},
+		{method: http.MethodPost, path: "/admin/gpt-recharge/orders/1/contact", allowed: []string{"support"}},
+		{method: http.MethodPost, path: "/admin/gpt-recharge/orders/1/query", allowed: []string{"integration"}},
+		{method: http.MethodPost, path: "/admin/gpt-recharge/orders/1/review", allowed: []string{"integration"}},
+		{method: http.MethodGet, path: "/admin/gpt-recharge/receipts", allowed: []string{"finance"}},
+		{method: http.MethodPost, path: "/admin/gpt-recharge/receipts/1/begin-refund", allowed: []string{"finance"}},
+		{method: http.MethodPost, path: "/admin/gpt-recharge/receipts/1/confirm-refund", allowed: []string{"finance"}},
+		{method: http.MethodPost, path: "/admin/gpt-recharge/receipts/1/reversal", allowed: []string{"finance"}},
+		{method: http.MethodPost, path: "/admin/gpt-recharge/receipts/1/resolve-unpaid-refund", allowed: []string{"finance"}},
 	}
 }
+
+// fakeRechargeVerifier 在集成测试里满足装配期验款能力断言；不产生真实外呼。
+type fakeRechargeVerifier struct{}
+
+func (fakeRechargeVerifier) Type() string { return constants.PaymentProviderEpay }
+
+func (fakeRechargeVerifier) ValidateConfig(jsonmap.JSON, string) error { return nil }
+
+func (fakeRechargeVerifier) CreatePayment(context.Context, jsonmap.JSON, paymentcontract.GatewayCreateInput) (*paymentcontract.GatewayCreateResult, error) {
+	return nil, nil
+}
+
+func (fakeRechargeVerifier) VerifyRecharge(jsonmap.JSON, map[string][]string) (paymentcontract.EpayEvidence, error) {
+	return paymentcontract.EpayEvidence{}, nil
+}
+
+func (fakeRechargeVerifier) QueryRecharge(context.Context, jsonmap.JSON, string) (paymentcontract.EpayEvidence, error) {
+	return paymentcontract.EpayEvidence{}, nil
+}
+
+var _ paymentcontract.EpayRechargeVerifier = fakeRechargeVerifier{}
 
 func setupRechargeContainer(t *testing.T) *container.Container {
 	t.Helper()
@@ -56,43 +88,134 @@ func setupRechargeContainer(t *testing.T) *container.Container {
 
 	cfg := &config.Config{}
 	cfg.App.SecretKey = "integration-test-secret-key-with-32-bytes-long"
+	cfg.JWT.SecretKey = "integration-test-jwt-secret-key-with-32-bytes-long"
 	cfg.Web.AdminPath = "/admin"
 	c, err := container.NewContainer(cfg)
 	require.NoError(t, err)
+
+	// 启用充值装配并注入测试验款器，使后台路由经真实 SetupRouter 注册；
+	// 下游处理器在停装态返回业务错误，断言口径为非 401/403 即视为 RBAC 放行。
+	c.Config.GptRecharge.Enabled = true
+	c.Config.GptRecharge.ProductID = "1001"
+	c.Config.GptRecharge.MerchantBaseURL = "https://pay.example.com"
+	c.Config.GptRecharge.MerchantAPIKey = "test-merchant-key"
+	c.Config.GptRecharge.EpayVersion = "v1"
+	c.Config.GptRecharge.AESSecret = "integration-aes-secret-0123456789abcdef01234567"
+	c.Config.GptRecharge.ContactIndexSecret = "integration-index-secret-0123456789abcdef01"
+	c.Config.GptRecharge.RecoveryCodeSecret = "integration-recovery-secret-0123456789abcdef"
+	c.PaymentProviderRegistry.Register(constants.PaymentProviderEpay, "", fakeRechargeVerifier{})
+	require.NoError(t, gptrechargebootstrap.Assemble(c))
 	return c
 }
 
-// TestRechargeRoutes 校验 10 个后台 method/path 组合的授权矩阵：
-// 未授权主体拒绝、未授予该动作的角色拒绝、被授予角色放行。
+func signTestAdminToken(t *testing.T, secret string, admin *admindomain.Admin, expiresAt time.Time) string {
+	t.Helper()
+	now := time.Now()
+	claims := adminauthapp.JWTClaims{
+		AdminID:      admin.ID,
+		Username:     admin.Username,
+		TokenVersion: admin.TokenVersion,
+		Typ:          jwttoken.TypeAccess,
+		RegisteredClaims: jwt.RegisteredClaims{
+			ExpiresAt: jwt.NewNumericDate(expiresAt),
+			IssuedAt:  jwt.NewNumericDate(now),
+			NotBefore: jwt.NewNumericDate(now.Add(-time.Second)),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	signed, err := token.SignedString([]byte(secret))
+	require.NoError(t, err)
+	return signed
+}
+
+func doRechargeRequest(engine *gin.Engine, method, path, token string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, "/api/v1"+path, nil)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	return rec
+}
+
+func rechargeStatus(t *testing.T, rec *httptest.ResponseRecorder) int {
+	t.Helper()
+	var body struct {
+		StatusCode int `json:"status_code"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		// 未注册路由回纯文本 404，非统一错误体；按业务码 0 处理，仅用于非 200 断言。
+		return -1
+	}
+	return body.StatusCode
+}
+
+// TestRechargeRoutes 经真实 SetupRouter 校验后台授权矩阵：未登录 / 失效凭证 /
+// 普通用户令牌 / 无权限角色拒绝，被授予角色放行；逐条覆盖 10 个 method/path 组合。
 func TestRechargeRoutes(t *testing.T) {
 	c := setupRechargeContainer(t)
 	require.NotNil(t, c.AuthzService)
 
-	// 未登录 / 未分配角色：主体存在但无任何角色，应全部拒绝。
-	anonymousAdmin := uint(1)
-	require.NoError(t, c.AuthzService.SetAdminRoles(anonymousAdmin, nil))
+	adminRepo := adminstore.New(gormdb.DB)
 
-	// 受限只读角色（无充值授权）：越权拒绝。
-	limitedAdmin := uint(2)
-	require.NoError(t, c.AuthzService.SetAdminRoles(limitedAdmin, []string{"readonly_auditor"}))
+	// 未分配任何角色的主体：应全部拒绝（401 已鉴权但无角色 → 403）。
+	noRole := &admindomain.Admin{Username: "gpt-none", PasswordHash: "hash"}
+	require.NoError(t, adminRepo.Create(noRole))
+
+	// 只读审计角色：无充值后台策略，越权拒绝。
+	readonly := &admindomain.Admin{Username: "gpt-readonly", PasswordHash: "hash"}
+	require.NoError(t, adminRepo.Create(readonly))
+	require.NoError(t, c.AuthzService.SetAdminRoles(readonly.ID, []string{"readonly_auditor"}))
+
+	// 各放行角色各建一个主体，按策略授予。
+	roleAdmins := map[string]*admindomain.Admin{}
+	for _, role := range []string{"support", "integration", "finance", "operations"} {
+		admin := &admindomain.Admin{Username: "gpt-" + role, PasswordHash: "hash"}
+		require.NoError(t, adminRepo.Create(admin))
+		require.NoError(t, c.AuthzService.SetAdminRoles(admin.ID, []string{role}))
+		roleAdmins[role] = admin
+	}
+
+	engine := httpserver.SetupRouter(c.Config, c)
+	secret := c.Config.JWT.SecretKey
+	now := time.Now()
 
 	for _, tc := range rechargeAdminCases() {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
-			// 未授权主体
-			allow, err := c.AuthzService.EnforceAdmin(anonymousAdmin, tc.path, tc.method)
-			require.NoError(t, err)
-			require.False(t, allow, "anonymous should be denied %s %s", tc.method, tc.path)
+			// 未登录：401，不得为 200/500。
+			rec := doRechargeRequest(engine, tc.method, tc.path, "")
+			require.Equal(t, http.StatusUnauthorized, rechargeStatus(t, rec), "anonymous must be rejected: %s %s", tc.method, tc.path)
 
-			// 越权受限角色
-			allow, err = c.AuthzService.EnforceAdmin(limitedAdmin, tc.path, tc.method)
-			require.NoError(t, err)
-			require.False(t, allow, "readonly_auditor should be denied %s %s", tc.method, tc.path)
+			// 畸形凭证：401。
+			rec = doRechargeRequest(engine, tc.method, tc.path, "not-a-jwt")
+			require.Equal(t, http.StatusUnauthorized, rechargeStatus(t, rec), "malformed token must be rejected")
 
-			// 其他未授予角色一律拒绝
+			// 失效 / 过期凭证：401。
+			expired := signTestAdminToken(t, secret, noRole, now.Add(-time.Hour))
+			rec = doRechargeRequest(engine, tc.method, tc.path, expired)
+			require.Equal(t, http.StatusUnauthorized, rechargeStatus(t, rec), "expired token must be rejected")
+
+			// 普通商城用户令牌（无 admin_id）：401。
+			guest := &admindomain.Admin{ID: 0, Username: "guest"}
+			guestToken := signTestAdminToken(t, secret, guest, now.Add(time.Hour))
+			rec = doRechargeRequest(engine, tc.method, tc.path, guestToken)
+			require.Equal(t, http.StatusUnauthorized, rechargeStatus(t, rec), "non-admin token must be rejected")
+
+			// 未分配角色：403。
+			noRoleToken := signTestAdminToken(t, secret, noRole, now.Add(time.Hour))
+			rec = doRechargeRequest(engine, tc.method, tc.path, noRoleToken)
+			require.Equal(t, http.StatusForbidden, rechargeStatus(t, rec), "no-role subject must be forbidden")
+
+			// 无充值策略的受限角色：403。
+			readonlyToken := signTestAdminToken(t, secret, readonly, now.Add(time.Hour))
+			rec = doRechargeRequest(engine, tc.method, tc.path, readonlyToken)
+			require.Equal(t, http.StatusForbidden, rechargeStatus(t, rec), "readonly role must be forbidden")
+
+			// 其他未授予角色一律拒绝。
 			for _, other := range []string{"support", "integration", "finance", "operations"} {
 				granted := false
-				for _, role := range tc.allowed {
-					if role == other {
+				for _, allowed := range tc.allowed {
+					if allowed == other {
 						granted = true
 						break
 					}
@@ -100,23 +223,61 @@ func TestRechargeRoutes(t *testing.T) {
 				if granted {
 					continue
 				}
-				otherAdmin := uint(3)
-				require.NoError(t, c.AuthzService.SetAdminRoles(otherAdmin, []string{other}))
-				allow, err = c.AuthzService.EnforceAdmin(otherAdmin, tc.path, tc.method)
-				require.NoError(t, err)
-				require.False(t, allow, "role %s should be denied %s %s", other, tc.method, tc.path)
+				otherToken := signTestAdminToken(t, secret, roleAdmins[other], now.Add(time.Hour))
+				rec = doRechargeRequest(engine, tc.method, tc.path, otherToken)
+				require.Equal(t, http.StatusForbidden, rechargeStatus(t, rec), "role %s must be forbidden", other)
 			}
 
-			// 被授予角色放行
+			// 被授予角色放行：下游停装态可能返回业务错误，只要不是 401/403 即视为 RBAC 放行。
 			for _, role := range tc.allowed {
-				roleAdmin := uint(4)
-				require.NoError(t, c.AuthzService.SetAdminRoles(roleAdmin, []string{role}))
-				allow, err = c.AuthzService.EnforceAdmin(roleAdmin, tc.path, tc.method)
-				require.NoError(t, err)
-				require.True(t, allow, "role %s should be allowed %s %s", role, tc.method, tc.path)
+				roleToken := signTestAdminToken(t, secret, roleAdmins[role], now.Add(time.Hour))
+				rec = doRechargeRequest(engine, tc.method, tc.path, roleToken)
+				code := rechargeStatus(t, rec)
+				require.NotEqual(t, http.StatusUnauthorized, code, "role %s must pass auth: %s %s", role, tc.method, tc.path)
+				require.NotEqual(t, http.StatusForbidden, code, "role %s must pass RBAC: %s %s", role, tc.method, tc.path)
 			}
 		})
 	}
+}
+
+// TestRechargeRouteNoWildcardPolicy 校验策略集不存在 /* 之类通配把未授权路径放行，
+// 且真实未注册后台路径不得被当作已授权路由放行。
+func TestRechargeRouteNoWildcardPolicy(t *testing.T) {
+	seeds := authz.BuiltinRoleSeeds()
+	for _, seed := range seeds {
+		for _, p := range seed.Policies {
+			normalized := authz.NormalizeObject(p.Object)
+			require.False(t, normalized == "/*" || normalized == "/admin/*",
+				"wildcard policy %q must not authorize every admin path", p.Object)
+		}
+	}
+
+	c := setupRechargeContainer(t)
+	engine := httpserver.SetupRouter(c.Config, c)
+	adminRepo := adminstore.New(gormdb.DB)
+	support := &admindomain.Admin{Username: "gpt-wildcard", PasswordHash: "hash"}
+	require.NoError(t, adminRepo.Create(support))
+	require.NoError(t, c.AuthzService.SetAdminRoles(support.ID, []string{"support"}))
+	token := signTestAdminToken(t, c.Config.JWT.SecretKey, support, time.Now().Add(time.Hour))
+
+	// 不存在的后台路径：不得返回 200。
+	rec := doRechargeRequest(engine, http.MethodGet, "/admin/gpt-recharge/route-that-does-not-exist", token)
+	require.NotEqual(t, http.StatusOK, rechargeStatus(t, rec))
+}
+
+// TestRechargeUnknownOrderNoDoesNotLeakExistence 校验猜单号不泄露存在性：
+// 不存在的任务 ID 返回 404，不回 500，也不区分"存在但无权"与"不存在"。
+func TestRechargeUnknownOrderNoDoesNotLeakExistence(t *testing.T) {
+	c := setupRechargeContainer(t)
+	engine := httpserver.SetupRouter(c.Config, c)
+	adminRepo := adminstore.New(gormdb.DB)
+	support := &admindomain.Admin{Username: "gpt-leak", PasswordHash: "hash"}
+	require.NoError(t, adminRepo.Create(support))
+	require.NoError(t, c.AuthzService.SetAdminRoles(support.ID, []string{"support"}))
+	token := signTestAdminToken(t, c.Config.JWT.SecretKey, support, time.Now().Add(time.Hour))
+
+	rec := doRechargeRequest(engine, http.MethodGet, "/admin/gpt-recharge/orders/99999999", token)
+	require.Equal(t, http.StatusNotFound, rechargeStatus(t, rec))
 }
 
 // TestRechargeCSRFGuard 校验浏览器写入口缺 CSRF 令牌被拒，合法令牌放行，GET 豁免。
@@ -132,20 +293,20 @@ func TestRechargeCSRFGuard(t *testing.T) {
 	cookie := digest + "|v1"
 	validToken := csrf.Issue(secret, digest)
 
-	// 无 Cookie：403
+	// 无 Cookie：403。
 	req := httptest.NewRequest(http.MethodPost, "/orders", nil)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusForbidden, rec.Code)
 
-	// 有 Cookie 但缺令牌头：403
+	// 有 Cookie 但缺令牌头：403。
 	req = httptest.NewRequest(http.MethodPost, "/orders", nil)
 	req.AddCookie(&http.Cookie{Name: "gpt_recharge_access", Value: cookie})
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusForbidden, rec.Code)
 
-	// 令牌不匹配：403
+	// 令牌不匹配：403。
 	req = httptest.NewRequest(http.MethodPost, "/orders", nil)
 	req.AddCookie(&http.Cookie{Name: "gpt_recharge_access", Value: cookie})
 	req.Header.Set(csrf.TokenHeader, "wrong-token")
@@ -153,7 +314,7 @@ func TestRechargeCSRFGuard(t *testing.T) {
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusForbidden, rec.Code)
 
-	// 合法令牌：中间件放行
+	// 合法令牌：中间件放行。
 	req = httptest.NewRequest(http.MethodPost, "/orders", nil)
 	req.AddCookie(&http.Cookie{Name: "gpt_recharge_access", Value: cookie})
 	req.Header.Set(csrf.TokenHeader, validToken)
@@ -161,7 +322,7 @@ func TestRechargeCSRFGuard(t *testing.T) {
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code)
 
-	// GET 豁免（无 Cookie / 无令牌）
+	// GET 豁免（无 Cookie / 无令牌）。
 	req = httptest.NewRequest(http.MethodGet, "/plans", nil)
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
@@ -243,5 +404,3 @@ func TestRechargeDisabledGate(t *testing.T) {
 	require.Nil(t, handlers.Access)
 	require.Nil(t, handlers.Admin)
 }
-
-var _ = context.Background

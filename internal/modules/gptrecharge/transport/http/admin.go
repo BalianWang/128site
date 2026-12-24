@@ -2,6 +2,8 @@ package gpthttp
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -10,6 +12,7 @@ import (
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	"github.com/dujiao-next/internal/platform/http/ginutil"
 	"github.com/dujiao-next/internal/platform/http/response"
+	"github.com/dujiao-next/internal/shared/jsonmap"
 
 	"github.com/gin-gonic/gin"
 )
@@ -20,6 +23,32 @@ type AdminReadStore interface {
 	ListTasks(afterID uint, limit int) ([]*gptdomain.Task, error)
 	ListReceipts(afterID uint, limit int) ([]*gptdomain.Receipt, error)
 	ListReceiptsByOrderID(orderID uint) ([]*gptdomain.Receipt, error)
+}
+
+// ContactRevealer 联系方式解密窄端口；仅后台授权审计场景调用。
+type ContactRevealer interface {
+	DecryptContactCiphertext(ciphertext string) (string, error)
+}
+
+// AuditRecord 明文查看审计条目（传输层窄结构）。
+type AuditRecord struct {
+	OperatorAdminID uint
+	TargetID        uint
+	Action          string
+	Object          string
+	Method          string
+	SourceIP        string
+	Detail          jsonmap.JSON
+}
+
+// AuditRecorder 审计留痕窄端口；写入失败必须向上返回错误由调用方 fail-closed。
+type AuditRecorder interface {
+	RecordContactReveal(entry AuditRecord) error
+}
+
+// ReviewService 后台人工复核结论落账窄端口。
+type ReviewService interface {
+	RecordReview(taskID uint, reason, evidenceRef, operator string) error
 }
 
 // RechargeRefundService 充值退款编排窄端口。
@@ -37,14 +66,19 @@ type RechargeQueryService interface {
 
 // AdminHandler 订阅充值后台入口（订单 / 收款行 / 退款）。
 type AdminHandler struct {
-	store   AdminReadStore
-	refunds RechargeRefundService
-	query   RechargeQueryService
+	store    AdminReadStore
+	revealer ContactRevealer
+	auditor  AuditRecorder
+	refunds  RechargeRefundService
+	query    RechargeQueryService
+	reviews  ReviewService
 }
 
 // NewAdminHandler 构造后台处理器；缺服务时对应入口按停卖拒绝。
-func NewAdminHandler(store AdminReadStore, refunds RechargeRefundService, query RechargeQueryService) *AdminHandler {
-	return &AdminHandler{store: store, refunds: refunds, query: query}
+func NewAdminHandler(store AdminReadStore, revealer ContactRevealer, auditor AuditRecorder,
+	refunds RechargeRefundService, query RechargeQueryService, reviews ReviewService) *AdminHandler {
+	return &AdminHandler{store: store, revealer: revealer, auditor: auditor,
+		refunds: refunds, query: query, reviews: reviews}
 }
 
 // ListTasks 分页列出充值任务（support / integration / finance 只读）。
@@ -71,15 +105,37 @@ func (h *AdminHandler) GetTask(c *gin.Context) {
 	response.Success(c, taskView(task, false))
 }
 
-// RevealContact 留痕读取联系方式；当前版本仅返回掩码，完整解密归后续授权审计。
+// RevealContact 留痕读取联系方式明文：先落审计，审计失败 / 解密失败一律
+// fail-closed 返回错误，响应绝不携带明文。默认接口仍走掩码。
 func (h *AdminHandler) RevealContact(c *gin.Context) {
 	task, ok := h.loadTask(c)
 	if !ok {
 		return
 	}
 	adminID := c.GetUint("admin_id")
-	_ = adminID // 审计留痕由应用层事件记录；传输层仅解析经办人
-	response.Success(c, taskView(task, true))
+	if adminID == 0 || h.auditor == nil || h.revealer == nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_reveal_failed", nil)
+		return
+	}
+	entry := AuditRecord{
+		OperatorAdminID: adminID,
+		TargetID:        task.ID,
+		Action:          "gpt_recharge.contact_reveal",
+		Object:          fmt.Sprintf("gpt_recharge/task/%d", task.ID),
+		Method:          c.Request.Method,
+		SourceIP:        c.ClientIP(),
+		Detail:          jsonmap.JSON{"parent_order_id": task.ParentOrderID},
+	}
+	if err := h.auditor.RecordContactReveal(entry); err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_reveal_failed", err)
+		return
+	}
+	plaintext, err := h.revealer.DecryptContactCiphertext(task.ContactCiphertext)
+	if err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_reveal_failed", err)
+		return
+	}
+	response.Success(c, gin.H{"contact": plaintext})
 }
 
 // Query 主动向上游补查单笔任务（integration）。
@@ -99,16 +155,33 @@ func (h *AdminHandler) Query(c *gin.Context) {
 	response.Success(c, gin.H{"queried": true})
 }
 
-// Review 登记人工复核结论（integration）。当前版本仅回写复核留证占位。
+// Review 登记人工复核结论并落账（integration）；非法状态 / 空结论拒绝。
 func (h *AdminHandler) Review(c *gin.Context) {
-	if _, ok := h.loadTask(c); !ok {
+	if h.reviews == nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
+		return
+	}
+	task, ok := h.loadTask(c)
+	if !ok {
 		return
 	}
 	var req struct {
 		Reason      string `json:"reason"`
 		EvidenceRef string `json:"evidence_ref"`
 	}
-	_ = c.ShouldBindJSON(&req)
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Reason) == "" {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+		return
+	}
+	operator := fmt.Sprintf("admin:%d", c.GetUint("admin_id"))
+	if err := h.reviews.RecordReview(task.ID, req.Reason, req.EvidenceRef, operator); err != nil {
+		if errors.Is(err, gptcontract.ErrReviewInvalid) {
+			ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_status_invalid", err)
+			return
+		}
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_review_failed", err)
+		return
+	}
 	response.Success(c, gin.H{"reviewed": true})
 }
 
@@ -241,14 +314,11 @@ func taskViews(tasks []*gptdomain.Task) []gin.H {
 	return views
 }
 
-func taskView(task *gptdomain.Task, revealContact bool) gin.H {
+func taskView(task *gptdomain.Task, _ bool) gin.H {
 	if task == nil {
 		return gin.H{}
 	}
 	contact := "••••"
-	if revealContact && strings.TrimSpace(task.Contact) != "" {
-		contact = maskContact(task.Contact)
-	}
 	return gin.H{
 		"id":              task.ID,
 		"parent_order_id": task.ParentOrderID,
@@ -289,12 +359,4 @@ func receiptViews(receipts []*gptdomain.Receipt) []gin.H {
 		})
 	}
 	return views
-}
-
-func maskContact(contact string) string {
-	contact = strings.TrimSpace(contact)
-	if len(contact) <= 3 {
-		return "•••"
-	}
-	return contact[:2] + "••••" + contact[len(contact)-2:]
 }

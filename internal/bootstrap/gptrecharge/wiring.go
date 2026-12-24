@@ -11,6 +11,7 @@ import (
 	"github.com/dujiao-next/internal/cache"
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
+	auditlogapp "github.com/dujiao-next/internal/modules/auditlog/application"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	cardsecretgormstore "github.com/dujiao-next/internal/modules/cardsecret/infrastructure/gormstore"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
@@ -50,6 +51,9 @@ func Assemble(c *container.Container) error {
 
 	if msg := cfg.ValidateRechargeSecrets(); msg != "" {
 		return errors.New(msg)
+	}
+	if strings.TrimSpace(cfg.CSRFTokenSecret(c.Config.App.SecretKey)) == "" {
+		return errors.New("gpt recharge: csrf token secret missing")
 	}
 	if strings.TrimSpace(cfg.ProductID) == "" ||
 		strings.TrimSpace(cfg.MerchantBaseURL) == "" ||
@@ -199,11 +203,41 @@ func New(c *container.Container) Handlers {
 			c.GptRechargeSubmit,
 			c.GptRechargeReconcile,
 			resolver,
-			c.Config.App.SecretKey,
+			c.Config.GptRecharge.CSRFTokenSecret(c.Config.App.SecretKey),
 		)
-		admin = gpthttp.NewAdminHandler(c.GptRechargeStore, c.GptRechargeRefund, c.GptRechargePoll)
+		admin = gpthttp.NewAdminHandler(
+			c.GptRechargeStore,
+			c.GptRechargeStore,
+			&auditRevealSink{svc: c.AuthzAuditService},
+			c.GptRechargeRefund,
+			c.GptRechargePoll,
+			c.GptRechargePoll,
+		)
 	}
 	return Handlers{Storefront: storefront, Access: accessHandler, Admin: admin}
+}
+
+// auditRevealSink 把权限审计服务适配为联系方式明文查看留痕端口；
+// 服务缺失或写入失败向上返回错误，由传输层 fail-closed 拒绝明文。
+type auditRevealSink struct {
+	svc *auditlogapp.AuthzService
+}
+
+func (a *auditRevealSink) RecordContactReveal(entry gpthttp.AuditRecord) error {
+	if a == nil || a.svc == nil {
+		return errors.New("gpt recharge: audit recorder unavailable")
+	}
+	detail := jsonmap.JSON{"source_ip": entry.SourceIP}
+	for k, v := range entry.Detail {
+		detail[k] = v
+	}
+	return a.svc.Record(auditlogapp.AuthzRecord{
+		OperatorAdminID: entry.OperatorAdminID,
+		Action:          entry.Action,
+		Object:          entry.Object,
+		Method:          entry.Method,
+		Detail:          detail,
+	})
 }
 
 // orderNoResolver 按订单号解析父单；仅限充值匿名访问等已校验访问权的窄场景。

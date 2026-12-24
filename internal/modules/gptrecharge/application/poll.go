@@ -28,6 +28,9 @@ const (
 	verificationStateFailed         = "failed"
 )
 
+// ErrReviewInvalid 复用合同层复核拒绝哨兵，传输层按 400 映射。
+var ErrReviewInvalid = gptcontract.ErrReviewInvalid
+
 // RechargeSlotGate 外呼额度窄端口；实现为共享协调器。
 type RechargeSlotGate interface {
 	TakeMerchantSlot(ctx context.Context, egress string) (bool, error)
@@ -251,6 +254,39 @@ func (s *PollService) dispatch(task *gptdomain.Task, result gptcontract.Result, 
 	default:
 		return s.markReview(task, "unknown:"+result.Status, result.UpstreamUUID, now)
 	}
+}
+
+// reviewTerminalStatuses 已终态任务不再登记人工复核结论。
+var reviewTerminalStatuses = map[gptdomain.Status]struct{}{
+	gptdomain.StatusSucceeded: {},
+	gptdomain.StatusClosed:    {},
+}
+
+// RecordReview 登记后台人工复核结论；任务不存在、已终态或原因为空时拒绝。
+func (s *PollService) RecordReview(taskID uint, reason, evidenceRef, operator string) error {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return ErrReviewInvalid
+	}
+	task, err := s.store.GetTaskByID(taskID)
+	if err != nil {
+		return err
+	}
+	if task == nil {
+		return ErrReviewInvalid
+	}
+	if _, terminal := reviewTerminalStatuses[task.Status]; terminal {
+		return ErrReviewInvalid
+	}
+	now := s.now().UTC()
+	ok, err := s.store.RecordAdminReview(taskID, reason, evidenceRef, operator, now)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrReviewInvalid
+	}
+	return nil
 }
 
 func (s *PollService) markReview(task *gptdomain.Task, reason, evidenceRef string, now time.Time) error {
