@@ -11,11 +11,13 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
+	orderapp "github.com/dujiao-next/internal/modules/order/application"
 	orderrefund "github.com/dujiao-next/internal/modules/order/application/refund"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	ordergormstore "github.com/dujiao-next/internal/modules/order/infrastructure/gormstore"
@@ -33,10 +35,10 @@ import (
 	"gorm.io/gorm"
 )
 
-// 本文件是 T16 双库故障注入与发布演练的集成测试。四组并发子测试在真实 GORM 事务
-// 上驱动充值领域服务（提交 / 收款归属 / 原路退款 / 访问找回），断言资金不变量，
-// 而不是只校验 HTTP 状态码。夹具只使用合成数据；上游商户、额度闸门、卡密与告警
-// 出口均为测试替身。
+// 本文件是 T16 双库故障注入与发布演练的集成测试。并发子测试在真实 GORM 事务上驱动
+// 充值领域服务（提交 / 收款归属 / 原路退款 / 访问找回 / 补偿协调闸门），断言资金
+// 不变量，而不是只校验 HTTP 状态码。夹具只使用合成数据；上游商户、额度闸门、卡密
+// 与告警出口均为测试替身；协调器为状态可切换的假实现（真实 Redis 路径未验证）。
 //
 // 环境注入：
 //   - GPT_RECHARGE_TEST_PG_DSN：非空时使用 PostgreSQL，缺省走内存 SQLite。
@@ -76,6 +78,7 @@ func flowTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
 	require.NoError(t, db.AutoMigrate(
 		&orderdomain.Order{},
 		&orderdomain.OrderItem{},
+		&cardsecretdomain.Secret{},
 		&paymentdomain.PaymentChannel{},
 		&paymentdomain.Payment{},
 		&fulfillmentdomain.Fulfillment{},
@@ -164,6 +167,57 @@ func (a *flowAlerts) AlertRecharge(kind string, _ uint, _ int, _ string) {
 	a.kinds = append(a.kinds, kind)
 }
 
+// flowCoordinator 是协调器（队列 / 调度器 / 心跳）的状态可切换假实现，用于演练
+// ReadyForSale 开售闸门在 Redis 断连、心跳过期、调度器停止、队列禁用与恢复后的
+// 判定；它不连接真实 Redis，真实适配器路径未验证。
+type flowCoordinator struct {
+	mu               sync.Mutex
+	queueEnabled     bool
+	schedulerStarted bool
+	submissionOn     bool
+	aliveAt          time.Time
+	aliveErr         error
+	enqueuedSubmit   []uint
+}
+
+func (c *flowCoordinator) EnqueueSubmit(taskID uint, _ int, _ time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.enqueuedSubmit = append(c.enqueuedSubmit, taskID)
+	return nil
+}
+
+func (c *flowCoordinator) EnqueueQuery(_ uint, _ int, _ time.Duration) error { return nil }
+
+func (c *flowCoordinator) EnqueueReconcile() error { return nil }
+
+func (c *flowCoordinator) SubmissionAllowed() bool { return c.submissionOn }
+
+func (c *flowCoordinator) TakeMerchantSlot(_ context.Context, _ string) (bool, error) {
+	return true, nil
+}
+
+func (c *flowCoordinator) ReleaseMerchantSlot(_ context.Context) {}
+
+func (c *flowCoordinator) MarkAlive(_ context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.aliveAt = time.Now().UTC()
+	return c.aliveErr
+}
+
+func (c *flowCoordinator) LastAlive(_ context.Context) (time.Time, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.aliveAt, c.aliveErr
+}
+
+func (c *flowCoordinator) QueueEnabled() bool { return c.queueEnabled }
+
+func (c *flowCoordinator) SchedulerStarted() bool { return c.schedulerStarted }
+
+func (c *flowCoordinator) MarkSchedulerStarted() { c.schedulerStarted = true }
+
 // ---- 夹具 ----
 
 func flowEncryptedContact(t *testing.T, db *gorm.DB, task *gptdomain.Task) {
@@ -172,17 +226,17 @@ func flowEncryptedContact(t *testing.T, db *gorm.DB, task *gptdomain.Task) {
 	require.NoError(t, store.CreateTask(task))
 }
 
-// seedFlowPaidOrder 落库一个已归属实收的充值父子单、订单项、支付尝试与任务，
-// 供退款 / 提交 / 找回等子测试复用。
-func seedFlowPaidOrder(t *testing.T, db *gorm.DB, parentID, childID uint, taskStatus gptdomain.Status) *gptdomain.Task {
+// seedFlowOrder 落库一个充值父子单、订单项与任务；orderStatus 控制父/子单是否已付，
+// withReceipt 控制是否落一笔已归属实收。reservedCard 为 true 时预占一张内部卡密。
+func seedFlowOrder(t *testing.T, db *gorm.DB, seq uint, orderStatus string, taskStatus gptdomain.Status, withReceipt, reservedCard bool) *gptdomain.Task {
 	t.Helper()
 	now := time.Now().UTC().Truncate(time.Second)
 	expires := now.Add(time.Hour)
 
 	parent := &orderdomain.Order{
-		OrderNo:          fmt.Sprintf("DJRGP-FLOW-%d", parentID),
+		OrderNo:          fmt.Sprintf("DJRGP-FLOW-%d", seq),
 		UserID:           0,
-		Status:           constants.OrderStatusPaid,
+		Status:           orderStatus,
 		Currency:         "CNY",
 		OriginalAmount:   money.FromDecimal(decimal.NewFromInt(100)),
 		TotalAmount:      money.FromDecimal(decimal.NewFromInt(100)),
@@ -191,17 +245,20 @@ func seedFlowPaidOrder(t *testing.T, db *gorm.DB, parentID, childID uint, taskSt
 		BizType:          constants.FulfillmentTypeGPTRecharge,
 		ExpiresAt:        &expires,
 		ClientIP:         "203.0.113.20",
-		PaidAt:           &now,
+		PaidAt:           ptrTime(now),
 		CreatedAt:        now,
 		UpdatedAt:        now,
+	}
+	if orderStatus == constants.OrderStatusPendingPayment {
+		parent.PaidAt = nil
 	}
 	require.NoError(t, db.Create(parent).Error)
 
 	child := &orderdomain.Order{
-		OrderNo:          fmt.Sprintf("DJRGP-FLOW-%d-CHILD", parentID),
+		OrderNo:          fmt.Sprintf("DJRGP-FLOW-%d-CHILD", seq),
 		ParentID:         &parent.ID,
 		UserID:           0,
-		Status:           constants.OrderStatusPaid,
+		Status:           orderStatus,
 		Currency:         "CNY",
 		OriginalAmount:   money.FromDecimal(decimal.NewFromInt(100)),
 		TotalAmount:      money.FromDecimal(decimal.NewFromInt(100)),
@@ -210,9 +267,12 @@ func seedFlowPaidOrder(t *testing.T, db *gorm.DB, parentID, childID uint, taskSt
 		BizType:          constants.FulfillmentTypeGPTRecharge,
 		ExpiresAt:        &expires,
 		ClientIP:         "203.0.113.20",
-		PaidAt:           &now,
+		PaidAt:           ptrTime(now),
 		CreatedAt:        now,
 		UpdatedAt:        now,
+	}
+	if orderStatus == constants.OrderStatusPendingPayment {
+		child.PaidAt = nil
 	}
 	require.NoError(t, db.Create(child).Error)
 
@@ -231,12 +291,16 @@ func seedFlowPaidOrder(t *testing.T, db *gorm.DB, parentID, childID uint, taskSt
 	}
 	require.NoError(t, db.Create(item).Error)
 
+	if reservedCard {
+		flowSeedReservedCard(t, db, child.ID)
+	}
+
 	grantExpires := now.Add(time.Hour)
 	task := &gptdomain.Task{
 		TenantID:           "main",
 		ParentOrderID:      &parent.ID,
 		ChildOrderID:       child.ID,
-		RequestKey:         fmt.Sprintf("flow-req-%d", parentID),
+		RequestKey:         fmt.Sprintf("flow-req-%d", seq),
 		Status:             taskStatus,
 		AttemptNo:          0,
 		BrowserDigest:      "digest-A",
@@ -253,27 +317,52 @@ func seedFlowPaidOrder(t *testing.T, db *gorm.DB, parentID, childID uint, taskSt
 	}
 	flowEncryptedContact(t, db, task)
 
-	receipt := &gptdomain.Receipt{
-		Provider:           constants.PaymentProviderEpay,
-		MerchantAccount:    "M1001",
-		ChannelTradeNo:     fmt.Sprintf("T-FLOW-%d", parentID),
-		GatewayOrderNo:     fmt.Sprintf("RGP-FLOW-%d", parentID),
-		PaymentID:          nil,
-		OrderID:            &parent.ID,
-		FulfillmentOrderID: &parent.ID,
-		Amount:             money.FromDecimal(decimal.NewFromInt(100)),
-		Currency:           "CNY",
-		EvidenceSource:     paymentcontract.EpayEvidenceSourceCallback,
-		ProofKind:          paymentcontract.EpayProofCallbackMD5Signed,
-		Disposition:        gptdomain.ReceiptDispositionAttributed,
-		CreatedAt:          now,
-		UpdatedAt:          now,
+	if withReceipt {
+		receipt := &gptdomain.Receipt{
+			Provider:           constants.PaymentProviderEpay,
+			MerchantAccount:    "M1001",
+			ChannelTradeNo:     fmt.Sprintf("T-FLOW-%d", seq),
+			GatewayOrderNo:     fmt.Sprintf("RGP-FLOW-%d", seq),
+			PaymentID:          nil,
+			OrderID:            &parent.ID,
+			FulfillmentOrderID: &parent.ID,
+			Amount:             money.FromDecimal(decimal.NewFromInt(100)),
+			Currency:           "CNY",
+			EvidenceSource:     paymentcontract.EpayEvidenceSourceCallback,
+			ProofKind:          paymentcontract.EpayProofCallbackMD5Signed,
+			Disposition:        gptdomain.ReceiptDispositionAttributed,
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		}
+		require.NoError(t, gptgormstore.New(db, flowRechargeSecret).CreateReceipt(receipt))
 	}
-	require.NoError(t, gptgormstore.New(db, flowRechargeSecret).CreateReceipt(receipt))
 	return task
 }
 
-func ptrString(v string) *string { return &v }
+func flowSeedReservedCard(t *testing.T, db *gorm.DB, childID uint) {
+	t.Helper()
+	now := time.Now().UTC()
+	card := &cardsecretdomain.Secret{
+		ProductID:  1,
+		SKUID:      101,
+		Status:     cardsecretdomain.StatusReserved,
+		OrderID:    &childID,
+		Purpose:    cardsecretdomain.PurposeRecharge,
+		ReservedAt: &now,
+		Secret:     fmt.Sprintf("reserved-secret-%d", childID),
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	require.NoError(t, db.Create(card).Error)
+}
+
+func flowReservedCards(t *testing.T, db *gorm.DB, childID uint) []cardsecretdomain.Secret {
+	t.Helper()
+	var cards []cardsecretdomain.Secret
+	// 按唯一卡密查询：关单释放后 order_id 被清空，不能再按 order_id 过滤。
+	require.NoError(t, db.Where("secret = ?", fmt.Sprintf("reserved-secret-%d", childID)).Find(&cards).Error)
+	return cards
+}
 
 func flowLoadTask(t *testing.T, db *gorm.DB, id uint) gptdomain.Task {
 	t.Helper()
@@ -307,11 +396,17 @@ func flowSubmissionService(db *gorm.DB, merchant *flowMerchant, gate *flowGate, 
 	})
 }
 
-// TestRechargeEndToEnd 汇聚 T16 四组并发资金不变量演练：
+func ptrString(v string) *string { return &v }
+
+func ptrTime(v time.Time) *time.Time { return &v }
+
+// TestRechargeEndToEnd 汇聚 T16 并发资金不变量演练：
 //  1. 并发提交争抢同一预留卡：仅一个 Worker 领取代次，上游只建单一次，卡不重复消耗；
 //  2. 付款与关单并发：已付款不得被关单吞掉，闭单先赢则迟到款只走异常 / 原路退款路径；
 //  3. 退款与提交并发：退款在途时提交被拒，不耗卡、不出现双卡 / 双退款；
-//  4. 双设备并发找回：仅唯一赢家绑定访问权，另一设备被拒，旧 Cookie 失效。
+//  4. 双设备并发找回：仅唯一赢家绑定访问权，另一设备被拒，旧 Cookie 失效；
+//  5. 故障注入：UUID 丢失 / 旧代次重放 / 收款前拒绝 / 外呼回包丢失；
+//  6. 协调器断连：停卖不影响在途推进，心跳恢复后重新放行。
 func TestRechargeEndToEnd(t *testing.T) {
 	pgDSN := strings.TrimSpace(os.Getenv("GPT_RECHARGE_TEST_PG_DSN"))
 	redisAddr := strings.TrimSpace(os.Getenv("GPT_RECHARGE_TEST_REDIS_ADDR"))
@@ -330,12 +425,13 @@ func TestRechargeEndToEnd(t *testing.T) {
 	}
 
 	t.Run("concurrent_submit_single_acquisition", func(t *testing.T) {
+		t.Parallel()
 		db, _ := flowTestDB(t)
 		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-F1", CardKey: "PLUS-cdk-1", OrderType: "card_key"}}
 		gate := &flowGate{enabled: true, slot: true}
 		cards := &flowCards{card: gptcontract.ReservedCard{CardID: 11, SKUID: 101, CardKey: "PLUS-cdk-1"}}
 		reader := &flowReader{}
-		task := seedFlowPaidOrder(t, db, 1001, 2001, gptdomain.StatusQueued)
+		task := seedFlowOrder(t, db, 1001, constants.OrderStatusPaid, gptdomain.StatusQueued, true, true)
 		svc := flowSubmissionService(db, merchant, gate, cards, reader)
 
 		ctx := context.Background()
@@ -379,11 +475,17 @@ func TestRechargeEndToEnd(t *testing.T) {
 		require.Equal(t, "UP-F1", *reloaded.UpstreamUUID)
 		require.Equal(t, gptdomain.StatusProcessing, reloaded.Status)
 		require.Equal(t, 0, reloaded.AttemptNo)
-		// 唯一交付记录：提交阶段不写交付；落账重复回包由 Settle CAS 兜底。
 		require.Equal(t, int64(0), flowDeliveryCount(db, task.ChildOrderID), "no delivery record at submit stage")
+
+		// 库存事实：恰好一张预占卡，仍处 reserved，未被核销 / 未重复消耗。
+		held := flowReservedCards(t, db, task.ChildOrderID)
+		require.Len(t, held, 1, "exactly one reserved card held by the child order")
+		require.Equal(t, cardsecretdomain.StatusReserved, held[0].Status)
+		require.Equal(t, int64(0), flowDeliveryCount(db, task.ChildOrderID))
 	})
 
 	t.Run("payment_vs_close_no_swallowed_payment", func(t *testing.T) {
+		t.Parallel()
 		db, _ := flowTestDB(t)
 		now := time.Now().UTC().Truncate(time.Second)
 
@@ -401,72 +503,13 @@ func TestRechargeEndToEnd(t *testing.T) {
 		}
 		require.NoError(t, db.Create(channel).Error)
 
-		// 待付款父子单 + 任务（收款尚未归属）。
-		parent := &orderdomain.Order{
-			OrderNo:          "DJRGP-FLOW-PAY",
-			UserID:           0,
-			Status:           constants.OrderStatusPendingPayment,
-			Currency:         "CNY",
-			OriginalAmount:   money.FromDecimal(decimal.NewFromInt(100)),
-			TotalAmount:      money.FromDecimal(decimal.NewFromInt(100)),
-			WalletPaidAmount: money.FromDecimal(decimal.Zero),
-			OnlinePaidAmount: money.FromDecimal(decimal.NewFromInt(100)),
-			BizType:          constants.FulfillmentTypeGPTRecharge,
-			ExpiresAt:        ptrTime(now.Add(time.Hour)),
-			ClientIP:         "203.0.113.21",
-			CreatedAt:        now,
-			UpdatedAt:        now,
-		}
-		require.NoError(t, db.Create(parent).Error)
-		child := &orderdomain.Order{
-			OrderNo:          "DJRGP-FLOW-PAY-CHILD",
-			ParentID:         &parent.ID,
-			UserID:           0,
-			Status:           constants.OrderStatusPendingPayment,
-			Currency:         "CNY",
-			OriginalAmount:   money.FromDecimal(decimal.NewFromInt(100)),
-			TotalAmount:      money.FromDecimal(decimal.NewFromInt(100)),
-			WalletPaidAmount: money.FromDecimal(decimal.Zero),
-			OnlinePaidAmount: money.FromDecimal(decimal.NewFromInt(100)),
-			BizType:          constants.FulfillmentTypeGPTRecharge,
-			ExpiresAt:        ptrTime(now.Add(time.Hour)),
-			ClientIP:         "203.0.113.21",
-			CreatedAt:        now,
-			UpdatedAt:        now,
-		}
-		require.NoError(t, db.Create(child).Error)
-		item := &orderdomain.OrderItem{
-			OrderID:         child.ID,
-			ProductID:       1,
-			SKUID:           101,
-			TitleJSON:       jsonmap.JSON{"zh-CN": "充值套餐"},
-			SKUSnapshotJSON: jsonmap.JSON{"sku_code": "PLUS"},
-			Quantity:        1,
-			UnitPrice:       money.FromDecimal(decimal.NewFromInt(100)),
-			TotalPrice:      money.FromDecimal(decimal.NewFromInt(100)),
-			FulfillmentType: constants.FulfillmentTypeGPTRecharge,
-			CreatedAt:       now,
-			UpdatedAt:       now,
-		}
-		require.NoError(t, db.Create(item).Error)
-
-		slot := gptcontract.PendingSlotDigest("main", "digest-A", "PLUS")
-		task := &gptdomain.Task{
-			TenantID:      "main",
-			ParentOrderID: &parent.ID,
-			ChildOrderID:  child.ID,
-			RequestKey:    "flow-req-pay",
-			Status:        gptdomain.StatusPendingPayment,
-			PendingSlot:   &slot,
-			BrowserDigest: "digest-A",
-			Contact:       "buyer@example.com",
-			CreatedAt:     now,
-			UpdatedAt:     now,
-		}
-		flowEncryptedContact(t, db, task)
+		// 待付款父子单 + 任务（收款尚未归属），预占一张内部卡。
+		task := seedFlowOrder(t, db, 1002, constants.OrderStatusPendingPayment, gptdomain.StatusPendingPayment, false, true)
+		parentID := *task.ParentOrderID
+		childID := task.ChildOrderID
 
 		attempt := &paymentdomain.Payment{
-			OrderID:           parent.ID,
+			OrderID:           parentID,
 			ChannelID:         channel.ID,
 			ProviderType:      constants.PaymentProviderEpay,
 			ChannelType:       constants.PaymentChannelTypeAlipay,
@@ -513,41 +556,48 @@ func TestRechargeEndToEnd(t *testing.T) {
 			Status:         constants.EpayTradeStatusSuccess,
 		}
 
-		// 关单路径：取消父子单并把任务从未付推进到 closed（模拟订单超时 / 取消）。
-		closeOrder := func() {
-			store := gptgormstore.New(db, flowRechargeSecret)
-			_ = db.Model(&orderdomain.Order{}).Where("id = ?", parent.ID).
-				Updates(map[string]any{"status": constants.OrderStatusCanceled, "canceled_at": now}).Error
-			_ = db.Model(&orderdomain.Order{}).Where("id = ?", child.ID).
-				Updates(map[string]any{"status": constants.OrderStatusCanceled, "canceled_at": now}).Error
-			_, _ = store.Claim(task.ID, task.Version, gptdomain.StatusPendingPayment, gptdomain.StatusClosed, now)
-			_ = store.ClearPendingSlot(task.ID, now)
-		}
+		// 走生产取消 / 关单用例（OrderService.CancelOrder），不手改订单状态；其事务内
+		// 锁内复核用途一致性、关闭任务并释放预占卡。
+		orderSvc := orderapp.NewOrderService(orderapp.OrderServiceOptions{
+			OrderStore:        ordergormstore.New(db, flowRechargeSecret),
+			RechargeProductID: 1,
+		})
 
 		ctx := context.Background()
 		var wg sync.WaitGroup
 		barrier := make(chan struct{})
 		payResult := make(chan error, 1)
+		closeErr := make(chan error, 1)
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
 			<-barrier
-			_, _ = receiptSvc.ApplyRechargeReceipt(ctx, evidence)
-			payResult <- nil
+			// 收款归属必须成功落账：服务报错即真实失败，不得吞掉。
+			_, err := receiptSvc.ApplyRechargeReceipt(ctx, evidence)
+			payResult <- err
 		}()
 		go func() {
 			defer wg.Done()
 			<-barrier
-			closeOrder()
+			_, err := orderSvc.CancelOrder(parentID, 0)
+			closeErr <- err
 		}()
 		close(barrier)
 		wg.Wait()
 		close(payResult)
+		close(closeErr)
+
+		payErr := <-payResult
+		_ = <-closeErr
+		require.NoError(t, payErr, "receipt attribution must persist without service error")
 
 		reloadedTask := flowLoadTask(t, db, task.ID)
-		reloadedParent, err := ordergormstore.New(db, flowRechargeSecret).GetByID(parent.ID)
+		reloadedParent, err := ordergormstore.New(db, flowRechargeSecret).GetByID(parentID)
 		require.NoError(t, err)
-		receipts := flowListReceipts(t, db, parent.ID)
+		receipts := flowListReceipts(t, db, parentID)
+
+		// 强断言：已注入迟到付款，回执必须落库（异常或归属），不允许"零回执即通过"。
+		require.NotEmpty(t, receipts, "injected late payment must land as either attributed or exception receipt")
 
 		var attributed, exception int
 		for _, r := range receipts {
@@ -559,15 +609,23 @@ func TestRechargeEndToEnd(t *testing.T) {
 			}
 		}
 
-		// 核心不变量：绝不允许"钱收了、单关了、且没有异常 / 退款记录"。
+		// 一致性格言：关单胜出后，凡出现该单回执，处置必须为异常（或已进入退款在途 /
+		// 已退款）；绝不允许"已关单 + 有归属回执 + 无异常 / 退款记录"。
 		t.Logf("race outcome: task=%s parent=%s attributed=%d exception=%d",
 			reloadedTask.Status, reloadedParent.Status, attributed, exception)
 		if reloadedTask.Status == gptdomain.StatusClosed {
 			require.Equal(t, constants.OrderStatusCanceled, reloadedParent.Status)
 			require.Equal(t, 0, attributed, "closed order must not carry an attributed receipt")
-			// 迟到款要么已登记异常（原路退款路径），要么尚未落库；不得被静默吞掉。
-			if len(receipts) > 0 {
-				require.Equal(t, exception, len(receipts), "late payment on closed order must be exception, not attributed")
+			for _, r := range receipts {
+				inFlightRefund := r.RefundRequestNo != nil && *r.RefundRequestNo != ""
+				require.True(t, r.Disposition == gptdomain.ReceiptDispositionException || inFlightRefund,
+					"closed-order receipt must be exception or in-flight refund, got disposition=%s", r.Disposition)
+			}
+			// 关单释放预占卡：库存事实回到 available，不再占用子单。
+			released := flowReservedCards(t, db, childID)
+			for _, c := range released {
+				require.Equal(t, cardsecretdomain.StatusAvailable, c.Status)
+				require.Nil(t, c.OrderID)
 			}
 		} else {
 			// 付款先赢：任务进入授权 / 排队链路，父单已付，且恰好一笔归属实收。
@@ -578,9 +636,110 @@ func TestRechargeEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("closed_order_late_payment_exception", func(t *testing.T) {
+		t.Parallel()
+		db, _ := flowTestDB(t)
+		now := time.Now().UTC().Truncate(time.Second)
+
+		channel := &paymentdomain.PaymentChannel{
+			Name:            "易支付支付宝",
+			ProviderType:    constants.PaymentProviderEpay,
+			ChannelType:     constants.PaymentChannelTypeAlipay,
+			InteractionMode: constants.PaymentInteractionRedirect,
+			ConfigJSON: jsonmap.JSON{
+				"merchant_id":  "M1001",
+				"epay_version": "v1",
+				"gateway_url":  "https://epay.example.com",
+			},
+			IsActive: true,
+		}
+		require.NoError(t, db.Create(channel).Error)
+
+		// 待付款父子单 + 任务，预占一张内部卡。
+		task := seedFlowOrder(t, db, 1010, constants.OrderStatusPendingPayment, gptdomain.StatusPendingPayment, false, true)
+		parentID := *task.ParentOrderID
+		childID := task.ChildOrderID
+
+		attempt := &paymentdomain.Payment{
+			OrderID:           parentID,
+			ChannelID:         channel.ID,
+			ProviderType:      constants.PaymentProviderEpay,
+			ChannelType:       constants.PaymentChannelTypeAlipay,
+			InteractionMode:   constants.PaymentInteractionRedirect,
+			Amount:            money.FromDecimal(decimal.NewFromInt(100)),
+			Currency:          "CNY",
+			Status:            constants.PaymentStatusInitiated,
+			GatewayOrderNo:    "RGP-FLOW-PAY2",
+			PaymentAttemptKey: ptrString("RGP-FLOW-PAY2"),
+			ProviderPayload: jsonmap.JSON{
+				"merchant_id":  "M1001",
+				"epay_version": "v1",
+				"biz_type":     constants.FulfillmentTypeGPTRecharge,
+			},
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		require.NoError(t, db.Create(attempt).Error)
+
+		// 先走生产关单用例（真实取消路径），关闭订单并释放预占卡。
+		orderSvc := orderapp.NewOrderService(orderapp.OrderServiceOptions{
+			OrderStore:        ordergormstore.New(db, flowRechargeSecret),
+			RechargeProductID: 1,
+		})
+		closed, err := orderSvc.CancelOrder(parentID, 0)
+		require.NoError(t, err)
+		require.Equal(t, constants.OrderStatusCanceled, closed.Status)
+
+		// 关单胜出后到账的迟到付款：服务不得报错丢单，必须落一笔异常回执。
+		receiptSvc := paymentapp.NewService(paymentapp.Options{
+			Config: paymentapp.Config{
+				Enabled:         true,
+				ProductID:       "1",
+				EpayChannelID:   channel.ID,
+				EpayVersion:     "v1",
+				MerchantBaseURL: "https://epay.example.com",
+			},
+			PaymentStore: paymentgormstore.New(db, flowRechargeSecret),
+			ChannelStore: paymentgormstore.NewChannelStore(db),
+		})
+		evidence := paymentcontract.EpayEvidence{
+			MerchantID:     "M1001",
+			GatewayOrderNo: "RGP-FLOW-PAY2",
+			TradeNo:        "T-FLOW-PAY2",
+			PaymentType:    constants.PaymentChannelTypeAlipay,
+			AmountRaw:      "100.00",
+			Currency:       "CNY",
+			Source:         paymentcontract.EpayEvidenceSourceCallback,
+			ProofKind:      paymentcontract.EpayProofCallbackMD5Signed,
+			Status:         constants.EpayTradeStatusSuccess,
+		}
+		payment, err := receiptSvc.ApplyRechargeReceipt(context.Background(), evidence)
+		require.NoError(t, err, "late payment on closed order must record an exception, not a swallowed error")
+		require.NotNil(t, payment)
+
+		reloadedTask := flowLoadTask(t, db, task.ID)
+		require.Equal(t, gptdomain.StatusClosed, reloadedTask.Status)
+
+		// 强断言：迟到付款必须落库回执；关单后回执只允许 exception 或进入退款在途。
+		receipts := flowListReceipts(t, db, parentID)
+		require.NotEmpty(t, receipts, "injected late payment must land as an exception receipt")
+		for _, r := range receipts {
+			inFlightRefund := r.RefundRequestNo != nil && *r.RefundRequestNo != ""
+			require.True(t, r.Disposition == gptdomain.ReceiptDispositionException || inFlightRefund,
+				"closed-order receipt must be exception or in-flight refund, got disposition=%s", r.Disposition)
+		}
+
+		// 库存事实：关单释放预占卡，回到 available 且不再绑定子单。
+		released := flowReservedCards(t, db, childID)
+		require.Len(t, released, 1)
+		require.Equal(t, cardsecretdomain.StatusAvailable, released[0].Status)
+		require.Nil(t, released[0].OrderID)
+	})
+
 	t.Run("refund_vs_submit_no_dual_card_or_refund", func(t *testing.T) {
+		t.Parallel()
 		db, readDB := flowTestDB(t)
-		task := seedFlowPaidOrder(t, db, 1003, 2003, gptdomain.StatusQueued)
+		task := seedFlowOrder(t, db, 1003, constants.OrderStatusPaid, gptdomain.StatusQueued, true, true)
 		receipts := flowListReceipts(t, db, *task.ParentOrderID)
 		require.Len(t, receipts, 1)
 		receipt := receipts[0]
@@ -657,6 +816,9 @@ func TestRechargeEndToEnd(t *testing.T) {
 			// 退款在途：上游不得建单；预留卡尚未核销（落账 Settle 前不交付、不核销）。
 			require.Equal(t, 0, merchant.createCount(), "no outbound submit while refund in flight")
 			require.Equal(t, int64(0), flowDeliveryCount(db, task.ChildOrderID), "no delivery / card consumption while refund in flight")
+			held := flowReservedCards(t, db, task.ChildOrderID)
+			require.Len(t, held, 1)
+			require.Equal(t, cardsecretdomain.StatusReserved, held[0].Status)
 		} else {
 			require.Error(t, refundErr, "refund must be rejected when submit wins")
 			require.Nil(t, reloadedReceipt.RefundRequestNo, "no refund request claimed")
@@ -676,8 +838,9 @@ func TestRechargeEndToEnd(t *testing.T) {
 	})
 
 	t.Run("concurrent_recovery_single_winner", func(t *testing.T) {
+		t.Parallel()
 		db, _ := flowTestDB(t)
-		task := seedFlowPaidOrder(t, db, 1004, 2004, gptdomain.StatusAwaitingAuth)
+		task := seedFlowOrder(t, db, 1004, constants.OrderStatusPaid, gptdomain.StatusAwaitingAuth, true, false)
 		accessSvc := gptapplication.NewService(gptapplication.Options{
 			Store:          gptgormstore.New(db, flowRechargeSecret),
 			Reader:         &flowReader{},
@@ -746,6 +909,163 @@ func TestRechargeEndToEnd(t *testing.T) {
 		})
 		require.NoError(t, err)
 	})
-}
 
-func ptrTime(v time.Time) *time.Time { return &v }
+	// 故障注入 ①：上游已收包但 UUID 丢失 → 任务转人工复核，零交付、零退款、卡仍预留。
+	t.Run("fault_uuid_lost_manual_review", func(t *testing.T) {
+		t.Parallel()
+		db, _ := flowTestDB(t)
+		// 上游受理但未回传 UUID：accepted.UpstreamUUID 为空。
+		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "", CardKey: "PLUS-cdk-u", OrderType: "card_key"}}
+		gate := &flowGate{enabled: true, slot: true}
+		cards := &flowCards{card: gptcontract.ReservedCard{CardID: 41, SKUID: 101, CardKey: "PLUS-cdk-u"}}
+		reader := &flowReader{}
+		task := seedFlowOrder(t, db, 1005, constants.OrderStatusPaid, gptdomain.StatusQueued, true, true)
+		svc := flowSubmissionService(db, merchant, gate, cards, reader)
+
+		err := svc.Submit(context.Background(), task.ID, 0)
+		require.ErrorIs(t, err, gptapplication.ErrSubmitInvalid)
+
+		reloaded := flowLoadTask(t, db, task.ID)
+		require.Equal(t, gptdomain.StatusManualReview, reloaded.Status, "lost UUID must freeze task to manual_review")
+		require.Nil(t, reloaded.UpstreamUUID)
+		// 零交付、零退款请求；上游仅试建单一次，不重复消耗。
+		require.Equal(t, int64(0), flowDeliveryCount(db, task.ChildOrderID))
+		require.Equal(t, 1, merchant.createCount())
+		for _, r := range flowListReceipts(t, db, *task.ParentOrderID) {
+			require.Nil(t, r.RefundRequestNo)
+		}
+		held := flowReservedCards(t, db, task.ChildOrderID)
+		require.Len(t, held, 1)
+		require.Equal(t, cardsecretdomain.StatusReserved, held[0].Status)
+	})
+
+	// 故障注入 ②：旧代次（旧队列消息）重放 → 拒绝覆盖当前事实，不重建单、不重复交付。
+	t.Run("replay_stale_attempt_no_redelivery", func(t *testing.T) {
+		t.Parallel()
+		db, _ := flowTestDB(t)
+		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-F6", CardKey: "PLUS-cdk-6", OrderType: "card_key"}}
+		gate := &flowGate{enabled: true, slot: true}
+		cards := &flowCards{card: gptcontract.ReservedCard{CardID: 51, SKUID: 101, CardKey: "PLUS-cdk-6"}}
+		reader := &flowReader{}
+		task := seedFlowOrder(t, db, 1006, constants.OrderStatusPaid, gptdomain.StatusQueued, true, true)
+		svc := flowSubmissionService(db, merchant, gate, cards, reader)
+
+		require.NoError(t, svc.Submit(context.Background(), task.ID, 0))
+		firstOutbound := merchant.createCount()
+		firstDeliveries := flowDeliveryCount(db, task.ChildOrderID)
+
+		// 旧代次消息（attempt=7）重放：当前代次为 0，必须按陈旧代次拒绝。
+		err := svc.Submit(context.Background(), task.ID, 7)
+		require.ErrorIs(t, err, gptapplication.ErrStaleAttempt)
+
+		reloaded := flowLoadTask(t, db, task.ID)
+		require.Equal(t, gptdomain.StatusProcessing, reloaded.Status)
+		require.Equal(t, "UP-F6", *reloaded.UpstreamUUID)
+		// 不重建单、不重复交付。
+		require.Equal(t, firstOutbound, merchant.createCount(), "stale replay must not create a second outbound order")
+		require.Equal(t, firstDeliveries, flowDeliveryCount(db, task.ChildOrderID), "stale replay must not deliver a second card")
+		held := flowReservedCards(t, db, task.ChildOrderID)
+		require.Len(t, held, 1)
+		require.Equal(t, cardsecretdomain.StatusReserved, held[0].Status)
+	})
+
+	// 故障注入 ③a：收款提交前（无归属实收）提交必须被拒，零外呼、零交付、零退款。
+	t.Run("fault_before_payment_rejected", func(t *testing.T) {
+		t.Parallel()
+		db, _ := flowTestDB(t)
+		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-F7", CardKey: "PLUS-cdk-7"}}
+		gate := &flowGate{enabled: true, slot: true}
+		cards := &flowCards{card: gptcontract.ReservedCard{CardID: 61, SKUID: 101, CardKey: "PLUS-cdk-7"}}
+		reader := &flowReader{}
+		// 未付款任务、无归属实收。
+		task := seedFlowOrder(t, db, 1007, constants.OrderStatusPendingPayment, gptdomain.StatusPendingPayment, false, false)
+		svc := flowSubmissionService(db, merchant, gate, cards, reader)
+
+		err := svc.Submit(context.Background(), task.ID, 0)
+		require.Error(t, err)
+
+		reloaded := flowLoadTask(t, db, task.ID)
+		require.NotEqual(t, gptdomain.StatusProcessing, reloaded.Status)
+		require.Equal(t, 0, merchant.createCount(), "no outbound before payment attributed")
+		require.Equal(t, int64(0), flowDeliveryCount(db, task.ChildOrderID))
+	})
+
+	// 故障注入 ③b：外呼已发出但回包 / 结果不确定（上游错误）→ 转人工，不重放建单。
+	t.Run("fault_outbound_reply_lost_manual_review", func(t *testing.T) {
+		t.Parallel()
+		db, _ := flowTestDB(t)
+		merchant := &flowMerchant{
+			accepted: gptcontract.Accepted{UpstreamUUID: "UP-F8", CardKey: "PLUS-cdk-8"},
+			err:      errors.New("upstream gateway timeout: result uncertain"),
+		}
+		gate := &flowGate{enabled: true, slot: true}
+		cards := &flowCards{card: gptcontract.ReservedCard{CardID: 71, SKUID: 101, CardKey: "PLUS-cdk-8"}}
+		reader := &flowReader{}
+		task := seedFlowOrder(t, db, 1008, constants.OrderStatusPaid, gptdomain.StatusQueued, true, true)
+		svc := flowSubmissionService(db, merchant, gate, cards, reader)
+
+		err := svc.Submit(context.Background(), task.ID, 0)
+		require.Error(t, err)
+
+		reloaded := flowLoadTask(t, db, task.ID)
+		require.Equal(t, gptdomain.StatusManualReview, reloaded.Status, "uncertain outbound result must freeze to manual_review")
+		require.Equal(t, int64(0), flowDeliveryCount(db, task.ChildOrderID))
+		require.Equal(t, 1, merchant.createCount(), "outbound fired once; no replay after uncertain result")
+		held := flowReservedCards(t, db, task.ChildOrderID)
+		require.Len(t, held, 1)
+		require.Equal(t, cardsecretdomain.StatusReserved, held[0].Status)
+	})
+
+	// 协调器 / 心跳闸门：Redis 断连、心跳过期、调度器停止、队列禁用均拒绝新收款；
+	// 已付 / 在途任务不受停卖影响仍可推进；心跳恢复后重新放行。
+	t.Run("sale_gate_coordinator_disconnect_recovery", func(t *testing.T) {
+		t.Parallel()
+		db, _ := flowTestDB(t)
+		coord := &flowCoordinator{queueEnabled: true, submissionOn: true}
+		reconcile := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+			Store:       gptgormstore.New(db, flowRechargeSecret),
+			Coordinator: coord,
+			Alerts:      &flowAlerts{},
+		})
+		ctx := context.Background()
+
+		// 就绪：队列启用 + 调度器已启动 + 心跳新鲜。
+		coord.MarkSchedulerStarted()
+		require.NoError(t, coord.MarkAlive(ctx))
+		require.NoError(t, reconcile.ReadyForSale(ctx), "fresh heartbeat with scheduler started must allow sale")
+
+		// Redis 断连：心跳读取失败 → 拒绝新收款。
+		coord.aliveErr = errors.New("redis unavailable")
+		require.ErrorIs(t, reconcile.ReadyForSale(ctx), gptapplication.ErrSaleNotReady)
+
+		// 停卖只拦截新收款入口；已付 / 在途任务不经过开售闸门，断连期间仍可推进既有任务。
+		inFlightTask := seedFlowOrder(t, db, 1009, constants.OrderStatusPaid, gptdomain.StatusQueued, true, true)
+		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-F9", CardKey: "PLUS-cdk-9"}}
+		gate := &flowGate{enabled: true, slot: true}
+		cards := &flowCards{card: gptcontract.ReservedCard{CardID: 81, SKUID: 101, CardKey: "PLUS-cdk-9"}}
+		submitSvc := flowSubmissionService(db, merchant, gate, cards, &flowReader{})
+		require.NoError(t, submitSvc.Submit(ctx, inFlightTask.ID, 0), "in-flight task must advance despite sale gate closed")
+		require.Equal(t, 1, merchant.createCount())
+		coord.aliveErr = nil
+
+		// 心跳过期（stale）→ 拒绝新收款。
+		coord.aliveAt = time.Now().UTC().Add(-10 * time.Minute)
+		require.ErrorIs(t, reconcile.ReadyForSale(ctx), gptapplication.ErrSaleStale)
+
+		// 调度器停止 → 拒绝新收款。
+		coord.schedulerStarted = false
+		coord.aliveAt = time.Now().UTC()
+		require.ErrorIs(t, reconcile.ReadyForSale(ctx), gptapplication.ErrSaleNotReady)
+
+		// 队列禁用 → 拒绝新收款。
+		coord.schedulerStarted = true
+		coord.queueEnabled = false
+		require.ErrorIs(t, reconcile.ReadyForSale(ctx), gptapplication.ErrSaleDisabled)
+
+		// 恢复：队列启用 + 调度器启动 + 重新写心跳 → 重新放行。
+		coord.queueEnabled = true
+		coord.MarkSchedulerStarted()
+		require.NoError(t, coord.MarkAlive(ctx))
+		require.NoError(t, reconcile.ReadyForSale(ctx), "recovered heartbeat must reopen sale gate")
+	})
+}
