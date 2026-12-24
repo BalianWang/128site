@@ -7,6 +7,7 @@ import (
 	"github.com/dujiao-next/internal/app/httpserver"
 	"github.com/dujiao-next/internal/app/jobs"
 	jobconsumer "github.com/dujiao-next/internal/app/jobs/consumer"
+	gptrechargebootstrap "github.com/dujiao-next/internal/bootstrap/gptrecharge"
 	"github.com/dujiao-next/internal/config"
 )
 
@@ -18,6 +19,12 @@ func BuildRunner(cfg *config.Config, mode string) (*Runner, error) {
 
 	dependencies, err := container.NewContainer(cfg)
 	if err != nil {
+		return nil, err
+	}
+	if cfg.CORS.WildcardWithCredentials() {
+		return nil, errors.New("cors: allow_credentials=true 与通配来源 * 不允许同时启用")
+	}
+	if err := gptrechargebootstrap.Assemble(dependencies); err != nil {
 		return nil, err
 	}
 

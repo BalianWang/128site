@@ -204,4 +204,9 @@ gpt_recharge:
   epay_channel_id: 0           # 固定易支付支付宝渠道 ID
   epay_version: "v1"           # 固定协议版本（ZPAY 仅 V1/MD5）；不自动探测、不降级
   merchant_base_url: ""        # 易支付网关固定地址（HTTPS）
-  key_source: "app.secret_key" # 密钥仅引用服务端密钥源，不在此文件落明文
+  merchant_api_key: ""         # 商户对接 API Key（与易支付商户后台一致）
+  aes_secret: ""              # 充值敏感字段加密主密钥（独立轮换，禁止与其他密钥复用）
+  contact_index_secret: ""     # 联系方式索引 HMAC 密钥（独立轮换）
+  recovery_code_secret: ""     # 找回码 HMAC 密钥（独立轮换）
+  challenge_ttl_minutes: 10    # 授权挑战有效期（分钟）
+  submit_allowed: false        # 是否允许提交账号变更（灰度开关）

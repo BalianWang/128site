@@ -28,8 +28,12 @@ const recoveryCodeTTL = 30 * time.Minute
 type Options struct {
 	Store  gptcontract.Store
 	Reader gptcontract.OrderSnapshotReader
-	Secret string
-	Now    func() time.Time
+	// IndexSecret 联系索引 HMAC 密钥；RecoverySecret 找回码摘要 HMAC 密钥。
+	// 二者必须相互独立；Secret 为单密钥遗留兼容入口。
+	IndexSecret    string
+	RecoverySecret string
+	Secret         string
+	Now            func() time.Time
 }
 
 // Service 编排匿名访问校验、找回码签发与单笔订单权限转移。
@@ -38,20 +42,26 @@ type Service struct {
 	reader   gptcontract.OrderSnapshotReader
 	now      func() time.Time
 	indexKey []byte
+	codeKey  []byte
 }
 
-// NewService 构造访问与找回服务；Secret 派生联系方式索引与找回码摘要密钥。
+// NewService 构造访问与找回服务；IndexSecret 派生联系索引摘要密钥，
+// RecoverySecret 派生找回码摘要密钥；两者必须独立。
 func NewService(opts Options) *Service {
 	now := opts.Now
 	if now == nil {
 		now = time.Now().UTC
 	}
-	sum := sha256.Sum256([]byte(strings.TrimSpace(opts.Secret) + "|contact-index"))
+	indexSecret := strings.TrimSpace(firstNonEmpty(opts.IndexSecret, opts.Secret))
+	recoverySecret := strings.TrimSpace(firstNonEmpty(opts.RecoverySecret, opts.Secret))
+	indexSum := sha256.Sum256([]byte(indexSecret + "|contact-index"))
+	codeSum := sha256.Sum256([]byte(recoverySecret + "|recovery-code"))
 	return &Service{
 		store:    opts.Store,
 		reader:   opts.Reader,
 		now:      now,
-		indexKey: sum[:],
+		indexKey: indexSum[:],
+		codeKey:  codeSum[:],
 	}
 }
 
@@ -239,7 +249,7 @@ func newRecoveryCode() (string, error) {
 }
 
 func (s *Service) digestCode(code string) string {
-	mac := hmac.New(sha256.New, s.indexKey)
+	mac := hmac.New(sha256.New, s.codeKey)
 	mac.Write([]byte(strings.TrimSpace(code)))
 	return hex.EncodeToString(mac.Sum(nil))
 }

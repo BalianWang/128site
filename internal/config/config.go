@@ -38,13 +38,20 @@ type Config struct {
 
 // GptRechargeConfig 订阅充值收款配置。默认停卖；密钥只引用服务端密钥源，不落明文。
 // EpayVersion 固定本商户对接的易支付协议版本（ZPAY 仅 V1/MD5），不做自动探测/降级。
+// 三把密钥相互独立、可分别轮换：AES 主密钥加密联系方式密文，联系索引 HMAC 派生
+// 检索索引，找回码 HMAC 派生找回码摘要；三者同源或缺失时启动期拒绝开启充值。
 type GptRechargeConfig struct {
-	Enabled         bool   `mapstructure:"enabled"`
-	ProductID       string `mapstructure:"product_id"`
-	EpayChannelID   uint   `mapstructure:"epay_channel_id"`
-	EpayVersion     string `mapstructure:"epay_version"`
-	MerchantBaseURL string `mapstructure:"merchant_base_url"`
-	KeySource       string `mapstructure:"key_source"`
+	Enabled             bool   `mapstructure:"enabled"`
+	ProductID           string `mapstructure:"product_id"`
+	EpayChannelID       uint   `mapstructure:"epay_channel_id"`
+	EpayVersion         string `mapstructure:"epay_version"`
+	MerchantBaseURL     string `mapstructure:"merchant_base_url"`
+	MerchantAPIKey      string `mapstructure:"merchant_api_key"`
+	AESSecret           string `mapstructure:"aes_secret"`
+	ContactIndexSecret  string `mapstructure:"contact_index_secret"`
+	RecoveryCodeSecret  string `mapstructure:"recovery_code_secret"`
+	ChallengeTTLMinutes int    `mapstructure:"challenge_ttl_minutes"`
+	SubmitAllowed       bool   `mapstructure:"submit_allowed"`
 }
 
 // AppConfig 应用级配置
@@ -265,6 +272,43 @@ func DefaultCORSAllowedHeaders() []string {
 	return append([]string(nil), defaultCORSAllowedHeaders...)
 }
 
+// WildcardWithCredentials 浏览器规范禁止 allow-credentials 携带通配来源；
+// 空来源列表会回退为 "*"，与凭据同时启用时启动期必须拒绝，不得放行。
+func (c CORSConfig) WildcardWithCredentials() bool {
+	if !c.AllowCredentials {
+		return false
+	}
+	if len(c.AllowedOrigins) == 0 {
+		return true
+	}
+	for _, origin := range c.AllowedOrigins {
+		if strings.TrimSpace(origin) == "*" || strings.TrimSpace(origin) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// 充值三密钥校验错误。
+const (
+	ErrGptRechargeKeyMissing = "gpt_recharge: aes_secret / contact_index_secret / recovery_code_secret 均不得为空"
+	ErrGptRechargeKeyShared  = "gpt_recharge: 三把密钥必须相互独立，不得同源复用"
+)
+
+// ValidateRechargeSecrets 校验三把充值密钥非空且互不相同；同源或缺失返回错误。
+func (c GptRechargeConfig) ValidateRechargeSecrets() string {
+	aes := strings.TrimSpace(c.AESSecret)
+	index := strings.TrimSpace(c.ContactIndexSecret)
+	recovery := strings.TrimSpace(c.RecoveryCodeSecret)
+	if aes == "" || index == "" || recovery == "" {
+		return ErrGptRechargeKeyMissing
+	}
+	if aes == index || aes == recovery || index == recovery {
+		return ErrGptRechargeKeyShared
+	}
+	return ""
+}
+
 // SecurityConfig 安全配置
 type SecurityConfig struct {
 	LoginRateLimit    LoginRateLimitConfig    `mapstructure:"login_rate_limit"`
@@ -452,7 +496,11 @@ func Load() *Config {
 	viper.SetDefault("gpt_recharge.epay_channel_id", 0)
 	viper.SetDefault("gpt_recharge.epay_version", "v1")
 	viper.SetDefault("gpt_recharge.merchant_base_url", "")
-	viper.SetDefault("gpt_recharge.key_source", "")
+	viper.SetDefault("gpt_recharge.aes_secret", "")
+	viper.SetDefault("gpt_recharge.contact_index_secret", "")
+	viper.SetDefault("gpt_recharge.recovery_code_secret", "")
+	viper.SetDefault("gpt_recharge.challenge_ttl_minutes", 10)
+	viper.SetDefault("gpt_recharge.submit_allowed", false)
 	viper.SetDefault("reseller.enabled", false)
 	viper.SetDefault("reseller.main_hosts", []string{"localhost", "127.0.0.1", "::1"})
 	viper.SetDefault("reseller.trusted_forwarded_host", false)

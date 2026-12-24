@@ -41,6 +41,20 @@ func (s *Store) ListTasksByContactIndex(tenantID, contactIndex string) ([]*gptdo
 	return tasks, nil
 }
 
+// ListTasks 按主键升序分页列出任务，供后台复核；afterID 为游标。
+func (s *Store) ListTasks(afterID uint, limit int) ([]*gptdomain.Task, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	var tasks []*gptdomain.Task
+	err := s.db.Where("deleted_at IS NULL AND id > ?", afterID).
+		Order("id ASC").Limit(limit).Find(&tasks).Error
+	if err != nil {
+		return nil, err
+	}
+	return tasks, nil
+}
+
 // IssueRecoveryDigest 条件写入找回码摘要与有效期；版本 / 状态 / 冻结不匹配时影响行数为 0。
 func (s *Store) IssueRecoveryDigest(id uint, expectedVersion uint64, digest string, expiresAt time.Time, now time.Time) error {
 	if id == 0 || digest == "" {

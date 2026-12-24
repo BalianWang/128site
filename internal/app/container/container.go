@@ -37,6 +37,8 @@ import (
 	fulfillmentcontract "github.com/dujiao-next/internal/modules/fulfillment/contract"
 	giftcardapp "github.com/dujiao-next/internal/modules/giftcard/application"
 	giftcardgormstore "github.com/dujiao-next/internal/modules/giftcard/infrastructure/gormstore"
+	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	admincontract "github.com/dujiao-next/internal/modules/identity/admin/contract"
 	adminapitokenapp "github.com/dujiao-next/internal/modules/identity/adminapitoken/application"
 	adminapitokencontract "github.com/dujiao-next/internal/modules/identity/adminapitoken/contract"
@@ -168,6 +170,15 @@ type Container struct {
 	PromotionAdminService         *promotionapp.AdminService
 	PaymentService                *paymentapp.PaymentService
 	GptRechargeService            *gptrechargeapp.Service
+	GptRechargeStore              gptcontract.Store
+	GptRechargeCoordinator        gptcontract.RechargeCoordinator
+	GptRechargeMerchant           gptcontract.Merchant
+	GptRechargeAccess             *gptapplication.Service
+	GptRechargeAuthorize          *gptapplication.AuthorizeService
+	GptRechargeSubmit             *gptapplication.SubmitService
+	GptRechargePoll               *gptapplication.PollService
+	GptRechargeReconcile          *gptapplication.ReconcileService
+	GptRechargeRefund             *orderrefund.RechargeRefundService
 	CardSecretService             *cardsecretapp.Service
 	GiftCardService               *giftcardapp.Service
 	UserLoginLogService           *auditlogapp.UserLoginService

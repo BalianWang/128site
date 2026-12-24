@@ -42,8 +42,12 @@ type SubmitOptions struct {
 	Cards    gptcontract.RechargeCardSource
 	Alerts   gptcontract.AlertSink
 	Reader   gptcontract.OrderSnapshotReader
-	Secret   string
-	Now      func() time.Time
+	// AESSecret 联系方式解密主密钥；IndexSecret 联系索引 HMAC 密钥。
+	// 二者必须相互独立；Secret 为单密钥遗留兼容入口。
+	AESSecret   string
+	IndexSecret string
+	Secret      string
+	Now         func() time.Time
 }
 
 // SubmitService 编排排队任务的上游建单领取、受理留证与不确定结果隔离。
@@ -60,13 +64,16 @@ type SubmitService struct {
 	indexKey []byte
 }
 
-// NewSubmitService 构造提交编排服务；Secret 派生联系方式解密密钥与幂等键摘要密钥。
+// NewSubmitService 构造提交编排服务；AESSecret 派生联系方式解密主密钥，
+// IndexSecret 派生幂等键 / 联系索引摘要密钥；两者必须独立。
 func NewSubmitService(opts SubmitOptions) *SubmitService {
 	now := opts.Now
 	if now == nil {
 		now = time.Now().UTC
 	}
-	sum := sha256.Sum256([]byte(strings.TrimSpace(opts.Secret) + "|contact-index"))
+	aesSecret := strings.TrimSpace(firstNonEmpty(opts.AESSecret, opts.Secret))
+	indexSecret := strings.TrimSpace(firstNonEmpty(opts.IndexSecret, opts.Secret))
+	sum := sha256.Sum256([]byte(indexSecret + "|contact-index"))
 	return &SubmitService{
 		store:    opts.Store,
 		merchant: opts.Merchant,
@@ -75,9 +82,18 @@ func NewSubmitService(opts SubmitOptions) *SubmitService {
 		alerts:   opts.Alerts,
 		reader:   opts.Reader,
 		now:      now,
-		aesKey:   crypto.DeriveKey(opts.Secret),
+		aesKey:   crypto.DeriveKey(aesSecret),
 		indexKey: sum[:],
 	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // Submit 领取一个排队任务并向上游建单。同代次仅一个 Worker 领取成功；

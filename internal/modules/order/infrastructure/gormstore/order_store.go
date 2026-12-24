@@ -260,6 +260,20 @@ func (r *Store) GetByOrderNoAndUser(orderNo string, userID uint) (*orderdomain.O
 	return &order, nil
 }
 
+// GetAnyByOrderNo 按订单号不限用户/父子查找订单；仅限充值匿名访问等已在
+// 应用层完成访问权校验的窄场景，不对外暴露通用游客查询。
+func (r *Store) GetAnyByOrderNo(orderNo string) (*orderdomain.Order, error) {
+	var order orderdomain.Order
+	query := r.withChildren(r.db)
+	if err := query.Where("order_no = ? AND parent_id IS NULL", orderNo).First(&order).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &order, nil
+}
+
 // GetAnyByOrderNoAndUser 按订单号查找订单（不限父/子），用于交付下载等场景
 func (r *Store) GetAnyByOrderNoAndUser(orderNo string, userID uint) (*orderdomain.Order, error) {
 	var order orderdomain.Order

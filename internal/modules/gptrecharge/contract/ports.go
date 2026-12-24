@@ -73,6 +73,10 @@ type Store interface {
 
 	// GetTaskByID 按主键查询任务；不存在返回 (nil, nil)。
 	GetTaskByID(id uint) (*domain.Task, error)
+	// ListTasks 按主键升序分页列出任务，供后台复核；afterID 为游标。
+	ListTasks(afterID uint, limit int) ([]*domain.Task, error)
+	// ListReceipts 按主键升序分页列出实收行，供财务复核；afterID 为游标。
+	ListReceipts(afterID uint, limit int) ([]*domain.Receipt, error)
 	// ClaimSubmit 事务内把 queued 原子领取到 submitting，固化本代次幂等键、
 	// 执行租约与不可变意图事件；版本 / 状态 / 冻结 / 在途条件不匹配返回 (false, nil)。
 	ClaimSubmit(id uint, expectedVersion uint64, attemptNo int, idempotencyKey string, leaseAt, now time.Time) (bool, error)

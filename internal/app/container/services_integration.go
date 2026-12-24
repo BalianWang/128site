@@ -132,7 +132,6 @@ func (c *Container) initIntegrationServices() {
 			EpayChannelID:   c.Config.GptRecharge.EpayChannelID,
 			EpayVersion:     c.Config.GptRecharge.EpayVersion,
 			MerchantBaseURL: c.Config.GptRecharge.MerchantBaseURL,
-			KeySource:       c.Config.GptRecharge.KeySource,
 		},
 		PaymentStore: c.PaymentStore,
 		ChannelStore: c.PaymentChannelStore,

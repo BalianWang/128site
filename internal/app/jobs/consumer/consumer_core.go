@@ -56,8 +56,12 @@ func New(c *container.Container) *Consumer {
 		orders = c.OrderStore
 	}
 	return &Consumer{
-		Container:   c,
-		orderReader: orders,
+		Container:      c,
+		orderReader:    orders,
+		GptReconciler:  c.GptRechargeReconcile,
+		GptSubmitter:   c.GptRechargeSubmit,
+		GptPoller:      c.GptRechargePoll,
+		GptCoordinator: c.GptRechargeCoordinator,
 	}
 }
 

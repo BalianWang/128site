@@ -5,6 +5,7 @@ import (
 	"github.com/dujiao-next/internal/app/httpserver/middleware"
 	adminapitokenbootstrap "github.com/dujiao-next/internal/bootstrap/adminapitoken"
 	affiliatebootstrap "github.com/dujiao-next/internal/bootstrap/affiliate"
+	gptrechargebootstrap "github.com/dujiao-next/internal/bootstrap/gptrecharge"
 	settingsbootstrap "github.com/dujiao-next/internal/bootstrap/settingshttp"
 	"github.com/dujiao-next/internal/config"
 	adproxytransport "github.com/dujiao-next/internal/modules/adproxy/transport/http"
@@ -22,6 +23,7 @@ import (
 	dashboardtransport "github.com/dujiao-next/internal/modules/dashboard/transport/http"
 	fulfillmenttransport "github.com/dujiao-next/internal/modules/fulfillment/transport/http"
 	giftcardtransport "github.com/dujiao-next/internal/modules/giftcard/transport/http"
+	gpthttp "github.com/dujiao-next/internal/modules/gptrecharge/transport/http"
 	adminapitokentransport "github.com/dujiao-next/internal/modules/identity/adminapitoken/transport/http"
 	adminauthtransport "github.com/dujiao-next/internal/modules/identity/adminauth/transport/http"
 	adminauthztransport "github.com/dujiao-next/internal/modules/identity/adminauthorization/transport/http"
@@ -165,6 +167,12 @@ func registerAdminRoutes(
 	ordertransport.RegisterAdminRefundWriteRoutes(authorized, adminOrderRefundHandler)
 	ordertransport.RegisterAdminRefundRoutes(authorized, adminOrderRefundHandler)
 	fulfillmenttransport.RegisterAdminRoutes(authorized, adminFulfillmentHandler)
+
+	// 订阅充值后台入口（订单 / 收款行 / 退款）；未启用时 handler 为 nil，不注册。
+	gptRecharge := gptrechargebootstrap.New(c)
+	if gptRecharge.Admin != nil {
+		gpthttp.RegisterAdminRoutes(authorized, gptRecharge.Admin)
+	}
 	cardsecrettransport.RegisterAdminRoutes(authorized, adminCardSecretHandler)
 	giftcardtransport.RegisterAdminRoutes(authorized, adminGiftCardHandler)
 	invitecodetransport.RegisterAdminRoutes(authorized, invitecodetransport.NewAdminHandler(c.InviteCodeService, c.UserStore))

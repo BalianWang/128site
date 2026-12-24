@@ -24,43 +24,56 @@ var (
 	ErrAuthorizationUnavailable = errors.New("recharge authorization unavailable")
 )
 
-// challengeTTL 是一次性挑战有效期；过期即拒，不可续用。
-const challengeTTL = 10 * time.Minute
+// defaultChallengeTTL 是一次性挑战默认有效期；过期即拒，不可续用。
+const defaultChallengeTTL = 10 * time.Minute
 
 // AuthorizeOptions 是授权编排服务的构造参数。
 type AuthorizeOptions struct {
 	Store    gptcontract.Store
 	Merchant gptcontract.Merchant
 	Reader   gptcontract.OrderSnapshotReader
-	Secret   string
-	Now      func() time.Time
+	// AESSecret 受限授权引用加密主密钥；IndexSecret 挑战 / 目标摘要 HMAC 密钥。
+	AESSecret    string
+	IndexSecret  string
+	Secret       string
+	ChallengeTTL time.Duration
+	Now          func() time.Time
 }
 
 // AuthorizeService 编排一次性挑战签发、受限授权预览与确认排队。
 // 事务内不访问上游；上游核验在事务外完成，确认时锁内重验挑战、访问权、目标、实收与版本。
 type AuthorizeService struct {
-	store    gptcontract.Store
-	merchant gptcontract.Merchant
-	reader   gptcontract.OrderSnapshotReader
-	now      func() time.Time
-	aesKey   []byte
-	indexKey []byte
+	store        gptcontract.Store
+	merchant     gptcontract.Merchant
+	reader       gptcontract.OrderSnapshotReader
+	now          func() time.Time
+	challengeTTL time.Duration
+	aesKey       []byte
+	indexKey     []byte
 }
 
-// NewAuthorizeService 构造授权编排服务；Secret 派生联系方式加密密钥与挑战 / 目标摘要密钥。
+// NewAuthorizeService 构造授权编排服务；AESSecret 派生授权引用加密主密钥，
+// IndexSecret 派生挑战 / 目标摘要密钥；两者必须独立。
 func NewAuthorizeService(opts AuthorizeOptions) *AuthorizeService {
 	now := opts.Now
 	if now == nil {
 		now = time.Now().UTC
 	}
-	sum := sha256.Sum256([]byte(strings.TrimSpace(opts.Secret) + "|contact-index"))
+	ttl := opts.ChallengeTTL
+	if ttl <= 0 {
+		ttl = defaultChallengeTTL
+	}
+	aesSecret := strings.TrimSpace(firstNonEmpty(opts.AESSecret, opts.Secret))
+	indexSecret := strings.TrimSpace(firstNonEmpty(opts.IndexSecret, opts.Secret))
+	sum := sha256.Sum256([]byte(indexSecret + "|contact-index"))
 	return &AuthorizeService{
-		store:    opts.Store,
-		merchant: opts.Merchant,
-		reader:   opts.Reader,
-		now:      now,
-		aesKey:   crypto.DeriveKey(opts.Secret),
-		indexKey: sum[:],
+		store:        opts.Store,
+		merchant:     opts.Merchant,
+		reader:       opts.Reader,
+		now:          now,
+		challengeTTL: ttl,
+		aesKey:       crypto.DeriveKey(aesSecret),
+		indexKey:     sum[:],
 	}
 }
 
@@ -78,7 +91,7 @@ func (s *AuthorizeService) StartAuthorization(_ context.Context, orderID uint, a
 	challengeID := hex.EncodeToString(buf)
 	now := s.now()
 	digest := s.challengeDigest(task.ID, task.AccessVersion, task.AttemptNo, challengeID)
-	expiresAt := now.Add(challengeTTL)
+	expiresAt := now.Add(s.challengeTTL)
 
 	if err := s.store.IssueChallenge(task.ID, task.Version, digest, expiresAt, now); err != nil {
 		return gptcontract.Challenge{}, ErrAccessDenied

@@ -16,6 +16,13 @@ import (
 	"gorm.io/gorm"
 )
 
+// Keys 是充值仓储的两把独立持久化密钥：AES 主密钥加密联系方式密文，
+// 联系索引 HMAC 派生检索索引；找回码摘要密钥只在访问应用层使用。
+type Keys struct {
+	AESSecret   string
+	IndexSecret string
+}
+
 // Store 是充值领域持久化端口的 GORM 实现。
 type Store struct {
 	db       *gorm.DB
@@ -28,12 +35,29 @@ var _ contract.Store = (*Store)(nil)
 
 // New 基于给定数据库句柄创建充值仓储；句柄可以是全局连接或事务句柄。
 // secret 用于联系方式加密与带密钥索引；缺省时仓储不写入联系方式字段。
+// 生产装配请使用 NewWithKeys 传入相互独立的两把密钥。
 func New(db *gorm.DB, secret ...string) *Store {
 	s := &Store{db: db}
 	if len(secret) > 0 {
 		s.secret = strings.TrimSpace(secret[0])
 		s.aesKey = crypto.DeriveKey(s.secret)
 		sum := sha256.Sum256([]byte(s.secret + "|contact-index"))
+		s.indexKey = sum[:]
+	}
+	return s
+}
+
+// NewWithKeys 用相互独立的 AES 主密钥与联系索引密钥创建仓储；
+// 密钥分别派生，支持独立轮换。
+func NewWithKeys(db *gorm.DB, keys Keys) *Store {
+	aesSecret := strings.TrimSpace(keys.AESSecret)
+	indexSecret := strings.TrimSpace(keys.IndexSecret)
+	s := &Store{db: db, secret: aesSecret}
+	if aesSecret != "" {
+		s.aesKey = crypto.DeriveKey(aesSecret)
+	}
+	if indexSecret != "" {
+		sum := sha256.Sum256([]byte(indexSecret + "|contact-index"))
 		s.indexKey = sum[:]
 	}
 	return s

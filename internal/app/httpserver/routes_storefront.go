@@ -4,6 +4,7 @@ import (
 	"github.com/dujiao-next/internal/app/container"
 	"github.com/dujiao-next/internal/app/httpserver/middleware"
 	affiliatebootstrap "github.com/dujiao-next/internal/bootstrap/affiliate"
+	gptrechargebootstrap "github.com/dujiao-next/internal/bootstrap/gptrecharge"
 	"github.com/dujiao-next/internal/config"
 	affiliatetransport "github.com/dujiao-next/internal/modules/affiliate/transport/http"
 	apicredentialtransport "github.com/dujiao-next/internal/modules/apicredential/transport/http"
@@ -14,6 +15,7 @@ import (
 	producthttp "github.com/dujiao-next/internal/modules/catalog/product/transport/http"
 	contenttransport "github.com/dujiao-next/internal/modules/content/transport/http"
 	giftcardtransport "github.com/dujiao-next/internal/modules/giftcard/transport/http"
+	gpthttp "github.com/dujiao-next/internal/modules/gptrecharge/transport/http"
 	userauthtransport "github.com/dujiao-next/internal/modules/identity/userauth/transport/http"
 	memberleveltransport "github.com/dujiao-next/internal/modules/memberlevel/transport/http"
 	ordertransport "github.com/dujiao-next/internal/modules/order/transport/http"
@@ -171,6 +173,14 @@ func registerStorefrontRoutes(
 
 		// API 对接权限（用户中心）
 		apicredentialtransport.RegisterUserRoutes(user, userApiCredentialHandler)
+	}
+
+	// 订阅充值（GPT 代充）前台入口；未启用时 handler 为 nil，不注册。
+	gptRecharge := gptrechargebootstrap.New(c)
+	if gptRecharge.Storefront != nil && gptRecharge.Access != nil {
+		csrf := middleware.RechargeCsrfMiddleware(cfg.GptRecharge.AESSecret)
+		rechargeLimiter := middleware.RateLimitMiddleware(redisClient, guestWriteRule, middleware.KeyByIP)
+		gpthttp.RegisterStorefrontRoutes(storefront, gptRecharge.Storefront, gptRecharge.Access, csrf, rechargeLimiter)
 	}
 }
 
