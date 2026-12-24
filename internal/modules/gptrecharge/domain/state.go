@@ -33,6 +33,8 @@ var transitions = map[Status]map[Status]struct{}{
 	StatusAwaitingAuth: {
 		StatusQueued:        {},
 		StatusRefundPending: {},
+		// 安全换号：授权已撤销后在 awaiting_auth 内推进代次（自循环），旧挑战与授权一并作废。
+		StatusAwaitingAuth: {},
 	},
 	StatusQueued: {
 		StatusSubmitting:    {},

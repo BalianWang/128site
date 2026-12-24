@@ -28,7 +28,7 @@ func (s *Store) GetTaskByID(id uint) (*gptdomain.Task, error) {
 }
 
 // ClaimSubmit 事务内把 queued 原子领取到 submitting，固化本代次幂等键、执行租约与
-// 不可变意图事件。版本 / 状态 / 冻结 / 已绑定 UUID 不匹配返回 (false, nil)。
+// 不可变意图事件。版本 / 代次 / 状态 / 冻结 / 已绑定 UUID 任一不匹配返回 (false, nil)。
 func (s *Store) ClaimSubmit(id uint, expectedVersion uint64, attemptNo int, idempotencyKey string, leaseAt, now time.Time) (bool, error) {
 	if id == 0 || idempotencyKey == "" {
 		return false, nil
@@ -48,14 +48,14 @@ func (s *Store) ClaimSubmit(id uint, expectedVersion uint64, attemptNo int, idem
 		}
 
 		result := tx.Model(&gptdomain.Task{}).
-			Where("id = ? AND version = ? AND status = ? AND frozen_reason = ? AND upstream_uuid IS NULL AND deleted_at IS NULL",
-				id, expectedVersion, string(gptdomain.StatusQueued), "").
+			Where("id = ? AND version = ? AND attempt_no = ? AND status = ? AND frozen_reason = ? AND upstream_uuid IS NULL AND deleted_at IS NULL",
+				id, expectedVersion, attemptNo, string(gptdomain.StatusQueued), "").
 			Updates(map[string]any{
-				"status":           string(gptdomain.StatusSubmitting),
-				"version":          expectedVersion + 1,
-				"idempotency_key":  idempotencyKey,
-				"next_action_at":   leaseAt,
-				"updated_at":       now,
+				"status":          string(gptdomain.StatusSubmitting),
+				"version":         expectedVersion + 1,
+				"idempotency_key": idempotencyKey,
+				"next_action_at":  leaseAt,
+				"updated_at":      now,
 			})
 		if result.Error != nil {
 			return result.Error
@@ -91,6 +91,9 @@ func (s *Store) ClaimSubmit(id uint, expectedVersion uint64, attemptNo int, idem
 // 版本 / 状态 / 已绑定 UUID 不匹配返回 (false, nil)。
 func (s *Store) RecordAccepted(id uint, expectedVersion uint64, accepted gptcontract.Accepted, now time.Time) (bool, error) {
 	if id == 0 || accepted.UpstreamUUID == "" {
+		return false, nil
+	}
+	if !gptdomain.CanTransition(gptdomain.StatusSubmitting, gptdomain.StatusProcessing) {
 		return false, nil
 	}
 
@@ -150,9 +153,12 @@ func (s *Store) RecordAccepted(id uint, expectedVersion uint64, accepted gptcont
 }
 
 // MarkManualReview 事务内把不确定结果冻结到 manual_review，保留脱敏证据；
-// 不擦除已有授权事实。版本 / 状态不匹配返回 (false, nil)。
+// 不擦除已有授权事实。仅允许 submitting→manual_review（状态机显式边）；版本 / 状态不匹配返回 (false, nil)。
 func (s *Store) MarkManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error) {
 	if id == 0 || reason == "" {
+		return false, nil
+	}
+	if !gptdomain.CanTransition(gptdomain.StatusSubmitting, gptdomain.StatusManualReview) {
 		return false, nil
 	}
 
@@ -167,15 +173,15 @@ func (s *Store) MarkManualReview(id uint, expectedVersion uint64, attemptNo int,
 		}
 
 		result := tx.Model(&gptdomain.Task{}).
-			Where("id = ? AND version = ? AND status IN ? AND deleted_at IS NULL",
-				id, expectedVersion, []string{string(gptdomain.StatusQueued), string(gptdomain.StatusSubmitting)}).
+			Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL",
+				id, expectedVersion, string(gptdomain.StatusSubmitting)).
 			Updates(map[string]any{
 				"status":         string(gptdomain.StatusManualReview),
-				"version":       expectedVersion + 1,
+				"version":        expectedVersion + 1,
 				"reason":         reason,
-				"frozen_reason": reason,
+				"frozen_reason":  reason,
 				"next_action_at": nil,
-				"updated_at":    now,
+				"updated_at":     now,
 			})
 		if result.Error != nil {
 			return result.Error
@@ -207,7 +213,7 @@ func (s *Store) MarkManualReview(id uint, expectedVersion uint64, attemptNo int,
 }
 
 // RevokeAndAdvanceAttempt 事务内撤销旧挑战与授权、推进提交代次、作废旧代次，
-// 状态回到 awaiting_auth。条件复核版本 / 状态 / 冻结；不匹配返回 (false, nil)。
+// 状态回到 awaiting_auth。来源仅限 queued / awaiting_auth（状态机显式边）；条件复核版本 / 冻结。
 func (s *Store) RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now time.Time) (bool, error) {
 	if id == 0 {
 		return false, nil
@@ -222,11 +228,14 @@ func (s *Store) RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now tim
 			}
 			return err
 		}
+		if !gptdomain.CanTransition(task.Status, gptdomain.StatusAwaitingAuth) {
+			return nil
+		}
 
 		result := tx.Model(&gptdomain.Task{}).
 			Where("id = ? AND version = ? AND status IN ? AND frozen_reason = ? AND deleted_at IS NULL",
 				id, expectedVersion,
-				[]string{string(gptdomain.StatusQueued), string(gptdomain.StatusSubmitting), string(gptdomain.StatusAwaitingAuth)},
+				[]string{string(gptdomain.StatusQueued), string(gptdomain.StatusAwaitingAuth)},
 				"").
 			Updates(map[string]any{
 				"status":               string(gptdomain.StatusAwaitingAuth),
@@ -269,9 +278,9 @@ func (s *Store) RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now tim
 	return advanced, nil
 }
 
-// FreezeLateEvidence 登记旧代次迟到结果的脱敏证据并冻结任务；不覆盖当前代次、
-// UUID 与状态事实。
-func (s *Store) FreezeLateEvidence(id uint, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error) {
+// FreezeLateEvidence 按版本 + 状态 CAS 登记旧代次迟到结果的脱敏证据并冻结任务；
+// 不覆盖当前代次、UUID 与状态事实。CAS 未命中返回 (false, nil)。
+func (s *Store) FreezeLateEvidence(id uint, expectedVersion uint64, status gptdomain.Status, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error) {
 	if id == 0 || reason == "" {
 		return false, nil
 	}
@@ -287,10 +296,12 @@ func (s *Store) FreezeLateEvidence(id uint, attemptNo int, reason, evidenceRef s
 		}
 
 		result := tx.Model(&gptdomain.Task{}).
-			Where("id = ? AND deleted_at IS NULL", id).
+			Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL",
+				id, expectedVersion, string(status)).
 			Updates(map[string]any{
 				"frozen_reason": reason,
 				"reason":        reason,
+				"version":       expectedVersion + 1,
 				"updated_at":    now,
 			})
 		if result.Error != nil {

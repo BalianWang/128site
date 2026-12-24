@@ -81,12 +81,12 @@ func (f *fakeSubmitMerchant) calls() int {
 }
 
 type fakeSubmitGate struct {
-	mu        sync.Mutex
-	enabled   bool
-	slot      bool
-	slotErr   error
-	taken     int
-	released  int
+	mu       sync.Mutex
+	enabled  bool
+	slot     bool
+	slotErr  error
+	taken    int
+	released int
 }
 
 func (g *fakeSubmitGate) SubmissionAllowed() bool { return g.enabled }
@@ -128,6 +128,15 @@ func (a *fakeSubmitAlerts) kinds() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]string(nil), a.items...)
+}
+
+// manualReviewFailStore 让 MarkManualReview CAS 未命中，验证失败路径告警。
+type manualReviewFailStore struct {
+	*gptgormstore.Store
+}
+
+func (f *manualReviewFailStore) MarkManualReview(_ uint, _ uint64, _ int, _, _ string, _ time.Time) (bool, error) {
+	return false, nil
 }
 
 // ---- 种子 ----
@@ -245,7 +254,7 @@ func TestRechargeSubmit(t *testing.T) {
 			switch {
 			case err == nil:
 				winners++
-			case errors.Is(err, gptapplication.ErrSubmitConflict):
+			case errors.Is(err, gptapplication.ErrSubmitConflict), errors.Is(err, gptapplication.ErrSubmitNotReady):
 				losers++
 			default:
 				t.Fatalf("unexpected submit error: %v", err)
@@ -477,12 +486,12 @@ func TestRechargeSubmit(t *testing.T) {
 
 	t.Run("can_change_account_requires_all_verified_evidence", func(t *testing.T) {
 		valid := gptcontract.AttemptProof{
-			EvidenceSource:  gptcontract.EvidenceMerchantQuery,
-			TaskID:          1,
-			AttemptNo:       1,
+			EvidenceSource:   gptcontract.EvidenceMerchantQuery,
+			TaskID:           1,
+			AttemptNo:        1,
 			NoOrderCreated:   true,
-			CardNotConsumed: true,
-			GrantTerminated: true,
+			CardNotConsumed:  true,
+			GrantTerminated:  true,
 			NoPendingAttempt: true,
 		}
 		if !gptcontract.CanChangeAccount(valid) {
@@ -508,8 +517,10 @@ func TestRechargeSubmit(t *testing.T) {
 		db := setupSubmitDB(t)
 		merchant := &fakeSubmitMerchant{}
 		gate := &fakeSubmitGate{enabled: true, slot: true}
-		svc := newSubmitService(db, merchant, gate, &fakeSubmitCards{}, nil)
+		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 31, SKUID: 41, CardKey: "PLUS-cdk-8"}}
+		svc := newSubmitService(db, merchant, gate, cards, nil)
 
+		// 本地事实：授权已终止（密文清空）、预留卡仍在、未建单、无在途。
 		task := seedSubmitTask(t, db, struct {
 			status    gptdomain.Status
 			attemptNo int
@@ -517,15 +528,15 @@ func TestRechargeSubmit(t *testing.T) {
 			childID   uint
 			grant     bool
 			target    bool
-		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1008, childID: 2008, grant: true, target: true})
+		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1008, childID: 2008, grant: false, target: true})
 
 		proof := gptcontract.AttemptProof{
-			EvidenceSource:  gptcontract.EvidenceMerchantQuery,
-			TaskID:          task.ID,
-			AttemptNo:       1,
+			EvidenceSource:   gptcontract.EvidenceMerchantQuery,
+			TaskID:           task.ID,
+			AttemptNo:        1,
 			NoOrderCreated:   true,
-			CardNotConsumed: true,
-			GrantTerminated: true,
+			CardNotConsumed:  true,
+			GrantTerminated:  true,
 			NoPendingAttempt: true,
 		}
 		if err := svc.RequestAccountChange(ctx, task.ID, proof); err != nil {
@@ -562,12 +573,12 @@ func TestRechargeSubmit(t *testing.T) {
 		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1009, childID: 2009, grant: true, target: true})
 
 		proof := gptcontract.AttemptProof{
-			EvidenceSource:  gptcontract.EvidenceMerchantQuery,
-			TaskID:          task.ID,
-			AttemptNo:       1,
+			EvidenceSource:   gptcontract.EvidenceMerchantQuery,
+			TaskID:           task.ID,
+			AttemptNo:        1,
 			NoOrderCreated:   false,
-			CardNotConsumed: true,
-			GrantTerminated: true,
+			CardNotConsumed:  true,
+			GrantTerminated:  true,
 			NoPendingAttempt: true,
 		}
 		if err := svc.RequestAccountChange(ctx, task.ID, proof); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
@@ -579,6 +590,149 @@ func TestRechargeSubmit(t *testing.T) {
 		}
 		if reloaded.GrantRefCiphertext == "" {
 			t.Fatalf("old grant must remain after denied change")
+		}
+	})
+
+	validProof := func(taskID uint, attemptNo int) gptcontract.AttemptProof {
+		return gptcontract.AttemptProof{
+			EvidenceSource:   gptcontract.EvidenceMerchantQuery,
+			TaskID:           taskID,
+			AttemptNo:        attemptNo,
+			NoOrderCreated:   true,
+			CardNotConsumed:  true,
+			GrantTerminated:  true,
+			NoPendingAttempt: true,
+		}
+	}
+	validCards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 31, SKUID: 41, CardKey: "PLUS-cdk-9"}}
+
+	t.Run("account_change_denied_when_order_already_created", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		svc := newSubmitService(db, &fakeSubmitMerchant{}, &fakeSubmitGate{enabled: true, slot: true}, validCards, nil)
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1011, childID: 2011, grant: false, target: false})
+		if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+			Update("upstream_uuid", "UP-11").Error; err != nil {
+			t.Fatalf("seed uuid: %v", err)
+		}
+		if err := svc.RequestAccountChange(ctx, task.ID, validProof(task.ID, 1)); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+			t.Fatalf("existing order must be denied, got %v", err)
+		}
+	})
+
+	t.Run("account_change_denied_when_card_consumed", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		svc := newSubmitService(db, &fakeSubmitMerchant{}, &fakeSubmitGate{enabled: true, slot: true}, &fakeSubmitCards{}, nil)
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1012, childID: 2012, grant: false, target: false})
+		if err := svc.RequestAccountChange(ctx, task.ID, validProof(task.ID, 1)); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+			t.Fatalf("consumed card must be denied, got %v", err)
+		}
+	})
+
+	t.Run("account_change_denied_when_grant_not_revoked", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		svc := newSubmitService(db, &fakeSubmitMerchant{}, &fakeSubmitGate{enabled: true, slot: true}, validCards, nil)
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1013, childID: 2013, grant: true, target: false})
+		if err := svc.RequestAccountChange(ctx, task.ID, validProof(task.ID, 1)); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+			t.Fatalf("active grant must be denied, got %v", err)
+		}
+	})
+
+	t.Run("account_change_denied_when_attempt_in_flight", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		svc := newSubmitService(db, &fakeSubmitMerchant{}, &fakeSubmitGate{enabled: true, slot: true}, validCards, nil)
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusSubmitting, attemptNo: 1, parentID: 1014, childID: 2014, grant: false, target: false})
+		if err := svc.RequestAccountChange(ctx, task.ID, validProof(task.ID, 1)); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+			t.Fatalf("in-flight attempt must be denied, got %v", err)
+		}
+	})
+
+	t.Run("gate_slot_error_keeps_task_queued", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-15"}}
+		gate := &fakeSubmitGate{enabled: true, slot: true, slotErr: errors.New("slot store unavailable")}
+		svc := newSubmitService(db, merchant, gate, &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: "PLUS-cdk-15"}}, nil)
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1015, childID: 2015, grant: true, target: true})
+		if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptapplication.ErrSubmitBusy) {
+			t.Fatalf("slot error must be busy, got %v", err)
+		}
+		if merchant.calls() != 0 {
+			t.Fatalf("slot error must not call merchant, calls=%d", merchant.calls())
+		}
+		if reloaded := reloadSubmitTask(t, db, task.ID); reloaded.Status != gptdomain.StatusQueued {
+			t.Fatalf("task must stay queued, got %s", reloaded.Status)
+		}
+	})
+
+	t.Run("manual_review_failure_raises_alert", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{err: gptcontract.ErrMerchantRejected}
+		gate := &fakeSubmitGate{enabled: true, slot: true}
+		alerts := &fakeSubmitAlerts{}
+		realStore := gptgormstore.New(db, testSubmitSecret)
+		svc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+			Store:    &manualReviewFailStore{Store: realStore},
+			Merchant: merchant,
+			Gate:     gate,
+			Cards:    &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: "PLUS-cdk-16"}},
+			Alerts:   alerts,
+			Reader:   &fakeSubmitSnapshotReader{},
+			Secret:   testSubmitSecret,
+			Now:      time.Now().UTC,
+		})
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1016, childID: 2016, grant: true, target: true})
+		if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptcontract.ErrMerchantRejected) {
+			t.Fatalf("upstream error must surface, got %v", err)
+		}
+		found := false
+		for _, kind := range alerts.kinds() {
+			if kind == "manual_review_failed" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("manual review store failure must raise alert, kinds=%v", alerts.kinds())
 		}
 	})
 

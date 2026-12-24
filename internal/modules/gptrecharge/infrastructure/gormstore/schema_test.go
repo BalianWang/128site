@@ -300,6 +300,7 @@ func TestRechargeSchema(t *testing.T) {
 			{domain.StatusAwaitingAuth, domain.StatusRefundPending},
 			{domain.StatusQueued, domain.StatusSubmitting},
 			{domain.StatusQueued, domain.StatusAwaitingAuth},
+			{domain.StatusAwaitingAuth, domain.StatusAwaitingAuth},
 			{domain.StatusSubmitting, domain.StatusProcessing},
 			{domain.StatusProcessing, domain.StatusVerification},
 			{domain.StatusVerification, domain.StatusSucceeded},
@@ -318,6 +319,7 @@ func TestRechargeSchema(t *testing.T) {
 			{domain.StatusAwaitingAuth, domain.StatusProcessing},
 			{domain.StatusClosed, domain.StatusAwaitingAuth},
 			{domain.StatusSucceeded, domain.StatusClosed},
+			{domain.StatusQueued, domain.StatusManualReview},
 		}
 		for _, tc := range rejected {
 			if domain.CanTransition(tc.from, tc.to) {

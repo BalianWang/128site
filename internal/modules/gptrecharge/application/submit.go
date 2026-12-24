@@ -150,7 +150,7 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		IdempotencyKey: idemKey,
 		CardKey:        card.CardKey,
 		Email:          email,
-		AccountID:     strings.TrimSpace(*task.TargetAccountID),
+		AccountID:      strings.TrimSpace(*task.TargetAccountID),
 	}
 
 	accepted, err := s.merchant.Create(ctx, input)
@@ -172,7 +172,7 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	}
 	if !recorded {
 		// 代次已被推进：迟到受理回包不得覆盖当前事实，留证冻结并告警。
-		_, _ = s.store.FreezeLateEvidence(task.ID, task.AttemptNo, "accepted_stale_generation", accepted.UpstreamUUID, now)
+		_, _ = s.store.FreezeLateEvidence(task.ID, task.Version+1, gptdomain.StatusSubmitting, task.AttemptNo, "accepted_stale_generation", accepted.UpstreamUUID, now)
 		s.alert("accepted_stale_generation", task.ID, task.AttemptNo, accepted.UpstreamUUID)
 	}
 	return nil
@@ -192,7 +192,7 @@ func (s *SubmitService) ResolveUnknown(_ context.Context, taskID uint, attempt u
 	if uint64(task.AttemptNo) != attempt {
 		return ErrStaleAttempt
 	}
-	if task.Status != gptdomain.StatusSubmitting && task.Status != gptdomain.StatusQueued {
+	if task.Status != gptdomain.StatusSubmitting {
 		return ErrSubmitNotReady
 	}
 	reason = strings.TrimSpace(reason)
@@ -228,7 +228,7 @@ func (s *SubmitService) RecordLateEvidence(_ context.Context, taskID uint, attem
 	if reason == "" {
 		reason = "late_evidence"
 	}
-	frozen, err := s.store.FreezeLateEvidence(task.ID, attemptNo, reason, truncate(evidenceRef, 250), now)
+	frozen, err := s.store.FreezeLateEvidence(task.ID, task.Version, task.Status, attemptNo, reason, truncate(evidenceRef, 250), now)
 	if err != nil {
 		return err
 	}
@@ -240,15 +240,16 @@ func (s *SubmitService) RecordLateEvidence(_ context.Context, taskID uint, attem
 }
 
 func (s *SubmitService) requireAttributed(parentOrderID uint) error {
+	if s.reader == nil {
+		return ErrSubmitInvalid
+	}
 	receipt, err := s.store.GetAttributedReceipt(parentOrderID)
 	if err != nil || receipt == nil {
 		return ErrSubmitInvalid
 	}
-	if s.reader != nil {
-		snapshot, err := s.reader.GetRechargeOrderSnapshot(parentOrderID)
-		if err != nil || snapshot.BizType != constants.FulfillmentTypeGPTRecharge {
-			return ErrSubmitInvalid
-		}
+	snapshot, err := s.reader.GetRechargeOrderSnapshot(parentOrderID)
+	if err != nil || snapshot.BizType != constants.FulfillmentTypeGPTRecharge {
+		return ErrSubmitInvalid
 	}
 	return nil
 }
@@ -276,7 +277,10 @@ func (s *SubmitService) decryptContact(task *gptdomain.Task) (string, error) {
 }
 
 func (s *SubmitService) markManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) {
-	_, _ = s.store.MarkManualReview(id, expectedVersion, attemptNo, reason, evidenceRef, now)
+	marked, err := s.store.MarkManualReview(id, expectedVersion, attemptNo, reason, evidenceRef, now)
+	if err != nil || !marked {
+		s.alert("manual_review_failed", id, attemptNo, reason)
+	}
 }
 
 func (s *SubmitService) alert(kind string, taskID uint, attemptNo int, detail string) {
