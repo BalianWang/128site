@@ -1847,6 +1847,9 @@
       "closed": "Order closed",
       "refunded": "Refunded",
       "unknown": "Unknown status"
-    }
+    },
+    "refLabel": "Authorization reference",
+    "refPlaceholder": "Paste the authorization reference from the upstream authorization page",
+    "refRequired": "Please enter the authorization reference"
   }
 }

@@ -1,5 +1,10 @@
 import { computed, ref } from 'vue'
-import type { GptRechargeAPI, RechargeOrderSummary } from '../api'
+import type {
+  GptRechargeAPI,
+  RechargeChallenge,
+  RechargeGrantPreview,
+  RechargeOrderSummary,
+} from '../api'
 import {
   buyerStage,
   isTerminalRechargeStatus,
@@ -9,6 +14,22 @@ import {
 } from '../utils/rechargeStage.ts'
 
 export type RechargeViewState = 'loading' | 'recover' | 'detail' | 'empty' | 'error'
+
+/**
+ * 后端授权动作词表（与后端 allowed_actions 逐字对齐）。
+ * can() 只判定「后端是否授权该动作」，不在这里复制订单状态白名单；
+ * 状态→阶段聚合仍由 rechargeStage 纯函数负责。
+ */
+export const RECHARGE_ACTIONS = [
+  'pay',
+  'recheck',
+  'issue_recovery_code',
+  'preview_grant',
+  'confirm_grant',
+  'change_account',
+] as const
+
+export type RechargeAction = (typeof RECHARGE_ACTIONS)[number]
 
 export interface RechargeOrderDeps {
   api: GptRechargeAPI
@@ -25,6 +46,10 @@ export interface RechargeOrderDeps {
 /**
  * 充值订单页状态机：回跳落地、找回、支付/查单/授权/换号与轮询。
  * API 与路由入参经依赖注入，便于在 node 下用伪传输断言调用与落地状态。
+ *
+ * 授权链：进入待授权态 → challenge 签发一次性 challenge_id → 填写上游授权引用
+ * ref → previewGrant({ ref }) 预览脱敏账号 → confirmGrant({ challenge_id }) 入队。
+ * 授权是否成功只以后端返回为准，前端不自报成功。
  */
 export function useRechargeOrder(deps: RechargeOrderDeps) {
   const { api, t, query, params } = deps
@@ -39,7 +64,14 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   const recoverError = ref('')
   const recoverForm = ref({ contact: '', code: '' })
   const recoveryCode = ref('')
+  /** 预览到的授权目标脱敏串（account_masked / email_masked）。 */
   const grantTarget = ref('')
+  /** 买家从上游授权流程拿到的授权引用（必填，trim 后非空）。 */
+  const grantRef = ref('')
+  /** 最近一次 challenge 签发的挑战 ID；空串表示尚无有效挑战。 */
+  const challengeId = ref('')
+  /** 授权区块内的可见错误（不顶掉订单级 error）。 */
+  const grantError = ref('')
   const copied = ref(false)
   let pollTimer: ReturnType<typeof setInterval> | null = null
 
@@ -64,9 +96,9 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     return map[resolveRechargeStage(order.value?.status ?? '', isPaid.value)] || 'neutral'
   })
 
+  /** 动作是否被后端允许；判定依据仅为 allowed_actions 词表，不复制状态白名单。 */
   const can = (action: string): boolean => {
     const allowed = order.value?.allowed_actions ?? []
-    if (allowed.length === 0) return false
     return allowed.includes(action)
   }
 
@@ -108,6 +140,13 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     pollTimer = timers.setInterval(() => void reloadCurrent(), 15000)
   }
 
+  const resetGrantState = () => {
+    grantTarget.value = ''
+    grantRef.value = ''
+    challengeId.value = ''
+    grantError.value = ''
+  }
+
   const loadOrder = async (orderNo: string, opts?: { silent?: boolean }) => {
     // 已有订单数据时静默刷新，不重置到骨架屏；仅首屏加载进入 loading
     const firstLoad = order.value === null
@@ -115,12 +154,19 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     error.value = ''
     try {
       const response = await api.getOrder(orderNo)
-      order.value = (response.data.data as RechargeOrderSummary) ?? null
+      const data = (response.data?.data ?? null) as RechargeOrderSummary | null
+      // 换单或摘要缺失时清空旧的授权/找回码状态，避免串单残留
+      if (!data || data.order_no !== order.value?.order_no) resetGrantState()
+      order.value = data ?? null
       viewState.value = order.value ? 'detail' : 'empty'
       if (order.value && !isTerminalRechargeStatus(order.value.status, isPaid.value)) {
         startPolling()
       } else {
         stopPolling()
+      }
+      // 进入待授权态即预签一次性挑战；失败不阻断渲染，后续预览/确认可重试
+      if (can('preview_grant') || can('confirm_grant')) {
+        void ensureChallenge()
       }
     } catch (err: any) {
       error.value = resolveErrorMessage(err)
@@ -210,41 +256,71 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     }
   }
 
+  /** 预签（或重签）一次性授权挑战；已有有效挑战时直接复用。 */
+  const ensureChallenge = async (): Promise<boolean> => {
+    if (!order.value) return false
+    if (challengeId.value) return true
+    grantError.value = ''
+    try {
+      const response = await api.challenge(order.value.order_no)
+      const data = (response.data?.data ?? {}) as RechargeChallenge
+      challengeId.value = data.challenge_id || ''
+      return Boolean(challengeId.value)
+    } catch (err: any) {
+      grantError.value = resolveErrorMessage(err)
+      return false
+    }
+  }
+
   const handlePreviewGrant = async () => {
-    if (!order.value) return
+    if (!order.value || acting.value) return
+    const ref = grantRef.value.trim()
+    if (!ref) {
+      grantError.value = t('gptRecharge.refRequired')
+      return
+    }
     acting.value = true
     try {
-      const response = await api.previewGrant(order.value.order_no, {})
-      const data = response.data.data || {}
-      grantTarget.value = data.target_masked || data.target || ''
+      if (!(await ensureChallenge())) return
+      const response = await api.previewGrant(order.value.order_no, { ref })
+      const data = (response.data?.data ?? {}) as RechargeGrantPreview
+      grantTarget.value = data.account_masked || data.email_masked || ''
     } catch (err: any) {
-      error.value = resolveErrorMessage(err)
+      grantError.value = resolveErrorMessage(err)
     } finally {
       acting.value = false
     }
   }
 
   const handleConfirmGrant = async () => {
-    if (!order.value) return
+    if (!order.value || acting.value) return
     acting.value = true
     try {
-      await api.confirmGrant(order.value.order_no, {})
-      grantTarget.value = ''
+      if (!challengeId.value && !(await ensureChallenge())) return
+      const response = await api.confirmGrant(order.value.order_no, {
+        challenge_id: challengeId.value,
+      })
+      const data = response.data.data || {}
+      if (data.confirmed !== true) {
+        grantError.value = t('gptRecharge.errors.generic')
+        return
+      }
+      resetGrantState()
       recoveryCode.value = ''
       await reloadCurrent()
     } catch (err: any) {
-      error.value = resolveErrorMessage(err)
+      grantError.value = resolveErrorMessage(err)
     } finally {
       acting.value = false
     }
   }
 
   const handleChangeAccount = async () => {
-    if (!order.value) return
+    if (!order.value || acting.value) return
     acting.value = true
     try {
-      await api.changeAccount(order.value.order_no, {})
-      grantTarget.value = ''
+      await api.changeAccount(order.value.order_no)
+      resetGrantState()
       recoveryCode.value = ''
       await reloadCurrent()
     } catch (err: any) {
@@ -264,6 +340,9 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     recoverForm,
     recoveryCode,
     grantTarget,
+    grantRef,
+    challengeId,
+    grantError,
     copied,
     isPaid,
     isClosed,
@@ -281,6 +360,7 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     handlePreviewGrant,
     handleConfirmGrant,
     handleChangeAccount,
+    ensureChallenge,
     stopPolling,
   }
 }

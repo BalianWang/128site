@@ -109,6 +109,40 @@ export function validateUnpaidResolution(input: UnpaidResolutionInput): { ok: bo
   return { ok: missing.length === 0, missing }
 }
 
+/**
+ * 将 datetime-local 文本 / 时间字符串解析为 RFC3339（UTC ISO 8601）；
+ * 非法或空值返回 null。后端只做格式校验，前端提交前保证合法。
+ */
+export function toRfc3339(raw: string | undefined | null): string | null {
+  const text = String(raw ?? '').trim()
+  if (!text) return null
+  const date = new Date(text)
+  if (Number.isNaN(date.getTime())) return null
+  return date.toISOString()
+}
+
+export interface RechargeProofInput {
+  original_trade_no: string
+  amount: string
+  currency: string
+  verified_at?: string
+  evidence_ref: string
+}
+
+/** 退款凭证本地校验：必填缺失进 missing；verified_at 填写时必须为合法时间。 */
+export function validateRechargeProof(
+  input: RechargeProofInput,
+): { ok: boolean; missing: string[]; invalid: string[] } {
+  const missing: string[] = []
+  const invalid: string[] = []
+  if (!input.original_trade_no.trim()) missing.push('original_trade_no')
+  if (!input.amount.trim()) missing.push('amount')
+  if (!input.currency.trim()) missing.push('currency')
+  if (!input.evidence_ref.trim()) missing.push('evidence_ref')
+  if (input.verified_at && toRfc3339(input.verified_at) === null) invalid.push('verified_at')
+  return { ok: missing.length === 0 && invalid.length === 0, missing, invalid }
+}
+
 /** 订单列表筛选参数：空值不下发，保证后端不收到空字符串。 */
 export function buildOrderListParams(
   filters: { status?: string; contact?: string; created_from?: string; created_to?: string },

@@ -1080,12 +1080,14 @@ export const messages = {
         },
         review: {
           attempt: '当前提交代次',
+          reason: '复核结论（必填）',
+          reasonRequired: '请填写复核结论',
           evidenceRef: '经验证的证据引用',
         },
         proof: {
           originalTradeNo: '原渠道交易号',
           amount: '退款金额（全额）',
-          verifiedAt: '渠道核验时间',
+          verifiedAt: '渠道核验时间（可选）',
           evidenceRef: '渠道回执引用（脱敏）',
           channelRefundNo: '渠道退款流水号（可选）',
           channelTerminated: '渠道已终止该笔退款且确证未退',
@@ -5956,12 +5958,14 @@ export const messages = {
         },
         review: {
           attempt: '當前提交代次',
+          reason: '複核結論（必填）',
+          reasonRequired: '請填寫複核結論',
           evidenceRef: '經驗證的證據引用',
         },
         proof: {
           originalTradeNo: '原渠道交易號',
           amount: '退款金額（全額）',
-          verifiedAt: '渠道核驗時間',
+          verifiedAt: '渠道核驗時間（可選）',
           evidenceRef: '渠道回執引用（脫敏）',
           channelRefundNo: '渠道退款流水號（可選）',
           channelTerminated: '渠道已終止該筆退款且確證未退',
@@ -10832,12 +10836,14 @@ export const messages = {
         },
         review: {
           attempt: 'Current attempt',
+          reason: 'Review conclusion (required)',
+          reasonRequired: 'Please enter the review conclusion',
           evidenceRef: 'Verified evidence reference',
         },
         proof: {
           originalTradeNo: 'Original channel trade no.',
           amount: 'Refund amount (full)',
-          verifiedAt: 'Channel verification time',
+          verifiedAt: 'Channel verification time (optional)',
           evidenceRef: 'Channel receipt reference (redacted)',
           channelRefundNo: 'Channel refund reference no. (optional)',
           channelTerminated: 'Channel terminated this refund and confirms it was not paid',

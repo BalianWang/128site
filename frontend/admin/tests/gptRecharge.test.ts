@@ -13,6 +13,8 @@ import {
   isRefundableTaskStatus,
   isSettleEligible,
   permissionKeys,
+  toRfc3339,
+  validateRechargeProof,
   validateUnpaidResolution,
 } from '../src/utils/gptRecharge'
 
@@ -121,6 +123,44 @@ describe('unpaid resolution evidence validation', () => {
   })
 })
 
+describe('refund proof validation', () => {
+  const base = {
+    original_trade_no: 'T-1',
+    amount: '100.00',
+    currency: 'CNY',
+    evidence_ref: 'EPAY-REF-1',
+  }
+
+  it('requires trade no / amount / currency / evidence ref, and treats verified_at as optional', () => {
+    const ok = validateRechargeProof(base)
+    expect(ok.ok).toBe(true)
+    expect(ok.missing).toEqual([])
+    expect(ok.invalid).toEqual([])
+
+    const missing = validateRechargeProof({ ...base, original_trade_no: '', amount: '', currency: '', evidence_ref: '' })
+    expect(missing.ok).toBe(false)
+    expect(missing.missing).toEqual(['original_trade_no', 'amount', 'currency', 'evidence_ref'])
+  })
+
+  it('rejects an unparseable verified_at but accepts a valid RFC3339 value', () => {
+    const invalid = validateRechargeProof({ ...base, verified_at: 'not-a-date' })
+    expect(invalid.ok).toBe(false)
+    expect(invalid.invalid).toContain('verified_at')
+
+    const good = validateRechargeProof({ ...base, verified_at: '2026-12-25T08:00:00Z' })
+    expect(good.ok).toBe(true)
+  })
+
+  it('toRfc3339 returns null for empty/invalid values and an ISO string otherwise', () => {
+    expect(toRfc3339('')).toBeNull()
+    expect(toRfc3339(null)).toBeNull()
+    expect(toRfc3339(undefined)).toBeNull()
+    expect(toRfc3339('not-a-date')).toBeNull()
+    const iso = toRfc3339('2026-12-25T08:00:00Z')
+    expect(iso).toBe('2026-12-25T08:00:00.000Z')
+  })
+})
+
 describe('order list params', () => {
   it('maps filters and pagination, dropping empty values', () => {
     const params = buildOrderListParams(
@@ -178,12 +218,12 @@ describe('gpt recharge admin API contract', () => {
     expect(api.post).toHaveBeenCalledWith('/admin/gpt-recharge/orders/101/contact', {})
   })
 
-  it('queries the original order and sends the current attempt number on review', async () => {
+  it('queries the original order and sends a non-empty review reason on review', async () => {
     await gptRechargeAPI.queryOrder(101)
     expect(api.post).toHaveBeenCalledWith('/admin/gpt-recharge/orders/101/query', {})
-    await gptRechargeAPI.reviewOrder(101, { attempt_no: 2, evidence_ref: 'EPAY-REF-1' })
+    await gptRechargeAPI.reviewOrder(101, { reason: '渠道已核验，落账', evidence_ref: 'EPAY-REF-1' })
     expect(api.post).toHaveBeenCalledWith('/admin/gpt-recharge/orders/101/review', {
-      attempt_no: 2,
+      reason: '渠道已核验，落账',
       evidence_ref: 'EPAY-REF-1',
     })
   })
@@ -557,6 +597,35 @@ describe('gpt recharge admin page', () => {
     const closed = rowFor('RGP-102')
     expect(reviewable?.textContent).toContain('2')
     expect(buttonIn(closed, 'admin.gptRecharge.actions.review')).toBeUndefined()
+  })
+
+  it('review blocks submission until a non-empty reason is provided, then sends it', async () => {
+    granted.add(permissionKeys.orderReview)
+    mountPage()
+    await flush()
+    buttonIn(rowFor('RGP-101'), 'admin.gptRecharge.actions.review')!.click()
+    await vi.waitFor(() => {
+      if (!document.body.querySelector('[role="dialog"]')) throw new Error('review dialog not open')
+    })
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement
+    const submitBtn = [...dialog.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('admin.common.confirm'),
+    ) as HTMLButtonElement
+    expect(submitBtn.disabled).toBe(true)
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/orders/101/review', expect.anything())
+
+    const reasonInput = dialog.querySelector<HTMLTextAreaElement>('#gpt-review-reason')!
+    reasonInput.value = '渠道已核验，落账'
+    reasonInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    expect(submitBtn.disabled).toBe(false)
+    submitBtn.click()
+    await vi.waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        '/admin/gpt-recharge/orders/101/review',
+        expect.objectContaining({ reason: '渠道已核验，落账' }),
+      ),
+    )
   })
 
   it('submits a fund action only once despite repeated clicks', async () => {

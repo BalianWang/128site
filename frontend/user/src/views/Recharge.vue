@@ -60,7 +60,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { usePageSeo } from '../composables/usePageSeo'
-import { gptRechargeAPI, type RechargePlanItem } from '../api'
+import { gptRechargeAPI, parsePlanCatalog, type RechargePlanItem } from '../api'
 import { reuseOrCreateRequestKey } from '../utils/rechargeStage'
 
 const { t } = useI18n()
@@ -96,7 +96,7 @@ const loadPlans = async () => {
   try {
     await gptRechargeAPI.establishBrowser()
     const response = await gptRechargeAPI.plans()
-    plans.value = (response.data.data as RechargePlanItem[]) ?? []
+    plans.value = parsePlanCatalog(response.data?.data)
     const [firstPlan] = plans.value
     if (plans.value.length === 1 && firstPlan) selectedId.value = firstPlan.sku_id
   } catch (err: any) {

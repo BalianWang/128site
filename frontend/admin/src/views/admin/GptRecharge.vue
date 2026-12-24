@@ -14,6 +14,8 @@ import {
   canReverseReceipt,
   isSettleEligible,
   permissionKeys,
+  toRfc3339,
+  validateRechargeProof,
   validateUnpaidResolution,
 } from '@/utils/gptRecharge'
 import { Button } from '@/components/ui/button'
@@ -133,22 +135,27 @@ const handleRevealContact = async (order: RechargeTaskItem) => {
 // ── 任务级动作：人工查单 / 复核登记证据 ──────────────────────────────────────
 
 const reviewTarget = ref<RechargeTaskItem | null>(null)
+const reviewReason = ref('')
 const reviewEvidence = ref('')
 const reviewBusy = ref(false)
 
 const openReview = (order: RechargeTaskItem) => {
   reviewTarget.value = order
+  reviewReason.value = ''
   reviewEvidence.value = ''
   actionError.value = ''
 }
 
+const reviewValidation = () => reviewReason.value.trim().length > 0
+
 const submitReview = async () => {
   if (!reviewTarget.value || reviewBusy.value || orderFrozen(reviewTarget.value)) return
+  if (!reviewValidation()) return
   reviewBusy.value = true
   actionError.value = ''
   try {
     await gptRechargeAPI.reviewOrder(reviewTarget.value.id, {
-      attempt_no: reviewTarget.value.attempt_no,
+      reason: reviewReason.value.trim(),
       evidence_ref: reviewEvidence.value.trim() || undefined,
     })
     reviewTarget.value = null
@@ -250,10 +257,14 @@ const openReversal = (receipt: RechargeReceiptItem) => openProofWithConfirm(rece
 const openResolve = (receipt: RechargeReceiptItem) => openProofWithConfirm(receipt, 'resolve')
 
 const proofValidation = () => {
-  const missing: string[] = []
-  if (!proofForm.original_trade_no.trim()) missing.push('original_trade_no')
-  if (!proofForm.verified_at) missing.push('verified_at')
-  if (!proofForm.evidence_ref.trim()) missing.push('evidence_ref')
+  const proof = validateRechargeProof({
+    original_trade_no: proofForm.original_trade_no,
+    amount: proofForm.amount,
+    currency: proofForm.currency,
+    verified_at: proofForm.verified_at,
+    evidence_ref: proofForm.evidence_ref,
+  })
+  const missing = [...proof.missing]
   if (proofMode.value === 'resolve') {
     const unpaid = validateUnpaidResolution({
       channel_terminated: proofForm.channel_terminated,
@@ -261,7 +272,7 @@ const proofValidation = () => {
     })
     missing.push(...unpaid.missing)
   }
-  return { ok: missing.length === 0, missing }
+  return { ok: missing.length === 0 && proof.invalid.length === 0, missing }
 }
 
 const submitProof = async () => {
@@ -270,12 +281,13 @@ const submitProof = async () => {
   if (!validation.ok) return
   proofBusy.value = true
   actionError.value = ''
+  const verifiedAt = toRfc3339(proofForm.verified_at)
   const body = {
     refund_request_no: proofTarget.value.refund_request_no || undefined,
     original_trade_no: proofForm.original_trade_no,
     amount: proofForm.amount,
     currency: proofForm.currency,
-    verified_at: proofForm.verified_at,
+    verified_at: verifiedAt ?? undefined,
     evidence_ref: proofForm.evidence_ref.trim(),
     channel_refund_no: proofForm.channel_refund_no.trim() || undefined,
     ...(proofMode.value === 'resolve'
@@ -688,13 +700,22 @@ onMounted(() => {
             {{ t('admin.gptRecharge.table.orderNo') }}: {{ reviewTarget?.order_no || '-' }}
           </div>
           <div>
+            <Label for="gpt-review-reason">{{ t('admin.gptRecharge.review.reason') }}</Label>
+            <Textarea
+              id="gpt-review-reason"
+              v-model="reviewReason"
+              rows="2"
+              :placeholder="t('admin.gptRecharge.review.reasonRequired')"
+            />
+          </div>
+          <div>
             <Label for="gpt-review-evidence">{{ t('admin.gptRecharge.review.evidenceRef') }}</Label>
             <Textarea id="gpt-review-evidence" v-model="reviewEvidence" rows="3" />
           </div>
           <div v-if="actionError" role="alert" class="text-sm text-destructive">{{ actionError }}</div>
           <div class="flex justify-end gap-2">
             <Button variant="outline" :disabled="reviewBusy" @click="reviewTarget = null">{{ t('admin.common.cancel') }}</Button>
-            <Button :disabled="reviewBusy" @click="submitReview">{{ t('admin.common.confirm') }}</Button>
+            <Button :disabled="reviewBusy || !reviewValidation()" @click="submitReview">{{ t('admin.common.confirm') }}</Button>
           </div>
         </div>
       </DialogScrollContent>

@@ -1847,6 +1847,9 @@
       "closed": "訂單已關閉",
       "refunded": "已退款",
       "unknown": "狀態未知"
-    }
+    },
+    "refLabel": "授權引用",
+    "refPlaceholder": "在授權頁面獲得的授權引用，貼到這裡",
+    "refRequired": "請填寫授權引用"
   }
 }

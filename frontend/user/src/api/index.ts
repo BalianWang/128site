@@ -6,7 +6,14 @@ export type { ApiResponse } from './client'
 import { api as rechargeClient } from './client'
 import { createGptRechargeAPI } from './gptRecharge.ts'
 export const gptRechargeAPI = createGptRechargeAPI(rechargeClient)
-export type { RechargePlanItem, RechargeOrderSummary, GptRechargeAPI } from './gptRecharge.ts'
+export { parsePlanCatalog } from './gptRecharge.ts'
+export type {
+  RechargePlanItem,
+  RechargeOrderSummary,
+  RechargeChallenge,
+  RechargeGrantPreview,
+  GptRechargeAPI,
+} from './gptRecharge.ts'
 
 // Re-export all types
 export type {

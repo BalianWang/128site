@@ -3,6 +3,7 @@
  * 端点表以执行计划 T13「路由与权限约定」为准：沿用 /api/v1 前缀，前台路径加 /gpt-recharge。
  * 所有匿名访问走同站凭据 Cookie（浏览器凭证摘要 + 访问版本），不携带登录态。
  *
+ * 线协议字段名以后端 DTO 为准（snake_case）；缺失字段读取为 undefined，不抛错。
  * http 传输由组合根（api/index.ts）注入真实 client；本模块不静态绑定 client，
  * 以便纯函数/参数级测试在 node 下用伪传输直接断言。
  */
@@ -20,6 +21,8 @@ export interface RechargePlanItem {
 export interface RechargeOrderSummary {
     order_no: string
     sku_code: string
+    /** 套餐展示名（后端补齐后返回；缺失时回退 sku_code） */
+    sku?: string
     amount: string
     currency: string
     status: string
@@ -27,6 +30,21 @@ export interface RechargeOrderSummary {
     allowed_actions: string[]
     contact_masked?: string
     target_masked?: string
+}
+
+/** 一次性授权挑战响应（POST .../challenge）。 */
+export interface RechargeChallenge {
+    challenge_id: string
+    order_id?: string | number
+    access_version?: number
+    attempt_no?: number
+    expires_at?: string
+}
+
+/** 授权目标脱敏预览响应（POST .../preview-grant）。 */
+export interface RechargeGrantPreview {
+    email_masked?: string
+    account_masked?: string
 }
 
 export interface RechargeRecoverInput {
@@ -49,9 +67,15 @@ const SAME_ORIGIN = { credentials: 'same-origin' } as const
 
 const encodeOrderNo = (orderNo: string) => encodeURIComponent(orderNo)
 
+/** 解包套餐目录：data.data.plans 非数组（缺失 / 空 / 结构不符）时归为空数组，不抛错。 */
+export function parsePlanCatalog(raw: unknown): RechargePlanItem[] {
+  const plans = (raw as { plans?: unknown } | null | undefined)?.plans
+  return Array.isArray(plans) ? (plans as RechargePlanItem[]) : []
+}
+
 export function createGptRechargeAPI(http: RechargeHttp) {
     return {
-        /** 启用套餐与可售标记；同时建立安全 Cookie。 */
+        /** 启用套餐与可售标记；同时建立安全 Cookie。响应 data = { plans: RechargePlanItem[] }。 */
         plans: () => http.get('/gpt-recharge/plans', SAME_ORIGIN),
 
         /** 显式建立/刷新浏览器安全凭证 Cookie。 */
@@ -76,7 +100,7 @@ export function createGptRechargeAPI(http: RechargeHttp) {
         recheck: (orderNo: string) =>
             http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/recheck`, {}, SAME_ORIGIN),
 
-        /** 持单人签发一次性找回码（仅显示一次）。 */
+        /** 持单人签发一次性找回码（仅显示一次）。空体；响应 data = { recovery_code }。 */
         issueRecoveryCode: (orderNo: string) =>
             http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/recovery-code`, {}, SAME_ORIGIN),
 
@@ -84,21 +108,21 @@ export function createGptRechargeAPI(http: RechargeHttp) {
         recover: (body: RechargeRecoverInput) =>
             http.post('/gpt-recharge/recover', body, SAME_ORIGIN),
 
-        /** 发起一次性授权挑战。 */
-        challenge: (orderNo: string, body: Record<string, unknown>) =>
-            http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/challenge`, body, SAME_ORIGIN),
+        /** 发起一次性授权挑战。空体；响应 data = { challenge_id, order_id, access_version, attempt_no, expires_at }。 */
+        challenge: (orderNo: string) =>
+            http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/challenge`, {}, SAME_ORIGIN),
 
-        /** 授权目标账号脱敏预览。 */
-        previewGrant: (orderNo: string, body: Record<string, unknown>) =>
+        /** 授权目标账号脱敏预览。body = { ref }（上游授权引用，必填非空）。 */
+        previewGrant: (orderNo: string, body: { ref: string }) =>
             http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/preview-grant`, body, SAME_ORIGIN),
 
-        /** 确认授权并入队。 */
-        confirmGrant: (orderNo: string, body: Record<string, unknown>) =>
+        /** 确认授权并入队。body = { challenge_id }（必须为最近一次 challenge 签发的挑战 ID）。 */
+        confirmGrant: (orderNo: string, body: { challenge_id: string }) =>
             http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/confirm-grant`, body, SAME_ORIGIN),
 
-        /** 安全撤销/换号。 */
-        changeAccount: (orderNo: string, body: Record<string, unknown>) =>
-            http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/change-account`, body, SAME_ORIGIN),
+        /** 安全撤销/换号。空体；响应 data = { submitted: true }。 */
+        changeAccount: (orderNo: string) =>
+            http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/change-account`, {}, SAME_ORIGIN),
     }
 }
 

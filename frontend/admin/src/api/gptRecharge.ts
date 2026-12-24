@@ -82,7 +82,8 @@ export interface RechargeRefundProofPayload {
   /** 全额退款：金额取收款行实收额，前端不提供金额覆盖输入。 */
   amount: string
   currency: string
-  verified_at: string
+  /** 渠道核验时间，可选；填写时必须为合法 RFC3339（ISO 8601）。 */
+  verified_at?: string
   evidence_ref: string
   channel_refund_no?: string
   channel_terminated?: boolean
@@ -90,7 +91,8 @@ export interface RechargeRefundProofPayload {
 }
 
 export interface RechargeReviewPayload {
-  attempt_no: number
+  /** 人工复核结论（后端必填，空串即 400）。 */
+  reason: string
   evidence_ref?: string
 }
 

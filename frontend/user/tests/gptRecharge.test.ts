@@ -166,6 +166,10 @@ const makeFakeHttp = (opts: FakeHttpOptions = {}) => {
       if (opts.recoverError && path === '/gpt-recharge/recover') throw opts.recoverError
       if (path === '/gpt-recharge/recover') return { data: { data: opts.recoverData ?? {} } }
       if (path.endsWith('/recovery-code')) return { data: { data: { recovery_code: 'RC-128' } } }
+      if (path.endsWith('/challenge')) return { data: { data: { challenge_id: 'ch-1' } } }
+      if (path.endsWith('/preview-grant')) return { data: { data: { account_masked: 'acc***' } } }
+      if (path.endsWith('/confirm-grant')) return { data: { data: { confirmed: true } } }
+      if (path.endsWith('/change-account')) return { data: { data: { submitted: true } } }
       return { data: { data: {} } }
     },
   }
@@ -232,13 +236,13 @@ test('API：套餐列表与浏览器凭证建立的方法/路径/凭据', async 
   assert.ok(calls.every((c) => c.credentials === 'same-origin'))
 })
 
-test('API：查单 / 签发找回码 / 授权预览 / 确认授权 / 换号的方法与路径', async () => {
+test('API：查单 / 找回码 / 授权链的方法与路径；空体与 {ref}/{challenge_id} 体契约', async () => {
   const { api, calls } = makeFakeHttp()
   await api.recheck('R2026001')
   await api.issueRecoveryCode('R2026001')
-  await api.previewGrant('R2026001', {})
-  await api.confirmGrant('R2026001', {})
-  await api.changeAccount('R2026001', {})
+  await api.previewGrant('R2026001', { ref: 'auth-ref-1' })
+  await api.confirmGrant('R2026001', { challenge_id: 'ch-1' })
+  await api.changeAccount('R2026001')
   assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), [
     'POST /gpt-recharge/orders/R2026001/recheck',
     'POST /gpt-recharge/orders/R2026001/recovery-code',
@@ -247,7 +251,12 @@ test('API：查单 / 签发找回码 / 授权预览 / 确认授权 / 换号的�
     'POST /gpt-recharge/orders/R2026001/change-account',
   ])
   assert.ok(calls.every((c) => c.credentials === 'same-origin'))
-  assert.ok(calls.every((c) => c.body && Object.keys(c.body).length === 0))
+  const byPath = Object.fromEntries(calls.map((c) => [c.path, c]))
+  assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/recheck'].body, {})
+  assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/recovery-code'].body, {})
+  assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/preview-grant'].body, { ref: 'auth-ref-1' })
+  assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/confirm-grant'].body, { challenge_id: 'ch-1' })
+  assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/change-account'].body, {})
 })
 
 test('终态判定：成功 / 关闭 / 已退款 / 失败停止轮询，在途阶段继续轮询', () => {
@@ -272,7 +281,14 @@ const SUMMARY = {
   currency: 'CNY',
   status: 'queued',
   expires_at: null,
-  allowed_actions: ['pay', 'recheck', 'issue_recovery_code', 'preview_grant', 'confirm_grant', 'change_account'],
+  allowed_actions: ['recheck'],
+}
+
+/** 待授权态夹具：授权链动作全开。 */
+const AUTH_SUMMARY = {
+  ...SUMMARY,
+  status: 'awaiting_auth',
+  allowed_actions: ['issue_recovery_code', 'preview_grant', 'confirm_grant', 'change_account', 'recheck'],
 }
 
 const makeOrderStore = (opts: {
@@ -409,7 +425,7 @@ test('已有订单数据静默刷新：第二次加载不进入 loading 骨架�
 test('确认授权 / 换号后清空一次性找回码，不残留', async () => {
   const { store } = makeOrderStore({
     query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
-    orderData: SUMMARY,
+    orderData: AUTH_SUMMARY,
   })
   store.init()
   await tick()

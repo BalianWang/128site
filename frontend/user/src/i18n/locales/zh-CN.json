@@ -1847,6 +1847,9 @@
       "closed": "订单已关闭",
       "refunded": "已退款",
       "unknown": "状态未知"
-    }
+    },
+    "refLabel": "授权引用",
+    "refPlaceholder": "在授权页面获得的授权引用，粘贴到这里",
+    "refRequired": "请填写授权引用"
   }
 }
