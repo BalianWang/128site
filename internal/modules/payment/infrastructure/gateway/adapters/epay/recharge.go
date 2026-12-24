@@ -2,6 +2,7 @@ package epayadapter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -26,9 +27,9 @@ const rechargeEvidenceCurrency = "CNY"
 const rechargeQueryStatusPaid = 1
 
 // VerifyRecharge 实现 paymentcontract.EpayRechargeVerifier。
-// 只认 V2 RSA 验签、归属正确、支付宝通道、TRADE_SUCCESS / TRADE_FINISHED 的回调；
-// 字段缺失、通道不符、状态未知、金额非法或存在重复/歧义字段时只返回错误，
-// 证据进待核，不产生履约资格。
+// 版本必须是渠道显式配置且可识别的版本（v1 MD5 / v2 RSA），未知版本拒绝，
+// 不自动探测或降级。字段缺失、通道不符、状态未知、金额非法或存在重复/歧义字段时
+// 只返回错误，证据进待核，不产生履约资格。
 func (a *epayAdapter) VerifyRecharge(raw jsonmap.JSON, form map[string][]string) (paymentcontract.EpayEvidence, error) {
 	cfg, err := epay.ParseConfig(raw)
 	if err != nil {
@@ -37,8 +38,9 @@ func (a *epayAdapter) VerifyRecharge(raw jsonmap.JSON, form map[string][]string)
 	if err := epay.ValidateConfig(cfg); err != nil {
 		return paymentcontract.EpayEvidence{}, mapEpayError(err)
 	}
-	if cfg.EpayVersion != epay.VersionV2 {
-		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge callback requires v2", paymentcontract.ErrGatewayConfigInvalid)
+	proofKind, ok := rechargeCallbackProof(cfg.EpayVersion)
+	if !ok {
+		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: unknown epay version %q", paymentcontract.ErrGatewayConfigInvalid, cfg.EpayVersion)
 	}
 	cfg.HTTPClient = a.httpClient
 
@@ -82,13 +84,15 @@ func (a *epayAdapter) VerifyRecharge(raw jsonmap.JSON, form map[string][]string)
 		AmountRaw:      moneyRaw,
 		Currency:       rechargeEvidenceCurrency,
 		Source:         paymentcontract.EpayEvidenceSourceCallback,
+		ProofKind:      proofKind,
 		Status:         tradeStatus,
 	}, nil
 }
 
 // QueryRecharge 实现 paymentcontract.EpayRechargeVerifier。
-// 复用 V2 /api/pay/query，只按 out_trade_no 查询，不依赖第三方交易号；
-// 禁止降级 V1，禁止用 QueryPayerIP 的布尔值代替支付核验。
+// 复用渠道配置版本对应的查单接口，只按 out_trade_no 查询，不依赖第三方交易号；
+// 版本未知拒绝，不自动探测或降级。查单证据等级为 HTTPS + pid/key 鉴权 + 字段一致性，
+// 不声称响应已验签；禁止用 QueryPayerIP 的布尔值代替支付核验。
 func (a *epayAdapter) QueryRecharge(ctx context.Context, raw jsonmap.JSON, gatewayNo string) (paymentcontract.EpayEvidence, error) {
 	cfg, err := epay.ParseConfig(raw)
 	if err != nil {
@@ -97,8 +101,9 @@ func (a *epayAdapter) QueryRecharge(ctx context.Context, raw jsonmap.JSON, gatew
 	if err := epay.ValidateConfig(cfg); err != nil {
 		return paymentcontract.EpayEvidence{}, mapEpayError(err)
 	}
-	if cfg.EpayVersion != epay.VersionV2 {
-		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge query requires v2", paymentcontract.ErrGatewayConfigInvalid)
+	proofKind, ok := rechargeQueryProof(cfg.EpayVersion)
+	if !ok {
+		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: unknown epay version %q", paymentcontract.ErrGatewayConfigInvalid, cfg.EpayVersion)
 	}
 	gatewayNo = strings.TrimSpace(gatewayNo)
 	if gatewayNo == "" {
@@ -111,7 +116,15 @@ func (a *epayAdapter) QueryRecharge(ctx context.Context, raw jsonmap.JSON, gatew
 
 	res, err := epay.QueryOrder(ctx, cfg, epay.QueryInput{OutTradeNo: gatewayNo})
 	if err != nil {
-		return paymentcontract.EpayEvidence{}, mapEpayError(err)
+		// 查单 URL 含 key：错误只返回分类后的通用哨兵，不回传网关原始错误原文、URL 或 key。
+		switch {
+		case errors.Is(err, epay.ErrRequestFailed):
+			return paymentcontract.EpayEvidence{}, paymentcontract.ErrGatewayRequestFailed
+		case errors.Is(err, epay.ErrSignatureInvalid):
+			return paymentcontract.EpayEvidence{}, paymentcontract.ErrGatewaySignatureInvalid
+		default:
+			return paymentcontract.EpayEvidence{}, paymentcontract.ErrGatewayResponseInvalid
+		}
 	}
 
 	tradeNo := strings.TrimSpace(res.TradeNo)
@@ -119,7 +132,7 @@ func (a *epayAdapter) QueryRecharge(ctx context.Context, raw jsonmap.JSON, gatew
 		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge query missing trade_no", paymentcontract.ErrGatewayResponseInvalid)
 	}
 	if strings.TrimSpace(res.OutTradeNo) != gatewayNo {
-		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge out_trade_no %q mismatch", paymentcontract.ErrGatewayResponseInvalid, res.OutTradeNo)
+		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge out_trade_no mismatch", paymentcontract.ErrGatewayResponseInvalid)
 	}
 	if strings.TrimSpace(res.MerchantID) != strings.TrimSpace(cfg.MerchantID) {
 		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge pid mismatch", paymentcontract.ErrGatewayResponseInvalid)
@@ -142,8 +155,31 @@ func (a *epayAdapter) QueryRecharge(ctx context.Context, raw jsonmap.JSON, gatew
 		AmountRaw:      strings.TrimSpace(res.Money),
 		Currency:       rechargeEvidenceCurrency,
 		Source:         paymentcontract.EpayEvidenceSourceQuery,
+		ProofKind:      proofKind,
 		Status:         constants.EpayTradeStatusSuccess,
 	}, nil
+}
+
+// rechargeCallbackProof 按渠道配置版本映射回调证据等级；未知版本返回 ok=false。
+func rechargeCallbackProof(version string) (string, bool) {
+	switch version {
+	case epay.VersionV1:
+		return paymentcontract.EpayProofCallbackMD5Signed, true
+	case epay.VersionV2:
+		return paymentcontract.EpayProofCallbackRSASigned, true
+	}
+	return "", false
+}
+
+// rechargeQueryProof 按渠道配置版本映射查单证据等级；未知版本返回 ok=false。
+func rechargeQueryProof(version string) (string, bool) {
+	switch version {
+	case epay.VersionV1:
+		return paymentcontract.EpayProofQueryKeyAuthenticated, true
+	case epay.VersionV2:
+		return paymentcontract.EpayProofQueryRSASigned, true
+	}
+	return "", false
 }
 
 // rejectRechargeAmbiguousForm 拒绝同一关键字段重复出现（多值）造成的歧义。
