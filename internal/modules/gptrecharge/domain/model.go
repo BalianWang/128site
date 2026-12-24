@@ -1,0 +1,84 @@
+package domain
+
+import (
+	"time"
+
+	"github.com/dujiao-next/internal/shared/money"
+)
+
+// Task 是 gpt_recharge_tasks 表的充值任务实体。
+// 与任务编排相关的联系方式、授权引用、卡密快照等字段由后续任务增量迁移。
+type Task struct {
+	ID uint `gorm:"primarykey" json:"id"` // 主键
+	// TenantID 服务端租户范围，主站使用稳定非空索引值。
+	TenantID string `gorm:"type:varchar(64);not null;uniqueIndex:idx_gpt_tasks_tenant_request,priority:1" json:"tenant_id"`
+	// ParentOrderID 父订单 ID；ChildOrderID 子订单 ID，一单任务唯一。
+	ParentOrderID  *uint      `gorm:"index" json:"parent_order_id,omitempty"`
+	ChildOrderID   uint       `gorm:"not null;uniqueIndex" json:"child_order_id"`
+	RequestKey     string     `gorm:"type:varchar(64);not null;uniqueIndex:idx_gpt_tasks_tenant_request,priority:2" json:"request_key"`
+	Status         Status     `gorm:"type:varchar(32);not null;index" json:"status"`
+	Reason         string     `gorm:"type:varchar(255)" json:"reason,omitempty"`
+	AttemptNo      int        `gorm:"not null;default:0" json:"attempt_no"`
+	IdempotencyKey *string    `gorm:"type:varchar(64);uniqueIndex:idx_gpt_tasks_merchant_idem,priority:2" json:"idempotency_key,omitempty"`
+	MerchantID     *uint      `gorm:"index;uniqueIndex:idx_gpt_tasks_merchant_idem,priority:1" json:"merchant_id,omitempty"`
+	UpstreamUUID   *string    `gorm:"type:varchar(80);uniqueIndex" json:"upstream_uuid,omitempty"`
+	PendingSlot    *string    `gorm:"type:varchar(128);uniqueIndex" json:"pending_slot,omitempty"`
+	NextActionAt   *time.Time `gorm:"index" json:"next_action_at"`
+	Version        uint64     `gorm:"not null;default:0" json:"version"`
+	CreatedAt      time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt      time.Time  `gorm:"index" json:"updated_at"`
+	DeletedAt      *time.Time `gorm:"index" json:"-"`
+}
+
+// TableName 指定表名。
+func (Task) TableName() string {
+	return "gpt_recharge_tasks"
+}
+
+// Receipt 是 gpt_recharge_receipts 表的实收记录。每笔经核实实收一行，
+// 仅 FulfillmentOrderID 可空唯一地关联父单；重复款、迟到款单独成行。
+type Receipt struct {
+	ID                 uint         `gorm:"primarykey" json:"id"`
+	Provider           string       `gorm:"type:varchar(32);not null;uniqueIndex:idx_gpt_receipts_provider_merchant_trade,priority:1" json:"provider"`
+	MerchantAccount    string       `gorm:"type:varchar(128);not null;uniqueIndex:idx_gpt_receipts_provider_merchant_trade,priority:2" json:"merchant_account"`
+	ChannelTradeNo     string       `gorm:"type:varchar(128);not null;uniqueIndex:idx_gpt_receipts_provider_merchant_trade,priority:3" json:"channel_trade_no"`
+	GatewayOrderNo     string       `gorm:"type:varchar(64);index" json:"gateway_order_no,omitempty"`
+	PaymentID          *uint        `gorm:"index" json:"payment_id,omitempty"`
+	OrderID            *uint        `gorm:"index" json:"order_id,omitempty"`
+	FulfillmentOrderID *uint        `gorm:"uniqueIndex" json:"fulfillment_order_id,omitempty"`
+	Amount             money.Amount `gorm:"type:decimal(20,2);not null;default:0" json:"amount"`
+	Currency           string       `gorm:"type:varchar(8);not null" json:"currency"`
+	EvidenceSource     string       `gorm:"type:varchar(32)" json:"evidence_source,omitempty"`
+	Disposition        string       `gorm:"type:varchar(32);index" json:"disposition,omitempty"`
+	RefundRequestNo    *string      `gorm:"type:varchar(64)" json:"refund_request_no,omitempty"`
+	ChannelRefundNo    *string      `gorm:"type:varchar(128);uniqueIndex" json:"channel_refund_no,omitempty"`
+	CreatedAt          time.Time    `gorm:"index" json:"created_at"`
+	UpdatedAt          time.Time    `gorm:"index" json:"updated_at"`
+	DeletedAt          *time.Time   `gorm:"index" json:"-"`
+}
+
+// TableName 指定表名。
+func (Receipt) TableName() string {
+	return "gpt_recharge_receipts"
+}
+
+// Event 是 gpt_recharge_events 表的任务事件记录。关键转换与业务更新同事务追加，
+// 按任务与代次去重，不记录原始请求响应。
+type Event struct {
+	ID          uint      `gorm:"primarykey" json:"id"`
+	TaskID      uint      `gorm:"not null;index" json:"task_id"`
+	AttemptNo   int       `gorm:"not null;default:0;index" json:"attempt_no"`
+	Event       string    `gorm:"type:varchar(32);not null" json:"event"`
+	FromStatus  Status    `gorm:"type:varchar(32)" json:"from_status,omitempty"`
+	ToStatus    Status    `gorm:"type:varchar(32)" json:"to_status,omitempty"`
+	Operator    string    `gorm:"type:varchar(64)" json:"operator,omitempty"`
+	EvidenceRef string    `gorm:"type:varchar(255)" json:"evidence_ref,omitempty"`
+	DedupKey    *string   `gorm:"type:varchar(128);uniqueIndex" json:"dedup_key,omitempty"`
+	At          time.Time `gorm:"index" json:"at"`
+	CreatedAt   time.Time `gorm:"index" json:"created_at"`
+}
+
+// TableName 指定表名。
+func (Event) TableName() string {
+	return "gpt_recharge_events"
+}

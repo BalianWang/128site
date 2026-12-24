@@ -1,0 +1,72 @@
+package domain
+
+// Status 是充值任务的核心状态。字符串原值与设计 §5 状态表逐字对应。
+type Status string
+
+const (
+	StatusPendingPayment Status = "pending_payment"
+	StatusAwaitingAuth   Status = "awaiting_auth"
+	StatusQueued         Status = "queued"
+	StatusSubmitting     Status = "submitting"
+	StatusProcessing     Status = "processing"
+	StatusVerification   Status = "verification"
+	StatusManualReview   Status = "manual_review"
+	StatusRefundPending  Status = "refund_pending"
+	StatusSucceeded      Status = "succeeded"
+	StatusClosed         Status = "closed"
+)
+
+// transitions 记录设计 §5 状态表中明确允许的下一步迁移。终态集合为空，
+// succeeded / closed 不可重开。
+var transitions = map[Status]map[Status]struct{}{
+	StatusPendingPayment: {
+		StatusAwaitingAuth: {},
+		StatusClosed:       {},
+	},
+	StatusAwaitingAuth: {
+		StatusQueued:        {},
+		StatusRefundPending: {},
+	},
+	StatusQueued: {
+		StatusSubmitting:    {},
+		StatusAwaitingAuth:  {},
+		StatusRefundPending: {},
+	},
+	StatusSubmitting: {
+		StatusProcessing:   {},
+		StatusAwaitingAuth: {},
+		StatusManualReview: {},
+	},
+	StatusProcessing: {
+		StatusVerification: {},
+		StatusSucceeded:    {},
+		StatusManualReview: {},
+	},
+	StatusVerification: {
+		StatusSucceeded:    {},
+		StatusManualReview: {},
+	},
+	StatusManualReview: {
+		StatusProcessing:    {},
+		StatusVerification:  {},
+		StatusAwaitingAuth:  {},
+		StatusRefundPending: {},
+	},
+	StatusRefundPending: {
+		StatusClosed:       {},
+		StatusAwaitingAuth: {},
+		StatusManualReview: {},
+	},
+	StatusSucceeded: {},
+	StatusClosed:    {},
+}
+
+// CanTransition 判断 from 是否允许迁移到 to。未知状态或设计 §5 未列出的迁移一律拒绝。
+func CanTransition(from, to Status) bool {
+	next, ok := transitions[from]
+	if !ok {
+		return false
+	}
+	_, allowed := next[to]
+	return allowed
+}
