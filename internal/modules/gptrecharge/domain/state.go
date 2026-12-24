@@ -16,6 +16,13 @@ const (
 	StatusClosed         Status = "closed"
 )
 
+// Receipt 处置状态：attributed 为已归属有效实收；exception 为可信但未履约
+// （迟到、重复、金额异常、冻结差异），单独成行等待人工核实与原路退款。
+const (
+	ReceiptDispositionAttributed = "attributed"
+	ReceiptDispositionException  = "exception"
+)
+
 // transitions 记录设计 §5 状态表中明确允许的下一步迁移。终态集合为空，
 // succeeded / closed 不可重开。
 var transitions = map[Status]map[Status]struct{}{

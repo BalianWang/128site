@@ -1,6 +1,7 @@
 package application
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"strings"
@@ -58,6 +59,7 @@ type OrderService struct {
 	productMappingService   upstreamStockEnsurer
 	rechargeProductID       uint
 	expireMinutes           int
+	rechargeExpiryChecker   RechargeExpiryChecker
 }
 
 type OrderMemberLevelService interface {
@@ -87,6 +89,12 @@ type resellerAccountingTransactions interface {
 // upstreamStockEnsurer 是下单校验依赖的最小 Catalog Mapping 用例端口。
 type upstreamStockEnsurer interface {
 	EnsureUpstreamStockForOrder(localSKUID uint, quantity int) error
+}
+
+// RechargeExpiryChecker 充值单超时关单前的网关查证端口（写事务外调用）。
+// 返回 true 表示已核实到账并完成归属，调用方不得再关单。
+type RechargeExpiryChecker interface {
+	RecheckRechargeOrderPending(ctx context.Context, orderID uint) (bool, error)
 }
 
 // OrderServiceOptions 订单服务构造参数
@@ -119,6 +127,14 @@ func (s *OrderService) SetProductMappingService(svc upstreamStockEnsurer) {
 		return
 	}
 	s.productMappingService = svc
+}
+
+// SetRechargeExpiryChecker 注入充值单关单前的网关查证端口。
+func (s *OrderService) SetRechargeExpiryChecker(svc RechargeExpiryChecker) {
+	if s == nil {
+		return
+	}
+	s.rechargeExpiryChecker = svc
 }
 
 // NewOrderService 创建订单服务

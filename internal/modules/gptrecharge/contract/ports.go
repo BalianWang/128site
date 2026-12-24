@@ -23,6 +23,11 @@ type Store interface {
 	GetTaskByChildOrderID(childID uint) (*domain.Task, error)
 	// ClearPendingSlot 清空任务未付占位摘要，付款或关单后调用。
 	ClearPendingSlot(id uint, now time.Time) error
+
+	// CreateReceipt 在调用方事务内落库实收/异常款记录。
+	CreateReceipt(receipt *domain.Receipt) error
+	// GetReceiptByTrade 按收款渠道、商户号与渠道交易号查询实收记录；不存在返回 (nil, nil)。
+	GetReceiptByTrade(provider, merchantAccount, channelTradeNo string) (*domain.Receipt, error)
 }
 
 // RechargeTx 由已绑定事务的工作单元实现，用于在既有订单/支付事务内

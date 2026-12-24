@@ -1,11 +1,16 @@
 package contract
 
 import (
+	"errors"
 	"time"
 
 	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 )
+
+// ErrRechargeAttemptAmbiguous 表示同一完整网关单号匹配到多条本地支付记录；
+// 不得按最新记录或商城订单号认领，须冻结人工核查。
+var ErrRechargeAttemptAmbiguous = errors.New("recharge payment attempt ambiguous")
 
 // Store 是支付记录持久化与事务边界。
 type Store interface {
@@ -23,6 +28,13 @@ type Store interface {
 	ListAdmin(filter ListFilter) ([]paymentdomain.Payment, int64, error)
 	GetByIDForUpdate(id uint) (*paymentdomain.Payment, error)
 	WithinTransaction(fn func(Transaction) error) error
+}
+
+// RechargePaymentLookup 是充值专用支付尝试反查窄端口。与通用 GetByGatewayOrderNo
+// 隔离：按完整网关单号最多读取两行，仅当存在唯一且未删除的有效记录时返回；
+// 零条或多条均视为歧义拒绝，禁止回退按商城订单号或最新记录认领。
+type RechargePaymentLookup interface {
+	FindRechargeAttempt(gatewayNo string) (*paymentdomain.Payment, error)
 }
 
 // ChannelStore 是支付渠道配置持久化端口。

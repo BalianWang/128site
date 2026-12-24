@@ -87,6 +87,10 @@ func (s *OrderService) ensureOrderCanceledIfExpired(order *orderdomain.Order) er
 	if order.ExpiresAt.After(time.Now()) {
 		return nil
 	}
+	if refreshed, ok := s.recheckRechargeExpiry(order); ok {
+		*order = *refreshed
+		return nil
+	}
 	if err := s.cancelOrderWithChildren(order, true); err != nil {
 		return err
 	}

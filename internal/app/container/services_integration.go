@@ -3,6 +3,7 @@ package container
 import (
 	catalogmappingbootstrap "github.com/dujiao-next/internal/bootstrap/catalogmapping"
 	telegrambroadcast "github.com/dujiao-next/internal/bootstrap/telegrambroadcast"
+	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
 	apicredentialapp "github.com/dujiao-next/internal/modules/apicredential/application"
 	auditlogapp "github.com/dujiao-next/internal/modules/auditlog/application"
@@ -22,6 +23,8 @@ import (
 	notificationasyncqueue "github.com/dujiao-next/internal/modules/notification/infrastructure/asyncqueue"
 	notificationfeishu "github.com/dujiao-next/internal/modules/notification/infrastructure/feishu"
 	paymentapp "github.com/dujiao-next/internal/modules/payment/application"
+	gptrechargeapp "github.com/dujiao-next/internal/modules/payment/application/gptrecharge"
+	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	paymentqueue "github.com/dujiao-next/internal/modules/payment/infrastructure/queueadapter"
 	procurementapp "github.com/dujiao-next/internal/modules/procurement/application"
 	procurementmapping "github.com/dujiao-next/internal/modules/procurement/infrastructure/mappingreader"
@@ -114,6 +117,25 @@ func (c *Container) initIntegrationServices() {
 		NotificationService:     c.NotificationService,
 		PaymentProviderRegistry: c.PaymentProviderRegistry,
 		ResellerAccounting:      c.ResellerAccountingLedger,
+	})
+
+	var rechargeVerifier paymentcontract.EpayRechargeVerifier
+	if adapter, ok := c.PaymentProviderRegistry.Lookup(constants.PaymentProviderEpay, ""); ok {
+		if verifier, implements := adapter.(paymentcontract.EpayRechargeVerifier); implements {
+			rechargeVerifier = verifier
+		}
+	}
+	c.GptRechargeService = gptrechargeapp.NewService(gptrechargeapp.Options{
+		Config: gptrechargeapp.Config{
+			Enabled:         c.Config.GptRecharge.Enabled,
+			ProductID:       c.Config.GptRecharge.ProductID,
+			EpayChannelID:   c.Config.GptRecharge.EpayChannelID,
+			EpayVersion:     c.Config.GptRecharge.EpayVersion,
+			MerchantBaseURL: c.Config.GptRecharge.MerchantBaseURL,
+			KeySource:       c.Config.GptRecharge.KeySource,
+		},
+		PaymentStore: c.PaymentStore,
+		Verifier:     rechargeVerifier,
 	})
 	c.ProcurementOrderService = procurementapp.NewService(procurementapp.Options{
 		Repository:         c.ProcurementOrderRepo,

@@ -57,6 +57,16 @@ type EpayRechargeVerifier interface {
 	QueryRecharge(ctx context.Context, raw jsonmap.JSON, gatewayNo string) (EpayEvidence, error)
 }
 
+// RechargeReceiptApplier 充值实收归属与漏回调补扫的应用端口，由充值收款服务实现。
+// 两条证据路径（回调验签 / key 鉴权查单）共用同一验款事务与归属规则。
+type RechargeReceiptApplier interface {
+	// ApplyRechargeReceipt 在同一事务内完成证据复核、实收归属（或可信异常登记）。
+	ApplyRechargeReceipt(ctx context.Context, evidence EpayEvidence) error
+	// RecheckRechargePayment 按既有支付尝试的持久化网关单号主动查单并复用实收事务；
+	// 查单结果不明时返回错误，调用方不得据此确认收款。
+	RecheckRechargePayment(ctx context.Context, paymentID uint) error
+}
+
 // PaymentStart 是充值支付尝试对授权买家返回的最小视图：只含尝试标识、当前状态与
 // 经校验的支付入口。Processing=true 表示网关尚未返回可跳转链接（处理中），
 // 前端不得再生成第二条链接。

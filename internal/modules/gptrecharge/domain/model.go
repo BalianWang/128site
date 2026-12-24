@@ -49,6 +49,7 @@ type Receipt struct {
 	Amount             money.Amount `gorm:"type:decimal(20,2);not null;default:0" json:"amount"`
 	Currency           string       `gorm:"type:varchar(8);not null" json:"currency"`
 	EvidenceSource     string       `gorm:"type:varchar(32)" json:"evidence_source,omitempty"`
+	ProofKind          string       `gorm:"type:varchar(32);index" json:"proof_kind,omitempty"`
 	Disposition        string       `gorm:"type:varchar(32);index" json:"disposition,omitempty"`
 	RefundRequestNo    *string      `gorm:"type:varchar(64)" json:"refund_request_no,omitempty"`
 	ChannelRefundNo    *string      `gorm:"type:varchar(128);uniqueIndex" json:"channel_refund_no,omitempty"`

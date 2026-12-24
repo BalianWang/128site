@@ -49,12 +49,18 @@ const (
 
 // 支付异常标记常量，供后台审计迟到或重复成功的支付。
 const (
-	PaymentExceptionSupersededSucceeded  = "superseded_payment_succeeded"
-	PaymentExceptionDuplicateSucceeded   = "duplicate_payment_succeeded"
-	PaymentExceptionClosedOrderSucceeded = "closed_order_payment_succeeded"
-	PaymentExceptionUnderpaidSucceeded   = "underpaid_payment_succeeded"
-	PaymentExceptionPayerIPMismatch      = "payer_ip_mismatch_payment_succeeded"
+	PaymentExceptionSupersededSucceeded    = "superseded_payment_succeeded"
+	PaymentExceptionDuplicateSucceeded     = "duplicate_payment_succeeded"
+	PaymentExceptionClosedOrderSucceeded   = "closed_order_payment_succeeded"
+	PaymentExceptionUnderpaidSucceeded     = "underpaid_payment_succeeded"
+	PaymentExceptionPayerIPMismatch        = "payer_ip_mismatch_payment_succeeded"
+	PaymentExceptionRechargeFrozen         = "recharge_frozen_conflict"
+	PaymentExceptionRechargeAmountMismatch = "recharge_amount_mismatch"
+	PaymentExceptionRechargeDuplicate      = "recharge_duplicate_succeeded"
 )
+
+// 充值网关单号保留前缀；out_trade_no 必须带此前缀才进入充值实收分流。
+const RechargeGatewayOrderPrefix = "RGP"
 
 // 支付提供方常量
 const (

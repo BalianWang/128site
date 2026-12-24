@@ -132,6 +132,19 @@ func (s stubCallbackPayments) GetLatestByProviderRef(string) (*paymentdomain.Pay
 	return nil, nil
 }
 
+// stubRechargePayments 在通用反查之外补充充值专用歧义判定；零条/多条均不回退通用认领。
+type stubRechargePayments struct {
+	stubCallbackPayments
+	ambiguous map[string]bool
+}
+
+func (s stubRechargePayments) FindRechargeAttempt(gatewayOrderNo string) (*paymentdomain.Payment, error) {
+	if s.ambiguous[gatewayOrderNo] {
+		return nil, errors.New("recharge payment attempt ambiguous")
+	}
+	return s.stubCallbackPayments[gatewayOrderNo], nil
+}
+
 type stubCallbackChannels map[uint]*paymentdomain.PaymentChannel
 
 func (s stubCallbackChannels) GetByID(id uint) (*paymentdomain.PaymentChannel, error) {
@@ -285,4 +298,153 @@ func TestEpayCallbackDuplicateSuccessDoesNotRequeueIPMismatchAlert(t *testing.T)
 	if len(alerts.alerts) != 0 {
 		t.Fatalf("expected 0 alerts on duplicate already-success callback, got %d (%#v)", len(alerts.alerts), alerts.alerts)
 	}
+}
+
+func TestRechargeCallbackDispatch(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const rechargeNo = "RGP-DISP-1"
+	rechargeKey := rechargeNo
+	rechargePayment := &paymentdomain.Payment{
+		ID:                21,
+		OrderID:           31,
+		ChannelID:         5,
+		Status:            constants.PaymentStatusInitiated,
+		PaymentAttemptKey: &rechargeKey,
+		ProviderPayload:   jsonmap.JSON{"biz_type": constants.FulfillmentTypeGPTRecharge},
+	}
+
+	build := func(payments stubRechargePayments, alerts *stubAlertRecorder, fn func(*paymentdomain.PaymentChannel, map[string][]string, []byte) (*paymentdomain.Payment, error)) (*Handler, *httptest.ResponseRecorder) {
+		h := NewHandler(
+			stubCallbackService{fn: fn},
+			payments,
+			stubCallbackChannels{5: {ID: 5, ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay}},
+			alerts,
+		)
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/payments/callback",
+			strings.NewReader("pid=1001&out_trade_no="+rechargeNo+"&trade_no=T1&trade_status=TRADE_SUCCESS&money=100.00&sign=abc"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		c.Request = req
+		return h, w
+	}
+
+	successFn := func(rec *int) func(*paymentdomain.PaymentChannel, map[string][]string, []byte) (*paymentdomain.Payment, error) {
+		return func(channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
+			*rec++
+			return &paymentdomain.Payment{ID: 21, OrderID: 31, Status: constants.PaymentStatusSuccess}, nil
+		}
+	}
+
+	t.Run("zero_match_rejects_and_alerts", func(t *testing.T) {
+		alerts := &stubAlertRecorder{}
+		var called int
+		h, w := build(stubRechargePayments{stubCallbackPayments: stubCallbackPayments{}}, alerts, successFn(&called))
+		if handled := h.handleEpayCallback(h.mustContext(t, w)); !handled {
+			t.Fatal("expected epay callback handled")
+		}
+		if w.Body.String() != constants.EpayCallbackFail {
+			t.Fatalf("body=%q, want fail", w.Body.String())
+		}
+		if called != 0 {
+			t.Fatalf("service calls=%d, want 0 (no generic fallback)", called)
+		}
+		if len(alerts.alerts) != 1 {
+			t.Fatalf("alerts=%d, want 1", len(alerts.alerts))
+		}
+	})
+
+	t.Run("multiple_match_rejects_and_alerts", func(t *testing.T) {
+		alerts := &stubAlertRecorder{}
+		var called int
+		payments := stubRechargePayments{
+			stubCallbackPayments: stubCallbackPayments{rechargeNo: rechargePayment},
+			ambiguous:            map[string]bool{rechargeNo: true},
+		}
+		h, w := build(payments, alerts, successFn(&called))
+		if handled := h.handleEpayCallback(h.mustContext(t, w)); !handled {
+			t.Fatal("expected epay callback handled")
+		}
+		if w.Body.String() != constants.EpayCallbackFail {
+			t.Fatalf("body=%q, want fail", w.Body.String())
+		}
+		if called != 0 {
+			t.Fatalf("service calls=%d, want 0", called)
+		}
+		if len(alerts.alerts) != 1 {
+			t.Fatalf("alerts=%d, want 1", len(alerts.alerts))
+		}
+	})
+
+	t.Run("wrong_purpose_rejects_and_alerts", func(t *testing.T) {
+		alerts := &stubAlertRecorder{}
+		var called int
+		wrong := &paymentdomain.Payment{ID: 22, OrderID: 32, ChannelID: 5, Status: constants.PaymentStatusInitiated}
+		payments := stubRechargePayments{stubCallbackPayments: stubCallbackPayments{rechargeNo: wrong}}
+		h, w := build(payments, alerts, successFn(&called))
+		if handled := h.handleEpayCallback(h.mustContext(t, w)); !handled {
+			t.Fatal("expected epay callback handled")
+		}
+		if w.Body.String() != constants.EpayCallbackFail {
+			t.Fatalf("body=%q, want fail", w.Body.String())
+		}
+		if called != 0 {
+			t.Fatalf("service calls=%d, want 0", called)
+		}
+		if len(alerts.alerts) != 1 {
+			t.Fatalf("alerts=%d, want 1", len(alerts.alerts))
+		}
+	})
+
+	t.Run("success_callback_dispatched_to_recharge_service", func(t *testing.T) {
+		alerts := &stubAlertRecorder{}
+		var called int
+		payments := stubRechargePayments{stubCallbackPayments: stubCallbackPayments{rechargeNo: rechargePayment}}
+		h, w := build(payments, alerts, successFn(&called))
+		if handled := h.handleEpayCallback(h.mustContext(t, w)); !handled {
+			t.Fatal("expected epay callback handled")
+		}
+		if w.Body.String() != constants.EpayCallbackSuccess {
+			t.Fatalf("body=%q, want success", w.Body.String())
+		}
+		if called != 1 {
+			t.Fatalf("service calls=%d, want 1", called)
+		}
+	})
+
+	t.Run("second_trade_exception_recorded_acknowledged", func(t *testing.T) {
+		alerts := &stubAlertRecorder{}
+		var called int
+		exceptionFn := func(*paymentdomain.PaymentChannel, map[string][]string, []byte) (*paymentdomain.Payment, error) {
+			called++
+			return &paymentdomain.Payment{
+				ID:            21,
+				OrderID:       31,
+				Status:        constants.PaymentStatusSuccess,
+				ExceptionCode: constants.PaymentExceptionRechargeDuplicate,
+			}, nil
+		}
+		payments := stubRechargePayments{stubCallbackPayments: stubCallbackPayments{rechargeNo: rechargePayment}}
+		h, w := build(payments, alerts, exceptionFn)
+		if handled := h.handleEpayCallback(h.mustContext(t, w)); !handled {
+			t.Fatal("expected epay callback handled")
+		}
+		if w.Body.String() != constants.EpayCallbackSuccess {
+			t.Fatalf("body=%q, want success (exception recorded)", w.Body.String())
+		}
+		if called != 1 {
+			t.Fatalf("service calls=%d, want 1", called)
+		}
+	})
+}
+
+func (h *Handler) mustContext(t *testing.T, w *httptest.ResponseRecorder) *gin.Context {
+	t.Helper()
+	c, _ := gin.CreateTestContext(w)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/payments/callback",
+		strings.NewReader("pid=1001&out_trade_no=RGP-DISP-1&trade_no=T1&trade_status=TRADE_SUCCESS&money=100.00&sign=abc"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	c.Request = req
+	return c
 }

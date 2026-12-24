@@ -68,6 +68,7 @@ type PaymentService struct {
 	memberLevelSvc          MemberLevelProgressor
 	paymentProviderRegistry paymentcontract.GatewayRegistry
 	resellerAccounting      resellerAccountingTransactions
+	rechargeReceipt         paymentcontract.RechargeReceiptApplier
 }
 
 type MemberLevelProgressor interface {
@@ -106,6 +107,12 @@ func (s *PaymentService) SetDownstreamCallbackService(svc DownstreamCallbackEnqu
 // SetMemberLevelService 设置会员等级服务
 func (s *PaymentService) SetMemberLevelService(svc MemberLevelProgressor) {
 	s.memberLevelSvc = svc
+}
+
+// SetRechargeReceiptApplier 注入充值实收归属/补扫端口。未注入时充值回调拒绝，
+// 绝不回退通用订单认领或自动发货流程。
+func (s *PaymentService) SetRechargeReceiptApplier(svc paymentcontract.RechargeReceiptApplier) {
+	s.rechargeReceipt = svc
 }
 
 // PaymentServiceOptions 支付服务构造参数

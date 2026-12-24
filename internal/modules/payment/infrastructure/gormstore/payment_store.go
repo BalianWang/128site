@@ -80,6 +80,31 @@ func (r *Store) GetByGatewayOrderNo(gatewayOrderNo string) (*paymentdomain.Payme
 	return &payment, nil
 }
 
+// FindRechargeAttempt 按完整网关单号反查充值支付尝试：最多读取两行，
+// 仅当存在唯一且未删除的有效记录时返回；零条返回 (nil, nil)，多条返回歧义错误。
+// 禁止回退到商城订单号或按最新记录认领。
+func (r *Store) FindRechargeAttempt(gatewayNo string) (*paymentdomain.Payment, error) {
+	gatewayNo = strings.TrimSpace(gatewayNo)
+	if gatewayNo == "" {
+		return nil, nil
+	}
+	var rows []paymentdomain.Payment
+	err := r.db.Where("gateway_order_no = ? AND deleted_at IS NULL", gatewayNo).
+		Order("id ASC").
+		Limit(2).
+		Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	if len(rows) > 1 {
+		return nil, paymentcontract.ErrRechargeAttemptAmbiguous
+	}
+	return &rows[0], nil
+}
+
 // GetLatestByProviderRef 根据第三方流水号获取最新支付记录
 func (r *Store) GetLatestByProviderRef(providerRef string) (*paymentdomain.Payment, error) {
 	providerRef = strings.TrimSpace(providerRef)

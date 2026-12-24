@@ -7,5 +7,7 @@ func (c *Container) wireServiceDependencies() {
 	c.PaymentService.SetMemberLevelService(c.MemberLevelService)
 	c.PaymentService.SetProcurementService(c.ProcurementOrderService)
 	c.PaymentService.SetDownstreamCallbackService(c.DownstreamCallbackService)
+	c.PaymentService.SetRechargeReceiptApplier(c.GptRechargeService)
+	c.OrderService.SetRechargeExpiryChecker(c.PaymentService)
 	c.FulfillmentService.SetDownstreamCallbackService(c.DownstreamCallbackService)
 }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 
 	ginutil "github.com/dujiao-next/internal/platform/http/ginutil"
@@ -14,6 +15,7 @@ import (
 	"github.com/dujiao-next/internal/shared/jsonmap"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 )
 
 var errAlipayCallbackPaymentNotFound = errors.New("alipay callback payment not found")
@@ -87,6 +89,10 @@ func (h *Handler) handleEpayCallback(c *gin.Context) bool {
 		"trade_no", strings.TrimSpace(getFirstValue(form, "trade_no")),
 		"trade_status", strings.TrimSpace(getFirstValue(form, "trade_status")))
 
+	if strings.HasPrefix(outTradeNo, constants.RechargeGatewayOrderPrefix) {
+		return h.handleRechargeEpayCallback(c, log, form, outTradeNo)
+	}
+
 	payment, err := h.payments.GetByGatewayOrderNo(outTradeNo)
 	if err != nil || payment == nil {
 		log.Warnw("epay_callback_payment_not_found", "out_trade_no", outTradeNo, "error", err)
@@ -141,6 +147,91 @@ func (h *Handler) handleEpayCallback(c *gin.Context) bool {
 		h.enqueuePaymentExceptionAlert(c, alertData)
 	}
 	log.Infow("epay_callback_processed", "payment_id", payment.ID, "channel_id", channel.ID, "out_trade_no", outTradeNo, "status", updated.Status)
+	c.String(http.StatusOK, constants.EpayCallbackSuccess)
+	return true
+}
+
+func (h *Handler) handleRechargeEpayCallback(c *gin.Context, log *zap.SugaredLogger, form map[string][]string, outTradeNo string) bool {
+	lookup, ok := h.payments.(paymentcontract.RechargePaymentLookup)
+	if !ok {
+		log.Warnw("recharge_callback_lookup_missing", "out_trade_no", outTradeNo)
+		h.enqueuePaymentExceptionAlert(c, jsonmap.JSON{
+			"alert_type":   "recharge_callback_lookup_missing",
+			"alert_level":  "error",
+			"out_trade_no": outTradeNo,
+			"message":      "充值支付反查能力未装配",
+		})
+		c.String(http.StatusOK, constants.EpayCallbackFail)
+		return true
+	}
+
+	payment, err := lookup.FindRechargeAttempt(outTradeNo)
+	if err != nil || payment == nil {
+		reason := "not_found"
+		if err != nil {
+			reason = "ambiguous"
+		}
+		log.Warnw("recharge_callback_lookup_failed", "out_trade_no", outTradeNo, "reason", reason, "error", err)
+		h.enqueuePaymentExceptionAlert(c, jsonmap.JSON{
+			"alert_type":   "recharge_callback_" + reason,
+			"alert_level":  "error",
+			"out_trade_no": outTradeNo,
+			"message":      "充值支付尝试未唯一匹配，拒绝认领",
+		})
+		c.String(http.StatusOK, constants.EpayCallbackFail)
+		return true
+	}
+
+	key := ""
+	if payment.PaymentAttemptKey != nil {
+		key = *payment.PaymentAttemptKey
+	}
+	bizType := ""
+	if payment.ProviderPayload != nil {
+		bizType, _ = payment.ProviderPayload["biz_type"].(string)
+	}
+	if key != outTradeNo || bizType != constants.FulfillmentTypeGPTRecharge {
+		log.Warnw("recharge_callback_wrong_purpose", "payment_id", payment.ID, "out_trade_no", outTradeNo)
+		h.enqueuePaymentExceptionAlert(c, jsonmap.JSON{
+			"alert_type":   "recharge_callback_wrong_purpose",
+			"alert_level":  "error",
+			"payment_id":   fmt.Sprintf("%d", payment.ID),
+			"out_trade_no": outTradeNo,
+			"message":      "回调用途与充值尝试不符",
+		})
+		c.String(http.StatusOK, constants.EpayCallbackFail)
+		return true
+	}
+
+	channel, err := h.channels.GetByID(payment.ChannelID)
+	if err != nil || channel == nil {
+		log.Warnw("recharge_callback_channel_not_found", "payment_id", payment.ID, "channel_id", payment.ChannelID, "error", err)
+		c.String(http.StatusOK, constants.EpayCallbackFail)
+		return true
+	}
+	if strings.ToLower(strings.TrimSpace(channel.ProviderType)) != constants.PaymentProviderEpay {
+		log.Warnw("recharge_callback_provider_invalid", "payment_id", payment.ID, "provider_type", channel.ProviderType)
+		c.String(http.StatusOK, constants.EpayCallbackFail)
+		return true
+	}
+
+	updated, err := h.service.HandleSyncCallback(channel, form, nil)
+	if err != nil {
+		log.Warnw("recharge_callback_handle_failed", "payment_id", payment.ID, "channel_id", channel.ID, "out_trade_no", outTradeNo, "error", err)
+		h.enqueuePaymentExceptionAlert(c, jsonmap.JSON{
+			"alert_type":   "recharge_callback_handle_failed",
+			"alert_level":  "error",
+			"payment_id":   fmt.Sprintf("%d", payment.ID),
+			"out_trade_no": outTradeNo,
+			"message":      strings.TrimSpace(err.Error()),
+			"provider":     constants.PaymentProviderEpay,
+		})
+		c.String(http.StatusOK, constants.EpayCallbackFail)
+		return true
+	}
+
+	log.Infow("recharge_callback_processed", "payment_id", payment.ID, "channel_id", channel.ID,
+		"out_trade_no", outTradeNo, "status", updated.Status)
 	c.String(http.StatusOK, constants.EpayCallbackSuccess)
 	return true
 }
