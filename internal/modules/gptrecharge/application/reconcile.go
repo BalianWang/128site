@@ -57,6 +57,7 @@ type ReconcileOptions struct {
 	Poller      ReconcilePoller
 	Merchant    gptcontract.Merchant
 	Coordinator gptcontract.RechargeCoordinator
+	Versions    gptcontract.RechargeVersionResolver
 	Alerts      gptcontract.AlertSink
 	Now         func() time.Time
 }
@@ -69,6 +70,7 @@ type ReconcileService struct {
 	poller      ReconcilePoller
 	merchant    gptcontract.Merchant
 	coordinator gptcontract.RechargeCoordinator
+	versions    gptcontract.RechargeVersionResolver
 	alerts      gptcontract.AlertSink
 	now         func() time.Time
 	rng         *rand.Rand
@@ -86,6 +88,7 @@ func NewReconcileService(opts ReconcileOptions) *ReconcileService {
 		poller:      opts.Poller,
 		merchant:    opts.Merchant,
 		coordinator: opts.Coordinator,
+		versions:    opts.Versions,
 		alerts:      opts.Alerts,
 		now:         now,
 		rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
@@ -131,6 +134,23 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 		}
 	}
 
+	// 已付未推进：已归属收款行但任务仍在 queued/submitting 且到期，仅把下次动作置为 now，
+	// 交既有 submit/query 通道推进；不重放建单、不改状态。
+	afterID = 0
+	for {
+		page, err := s.store.ListAttributedDueTasks(now, afterID, reconcilePageSize)
+		if err != nil {
+			return err
+		}
+		for _, task := range page {
+			_, _ = s.store.ScheduleNextAction(task.ID, task.Version, now, now)
+			afterID = task.ID
+		}
+		if len(page) < reconcilePageSize {
+			break
+		}
+	}
+
 	// 到期排队任务补发建单任务；领取前取额由 Submit 闸门负责，耗尽保持 queued。
 	afterID = 0
 	for {
@@ -163,7 +183,8 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 		afterID = page[len(page)-1].ID
 	}
 
-	// 仅在本轮扫描实际走完后刷新心跳；写心跳失败不回滚已完成的补偿。
+	// 心跳口径：整轮扫描失败（任一类列表查询返回错误）已在前面直接 return，不写心跳；
+	// 单项任务失败仅告警、不中断整轮，整轮走完后仍刷新心跳。写心跳失败不回滚已完成的补偿。
 	if err := s.coordinator.MarkAlive(ctx); err != nil {
 		s.alert("heartbeat_write_failed", nil, err)
 	}
@@ -195,21 +216,49 @@ func (s *ReconcileService) ReadyForSale(ctx context.Context) error {
 	return nil
 }
 
-// reconcileQueries 按商户 + 授权到期窗口分组，每组按 100 个 UUID 分批合并查询。
+// reconcileQueries 按商户 + 接口版本 + 授权到期窗口分组，每组按 100 个 UUID 分批合并查询。
+// 版本缺失 / 未知的商户 fail-closed：跳过该批外呼，重排下次动作并告警。
 func (s *ReconcileService) reconcileQueries(ctx context.Context, tasks []*gptdomain.Task, now time.Time) {
-	groups := make(map[string][]*gptdomain.Task)
+	type versionedGroup struct {
+		items []*gptdomain.Task
+	}
+	groups := make(map[string]*versionedGroup)
 	for _, task := range tasks {
-		groups[s.groupKey(task)] = append(groups[s.groupKey(task)], task)
+		version, err := s.resolveVersion(task)
+		if err != nil || !gptcontract.KnownRechargeVersion(version) {
+			s.alert("merchant_version_unavailable", task, err)
+			s.scheduleNext(task, now, 0)
+			continue
+		}
+		key := s.groupKey(task, version)
+		group := groups[key]
+		if group == nil {
+			group = &versionedGroup{}
+			groups[key] = group
+		}
+		group.items = append(group.items, task)
 	}
 	for _, group := range groups {
-		for start := 0; start < len(group); start += maxQueryBatch {
+		for start := 0; start < len(group.items); start += maxQueryBatch {
 			end := start + maxQueryBatch
-			if end > len(group) {
-				end = len(group)
+			if end > len(group.items) {
+				end = len(group.items)
 			}
-			s.queryChunk(ctx, group[start:end], now)
+			s.queryChunk(ctx, group.items[start:end], now)
 		}
 	}
+}
+
+// resolveVersion 按商户解析接口版本；缺端口 / 错误 / 空版本返回错误，由调用方 fail-closed。
+func (s *ReconcileService) resolveVersion(task *gptdomain.Task) (string, error) {
+	if s.versions == nil {
+		return "", errors.New("recharge version resolver missing")
+	}
+	var merchantID uint
+	if task.MerchantID != nil {
+		merchantID = *task.MerchantID
+	}
+	return s.versions.RechargeMerchantVersion(merchantID)
 }
 
 func (s *ReconcileService) queryChunk(ctx context.Context, chunk []*gptdomain.Task, now time.Time) {
@@ -286,8 +335,8 @@ func (s *ReconcileService) queryDelay(task *gptdomain.Task, now time.Time, retry
 	return delay
 }
 
-// groupKey 按商户 + 授权到期窗口分组；同组内 UUID 合并到同一批查询。
-func (s *ReconcileService) groupKey(task *gptdomain.Task) string {
+// groupKey 按商户 + 接口版本 + 授权到期窗口分组；同组内 UUID 合并到同一批查询。
+func (s *ReconcileService) groupKey(task *gptdomain.Task, version string) string {
 	merchant := "default"
 	if task.MerchantID != nil {
 		merchant = fmt.Sprintf("%d", *task.MerchantID)
@@ -296,7 +345,7 @@ func (s *ReconcileService) groupKey(task *gptdomain.Task) string {
 	if task.GrantExpiresAt != nil {
 		expiry = task.GrantExpiresAt.Truncate(10 * time.Minute).Format(time.RFC3339)
 	}
-	return merchant + "|" + expiry
+	return merchant + "|" + version + "|" + expiry
 }
 
 func (s *ReconcileService) egress(task *gptdomain.Task) string {

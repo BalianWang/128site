@@ -93,13 +93,15 @@ func (s *PollService) Poll(ctx context.Context, taskID uint, attempt uint64) err
 		return ErrPollNotReady
 	}
 
-	// 后台单笔查询同样消耗共享外呼额度；额度不足 / 限流不可用时保持在途，不对外呼。
-	if s.gate != nil {
-		slot, err := s.gate.TakeMerchantSlot(ctx, pollEgress(task))
-		if err != nil || !slot {
-			_, _ = s.store.ScheduleNextAction(task.ID, task.Version, now.Add(queryInitialDelay), now)
-			return nil
-		}
+	// 后台单笔查询同样消耗共享外呼额度；闸门缺失按 fail-closed 拒绝外呼，
+	// 与 Submit 口径一致。额度不足 / 限流不可用时保持在途，不对外呼。
+	if s.gate == nil {
+		return ErrPollNotReady
+	}
+	slot, err := s.gate.TakeMerchantSlot(ctx, pollEgress(task))
+	if err != nil || !slot {
+		_, _ = s.store.ScheduleNextAction(task.ID, task.Version, now.Add(queryInitialDelay), now)
+		return nil
 	}
 
 	results, err := s.merchant.Query(ctx, []string{strings.TrimSpace(*task.UpstreamUUID)})

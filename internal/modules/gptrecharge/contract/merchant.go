@@ -22,6 +22,21 @@ const (
 	MerchantStatusFailed = "failed"
 )
 
+// 接口协议版本白名单；不在集合内的版本按未知处置，补偿扫描 fail-closed 跳过外呼。
+const (
+	RechargeVersionV1 = "v1"
+	RechargeVersionV2 = "v2"
+)
+
+// KnownRechargeVersion 判断版本是否在白名单内。
+func KnownRechargeVersion(version string) bool {
+	switch version {
+	case RechargeVersionV1, RechargeVersionV2:
+		return true
+	}
+	return false
+}
+
 // 商户端口错误。生产装配缺配置时返回 ErrMerchantNotConfigured，保持停卖，
 // 绝不返回假成功；托管授权接口未获供应商契约前返回 ErrMerchantGrantNotConfigured。
 var (

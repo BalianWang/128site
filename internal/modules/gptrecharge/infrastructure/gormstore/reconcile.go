@@ -28,10 +28,11 @@ func (s *Store) GetTaskByUpstreamUUID(uuid string) (*gptdomain.Task, error) {
 }
 
 // ListDueQueued 列出到期可提交的排队任务（next_action_at 为空或已到期），按主键升序、afterID 之后分页。
+// 授权已过期或已冻结的任务不参与排队，减少无效扫描。
 func (s *Store) ListDueQueued(now time.Time, afterID uint, limit int) ([]*gptdomain.Task, error) {
 	var tasks []*gptdomain.Task
-	err := s.db.Where("deleted_at IS NULL AND id > ? AND status = ? AND frozen_reason = ? AND (next_action_at IS NULL OR next_action_at <= ?)",
-		afterID, string(gptdomain.StatusQueued), "", now).
+	err := s.db.Where("deleted_at IS NULL AND id > ? AND status = ? AND frozen_reason = ? AND grant_expires_at IS NOT NULL AND grant_expires_at > ? AND (next_action_at IS NULL OR next_action_at <= ?)",
+		afterID, string(gptdomain.StatusQueued), "", now, now).
 		Order("id ASC").Limit(limit).Find(&tasks).Error
 	return tasks, err
 }
@@ -61,6 +62,23 @@ func (s *Store) ListStuckInFlight(now time.Time, stallAfter time.Duration, after
 	err := s.db.Where("deleted_at IS NULL AND id > ? AND status IN ? AND frozen_reason = ? AND updated_at <= ?",
 		afterID, []string{string(gptdomain.StatusProcessing), string(gptdomain.StatusVerification)}, "", cutoff).
 		Order("id ASC").Limit(limit).Find(&tasks).Error
+	return tasks, err
+}
+
+// ListAttributedDueTasks 找出已归属收款行、任务仍在 queued/submitting 且 next_action_at 已到期的
+// "已付未推进"任务；按主键升序分页。多笔收款行按任务分组去重。
+func (s *Store) ListAttributedDueTasks(now time.Time, afterID uint, limit int) ([]*gptdomain.Task, error) {
+	var tasks []*gptdomain.Task
+	err := s.db.Table("gpt_recharge_tasks AS t").
+		Select("t.*").
+		Joins("JOIN gpt_recharge_receipts AS r ON r.order_id = t.parent_order_id AND r.deleted_at IS NULL AND r.disposition = ?",
+			gptdomain.ReceiptDispositionAttributed).
+		Where("t.deleted_at IS NULL AND t.id > ? AND t.status IN ? AND t.frozen_reason = ? AND (t.next_action_at IS NULL OR t.next_action_at <= ?)",
+			afterID,
+			[]string{string(gptdomain.StatusQueued), string(gptdomain.StatusSubmitting)},
+			"", now).
+		Group("t.id").
+		Order("t.id ASC").Limit(limit).Find(&tasks).Error
 	return tasks, err
 }
 

@@ -109,8 +109,17 @@ type Store interface {
 	ListExpiredSubmitting(now time.Time, afterID uint, limit int) ([]*domain.Task, error)
 	// ListStuckInFlight 列出超过 stallAfter 无进展的在途任务（processing / verification），按主键升序分页。
 	ListStuckInFlight(now time.Time, stallAfter time.Duration, afterID uint, limit int) ([]*domain.Task, error)
+	// ListAttributedDueTasks 找出已归属收款行、任务仍在 queued/submitting 且 next_action_at 已到期的
+	// "已付未推进"任务；按主键升序分页。补偿只重排下次动作，不重放建单。
+	ListAttributedDueTasks(now time.Time, afterID uint, limit int) ([]*domain.Task, error)
 	// ScheduleNextAction 条件推进下次动作时间；版本 / 状态不匹配返回 (false, nil)。
 	ScheduleNextAction(id uint, expectedVersion uint64, nextAt time.Time, now time.Time) (bool, error)
+}
+
+// RechargeVersionResolver 按商户解析接口协议版本；供补偿分组 fail-closed 使用。
+// 装配归 T13；缺实现时补偿扫描按未知版本跳过该批外呼。
+type RechargeVersionResolver interface {
+	RechargeMerchantVersion(merchantID uint) (string, error)
 }
 
 // RechargeTaskQueue 充值异步任务入队端口（T12）。提交 / 查询载荷仅携带任务 ID 与代次，

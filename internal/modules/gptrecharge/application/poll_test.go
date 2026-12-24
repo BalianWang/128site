@@ -63,6 +63,21 @@ func (f *fakePollCards) ReservedRechargeCard(uint) (gptcontract.ReservedCard, er
 	return f.card, f.err
 }
 
+type fakePollGate struct {
+	enabled bool
+	slot    bool
+	takeN   int
+}
+
+func (g *fakePollGate) SubmissionAllowed() bool { return g.enabled }
+
+func (g *fakePollGate) TakeMerchantSlot(_ context.Context, _ string) (bool, error) {
+	g.takeN++
+	return g.slot, nil
+}
+
+func (g *fakePollGate) ReleaseMerchantSlot(_ context.Context) {}
+
 type fakePollAlerts struct {
 	kinds []string
 }
@@ -96,6 +111,7 @@ func newPollService(db *gorm.DB, merchant gptcontract.Merchant, cards gptcontrac
 		Store:    gptgormstore.New(db, testSubmitSecret),
 		Merchant: merchant,
 		Cards:    cards,
+		Gate:     &fakePollGate{enabled: true, slot: true},
 		Alerts:   alerts,
 	})
 }
@@ -313,6 +329,27 @@ func TestRechargePollDispatch(t *testing.T) {
 		}
 		if got := reloadPollTask(t, db, task.ID); got.Status != gptdomain.StatusManualReview {
 			t.Fatalf("status = %q, want manual_review", got.Status)
+		}
+	})
+
+	t.Run("missing_gate_rejects_outbound_fail_closed", func(t *testing.T) {
+		db := setupPollDB(t)
+		task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
+		merchant := &fakePollMerchant{}
+		// 闸门缺失按 fail-closed 拒绝外呼，与 Submit 口径一致；不得回退到无额度查询。
+		svc := gptapplication.NewPollService(gptapplication.PollOptions{
+			Store:    gptgormstore.New(db, testSubmitSecret),
+			Merchant: merchant,
+			Cards:    &fakePollCards{},
+			Gate:     nil,
+		})
+
+		err := svc.Poll(context.Background(), task.ID, 0)
+		if !errors.Is(err, gptapplication.ErrPollNotReady) {
+			t.Fatalf("err = %v, want ErrPollNotReady", err)
+		}
+		if len(merchant.queried) != 0 {
+			t.Fatalf("missing gate must not call merchant query, queried=%v", merchant.queried)
 		}
 	})
 
