@@ -251,4 +251,89 @@ func TestRechargePollDispatch(t *testing.T) {
 			t.Fatalf("status = %q, want manual_review", got.Status)
 		}
 	})
+
+	t.Run("success_unconfirmed_marks_review", func(t *testing.T) {
+		db := setupPollDB(t)
+		task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
+		// success 但支付未确认：不得落账、不退款、不重复充值，转人工。
+		merchant := &fakePollMerchant{results: []gptcontract.Result{{
+			UpstreamUUID:     "UP-A",
+			Status:           gptcontract.MerchantStatusSuccess,
+			PaymentConfirmed: false,
+		}}}
+		svc := newPollService(db, merchant, &fakePollCards{})
+
+		if err := svc.Poll(context.Background(), task.ID, 0); err != nil {
+			t.Fatalf("poll returned error: %v", err)
+		}
+		got := reloadPollTask(t, db, task.ID)
+		if got.Status != gptdomain.StatusManualReview {
+			t.Fatalf("status = %q, want manual_review", got.Status)
+		}
+		if got.Reason == "" {
+			t.Fatal("manual review must record reason success_unconfirmed")
+		}
+	})
+
+	t.Run("checking_result_keeps_polling", func(t *testing.T) {
+		db := setupPollDB(t)
+		task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
+		// checking 属后台持续核验，延迟继续查询，不转人工。
+		merchant := &fakePollMerchant{results: []gptcontract.Result{{
+			UpstreamUUID: "UP-A",
+			Status:       gptcontract.MerchantStatusChecking,
+		}}}
+		svc := newPollService(db, merchant, &fakePollCards{})
+
+		if err := svc.Poll(context.Background(), task.ID, 0); err != nil {
+			t.Fatalf("poll returned error: %v", err)
+		}
+		got := reloadPollTask(t, db, task.ID)
+		if got.Status != gptdomain.StatusProcessing {
+			t.Fatalf("status = %q, want processing (continue polling)", got.Status)
+		}
+	})
+
+	t.Run("card_key_missing_marks_review", func(t *testing.T) {
+		db := setupPollDB(t)
+		task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
+		// 回包缺卡密钥：证据不足，转人工，不落账。
+		merchant := &fakePollMerchant{results: []gptcontract.Result{{
+			UpstreamUUID:     "UP-A",
+			Status:           gptcontract.MerchantStatusSuccess,
+			PaymentConfirmed: true,
+			CardKey:          "",
+		}}}
+		cards := &fakePollCards{card: gptcontract.ReservedCard{CardID: 9, SKUID: 7, CardKey: "RESERVED-KEY"}}
+		svc := newPollService(db, merchant, cards)
+
+		err := svc.Poll(context.Background(), task.ID, 0)
+		if !errors.Is(err, gptapplication.ErrSettleEvidenceMismatch) {
+			t.Fatalf("err = %v, want ErrSettleEvidenceMismatch", err)
+		}
+		if got := reloadPollTask(t, db, task.ID); got.Status != gptdomain.StatusManualReview {
+			t.Fatalf("status = %q, want manual_review", got.Status)
+		}
+	})
+
+	t.Run("reserved_card_missing_marks_review", func(t *testing.T) {
+		db := setupPollDB(t)
+		task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
+		merchant := &fakePollMerchant{results: []gptcontract.Result{{
+			UpstreamUUID:     "UP-A",
+			Status:           gptcontract.MerchantStatusSuccess,
+			PaymentConfirmed: true,
+			CardKey:          "RESERVED-KEY",
+		}}}
+		// 无预留卡：登记人工复核原因，不重复轮询。
+		svc := newPollService(db, merchant, &fakePollCards{})
+
+		err := svc.Poll(context.Background(), task.ID, 0)
+		if !errors.Is(err, gptapplication.ErrSettleNoCard) {
+			t.Fatalf("err = %v, want ErrSettleNoCard", err)
+		}
+		if got := reloadPollTask(t, db, task.ID); got.Status != gptdomain.StatusManualReview {
+			t.Fatalf("status = %q, want manual_review", got.Status)
+		}
+	})
 }

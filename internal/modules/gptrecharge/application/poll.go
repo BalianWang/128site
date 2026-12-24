@@ -122,17 +122,28 @@ func (s *PollService) Settle(taskID uint, attempt uint64, result gptcontract.Res
 		return ErrSettleEvidenceMismatch
 	}
 
-	// 持卡事实复核：预留卡与受理快照卡密钥必须一致；不符转人工，不放卡。
+	// 持卡事实复核：预留卡与受理快照卡密钥必须一致；证据不足 / 不符转人工，不放卡。
 	card, err := s.cards.ReservedRechargeCard(task.ChildOrderID)
 	if err != nil {
 		s.alert("card_lookup_failed", task, err.Error())
 		return err
 	}
 	if card.CardID == 0 {
+		// 无预留卡：登记人工复核原因，避免无意义重复轮询。
 		s.alert("settle_no_card", task, "reserved card missing")
+		_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
+			"reserved_card_missing", gptcontract.EvidenceMerchantQuery, now)
 		return ErrSettleNoCard
 	}
-	if strings.TrimSpace(result.CardKey) != "" && result.CardKey != card.CardKey {
+	switch strings.TrimSpace(result.CardKey) {
+	case "":
+		// 回包缺卡密钥：证据不足，转人工核对，不按成功落账。
+		s.alert("card_key_missing", task, "result card key empty")
+		_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
+			"card_key_missing", gptcontract.EvidenceMerchantQuery, now)
+		return ErrSettleEvidenceMismatch
+	case card.CardKey:
+	default:
 		s.alert("card_key_mismatch", task, "result card key does not match reserved card")
 		_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
 			"card_key_mismatch", gptcontract.EvidenceMerchantQuery, now)
@@ -151,6 +162,8 @@ func (s *PollService) Settle(taskID uint, attempt uint64, result gptcontract.Res
 }
 
 // dispatch 按上游状态分流：可交付落账；待核验 / 失败 / 未知转人工；中间态继续轮询。
+// 状态分类口径以 contract/merchant.go 的 IsInProgress / NeedsManualReview 为准，
+// 应用层不另行罗列中间态状态串。
 func (s *PollService) dispatch(task *gptdomain.Task, result gptcontract.Result, now time.Time) error {
 	switch {
 	case result.IsDeliverable():
@@ -159,9 +172,6 @@ func (s *PollService) dispatch(task *gptdomain.Task, result gptcontract.Result, 
 	case result.Status == gptcontract.MerchantStatusSuccess:
 		// 成功但支付未确认：不得落账，转人工核实，不按失败退款或重复充值。
 		return s.markReview(task, "success_unconfirmed", result.UpstreamUUID, now)
-
-	case result.Status == gptcontract.MerchantStatusFailed:
-		return s.markReview(task, "failed:"+strings.TrimSpace(result.FailureReason), result.UpstreamUUID, now)
 
 	case result.Status == gptcontract.MerchantStatusPendingVerification:
 		if result.VerificationState == verificationStateNeedsAttention ||
@@ -174,10 +184,15 @@ func (s *PollService) dispatch(task *gptdomain.Task, result gptcontract.Result, 
 		}
 		return nil
 
-	case result.Status == gptcontract.MerchantStatusPending,
-		result.Status == gptcontract.MerchantStatusProcessing,
-		result.Status == gptcontract.MerchantStatusChecking:
+	case result.IsInProgress():
 		return nil
+
+	case result.NeedsManualReview():
+		reason := "unknown:" + result.Status
+		if result.Status == gptcontract.MerchantStatusFailed {
+			reason = "failed:" + strings.TrimSpace(result.FailureReason)
+		}
+		return s.markReview(task, reason, result.UpstreamUUID, now)
 
 	default:
 		return s.markReview(task, "unknown:"+result.Status, result.UpstreamUUID, now)

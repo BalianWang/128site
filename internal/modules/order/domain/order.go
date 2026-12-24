@@ -1,8 +1,10 @@
 package domain
 
 import (
+	"strings"
 	"time"
 
+	"github.com/dujiao-next/internal/constants"
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
 	"github.com/dujiao-next/internal/shared/money"
 )
@@ -92,4 +94,68 @@ func (o *Order) TruncateFulfillmentPayload() {
 	for i := range o.Children {
 		o.Children[i].TruncateFulfillmentPayload()
 	}
+}
+
+// CalcParentStatus 按子单状态汇总父单状态；纯函数，供订单应用层与其它模块
+// （如充值专用落账事务）共用，避免各处复刻同一汇总分支。
+func CalcParentStatus(children []Order, currentStatus string) string {
+	if len(children) == 0 {
+		return currentStatus
+	}
+	var deliveredCount int
+	var completedCount int
+	var canceledCount int
+	var refundedCount int
+	var partiallyRefundedCount int
+	var paidCount int
+	var pendingCount int
+	var fulfillingCount int
+	for _, child := range children {
+		switch strings.ToLower(strings.TrimSpace(child.Status)) {
+		case constants.OrderStatusCanceled:
+			canceledCount++
+		case constants.OrderStatusRefunded:
+			refundedCount++
+		case constants.OrderStatusPartiallyRefunded:
+			partiallyRefundedCount++
+		case constants.OrderStatusCompleted:
+			completedCount++
+		case constants.OrderStatusDelivered:
+			deliveredCount++
+		case constants.OrderStatusPaid:
+			paidCount++
+		case constants.OrderStatusFulfilling:
+			fulfillingCount++
+		case constants.OrderStatusPendingPayment:
+			pendingCount++
+		}
+	}
+	if canceledCount == len(children) {
+		return constants.OrderStatusCanceled
+	}
+	if refundedCount == len(children) {
+		return constants.OrderStatusRefunded
+	}
+	if refundedCount > 0 || partiallyRefundedCount > 0 {
+		return constants.OrderStatusPartiallyRefunded
+	}
+	if completedCount == len(children) {
+		return constants.OrderStatusCompleted
+	}
+	if deliveredCount+completedCount == len(children) {
+		return constants.OrderStatusDelivered
+	}
+	if deliveredCount+completedCount > 0 {
+		return constants.OrderStatusPartiallyDelivered
+	}
+	if fulfillingCount > 0 {
+		return constants.OrderStatusFulfilling
+	}
+	if paidCount > 0 {
+		return constants.OrderStatusPaid
+	}
+	if pendingCount > 0 {
+		return constants.OrderStatusPendingPayment
+	}
+	return currentStatus
 }

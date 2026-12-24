@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dujiao-next/internal/constants"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
@@ -360,6 +361,53 @@ func TestRechargeDelivery(t *testing.T) {
 		card := reloadCard(t, db, fx.card.ID)
 		if card.Status != cardsecretdomain.StatusReserved {
 			t.Fatalf("card status = %q, want reserved", card.Status)
+		}
+	})
+
+	t.Run("refunded_parent_blocks_settlement_without_release", func(t *testing.T) {
+		db := setupDeliveryDB(t)
+		fx := seedDeliveryScenario(t, db, "UP-A", gptdomain.StatusProcessing, "")
+		// 父单已退款而任务仍在途：退款互斥防线，拒绝落账、零交付、卡保持 reserved。
+		if err := db.Model(&orderdomain.Order{}).Where("id = ?", fx.parentID).
+			Update("status", constants.OrderStatusRefunded).Error; err != nil {
+			t.Fatalf("refund parent order failed: %v", err)
+		}
+		store := gptgormstore.New(db, "")
+		now := time.Now().UTC()
+		result := gptcontract.Result{UpstreamUUID: "UP-A", Status: "success", PaymentConfirmed: true, CardKey: "PLUS-1"}
+
+		ok, err := store.Settle(fx.task.ID, fx.task.Version, fx.task.AttemptNo, result, now)
+		if err != nil || ok {
+			t.Fatalf("refunded parent must not settle: ok=%v err=%v", ok, err)
+		}
+		if countFulfillments(t, db, fx.childID) != 0 {
+			t.Fatalf("refunded parent must not write fulfillment")
+		}
+		if reloadCard(t, db, fx.card.ID).Status != cardsecretdomain.StatusReserved {
+			t.Fatalf("card must stay reserved")
+		}
+	})
+
+	t.Run("mark_review_rejects_stale_attempt", func(t *testing.T) {
+		db := setupDeliveryDB(t)
+		fx := seedDeliveryScenario(t, db, "UP-A", gptdomain.StatusProcessing, "")
+		store := gptgormstore.New(db, "")
+		now := time.Now().UTC()
+
+		// 代次不符：CAS 不命中，任务保持在途、不写交付、卡保持 reserved。
+		ok, err := store.MarkReviewAfterQuery(fx.task.ID, fx.task.Version, fx.task.AttemptNo+1,
+			"stale", "merchant_query:UP-A", now)
+		if err != nil || ok {
+			t.Fatalf("stale attempt must not mark review: ok=%v err=%v", ok, err)
+		}
+		if got := reloadTask(t, db, fx.task.ID); got.Status != gptdomain.StatusProcessing {
+			t.Fatalf("status = %q, want processing", got.Status)
+		}
+		if countFulfillments(t, db, fx.childID) != 0 {
+			t.Fatalf("stale review must not write fulfillment")
+		}
+		if reloadCard(t, db, fx.card.ID).Status != cardsecretdomain.StatusReserved {
+			t.Fatalf("card must stay reserved")
 		}
 	})
 

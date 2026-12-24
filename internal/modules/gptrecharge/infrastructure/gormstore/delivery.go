@@ -92,6 +92,11 @@ func (s *Store) Settle(taskID uint, expectedVersion uint64, attemptNo int, resul
 			child.BizType != constants.FulfillmentTypeGPTRecharge {
 			return nil
 		}
+		// 退款互斥：父 / 子单已退款或部分退款一律拒绝落账，不放卡、不写交付。
+		// T11 引入订单级退款在途标记后，需在此一并纳入拒绝白名单。
+		if isRefundedOrderStatus(parent.Status) || isRefundedOrderStatus(child.Status) {
+			return nil
+		}
 
 		var items []orderdomain.OrderItem
 		if err := tx.Where("order_id = ?", child.ID).Find(&items).Error; err != nil {
@@ -155,7 +160,7 @@ func (s *Store) Settle(taskID uint, expectedVersion uint64, attemptNo int, resul
 		if err := tx.Where("parent_id = ?", parent.ID).Find(&children).Error; err != nil {
 			return err
 		}
-		if parentStatus := settleParentStatus(children, parent.Status); parentStatus != "" && parentStatus != parent.Status {
+		if parentStatus := orderdomain.CalcParentStatus(children, parent.Status); parentStatus != "" && parentStatus != parent.Status {
 			if err := tx.Model(&orderdomain.Order{}).Where("id = ?", parent.ID).
 				Updates(map[string]any{"status": parentStatus, "updated_at": now}).Error; err != nil {
 				return err
@@ -227,8 +232,8 @@ func (s *Store) MarkReviewAfterQuery(id uint, expectedVersion uint64, attemptNo 
 		}
 
 		result := tx.Model(&gptdomain.Task{}).
-			Where("id = ? AND version = ? AND status IN ? AND deleted_at IS NULL AND frozen_reason = ?",
-				id, expectedVersion, settleInFlightStatuses, "").
+			Where("id = ? AND version = ? AND attempt_no = ? AND status IN ? AND deleted_at IS NULL AND frozen_reason = ?",
+				id, expectedVersion, attemptNo, settleInFlightStatuses, "").
 			Updates(map[string]any{
 				"status":         string(gptdomain.StatusManualReview),
 				"version":        expectedVersion + 1,
@@ -286,25 +291,11 @@ func attributedReceipt(tx *gorm.DB, fulfillmentOrderID uint) (*gptdomain.Receipt
 	return &receipt, nil
 }
 
-// settleParentStatus 按子单汇总父单状态；语义与既有订单父单汇总保持一致。
-func settleParentStatus(children []orderdomain.Order, current string) string {
-	if len(children) == 0 {
-		return current
+// isRefundedOrderStatus 已退款 / 部分退款状态；落账事务的退款互斥白名单。
+func isRefundedOrderStatus(status string) bool {
+	switch strings.TrimSpace(status) {
+	case constants.OrderStatusRefunded, constants.OrderStatusPartiallyRefunded:
+		return true
 	}
-	completed, delivered := 0, 0
-	for _, child := range children {
-		switch child.Status {
-		case constants.OrderStatusCompleted:
-			completed++
-		case constants.OrderStatusDelivered:
-			delivered++
-		}
-	}
-	if completed == len(children) {
-		return constants.OrderStatusCompleted
-	}
-	if completed+delivered == len(children) {
-		return constants.OrderStatusDelivered
-	}
-	return current
+	return false
 }

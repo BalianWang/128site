@@ -261,6 +261,10 @@ func (s *Service) CreateAuto(orderID uint) (*fulfillmentdomain.Fulfillment, erro
 	if order.Status != constants.OrderStatusPaid {
 		return nil, ErrOrderStatusInvalid
 	}
+	// 充值专用订单在进入自动发货品类校验前拦截；事务内仍有锁内复核兜底。
+	if order.BizType == constants.FulfillmentTypeGPTRecharge {
+		return nil, ErrOrderStatusInvalid
+	}
 	if len(order.Items) == 0 {
 		return nil, ErrFulfillmentInvalid
 	}

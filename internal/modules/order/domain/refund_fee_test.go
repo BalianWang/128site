@@ -45,3 +45,33 @@ func TestCalculatePaymentFeeRefundAmountCapsAtOriginalFee(t *testing.T) {
 		t.Fatalf("capped fee refund = %s, want 0.60", got)
 	}
 }
+
+func TestCalcParentStatusAggregationMatrix(t *testing.T) {
+	children := func(statuses ...string) []Order {
+		rows := make([]Order, len(statuses))
+		for i, s := range statuses {
+			rows[i].Status = s
+		}
+		return rows
+	}
+	cases := []struct {
+		name     string
+		children []Order
+		current  string
+		want     string
+	}{
+		{"all completed", children("completed", "completed"), "paid", "completed"},
+		{"completed and delivered", children("completed", "delivered"), "paid", "delivered"},
+		{"one delivered", children("delivered", "paid"), "paid", "partially_delivered"},
+		{"fulfilling", children("fulfilling", "paid"), "paid", "fulfilling"},
+		{"all canceled", children("canceled", "canceled"), "paid", "canceled"},
+		{"all refunded", children("refunded", "refunded"), "completed", "refunded"},
+		{"partially refunded", children("refunded", "paid"), "completed", "partially_refunded"},
+		{"empty keeps current", nil, "paid", "paid"},
+	}
+	for _, tc := range cases {
+		if got := CalcParentStatus(tc.children, tc.current); got != tc.want {
+			t.Errorf("%s: CalcParentStatus = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

@@ -335,8 +335,17 @@ func TestMerchantEvidence(t *testing.T) {
 			t.Fatal("success must be deliverable")
 		}
 		pending := gptcontract.Result{UpstreamUUID: "u-1", Status: gptcontract.MerchantStatusPendingVerification, PaymentConfirmed: true, VerificationState: "needs_attention"}
-		if !pending.NeedsManualReview() {
-			t.Fatal("pending_verification needs_attention must route to manual review")
+		// pending_verification 的子状态由应用层判定；契约层只标记待核验，不直接转人工。
+		if pending.NeedsManualReview() {
+			t.Fatal("pending_verification must not auto-route to manual review at contract layer")
+		}
+		checking := gptcontract.Result{UpstreamUUID: "u-1", Status: gptcontract.MerchantStatusChecking}
+		if !checking.IsInProgress() || checking.NeedsManualReview() {
+			t.Fatal("checking must be in-progress (continue polling), not manual review")
+		}
+		failed := gptcontract.Result{UpstreamUUID: "u-1", Status: gptcontract.MerchantStatusFailed}
+		if !failed.NeedsManualReview() {
+			t.Fatal("failed must route to manual review")
 		}
 	})
 

@@ -310,16 +310,16 @@ func TestRechargeOrderRejectedByGenericFulfillment(t *testing.T) {
 		t.Fatalf("manual fulfill want ErrOrderStatusInvalid, got %v", err)
 	}
 	// paid 子单：自动发货同样必须失败。
-	if _, err := svc.CreateAuto(child.ID); err == nil {
-		t.Fatalf("auto fulfill must be rejected for recharge order")
+	if _, err := svc.CreateAuto(child.ID); !errors.Is(err, ErrOrderStatusInvalid) {
+		t.Fatalf("auto fulfill on paid child want ErrOrderStatusInvalid, got %v", err)
 	}
 	// fulfilling 子单：人工发货必须失败。
 	if _, err := svc.CreateManual(CreateManualInput{OrderID: childFulfilling.ID, AdminID: 1, Payload: "manual content"}); !errors.Is(err, ErrOrderStatusInvalid) {
 		t.Fatalf("manual fulfill on fulfilling child want ErrOrderStatusInvalid, got %v", err)
 	}
 	// fulfilling 子单：自动发货同样必须失败。
-	if _, err := svc.CreateAuto(childFulfilling.ID); err == nil {
-		t.Fatalf("auto fulfill on fulfilling child must be rejected for recharge order")
+	if _, err := svc.CreateAuto(childFulfilling.ID); !errors.Is(err, ErrOrderStatusInvalid) {
+		t.Fatalf("auto fulfill on fulfilling child want ErrOrderStatusInvalid, got %v", err)
 	}
 
 	for _, pair := range []struct {

@@ -1,7 +1,6 @@
 package application
 
 import (
-	"strings"
 	"time"
 
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
@@ -38,64 +37,7 @@ func SyncParentStatus(orderStore ordercontract.Store, parentID uint, now time.Ti
 	return newStatus, nil
 }
 
+// CalcParentStatus 委托领域层纯汇总逻辑，应用层与其它模块共用同一实现。
 func CalcParentStatus(children []orderdomain.Order, currentStatus string) string {
-	if len(children) == 0 {
-		return currentStatus
-	}
-	var deliveredCount int
-	var completedCount int
-	var canceledCount int
-	var refundedCount int
-	var partiallyRefundedCount int
-	var paidCount int
-	var pendingCount int
-	var fulfillingCount int
-	for _, child := range children {
-		switch strings.ToLower(strings.TrimSpace(child.Status)) {
-		case constants.OrderStatusCanceled:
-			canceledCount++
-		case constants.OrderStatusRefunded:
-			refundedCount++
-		case constants.OrderStatusPartiallyRefunded:
-			partiallyRefundedCount++
-		case constants.OrderStatusCompleted:
-			completedCount++
-		case constants.OrderStatusDelivered:
-			deliveredCount++
-		case constants.OrderStatusPaid:
-			paidCount++
-		case constants.OrderStatusFulfilling:
-			fulfillingCount++
-		case constants.OrderStatusPendingPayment:
-			pendingCount++
-		}
-	}
-	if canceledCount == len(children) {
-		return constants.OrderStatusCanceled
-	}
-	if refundedCount == len(children) {
-		return constants.OrderStatusRefunded
-	}
-	if refundedCount > 0 || partiallyRefundedCount > 0 {
-		return constants.OrderStatusPartiallyRefunded
-	}
-	if completedCount == len(children) {
-		return constants.OrderStatusCompleted
-	}
-	if deliveredCount+completedCount == len(children) {
-		return constants.OrderStatusDelivered
-	}
-	if deliveredCount+completedCount > 0 {
-		return constants.OrderStatusPartiallyDelivered
-	}
-	if fulfillingCount > 0 {
-		return constants.OrderStatusFulfilling
-	}
-	if paidCount > 0 {
-		return constants.OrderStatusPaid
-	}
-	if pendingCount > 0 {
-		return constants.OrderStatusPendingPayment
-	}
-	return currentStatus
+	return orderdomain.CalcParentStatus(children, currentStatus)
 }

@@ -130,6 +130,30 @@ func (r Result) IsDeliverable() bool {
 	return r.Status == MerchantStatusSuccess && r.PaymentConfirmed
 }
 
+// IsInProgress 后台持续核验中的中间态：延迟后继续查询，不交付、不转人工。
+// 分类唯一口径在本契约内维护，应用层只调用本方法，不再自行罗列状态串。
+func (r Result) IsInProgress() bool {
+	switch r.Status {
+	case MerchantStatusPending, MerchantStatusProcessing, MerchantStatusChecking:
+		return true
+	}
+	return false
+}
+
+// NeedsManualReview 是否必须转人工：failed 与未知状态。pending_verification
+// 的子状态（needs_attention / failed）由应用层按 VerificationState 判定。
+func (r Result) NeedsManualReview() bool {
+	switch r.Status {
+	case MerchantStatusFailed:
+		return true
+	case MerchantStatusSuccess, MerchantStatusPending, MerchantStatusProcessing,
+		MerchantStatusChecking, MerchantStatusPendingVerification:
+		return false
+	default:
+		return true
+	}
+}
+
 // 实证来源标识：安全换号 / 退款准入只接受可核验证据；人工备注本身不构成证据。
 const (
 	// EvidenceMerchantQuery 上游商户查询返回的终止 / 未建单证据。
@@ -171,16 +195,4 @@ func CanChangeAccount(proof AttemptProof) bool {
 		proof.CardNotConsumed &&
 		proof.GrantTerminated &&
 		proof.NoPendingAttempt
-}
-
-// NeedsManualReview 待核验待人工、失败或未知状态需要人工介入。
-func (r Result) NeedsManualReview() bool {
-	switch r.Status {
-	case MerchantStatusPendingVerification, MerchantStatusFailed, MerchantStatusChecking:
-		return true
-	case MerchantStatusSuccess, MerchantStatusPending, MerchantStatusProcessing:
-		return false
-	default:
-		return true
-	}
 }
