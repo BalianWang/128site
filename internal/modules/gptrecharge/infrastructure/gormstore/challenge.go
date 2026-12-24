@@ -9,6 +9,10 @@ import (
 	"gorm.io/gorm"
 )
 
+// ErrChallengeRaceLost 表示消费挑战后的领取 CAS 未命中（并发竞争 / 版本过期 / 状态已变）；
+// 必须随事务回滚，挑战保留可用，不得在挑战已擦除的情况下提交不一致状态。
+var ErrChallengeRaceLost = errors.New("recharge challenge race lost")
+
 // IssueChallenge 在事务内签发一次性挑战；条件复核版本、状态、冻结，
 // 覆盖旧挑战摘要与到期时间；受影响行数必须恰好为 1。
 func (s *Store) IssueChallenge(id uint, expectedVersion uint64, challengeDigest string, expiresAt time.Time, now time.Time) error {
@@ -64,7 +68,7 @@ func (s *Store) BindGrantPreview(id uint, expectedVersion uint64, grantCiphertex
 
 // ConsumeChallengeAndQueue 在同一事务内复核挑战摘要、到期时间与目标摘要，消费挑战，
 // 并把任务从 awaiting_auth 领取到 queued、追加事件；任一步失败整体回滚，挑战不被擦除。
-// 并发竞争 / 版本过期 / 已消费 / 过期 / 目标不符返回 (false, nil)。
+// 挑战复核未命中返回 (false, nil)；领取 CAS 未命中返回 ErrChallengeRaceLost，事务回滚。
 func (s *Store) ConsumeChallengeAndQueue(id uint, expectedVersion uint64, challengeDigest, targetDigest string, now time.Time) (bool, error) {
 	if id == 0 || challengeDigest == "" || targetDigest == "" {
 		return false, nil
@@ -107,8 +111,10 @@ func (s *Store) ConsumeChallengeAndQueue(id uint, expectedVersion uint64, challe
 		if claim.Error != nil {
 			return claim.Error
 		}
+		// 领取 CAS 未命中：必须返回错误让事务回滚，挑战保留可用；
+		// 否则挑战已擦除而任务仍 awaiting_auth，形成静默不一致。
 		if claim.RowsAffected != 1 {
-			return nil
+			return ErrChallengeRaceLost
 		}
 
 		event := gptdomain.Event{
