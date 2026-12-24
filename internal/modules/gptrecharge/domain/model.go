@@ -51,6 +51,7 @@ type Receipt struct {
 	EvidenceSource     string       `gorm:"type:varchar(32)" json:"evidence_source,omitempty"`
 	ProofKind          string       `gorm:"type:varchar(32);index" json:"proof_kind,omitempty"`
 	Disposition        string       `gorm:"type:varchar(32);index" json:"disposition,omitempty"`
+	AuditReason        string       `gorm:"type:varchar(64);index" json:"audit_reason,omitempty"`
 	RefundRequestNo    *string      `gorm:"type:varchar(64)" json:"refund_request_no,omitempty"`
 	ChannelRefundNo    *string      `gorm:"type:varchar(128);uniqueIndex" json:"channel_refund_no,omitempty"`
 	CreatedAt          time.Time    `gorm:"index" json:"created_at"`

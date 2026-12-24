@@ -437,6 +437,29 @@ func TestRechargeCallbackDispatch(t *testing.T) {
 			t.Fatalf("service calls=%d, want 1", called)
 		}
 	})
+
+	t.Run("persisted_failure_returns_fail_ack_no_success", func(t *testing.T) {
+		alerts := &stubAlertRecorder{}
+		var called int
+		failFn := func(*paymentdomain.PaymentChannel, map[string][]string, []byte) (*paymentdomain.Payment, error) {
+			called++
+			return nil, errors.New("injected receipt persistence failure")
+		}
+		payments := stubRechargePayments{stubCallbackPayments: stubCallbackPayments{rechargeNo: rechargePayment}}
+		h, w := build(payments, alerts, failFn)
+		if handled := h.handleEpayCallback(h.mustContext(t, w)); !handled {
+			t.Fatal("expected epay callback handled")
+		}
+		if w.Body.String() != constants.EpayCallbackFail {
+			t.Fatalf("body=%q, want fail ACK on persistence failure", w.Body.String())
+		}
+		if called != 1 {
+			t.Fatalf("service calls=%d, want 1", called)
+		}
+		if len(alerts.alerts) != 1 {
+			t.Fatalf("alerts=%d, want 1", len(alerts.alerts))
+		}
+	})
 }
 
 func (h *Handler) mustContext(t *testing.T, w *httptest.ResponseRecorder) *gin.Context {

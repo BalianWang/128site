@@ -50,6 +50,7 @@ type Creator interface {
 type Options struct {
 	Config       Config
 	PaymentStore paymentcontract.Store
+	ChannelStore paymentcontract.ChannelStore
 	Creator      Creator
 	Verifier     paymentcontract.EpayRechargeVerifier
 }
@@ -59,6 +60,7 @@ type Options struct {
 type Service struct {
 	cfg          Config
 	paymentStore paymentcontract.Store
+	channelStore paymentcontract.ChannelStore
 	creator      Creator
 	verifier     paymentcontract.EpayRechargeVerifier
 }
@@ -68,6 +70,7 @@ func NewService(opts Options) *Service {
 	return &Service{
 		cfg:          opts.Config,
 		paymentStore: opts.PaymentStore,
+		channelStore: opts.ChannelStore,
 		creator:      opts.Creator,
 		verifier:     opts.Verifier,
 	}

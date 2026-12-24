@@ -32,37 +32,44 @@ var (
 
 // ApplyRechargeReceipt 在同一事务内完成证据复核、实收归属或可信异常登记。
 // 回调（验签）与查单（key 鉴权）两条证据路径共用本方法与同一记账事务。
-func (s *Service) ApplyRechargeReceipt(ctx context.Context, evidence paymentcontract.EpayEvidence) error {
+func (s *Service) ApplyRechargeReceipt(ctx context.Context, evidence paymentcontract.EpayEvidence) (*paymentdomain.Payment, error) {
 	if !s.cfg.Enabled {
-		return ErrRechargeDisabled
+		return nil, ErrRechargeDisabled
 	}
 	if err := validateRechargeReceiptEvidence(evidence); err != nil {
-		return err
+		return nil, err
 	}
 
 	lookup, ok := any(s.paymentStore).(paymentcontract.RechargePaymentLookup)
 	if !ok {
 		// 缺能力拒绝并告警，绝不回退通用 GetByGatewayOrderNo 或按最新记录认领。
-		return ErrRechargeLookupMissing
+		return nil, ErrRechargeLookupMissing
 	}
 	attempt, err := lookup.FindRechargeAttempt(evidence.GatewayOrderNo)
 	if err != nil {
 		if errors.Is(err, paymentcontract.ErrRechargeAttemptAmbiguous) {
-			return ErrRechargeAttemptAmbiguous
+			return nil, ErrRechargeAttemptAmbiguous
 		}
-		return ErrRechargeUpdateFailed
+		return nil, ErrRechargeUpdateFailed
 	}
 	if attempt == nil {
-		return ErrRechargeAttemptNotFound
+		return nil, ErrRechargeAttemptNotFound
 	}
 
-	return s.paymentStore.WithinTransaction(func(tx paymentcontract.Transaction) error {
+	var applied *paymentdomain.Payment
+	err = s.paymentStore.WithinTransaction(func(tx paymentcontract.Transaction) error {
 		rechargePort, ok := any(tx).(gptcontract.RechargeTx)
 		if !ok {
 			return ErrRechargeTxAdapterMissing
 		}
-		return s.applyReceiptInTx(tx, rechargePort.Recharge(), attempt, evidence)
+		payment, txErr := s.applyReceiptInTx(tx, rechargePort.Recharge(), attempt, evidence)
+		if txErr != nil {
+			return txErr
+		}
+		applied = payment
+		return nil
 	})
+	return applied, err
 }
 
 // RecheckRechargePayment 按既有支付尝试的持久化网关单号主动查单并复用实收事务。
@@ -87,6 +94,21 @@ func (s *Service) RecheckRechargePayment(ctx context.Context, paymentID uint) er
 	if strings.TrimSpace(attempt.GatewayOrderNo) == "" {
 		return ErrRechargeInvalid
 	}
+	if attempt.ProviderType != constants.PaymentProviderEpay ||
+		attempt.ChannelType != constants.PaymentChannelTypeAlipay {
+		return ErrRechargeChannelMismatch
+	}
+	if s.channelStore != nil {
+		channel, err := s.channelStore.GetByID(attempt.ChannelID)
+		if err != nil {
+			return ErrRechargeChannel
+		}
+		if channel == nil || !channel.IsActive ||
+			channel.ProviderType != constants.PaymentProviderEpay ||
+			channel.ChannelType != constants.PaymentChannelTypeAlipay {
+			return ErrRechargeChannelMismatch
+		}
+	}
 
 	raw := jsonmap.JSON{
 		"merchant_id":  snapshotString(attempt, "merchant_id"),
@@ -97,7 +119,8 @@ func (s *Service) RecheckRechargePayment(ctx context.Context, paymentID uint) er
 	if err != nil {
 		return err
 	}
-	return s.ApplyRechargeReceipt(ctx, evidence)
+	_, err = s.ApplyRechargeReceipt(ctx, evidence)
+	return err
 }
 
 func validateRechargeReceiptEvidence(evidence paymentcontract.EpayEvidence) error {
@@ -133,93 +156,93 @@ func (s *Service) applyReceiptInTx(
 	rechargeStore gptcontract.Store,
 	attempt *paymentdomain.Payment,
 	evidence paymentcontract.EpayEvidence,
-) error {
+) (*paymentdomain.Payment, error) {
 	parent, err := tx.Orders().GetByIDForUpdate(attempt.OrderID)
 	if err != nil || parent == nil {
-		return ErrRechargeInvalid
+		return nil, ErrRechargeInvalid
 	}
 	if parent.ParentID != nil || parent.BizType != constants.FulfillmentTypeGPTRecharge {
-		return ErrRechargeInvalid
+		return nil, ErrRechargeInvalid
 	}
 
 	children, err := tx.Orders().ListChildren(parent.ID)
 	if err != nil || len(children) != 1 {
-		return ErrRechargeInvalid
+		return nil, ErrRechargeInvalid
 	}
 	lockedChild, err := tx.Orders().GetByIDForUpdate(children[0].ID)
 	if err != nil || lockedChild == nil {
-		return ErrRechargeInvalid
+		return nil, ErrRechargeInvalid
 	}
 	if lockedChild.ParentID == nil || *lockedChild.ParentID != parent.ID ||
 		lockedChild.BizType != constants.FulfillmentTypeGPTRecharge {
-		return ErrRechargeInvalid
+		return nil, ErrRechargeInvalid
 	}
 
 	items, err := tx.Orders().ListItemsByOrderID(lockedChild.ID)
 	if err != nil || len(items) != 1 {
-		return ErrRechargeInvalid
+		return nil, ErrRechargeInvalid
 	}
 	item := items[0]
 	if item.FulfillmentType != constants.FulfillmentTypeGPTRecharge || item.Quantity != 1 {
-		return ErrRechargeInvalid
+		return nil, ErrRechargeInvalid
 	}
 	if s.cfg.ProductID != "" && strconv.FormatUint(uint64(item.ProductID), 10) != s.cfg.ProductID {
-		return ErrRechargeInvalid
+		return nil, ErrRechargeInvalid
 	}
 
 	task, err := rechargeStore.GetTaskByChildOrderID(lockedChild.ID)
 	if err != nil || task == nil {
-		return ErrRechargeInvalid
+		return nil, ErrRechargeInvalid
 	}
 	if task.ParentOrderID == nil || *task.ParentOrderID != parent.ID {
-		return ErrRechargeInvalid
+		return nil, ErrRechargeInvalid
 	}
 
 	lockedPayment, err := tx.Payments().GetByIDForUpdate(attempt.ID)
 	if err != nil || lockedPayment == nil {
-		return ErrRechargeInvalid
+		return nil, ErrRechargeInvalid
 	}
 	if lockedPayment.OrderID != parent.ID {
-		return ErrRechargeInvalid
+		return nil, ErrRechargeInvalid
 	}
 	if lockedPayment.ProviderType != constants.PaymentProviderEpay ||
 		lockedPayment.ChannelType != constants.PaymentChannelTypeAlipay {
-		return ErrRechargeChannelMismatch
+		return nil, ErrRechargeChannelMismatch
 	}
 	if lockedPayment.PaymentAttemptKey == nil ||
 		*lockedPayment.PaymentAttemptKey != lockedPayment.GatewayOrderNo ||
 		lockedPayment.GatewayOrderNo != evidence.GatewayOrderNo {
-		return ErrRechargeInvalid
+		return nil, ErrRechargeInvalid
 	}
 	if snapshotString(lockedPayment, "biz_type") != constants.FulfillmentTypeGPTRecharge {
-		return ErrRechargeInvalid
+		return nil, ErrRechargeInvalid
 	}
 	if snapshotString(lockedPayment, "merchant_id") != strings.TrimSpace(evidence.MerchantID) {
-		return ErrRechargeChannelMismatch
+		return nil, ErrRechargeChannelMismatch
 	}
 
 	channel, err := tx.PaymentChannels().GetByID(lockedPayment.ChannelID)
 	if err != nil || channel == nil {
-		return ErrRechargeChannel
+		return nil, ErrRechargeChannel
 	}
 	if channel.ProviderType != constants.PaymentProviderEpay ||
 		channel.ChannelType != constants.PaymentChannelTypeAlipay || !channel.IsActive {
-		return ErrRechargeChannelMismatch
+		return nil, ErrRechargeChannelMismatch
 	}
 
 	amount, err := decimal.NewFromString(strings.TrimSpace(evidence.AmountRaw))
 	if err != nil || amount.LessThanOrEqual(decimal.Zero) {
-		return ErrRechargeReceiptInvalid
+		return nil, ErrRechargeReceiptInvalid
 	}
 	currency := strings.ToUpper(strings.TrimSpace(evidence.Currency))
 	if currency != strings.ToUpper(lockedPayment.Currency) {
-		return ErrRechargeCurrencyMismatch
+		return nil, ErrRechargeCurrencyMismatch
 	}
 
 	existing, err := rechargeStore.GetReceiptByTrade(
 		constants.PaymentProviderEpay, strings.TrimSpace(evidence.MerchantID), evidence.TradeNo)
 	if err != nil {
-		return ErrRechargeUpdateFailed
+		return nil, ErrRechargeUpdateFailed
 	}
 
 	// 同一交易号已归属另一笔尝试/另一父单：无论本单当前处于什么状态，
@@ -244,7 +267,7 @@ func (s *Service) applyReceiptInTx(
 				evidence, amount, currency, constants.PaymentExceptionRechargeFrozen, false, existing)
 		}
 		// 幂等回放：证据与既有实收一致，不重复落库。
-		return nil
+		return lockedPayment, nil
 
 	case parent.Status == constants.OrderStatusCanceled || task.Status == gptdomain.StatusClosed:
 		// 闭单先赢：迟到实收只登记异常，不重开、不重占卡、不履约。
@@ -286,19 +309,19 @@ func (s *Service) recordAttributed(
 	evidence paymentcontract.EpayEvidence,
 	amount decimal.Decimal,
 	currency string,
-) error {
+) (*paymentdomain.Payment, error) {
 	now := time.Now().UTC()
 
 	claimed, err := rechargeStore.Claim(
 		task.ID, task.Version, gptdomain.StatusPendingPayment, gptdomain.StatusAwaitingAuth, now)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !claimed {
-		return ErrRechargeAttemptConflict
+		return nil, ErrRechargeAttemptConflict
 	}
 	if err := rechargeStore.ClearPendingSlot(task.ID, now); err != nil {
-		return err
+		return nil, err
 	}
 
 	lockedPayment.Status = constants.PaymentStatusSuccess
@@ -308,7 +331,7 @@ func (s *Service) recordAttributed(
 	lockedPayment.UpdatedAt = now
 	lockedPayment.ProviderPayload = mergeEvidenceSnapshot(lockedPayment.ProviderPayload, evidence)
 	if err := tx.Payments().Update(lockedPayment); err != nil {
-		return err
+		return nil, err
 	}
 
 	online := money.FromDecimal(amount)
@@ -319,10 +342,10 @@ func (s *Service) recordAttributed(
 		"updated_at":         now,
 	}
 	if err := tx.Orders().UpdateStatus(parent.ID, constants.OrderStatusPaid, orderUpdates); err != nil {
-		return err
+		return nil, err
 	}
 	if err := tx.Orders().UpdateStatus(child.ID, constants.OrderStatusPaid, orderUpdates); err != nil {
-		return err
+		return nil, err
 	}
 
 	receipt := &gptdomain.Receipt{
@@ -338,13 +361,14 @@ func (s *Service) recordAttributed(
 		EvidenceSource:     evidence.Source,
 		ProofKind:          evidence.ProofKind,
 		Disposition:        gptdomain.ReceiptDispositionAttributed,
+		AuditReason:        receiptAuditReason(evidence),
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
 	if err := rechargeStore.CreateReceipt(receipt); err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+	return lockedPayment, nil
 }
 
 func (s *Service) recordException(
@@ -359,24 +383,30 @@ func (s *Service) recordException(
 	exceptionCode string,
 	markPaid bool,
 	existing *gptdomain.Receipt,
-) error {
+) (*paymentdomain.Payment, error) {
 	now := time.Now().UTC()
 
 	lockedPayment.ExceptionCode = exceptionCode
 	lockedPayment.UpdatedAt = now
 	if markPaid {
 		lockedPayment.Status = constants.PaymentStatusSuccess
-		lockedPayment.PaidAt = &now
-		lockedPayment.ProviderRef = strings.TrimSpace(evidence.TradeNo)
+		// 已持有首笔流水事实（provider_ref / paid_at）时保留原值，迟到或重复流水
+		// 不得把首笔实收覆盖成 T2；本笔只另落异常实收行，供 T11 按原流水退款对账。
+		if lockedPayment.ProviderRef == "" {
+			lockedPayment.ProviderRef = strings.TrimSpace(evidence.TradeNo)
+		}
+		if lockedPayment.PaidAt == nil {
+			lockedPayment.PaidAt = &now
+		}
 	}
 	lockedPayment.ProviderPayload = mergeEvidenceSnapshot(lockedPayment.ProviderPayload, evidence)
 	if err := tx.Payments().Update(lockedPayment); err != nil {
-		return err
+		return nil, err
 	}
 
 	// 同一交易号已有实收记录（跨笔/跨单冻结）时不重复落库，仅冻结标记。
 	if existing != nil {
-		return nil
+		return lockedPayment, nil
 	}
 	receipt := &gptdomain.Receipt{
 		Provider:        constants.PaymentProviderEpay,
@@ -390,13 +420,23 @@ func (s *Service) recordException(
 		EvidenceSource:  evidence.Source,
 		ProofKind:       evidence.ProofKind,
 		Disposition:     gptdomain.ReceiptDispositionException,
+		AuditReason:     receiptAuditReason(evidence),
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
 	if err := rechargeStore.CreateReceipt(receipt); err != nil {
-		return err
+		return nil, err
 	}
-	return nil
+	return lockedPayment, nil
+}
+
+// receiptAuditReason 只返回审计原因标签；证据未携带付款人 IP 时记录缺 IP 原因，
+// 不在库内写入 IP 明文。缺 IP 不阻断履约，也不作为可履约证明。
+func receiptAuditReason(evidence paymentcontract.EpayEvidence) string {
+	if strings.TrimSpace(evidence.PayerIP) == "" {
+		return paymentcontract.EpayAuditIPEvidenceAbsent
+	}
+	return ""
 }
 
 func snapshotString(payment *paymentdomain.Payment, key string) string {

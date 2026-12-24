@@ -263,6 +263,7 @@ func newTestService(db *gorm.DB, cfg Config, creator Creator, verifier paymentco
 	return NewService(Options{
 		Config:       cfg,
 		PaymentStore: paymentStore,
+		ChannelStore: paymentgormstore.NewChannelStore(db),
 		Creator:      creator,
 		Verifier:     verifier,
 	})

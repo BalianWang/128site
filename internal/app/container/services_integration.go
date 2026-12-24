@@ -135,6 +135,7 @@ func (c *Container) initIntegrationServices() {
 			KeySource:       c.Config.GptRecharge.KeySource,
 		},
 		PaymentStore: c.PaymentStore,
+		ChannelStore: c.PaymentChannelStore,
 		Verifier:     rechargeVerifier,
 	})
 	c.ProcurementOrderService = procurementapp.NewService(procurementapp.Options{

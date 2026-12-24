@@ -118,13 +118,10 @@ func (s *PaymentService) handleRechargeSyncCallback(
 	if err != nil {
 		return nil, mapProviderErrorToService(err)
 	}
-	if err := s.rechargeReceipt.ApplyRechargeReceipt(context.Background(), evidence); err != nil {
+	payment, err := s.rechargeReceipt.ApplyRechargeReceipt(context.Background(), evidence)
+	if err != nil {
 		log.Warnw("recharge_receipt_apply_failed", "error", err)
 		return nil, err
-	}
-	payment, err := s.paymentRepo.GetByGatewayOrderNo(evidence.GatewayOrderNo)
-	if err != nil {
-		return nil, ErrPaymentUpdateFailed
 	}
 	if payment == nil {
 		return nil, ErrPaymentNotFound

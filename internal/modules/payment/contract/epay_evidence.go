@@ -3,6 +3,7 @@ package contract
 import (
 	"context"
 
+	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 	"github.com/dujiao-next/internal/shared/jsonmap"
 )
 
@@ -10,6 +11,13 @@ import (
 const (
 	EpayEvidenceSourceCallback = "callback"
 	EpayEvidenceSourceQuery    = "query"
+)
+
+// 实收行审计原因（只落原因标签，不写 IP 明文）。
+const (
+	// EpayAuditIPEvidenceAbsent 证据未携带付款人 IP；固定充值渠道关闭 IP 一致性校验，
+	// 缺 IP 不阻断履约，仅留审计原因。缺 IP 不得当作可履约证明。
+	EpayAuditIPEvidenceAbsent = "ip_evidence_absent"
 )
 
 // 易支付充值证据等级（proof kind）。下游按 ProofKind 区分证据取得方式与可履约等级：
@@ -45,6 +53,9 @@ type EpayEvidence struct {
 	Source         string
 	ProofKind      string
 	Status         string
+	// PayerIP 是渠道回传的付款人 IP 明文；易支付回调/查单当前不回传该字段，
+	// 留空时实收行只记录审计原因标签，不在库内写入任何 IP 明文。
+	PayerIP string
 }
 
 // EpayRechargeVerifier 是充值专用的易支付验款能力。两条路径都只在版本与配置一致、
@@ -60,8 +71,9 @@ type EpayRechargeVerifier interface {
 // RechargeReceiptApplier 充值实收归属与漏回调补扫的应用端口，由充值收款服务实现。
 // 两条证据路径（回调验签 / key 鉴权查单）共用同一验款事务与归属规则。
 type RechargeReceiptApplier interface {
-	// ApplyRechargeReceipt 在同一事务内完成证据复核、实收归属（或可信异常登记）。
-	ApplyRechargeReceipt(ctx context.Context, evidence EpayEvidence) error
+	// ApplyRechargeReceipt 在同一事务内完成证据复核、实收归属（或可信异常登记），
+	// 返回事务内锁定的支付尝试；失败时事务整体回滚，调用方不得据此确认收款。
+	ApplyRechargeReceipt(ctx context.Context, evidence EpayEvidence) (*paymentdomain.Payment, error)
 	// RecheckRechargePayment 按既有支付尝试的持久化网关单号主动查单并复用实收事务；
 	// 查单结果不明时返回错误，调用方不得据此确认收款。
 	RecheckRechargePayment(ctx context.Context, paymentID uint) error
