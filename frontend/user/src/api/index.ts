@@ -2,6 +2,12 @@
 export { api, userApi } from './client'
 export type { ApiResponse } from './client'
 
+// 订阅充值（gpt_recharge）前台接口，注入真实 client
+import { api as rechargeClient } from './client'
+import { createGptRechargeAPI } from './gptRecharge.ts'
+export const gptRechargeAPI = createGptRechargeAPI(rechargeClient)
+export type { RechargePlanItem, RechargeOrderSummary, GptRechargeAPI } from './gptRecharge.ts'
+
 // Re-export all types
 export type {
     UserProfileData,

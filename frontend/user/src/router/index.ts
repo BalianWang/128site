@@ -269,6 +269,18 @@ const router = createRouter({
             component: templateView('GuestOrderDetail', () => import('../views/GuestOrderDetail.vue')),
         },
         {
+            path: '/recharge',
+            name: 'gpt-recharge',
+            component: templateView('Recharge', () => import('../views/Recharge.vue')),
+            meta: { noindex: true },
+        },
+        {
+            path: '/recharge/orders/:order_no',
+            name: 'gpt-recharge-order',
+            component: templateView('RechargeOrder', () => import('../views/RechargeOrder.vue')),
+            meta: { noindex: true },
+        },
+        {
             path: '/blog',
             name: 'blog',
             component: templateView('Blog', blogViewLoader),
@@ -370,10 +382,11 @@ router.beforeEach(async (to, _from, next) => {
 })
 
 // Update SEO on route change
-router.afterEach(() => {
+router.afterEach((to) => {
     const appStore = useAppStore()
     const telegramMiniAppStore = useTelegramMiniAppStore()
     appStore.applySEO()
+    appStore.applyScriptsForRoute(to.path)
     telegramMiniAppStore.syncRouteBackButton(router.currentRoute.value.path, () => {
         if (window.history.length > 1) {
             router.back()

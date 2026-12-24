@@ -24,6 +24,7 @@ import {
 import QRCode from 'qrcode'
 import { type PageAlert } from '../utils/alerts'
 import { loadGuestOrderAuth, saveGuestOrderAuth } from '../utils/guestOrderAuth'
+import { GPT_RECHARGE_BIZ_TYPE } from '../utils/rechargeStage'
 
 /**
  * 支付页共享逻辑（classic + vault 双模板共用）。
@@ -114,6 +115,8 @@ export function usePayment() {
     return ''
   })
   const isRechargeReturn = computed(() => rechargeBizType.value === 'recharge' || /^WR/i.test(rechargeNoQuery.value))
+  // gpt_recharge 充值单走独立充值页，不进普通会员/游客订单或钱包充值链路
+  const isGptRechargeReturn = computed(() => rechargeBizType.value === GPT_RECHARGE_BIZ_TYPE)
   const isGuest = computed(() => readRouteQueryFlag('guest'))
   const orderNoQuery = computed(() => {
     const orderNo = readRouteQueryValue('order_no')
@@ -1221,6 +1224,10 @@ export function usePayment() {
   onMounted(() => {
     if (isRechargeReturn.value && rechargeNoQuery.value) {
       void redirectToWalletRecharge()
+      return
+    }
+    if (isGptRechargeReturn.value && orderNoQuery.value) {
+      void router.push(`/recharge/orders/${encodeURIComponent(orderNoQuery.value)}`)
       return
     }
     if (!orderNoQuery.value) return

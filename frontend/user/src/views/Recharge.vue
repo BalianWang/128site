@@ -1,0 +1,153 @@
+<template>
+  <div class="min-h-screen bg-background text-foreground pt-24 pb-16">
+    <div class="container mx-auto px-4">
+      <div class="mb-8">
+        <h1 class="text-[28px] font-bold tracking-tight">{{ t('gptRecharge.title') }}</h1>
+        <p class="mt-1 text-sm text-muted-foreground">{{ t('gptRecharge.subtitle') }}</p>
+      </div>
+
+      <div v-if="loading" class="theme-skeleton h-40 rounded-[22px]"></div>
+
+      <template v-else>
+        <Alert v-if="error" variant="destructive" class="mb-6">
+          <AlertDescription>{{ error }}</AlertDescription>
+        </Alert>
+
+        <p class="mb-4 text-sm font-semibold">{{ t('gptRecharge.plansTitle') }}</p>
+        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <button
+            v-for="plan in plans"
+            :key="plan.sku_id"
+            type="button"
+            class="theme-float rounded-[22px] bg-card p-5 text-left transition-opacity disabled:opacity-50"
+            :class="selectedId === plan.sku_id ? 'ring-2 ring-foreground' : ''"
+            :disabled="!plan.saleable"
+            @click="selectPlan(plan)"
+          >
+            <div class="text-base font-bold">{{ plan.name || plan.sku_code }}</div>
+            <div class="mt-2 text-lg font-bold">
+              {{ plan.price }} <span class="text-sm font-normal text-muted-foreground">{{ plan.currency }}</span>
+            </div>
+          </button>
+        </div>
+
+        <section class="theme-float mt-6 rounded-[22px] bg-card p-5 md:p-6">
+          <label class="mb-2 block text-sm font-semibold">{{ t('gptRecharge.contactLabel') }}</label>
+          <Input
+            v-model="contact"
+            type="text"
+            class="h-11"
+            :placeholder="t('gptRecharge.contactPlaceholder')"
+            :disabled="submitting"
+          />
+          <div class="mt-5 flex flex-wrap items-center gap-3">
+            <Button class="font-bold" :disabled="submitting || plans.every(p => !p.saleable)" @click="handleSubmit">
+              {{ submitting ? t('gptRecharge.buying') : t('gptRecharge.buyButton') }}
+            </Button>
+            <span v-if="saleClosed" class="text-sm text-muted-foreground">{{ t('gptRecharge.saleClosed') }}</span>
+          </div>
+        </section>
+      </template>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { useI18n } from 'vue-i18n'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { usePageSeo } from '../composables/usePageSeo'
+import { gptRechargeAPI, type RechargePlanItem } from '../api'
+import { reuseOrCreateRequestKey } from '../utils/rechargeStage'
+
+const { t } = useI18n()
+const router = useRouter()
+
+usePageSeo({
+  title: () => t('gptRecharge.title'),
+  noindex: () => true,
+})
+
+const plans = ref<RechargePlanItem[]>([])
+const loading = ref(true)
+const submitting = ref(false)
+const selectedId = ref<string | number | null>(null)
+const contact = ref('')
+const error = ref('')
+const requestKey = ref<string | null>(null)
+
+const saleClosed = computed(
+  () => plans.value.length > 0 && plans.value.every((plan) => !plan.saleable),
+)
+
+const resolveErrorMessage = (err: any): string => {
+  const status = err?.status ?? err?.statusCode
+  if (status === 429) return t('gptRecharge.errors.rateLimited')
+  if (err?.name === 'AbortError') return t('gptRecharge.errors.network')
+  return err?.message || t('gptRecharge.errors.generic')
+}
+
+const loadPlans = async () => {
+  loading.value = true
+  error.value = ''
+  try {
+    await gptRechargeAPI.establishBrowser()
+    const response = await gptRechargeAPI.plans()
+    plans.value = (response.data.data as RechargePlanItem[]) ?? []
+    const [firstPlan] = plans.value
+    if (plans.value.length === 1 && firstPlan) selectedId.value = firstPlan.sku_id
+  } catch (err: any) {
+    error.value = resolveErrorMessage(err)
+  } finally {
+    loading.value = false
+  }
+}
+
+const selectPlan = (plan: RechargePlanItem) => {
+  selectedId.value = plan.sku_id
+  // 购买意图变化后旧幂等键失效，下次提交重新生成
+  requestKey.value = null
+}
+
+const newRequestKey = (): string => {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID()
+  return `key-${Date.now()}-${Math.random().toString(36).slice(2)}`
+}
+
+const handleSubmit = async () => {
+  error.value = ''
+  if (!contact.value.trim()) {
+    error.value = t('gptRecharge.contactRequired')
+    return
+  }
+  if (selectedId.value === null) {
+    error.value = t('gptRecharge.selectPlan')
+    return
+  }
+  submitting.value = true
+  try {
+    const key = reuseOrCreateRequestKey(requestKey.value, newRequestKey)
+    requestKey.value = key
+    const response = await gptRechargeAPI.createOrder(
+      { sku_id: selectedId.value, contact: contact.value.trim() },
+      key,
+    )
+    const data = response.data.data || {}
+    const orderNo = data.order_no
+    if (orderNo) {
+      await router.push(`/recharge/orders/${encodeURIComponent(orderNo)}`)
+    } else {
+      error.value = t('gptRecharge.errors.generic')
+    }
+  } catch (err: any) {
+    error.value = resolveErrorMessage(err)
+  } finally {
+    submitting.value = false
+  }
+}
+
+onMounted(loadPlans)
+</script>
