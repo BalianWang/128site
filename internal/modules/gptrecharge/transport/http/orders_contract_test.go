@@ -123,27 +123,43 @@ func TestPlansEmptyWhenSaleClosed(t *testing.T) {
 }
 
 func TestCreateOrderAcceptsBothSkuAndSkuID(t *testing.T) {
-	cases := []struct {
-		name string
-		body string
-		want string
-	}{
-		{"sku field", `{"sku":"PLUS","contact":"buyer@example.com","request_key":"rk-1"}`, "PLUS"},
-		{"sku_id field", `{"sku_id":"PRO5","contact":"buyer@example.com","request_key":"rk-2"}`, "PRO5"},
+	t.Run("sku code field", func(t *testing.T) {
+		orders := &fakeCheckoutService{}
+		router := newContractRouter(orders, fakeSaleGate{}, nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, newCreateRequest(`{"sku":"PLUS","contact":"buyer@example.com","request_key":"rk-1"}`, ""))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if !orders.called || orders.input.SKU != "PLUS" || orders.input.SKUID != "" {
+			t.Fatalf("service sku=%q sku_id=%q called=%v", orders.input.SKU, orders.input.SKUID, orders.called)
+		}
+	})
+
+	t.Run("sku_id numeric field forwarded separately", func(t *testing.T) {
+		orders := &fakeCheckoutService{}
+		router := newContractRouter(orders, fakeSaleGate{}, nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, newCreateRequest(`{"sku_id":"12","contact":"buyer@example.com","request_key":"rk-2"}`, ""))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if !orders.called || orders.input.SKUID != "12" || orders.input.SKU != "" {
+			t.Fatalf("service sku=%q sku_id=%q called=%v", orders.input.SKU, orders.input.SKUID, orders.called)
+		}
+	})
+}
+
+func TestCreateOrderRejectsEmptySkuIdentity(t *testing.T) {
+	orders := &fakeCheckoutService{}
+	router := newContractRouter(orders, fakeSaleGate{}, nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, newCreateRequest(`{"contact":"buyer@example.com","request_key":"rk-3"}`, ""))
+	if got := decodeOrderStatus(t, rec); got != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s, want 400", got, rec.Body.String())
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			orders := &fakeCheckoutService{}
-			router := newContractRouter(orders, fakeSaleGate{}, nil)
-			rec := httptest.NewRecorder()
-			router.ServeHTTP(rec, newCreateRequest(tc.body, ""))
-			if rec.Code != http.StatusOK {
-				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-			}
-			if !orders.called || orders.input.SKU != tc.want {
-				t.Fatalf("service sku=%q called=%v", orders.input.SKU, orders.called)
-			}
-		})
+	if orders.called {
+		t.Fatal("empty sku identity must not reach order service")
 	}
 }
 

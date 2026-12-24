@@ -179,22 +179,21 @@ func (h *StorefrontHandler) CreateOrder(c *gin.Context) {
 		return
 	}
 
-	sku := strings.TrimSpace(req.SKU)
-	if sku == "" {
-		sku = strings.TrimSpace(req.SKUID)
-	}
+	code := strings.TrimSpace(req.SKU)
+	skuID := strings.TrimSpace(req.SKUID)
 	requestKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
 	if requestKey == "" {
 		requestKey = strings.TrimSpace(req.RequestKey)
 	}
-	if sku == "" || requestKey == "" {
+	if (code == "" && skuID == "") || requestKey == "" {
 		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_checkout_invalid", nil)
 		return
 	}
 
 	order, err := h.orders.CreateRechargeOrder(gptcontract.CheckoutInput{
 		SiteID:        defaultSiteID,
-		SKU:           sku,
+		SKU:           code,
+		SKUID:         skuID,
 		Contact:       strings.TrimSpace(req.Contact),
 		BrowserDigest: actor.BrowserDigest,
 		RequestKey:    requestKey,

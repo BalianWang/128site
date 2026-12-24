@@ -395,9 +395,35 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 		if product == nil || !product.IsActive || product.FulfillmentType != constants.FulfillmentTypeGPTRecharge {
 			return ErrProductNotAvailable
 		}
-		sku, err := tx.ProductSKUs().GetByProductAndCode(product.ID, req.SKU)
-		if err != nil {
-			return err
+
+		// 套餐身份口径以编码为准：编码入参按编码查；数值 ID 入参先按本商品解析出 SKU，
+		// 再取其编码过白名单。跨商品 ID、不存在 ID、非数值 ID 一律拒绝。
+		var sku *productdomain.ProductSKU
+		switch {
+		case req.SKU != "":
+			sku, err = tx.ProductSKUs().GetByProductAndCode(product.ID, req.SKU)
+			if err != nil {
+				return err
+			}
+		case req.SKUID != "":
+			skuID, parseErr := strconv.ParseUint(req.SKUID, 10, 64)
+			if parseErr != nil || skuID == 0 {
+				return ErrRechargeSKUUnsupported
+			}
+			sku, err = tx.ProductSKUs().GetByID(uint(skuID))
+			if err != nil {
+				return err
+			}
+			if sku == nil || sku.ProductID != product.ID {
+				return ErrProductSKUInvalid
+			}
+			if _, ok := gptcontract.NormalizeSKUCode(sku.SKUCode); !ok {
+				return ErrRechargeSKUUnsupported
+			}
+			// 数值 ID 路径下，占位摘要须按解析出的编码重算，保证同一浏览器按套餐分槽。
+			req.PendingSlot = gptcontract.PendingSlotDigest(req.SiteID, req.BrowserDigest, sku.SKUCode)
+		default:
+			return ErrRechargeCheckoutInvalid
 		}
 		if sku == nil || !sku.IsActive || sku.ProductID != product.ID {
 			return ErrProductSKUInvalid

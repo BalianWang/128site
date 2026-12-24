@@ -18,6 +18,7 @@ var (
 type CheckoutRequest struct {
 	SiteID        string
 	SKU           string
+	SKUID         string
 	Contact       string
 	BrowserDigest string
 	RequestKey    string
@@ -26,6 +27,8 @@ type CheckoutRequest struct {
 
 // Prepare 校验并归一化充值下单请求，计算未付占位摘要。
 // 联系方式只做非空校验；加密保存与归属校验归后续任务。
+// 套餐身份口径以编码为准：SKU 为编码时先归一化并过白名单；SKUID 为数值 ID 时
+// 留待订单服务在事务内解析为本商户商品下同一 SKU 的编码，不在本纯函数层查库。
 func Prepare(input gptcontract.CheckoutInput) (CheckoutRequest, error) {
 	siteID := strings.TrimSpace(input.SiteID)
 	browserDigest := strings.TrimSpace(input.BrowserDigest)
@@ -34,16 +37,29 @@ func Prepare(input gptcontract.CheckoutInput) (CheckoutRequest, error) {
 	if siteID == "" || browserDigest == "" || requestKey == "" || contact == "" {
 		return CheckoutRequest{}, ErrCheckoutInvalid
 	}
-	sku, ok := gptcontract.NormalizeSKUCode(input.SKU)
-	if !ok {
-		return CheckoutRequest{}, ErrCheckoutSKUUnsupported
+
+	code := strings.TrimSpace(input.SKU)
+	idRaw := strings.TrimSpace(input.SKUID)
+	if code == "" && idRaw == "" {
+		return CheckoutRequest{}, ErrCheckoutInvalid
 	}
+
+	normalizedCode := ""
+	if code != "" {
+		normalized, ok := gptcontract.NormalizeSKUCode(code)
+		if !ok {
+			return CheckoutRequest{}, ErrCheckoutSKUUnsupported
+		}
+		normalizedCode = normalized
+	}
+
 	return CheckoutRequest{
 		SiteID:        siteID,
-		SKU:           sku,
+		SKU:           normalizedCode,
+		SKUID:         idRaw,
 		Contact:       contact,
 		BrowserDigest: browserDigest,
 		RequestKey:    requestKey,
-		PendingSlot:   gptcontract.PendingSlotDigest(siteID, browserDigest, sku),
+		PendingSlot:   gptcontract.PendingSlotDigest(siteID, browserDigest, normalizedCode),
 	}, nil
 }

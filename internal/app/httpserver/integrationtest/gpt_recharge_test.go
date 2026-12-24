@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,19 +18,27 @@ import (
 	"github.com/dujiao-next/internal/config"
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
+	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	complianceapp "github.com/dujiao-next/internal/modules/compliance/application"
+	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+	gpthttp "github.com/dujiao-next/internal/modules/gptrecharge/transport/http"
 	admindomain "github.com/dujiao-next/internal/modules/identity/admin/domain"
 	adminstore "github.com/dujiao-next/internal/modules/identity/admin/infrastructure/gormstore"
 	adminauthapp "github.com/dujiao-next/internal/modules/identity/adminauth/application"
 	"github.com/dujiao-next/internal/modules/identity/jwttoken"
+	orderapp "github.com/dujiao-next/internal/modules/order/application"
+	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	"github.com/dujiao-next/internal/platform/database/gormdb"
 	"github.com/dujiao-next/internal/shared/csrf"
 	"github.com/dujiao-next/internal/shared/jsonmap"
+	"github.com/dujiao-next/internal/shared/money"
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 )
@@ -480,4 +489,204 @@ func TestRechargeContainerInjectsRechargeProductID(t *testing.T) {
 	c, err := container.NewContainer(cfg)
 	require.NoError(t, err)
 	require.Equal(t, uint(1001), c.OrderService.RechargeProductID())
+}
+
+// enabledOfflineQueue 订单队列测试替身：报告队列可用，超时取消入队仅计数，不连真实 Asynq/Redis。
+type enabledOfflineQueue struct {
+	enqueued int
+}
+
+func (q *enabledOfflineQueue) Enabled() bool { return true }
+
+func (q *enabledOfflineQueue) EnqueueTimeoutCancel(uint, time.Duration) error {
+	q.enqueued++
+	return nil
+}
+
+func (q *enabledOfflineQueue) EnqueueStatusEmail(uint, string) error { return nil }
+
+// freshSaleCoordinator 协调器测试替身：队列启用、限流可达、心跳新鲜，使 ReadyForSale 通过，
+// 离线不依赖共享 Redis。
+type freshSaleCoordinator struct {
+	alive time.Time
+}
+
+func (c *freshSaleCoordinator) EnqueueSubmit(uint, int, time.Duration) error { return nil }
+func (c *freshSaleCoordinator) EnqueueQuery(uint, int, time.Duration) error  { return nil }
+func (c *freshSaleCoordinator) EnqueueReconcile() error                      { return nil }
+func (c *freshSaleCoordinator) SubmissionAllowed() bool                      { return true }
+func (c *freshSaleCoordinator) TakeMerchantSlot(context.Context, string) (bool, error) {
+	return true, nil
+}
+func (c *freshSaleCoordinator) ReleaseMerchantSlot(context.Context) {}
+func (c *freshSaleCoordinator) MarkAlive(context.Context) error {
+	c.alive = time.Now().UTC()
+	return nil
+}
+func (c *freshSaleCoordinator) LastAlive(context.Context) (time.Time, error) { return c.alive, nil }
+func (c *freshSaleCoordinator) QueueEnabled() bool                           { return true }
+func (c *freshSaleCoordinator) RateLimiterAvailable(context.Context) (bool, error) {
+	return true, nil
+}
+
+// noopAlert 告警出口测试替身，丢弃告警。
+type noopAlert struct{}
+
+func (noopAlert) AlertRecharge(string, uint, int, string) {}
+
+// TestRechargeCheckoutThroughRealContainer 是 C1 闭合的端到端证据：经真实 container.NewContainer
+// 与 gptrechargebootstrap.Assemble 装配，走真实 SetupRouter 发一次下单请求；队列与心跳为离线
+// 替身（OrderService / ReconcileService 本身仍是生产实现，未被 mock）。断言父子单落库且
+// biz_type=gpt_recharge、预留卡与任务行落库、返回的订单号可用。
+func TestRechargeCheckoutThroughRealContainer(t *testing.T) {
+	originalDB, originalLog := gormdb.DB, logger.L
+	t.Cleanup(func() { gormdb.DB, logger.L = originalDB, originalLog })
+	logger.L = zap.NewNop()
+	require.NoError(t, gormdb.InitDB("sqlite", ":memory:", gormdb.DBPoolConfig{MaxOpenConns: 1, MaxIdleConns: 1}, "release"))
+	db, err := gormdb.DB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	require.NoError(t, migrations.AutoMigrate())
+
+	// 种子：充值商品 1001、PLUS 套餐 SKU、一张可用内部卡。
+	product := productdomain.Product{
+		ID:              1001,
+		Slug:            "gpt-recharge-plus",
+		TitleJSON:       jsonmap.JSON{"zh": "PLUS"},
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		IsActive:        true,
+	}
+	require.NoError(t, gormdb.DB.Create(&product).Error)
+	sku := productdomain.ProductSKU{
+		ProductID:        1001,
+		SKUCode:          "PLUS",
+		PriceAmount:      money.FromDecimal(decimal.NewFromInt(100)),
+		CostPriceAmount:  money.FromDecimal(decimal.NewFromInt(50)),
+		IsActive:         true,
+		ManualStockTotal: constants.ManualStockUnlimited,
+	}
+	require.NoError(t, gormdb.DB.Create(&sku).Error)
+	fp := "e2e-fp-plus"
+	keyVer := "v1"
+	card := cardsecretdomain.Secret{
+		ProductID:   1001,
+		SKUID:       sku.ID,
+		Secret:      "e2e-sealed-plus-1",
+		Status:      cardsecretdomain.StatusAvailable,
+		Purpose:     cardsecretdomain.PurposeRecharge,
+		Fingerprint: &fp,
+		KeyVersion:  &keyVer,
+		CreatedAt:   time.Now(),
+		UpdatedAt:   time.Now(),
+	}
+	require.NoError(t, gormdb.DB.Create(&card).Error)
+
+	cfg := &config.Config{}
+	cfg.App.SecretKey = "integration-test-secret-key-with-32-bytes-long"
+	cfg.JWT.SecretKey = "integration-test-jwt-secret-key-with-32-bytes-long"
+	cfg.Web.AdminPath = "/admin"
+	cfg.GptRecharge.Enabled = true
+	cfg.GptRecharge.ProductID = "1001"
+	cfg.GptRecharge.MerchantBaseURL = "https://pay.example.com"
+	cfg.GptRecharge.MerchantAPIKey = "test-merchant-key"
+	cfg.GptRecharge.EpayVersion = "v1"
+	cfg.GptRecharge.AESSecret = "integration-aes-secret-0123456789abcdef01234567"
+	cfg.GptRecharge.ContactIndexSecret = "integration-index-secret-0123456789abcdef01"
+	cfg.GptRecharge.RecoveryCodeSecret = "integration-recovery-secret-0123456789abcdef"
+
+	c, err := container.NewContainer(cfg)
+	require.NoError(t, err)
+	c.PaymentProviderRegistry.Register(constants.PaymentProviderEpay, "", fakeRechargeVerifier{})
+	require.NoError(t, gptrechargebootstrap.Assemble(c))
+
+	// 订单服务复用真实容器仓储，仅把队列端口替换为离线可用替身。
+	fakeQueue := &enabledOfflineQueue{}
+	c.OrderService = orderapp.NewOrderService(orderapp.OrderServiceOptions{
+		OrderStore:         c.OrderStore,
+		ProductStore:       c.ProductRepo,
+		ProductSKUStore:    c.ProductSKURepo,
+		Queue:              fakeQueue,
+		SettingService:     c.SettingService,
+		RiskControlService: c.OrderRiskControlService,
+		RechargeProductID:  1001,
+	})
+	// 开售闸门用真实补偿服务 + 新鲜心跳协调器替身。
+	coord := &freshSaleCoordinator{alive: time.Now().UTC()}
+	c.GptRechargeReconcile = gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+		Store:       c.GptRechargeStore,
+		Coordinator: coord,
+		Alerts:      noopAlert{},
+	})
+
+	engine := httpserver.SetupRouter(c.Config, c)
+
+	// 1) 浏览器建立会话：拿访问 Cookie 与 CSRF 令牌。
+	browserRec := httptest.NewRecorder()
+	browserReq := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/browser", nil)
+	engine.ServeHTTP(browserRec, browserReq)
+	require.Equal(t, http.StatusOK, browserRec.Code, "browser body=%s", browserRec.Body.String())
+	var browserBody struct {
+		Data struct {
+			CSRFToken string `json:"csrf_token"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(browserRec.Body.Bytes(), &browserBody))
+	require.NotEmpty(t, browserBody.Data.CSRFToken)
+	var cookie string
+	for _, ck := range browserRec.Result().Cookies() {
+		if ck.Name == gpthttp.AccessCookieName {
+			cookie = ck.Value
+		}
+	}
+	require.NotEmpty(t, cookie)
+
+	// 2) 真实下单：带访问 Cookie、CSRF 头、Idempotency-Key、联系方式。
+	orderReq := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/orders", strings.NewReader(`{"sku":"PLUS","contact":"buyer@example.com"}`))
+	orderReq.Header.Set("Content-Type", "application/json")
+	orderReq.AddCookie(&http.Cookie{Name: gpthttp.AccessCookieName, Value: cookie})
+	orderReq.Header.Set(csrf.TokenHeader, browserBody.Data.CSRFToken)
+	orderReq.Header.Set("Idempotency-Key", "rk-e2e-1")
+	orderRec := httptest.NewRecorder()
+	engine.ServeHTTP(orderRec, orderReq)
+	require.Equal(t, http.StatusOK, orderRec.Code, "order body=%s", orderRec.Body.String())
+
+	var orderBody struct {
+		Data struct {
+			OrderID uint   `json:"order_id"`
+			OrderNo string `json:"order_no"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(orderRec.Body.Bytes(), &orderBody))
+	require.NotZero(t, orderBody.Data.OrderID)
+	require.NotEmpty(t, orderBody.Data.OrderNo)
+
+	// 3) 落库断言：父子单 biz_type=gpt_recharge、预留卡、任务行。
+	var parent orderdomain.Order
+	require.NoError(t, gormdb.DB.First(&parent, orderBody.Data.OrderID).Error)
+	require.Equal(t, constants.FulfillmentTypeGPTRecharge, parent.BizType)
+	require.Equal(t, constants.OrderStatusPendingPayment, parent.Status)
+
+	var children []orderdomain.Order
+	require.NoError(t, gormdb.DB.Where("parent_id = ?", parent.ID).Find(&children).Error)
+	require.Len(t, children, 1)
+	require.Equal(t, constants.FulfillmentTypeGPTRecharge, children[0].BizType)
+
+	var childItems []orderdomain.OrderItem
+	require.NoError(t, gormdb.DB.Where("order_id = ?", children[0].ID).Find(&childItems).Error)
+	require.Len(t, childItems, 1)
+	require.Equal(t, constants.FulfillmentTypeGPTRecharge, childItems[0].FulfillmentType)
+	require.Equal(t, sku.ID, childItems[0].SKUID)
+
+	var reserved []cardsecretdomain.Secret
+	require.NoError(t, gormdb.DB.Where("order_id = ? AND status = ?", children[0].ID, cardsecretdomain.StatusReserved).Find(&reserved).Error)
+	require.Len(t, reserved, 1)
+	require.Equal(t, sku.ID, reserved[0].SKUID)
+
+	var task gptdomain.Task
+	require.NoError(t, gormdb.DB.Where("parent_order_id = ?", parent.ID).First(&task).Error)
+	require.Equal(t, children[0].ID, task.ChildOrderID)
+	require.Equal(t, "rk-e2e-1", task.RequestKey)
+	require.Equal(t, gptdomain.StatusPendingPayment, task.Status)
+
+	require.Equal(t, 1, fakeQueue.enqueued, "timeout cancel task must be enqueued once")
 }

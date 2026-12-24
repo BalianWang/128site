@@ -7,11 +7,13 @@ import (
 )
 
 // CheckoutInput 专用充值下单输入。SiteID 为服务端解析的站点标识；
-// SKU 为套餐编码（PLUS/PRO5/PRO20/PRO50）；Contact 为买家联系方式，
-// 加密保存归后续任务，本层只做非空校验。
+// SKU 为套餐编码（PLUS/PRO5/PRO20/PRO50）；SKUID 为套餐数值 ID（可选，
+// 服务端须解析为本商户商品下同一 SKU 的编码后再走白名单校验）；Contact 为买家
+// 联系方式，加密保存归后续任务，本层只做非空校验。
 type CheckoutInput struct {
 	SiteID        string
 	SKU           string
+	SKUID         string
 	Contact       string
 	BrowserDigest string
 	RequestKey    string

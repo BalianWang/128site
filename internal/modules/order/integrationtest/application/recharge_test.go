@@ -3,6 +3,7 @@ package application_test
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -708,6 +709,153 @@ func TestRechargeOrderSnapshotVisibility(t *testing.T) {
 	if _, err := f.svc.GetRechargeOrderSnapshot(999999); !errors.Is(err, ErrOrderNotFound) {
 		t.Fatalf("unknown order must be rejected, got %v", err)
 	}
+}
+
+// TestRechargeCheckoutSKUIdentity 校验下单套餐身份口径统一为编码：编码入参与数值 ID
+// 入参都能落到本商户商品下同一 SKU；跨商品 ID、不存在 ID、非数值 ID、不在白名单的
+// 编码一律拒绝，且不留订单。
+func TestRechargeCheckoutSKUIdentity(t *testing.T) {
+	t.Run("sku_id resolves to same plan", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PRO5", "fp-id-pro5")
+		target := f.skus["PRO5"]
+
+		in := gptcontract.CheckoutInput{
+			SiteID:        "main.example.test",
+			SKUID:         strconv.FormatUint(uint64(target.ID), 10),
+			Contact:       "buyer@example.com",
+			BrowserDigest: "browser-digest-id-1",
+			RequestKey:    "req-id-1",
+		}
+		order, err := f.svc.CreateRechargeOrder(in)
+		if err != nil {
+			t.Fatalf("sku_id checkout failed: %v", err)
+		}
+		if len(order.Children) != 1 {
+			t.Fatalf("expected one child, got %d", len(order.Children))
+		}
+		item := f.childItem(t, order.Children[0].ID)
+		if item.SKUID != target.ID {
+			t.Fatalf("item SKUID=%d, want %d (resolved by sku_id)", item.SKUID, target.ID)
+		}
+		if code, _ := item.SKUSnapshotJSON["sku_code"].(string); code != "PRO5" {
+			t.Fatalf("snapshot sku_code=%q, want PRO5", code)
+		}
+		if f.countTasks(t) != 1 {
+			t.Fatalf("expected one task, got %d", f.countTasks(t))
+		}
+	})
+
+	t.Run("cross-product sku_id rejected", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-xprod-plus")
+		ordinary := productdomain.Product{
+			CategoryID:      1,
+			Slug:            "ordinary-product-id",
+			TitleJSON:       jsonmap.JSON{"zh-CN": "普通商品"},
+			PriceAmount:     money.FromDecimal(decimal.NewFromInt(50)),
+			PurchaseType:    constants.ProductPurchaseGuest,
+			FulfillmentType: constants.FulfillmentTypeManual,
+			IsActive:        true,
+			CreatedAt:       time.Now(),
+			UpdatedAt:       time.Now(),
+		}
+		if err := f.db.Create(&ordinary).Error; err != nil {
+			t.Fatalf("create ordinary product failed: %v", err)
+		}
+		ordinarySKU := productdomain.ProductSKU{
+			ProductID:        ordinary.ID,
+			SKUCode:          productdomain.DefaultSKUCode,
+			PriceAmount:      money.FromDecimal(decimal.NewFromInt(50)),
+			IsActive:         true,
+			ManualStockTotal: constants.ManualStockUnlimited,
+			CreatedAt:        time.Now(),
+			UpdatedAt:        time.Now(),
+		}
+		if err := f.db.Create(&ordinarySKU).Error; err != nil {
+			t.Fatalf("create ordinary sku failed: %v", err)
+		}
+
+		in := gptcontract.CheckoutInput{
+			SiteID:        "main.example.test",
+			SKUID:         strconv.FormatUint(uint64(ordinarySKU.ID), 10),
+			Contact:       "buyer@example.com",
+			BrowserDigest: "browser-digest-id-2",
+			RequestKey:    "req-id-2",
+		}
+		if _, err := f.svc.CreateRechargeOrder(in); !errors.Is(err, ErrProductSKUInvalid) {
+			t.Fatalf("cross-product sku_id must be ErrProductSKUInvalid, got %v", err)
+		}
+		if f.countOrders(t) != 0 {
+			t.Fatalf("rejected cross-product checkout must leave no orders, got %d", f.countOrders(t))
+		}
+	})
+
+	t.Run("unknown numeric sku_id rejected", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-unknown-id")
+		in := gptcontract.CheckoutInput{
+			SiteID:        "main.example.test",
+			SKUID:         "999999",
+			Contact:       "buyer@example.com",
+			BrowserDigest: "browser-digest-id-3",
+			RequestKey:    "req-id-3",
+		}
+		if _, err := f.svc.CreateRechargeOrder(in); !errors.Is(err, ErrProductSKUInvalid) {
+			t.Fatalf("unknown sku_id must be ErrProductSKUInvalid, got %v", err)
+		}
+		if f.countOrders(t) != 0 {
+			t.Fatalf("rejected checkout must leave no orders, got %d", f.countOrders(t))
+		}
+	})
+
+	t.Run("non-numeric sku_id rejected", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-nonnumeric-id")
+		in := gptcontract.CheckoutInput{
+			SiteID:        "main.example.test",
+			SKUID:         "abc-not-a-number",
+			Contact:       "buyer@example.com",
+			BrowserDigest: "browser-digest-id-4",
+			RequestKey:    "req-id-4",
+		}
+		if _, err := f.svc.CreateRechargeOrder(in); !errors.Is(err, ErrRechargeSKUUnsupported) {
+			t.Fatalf("non-numeric sku_id must be ErrRechargeSKUUnsupported, got %v", err)
+		}
+		if f.countOrders(t) != 0 {
+			t.Fatalf("rejected checkout must leave no orders, got %d", f.countOrders(t))
+		}
+	})
+
+	t.Run("unsupported code rejected", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-bad-code")
+		in := gptcontract.CheckoutInput{
+			SiteID:        "main.example.test",
+			SKU:           "NOPE",
+			Contact:       "buyer@example.com",
+			BrowserDigest: "browser-digest-id-5",
+			RequestKey:    "req-id-5",
+		}
+		if _, err := f.svc.CreateRechargeOrder(in); !errors.Is(err, ErrRechargeSKUUnsupported) {
+			t.Fatalf("unsupported code must be ErrRechargeSKUUnsupported, got %v", err)
+		}
+		if f.countOrders(t) != 0 {
+			t.Fatalf("rejected checkout must leave no orders, got %d", f.countOrders(t))
+		}
+	})
+}
+
+func (f rechargeFixture) childItem(t *testing.T, childID uint) orderdomain.OrderItem {
+	t.Helper()
+	var items []orderdomain.OrderItem
+	if err := f.db.Where("order_id = ?", childID).Find(&items).Error; err != nil {
+		t.Fatalf("list child items failed: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("expected one child item, got %d", len(items))
+	}
+	return items[0]
 }
 
 type fakeRechargeRiskController struct {
