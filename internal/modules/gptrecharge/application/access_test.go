@@ -1,0 +1,452 @@
+package application_test
+
+import (
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+)
+
+const testAccessSecret = "test-recharge-access-secret-with-32-bytes-0123456789"
+
+func setupAccessDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	dsn := fmt.Sprintf("file:gpt_access_%d?mode=memory&cache=shared", time.Now().UnixNano())
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open sqlite failed: %v", err)
+	}
+	if err := db.AutoMigrate(&gptdomain.Task{}, &gptdomain.Receipt{}, &gptdomain.Event{}); err != nil {
+		t.Fatalf("auto migrate failed: %v", err)
+	}
+	return db
+}
+
+type fakeSnapshotReader struct {
+	mu        sync.Mutex
+	snapshots map[uint]gptcontract.OrderSnapshot
+	reads     int
+}
+
+func (f *fakeSnapshotReader) GetRechargeOrderSnapshot(orderID uint) (gptcontract.OrderSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads++
+	snap, ok := f.snapshots[orderID]
+	if !ok {
+		return gptcontract.OrderSnapshot{}, errors.New("snapshot not found")
+	}
+	return snap, nil
+}
+
+type seedTaskSpec struct {
+	tenant        string
+	contact       string
+	digest        string
+	status        gptdomain.Status
+	attemptNo     int
+	parentID      uint
+	childID       uint
+	accessVersion uint64
+	frozenReason  string
+	requestKey    string
+}
+
+func seedAccessTask(t *testing.T, db *gorm.DB, spec seedTaskSpec) *gptdomain.Task {
+	t.Helper()
+	if spec.tenant == "" {
+		spec.tenant = "main.example.test"
+	}
+	if spec.requestKey == "" {
+		spec.requestKey = "req-" + fmt.Sprint(spec.childID)
+	}
+	task := &gptdomain.Task{
+		TenantID:      spec.tenant,
+		ParentOrderID: &spec.parentID,
+		ChildOrderID:  spec.childID,
+		RequestKey:    spec.requestKey,
+		Status:        spec.status,
+		AttemptNo:     spec.attemptNo,
+		BrowserDigest: spec.digest,
+		AccessVersion: spec.accessVersion,
+		FrozenReason:  spec.frozenReason,
+		Contact:       spec.contact,
+		CreatedAt:     time.Now().UTC(),
+		UpdatedAt:     time.Now().UTC(),
+	}
+	store := gptgormstore.New(db, testAccessSecret)
+	if err := store.CreateTask(task); err != nil {
+		t.Fatalf("seed task failed: %v", err)
+	}
+	return task
+}
+
+func pid(task *gptdomain.Task) uint { return *task.ParentOrderID }
+
+func newAccessService(db *gorm.DB, reader gptcontract.OrderSnapshotReader) *gptapplication.Service {
+	return gptapplication.NewService(gptapplication.Options{
+		Store:  gptgormstore.New(db, testAccessSecret),
+		Reader: reader,
+		Secret: testAccessSecret,
+		Now:    time.Now().UTC,
+	})
+}
+
+func TestRechargeRecovery(t *testing.T) {
+	t.Run("unpaid_order_rejects_issue_and_recovery_transfer", func(t *testing.T) {
+		db := setupAccessDB(t)
+		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{}}
+		svc := newAccessService(db, reader)
+
+		task := seedAccessTask(t, db, seedTaskSpec{
+			contact:  "buyer@example.com",
+			digest:   "digest-A",
+			status:   gptdomain.StatusPendingPayment,
+			parentID: 1001,
+			childID:  2001,
+		})
+
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		if _, err := svc.IssueRecoveryCode(pid(task), actor); !errors.Is(err, gptapplication.ErrAccessDenied) {
+			t.Fatalf("unpaid issue must be denied, got %v", err)
+		}
+		if _, err := svc.Recover("buyer@example.com", "00000000000000000000000000000000", gptcontract.Actor{
+			TenantID:      task.TenantID,
+			BrowserDigest: "digest-B",
+		}); !errors.Is(err, gptapplication.ErrRecoveryInvalid) {
+			t.Fatalf("unpaid recovery must be rejected, got %v", err)
+		}
+	})
+
+	t.Run("recover_via_contact_and_code_from_preconfirmed_target_device", func(t *testing.T) {
+		db := setupAccessDB(t)
+		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{
+			1002: {OrderNo: "RG-1002", SKUCode: "PLUS", Amount: "100.00", Currency: "CNY", Status: "paid", BizType: "gpt_recharge"},
+		}}
+		svc := newAccessService(db, reader)
+
+		task := seedAccessTask(t, db, seedTaskSpec{
+			contact:  "buyer@example.com",
+			digest:   "digest-A",
+			status:   gptdomain.StatusAwaitingAuth,
+			parentID: 1002,
+			childID:  2002,
+		})
+
+		// 原设备持有有效访问凭据，付款后生成一次性找回码（仅显示一次）。
+		actorA := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		code, err := svc.IssueRecoveryCode(pid(task), actorA)
+		if err != nil {
+			t.Fatalf("issue recovery code failed: %v", err)
+		}
+		if len(code) < 32 {
+			t.Fatalf("recovery code must carry at least 128 bits, got %d chars", len(code))
+		}
+
+		// 目标设备丢失 Cookie：仅凭联系方式 + 找回码完成恢复，绑定到目标浏览器。
+		orderID, err := svc.Recover("buyer@example.com", code, gptcontract.Actor{
+			TenantID:      task.TenantID,
+			BrowserDigest: "digest-B",
+		})
+		if err != nil {
+			t.Fatalf("recover failed: %v", err)
+		}
+		if orderID != pid(task) {
+			t.Fatalf("recover returned order %d, want %d", orderID, pid(task))
+		}
+
+		// 目标设备随后可读取安全摘要。
+		summary, err := svc.ReadOrder(orderID, gptcontract.Actor{
+			TenantID:      task.TenantID,
+			BrowserDigest: "digest-B",
+			AccessVersion: 1,
+		})
+		if err != nil {
+			t.Fatalf("target device read after recover failed: %v", err)
+		}
+		if summary.OrderNo != "RG-1002" || summary.SKUCode != "PLUS" {
+			t.Fatalf("unexpected summary: %+v", summary)
+		}
+	})
+
+	t.Run("stale_cookie_from_old_device_is_rejected_after_transfer", func(t *testing.T) {
+		db := setupAccessDB(t)
+		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{
+			1003: {OrderNo: "RG-1003", SKUCode: "PRO5", Amount: "50.00", Currency: "CNY", Status: "paid", BizType: "gpt_recharge"},
+		}}
+		svc := newAccessService(db, reader)
+
+		task := seedAccessTask(t, db, seedTaskSpec{
+			contact:  "buyer@example.com",
+			digest:   "digest-A",
+			status:   gptdomain.StatusAwaitingAuth,
+			parentID: 1003,
+			childID:  2003,
+		})
+
+		code, err := svc.IssueRecoveryCode(pid(task), gptcontract.Actor{
+			TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0,
+		})
+		if err != nil {
+			t.Fatalf("issue recovery code failed: %v", err)
+		}
+		if _, err := svc.Recover("buyer@example.com", code, gptcontract.Actor{
+			TenantID: task.TenantID, BrowserDigest: "digest-B",
+		}); err != nil {
+			t.Fatalf("recover failed: %v", err)
+		}
+
+		// 旧 Cookie（旧浏览器摘要 / 旧访问版本）一律拒绝。
+		staleActors := []gptcontract.Actor{
+			{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 1},
+			{TenantID: task.TenantID, BrowserDigest: "digest-B", AccessVersion: 0},
+			{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0},
+		}
+		for _, actor := range staleActors {
+			if _, err := svc.ReadOrder(pid(task), actor); !errors.Is(err, gptapplication.ErrAccessDenied) {
+				t.Fatalf("stale actor %+v must be denied, got %v", actor, err)
+			}
+		}
+	})
+
+	t.Run("old_recovery_code_is_consumed_and_rejected_on_reuse", func(t *testing.T) {
+		db := setupAccessDB(t)
+		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{}}
+		svc := newAccessService(db, reader)
+
+		task := seedAccessTask(t, db, seedTaskSpec{
+			contact:  "buyer@example.com",
+			digest:   "digest-A",
+			status:   gptdomain.StatusQueued,
+			parentID: 1004,
+			childID:  2004,
+		})
+
+		code, err := svc.IssueRecoveryCode(pid(task), gptcontract.Actor{
+			TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0,
+		})
+		if err != nil {
+			t.Fatalf("issue recovery code failed: %v", err)
+		}
+		if _, err := svc.Recover("buyer@example.com", code, gptcontract.Actor{
+			TenantID: task.TenantID, BrowserDigest: "digest-B",
+		}); err != nil {
+			t.Fatalf("first recover must succeed: %v", err)
+		}
+		// 旧码重放：已消费，必须拒绝。
+		if _, err := svc.Recover("buyer@example.com", code, gptcontract.Actor{
+			TenantID: task.TenantID, BrowserDigest: "digest-C",
+		}); !errors.Is(err, gptapplication.ErrRecoveryInvalid) {
+			t.Fatalf("reused recovery code must be rejected, got %v", err)
+		}
+	})
+
+	t.Run("cross_tenant_recovery_and_read_are_rejected", func(t *testing.T) {
+		db := setupAccessDB(t)
+		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{}}
+		svc := newAccessService(db, reader)
+
+		task := seedAccessTask(t, db, seedTaskSpec{
+			tenant:   "main.example.test",
+			contact:  "buyer@example.com",
+			digest:   "digest-A",
+			status:   gptdomain.StatusAwaitingAuth,
+			parentID: 1005,
+			childID:  2005,
+		})
+
+		other := gptcontract.Actor{TenantID: "other.example.test", BrowserDigest: "digest-A", AccessVersion: 0}
+		if _, err := svc.ReadOrder(pid(task), other); !errors.Is(err, gptapplication.ErrAccessDenied) {
+			t.Fatalf("cross-tenant read must be denied, got %v", err)
+		}
+		if _, err := svc.Recover("buyer@example.com", "00000000000000000000000000000000", other); !errors.Is(err, gptapplication.ErrRecoveryInvalid) {
+			t.Fatalf("cross-tenant recovery must be rejected, got %v", err)
+		}
+	})
+
+	t.Run("concurrent_recovery_two_browsers_only_one_wins", func(t *testing.T) {
+		db := setupAccessDB(t)
+		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{}}
+		svc := newAccessService(db, reader)
+
+		task := seedAccessTask(t, db, seedTaskSpec{
+			contact:  "buyer@example.com",
+			digest:   "digest-A",
+			status:   gptdomain.StatusAwaitingAuth,
+			parentID: 1006,
+			childID:  2006,
+		})
+		code, err := svc.IssueRecoveryCode(pid(task), gptcontract.Actor{
+			TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0,
+		})
+		if err != nil {
+			t.Fatalf("issue recovery code failed: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		results := make(chan error, 2)
+		for _, digest := range []string{"digest-B", "digest-C"} {
+			wg.Add(1)
+			go func(d string) {
+				defer wg.Done()
+				_, err := svc.Recover("buyer@example.com", code, gptcontract.Actor{
+					TenantID: task.TenantID, BrowserDigest: d,
+				})
+				results <- err
+			}(digest)
+		}
+		wg.Wait()
+		close(results)
+
+		var winners, losers int
+		for err := range results {
+			if err == nil {
+				winners++
+			} else if errors.Is(err, gptapplication.ErrRecoveryInvalid) {
+				losers++
+			} else {
+				t.Fatalf("unexpected recover error: %v", err)
+			}
+		}
+		if winners != 1 || losers != 1 {
+			t.Fatalf("expected exactly one winner and one loser, got winners=%d losers=%d", winners, losers)
+		}
+	})
+
+	t.Run("other_orders_on_same_device_remain_valid", func(t *testing.T) {
+		db := setupAccessDB(t)
+		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{
+			1007: {OrderNo: "RG-1007", SKUCode: "PLUS", Amount: "100.00", Currency: "CNY", Status: "paid", BizType: "gpt_recharge"},
+			1008: {OrderNo: "RG-1008", SKUCode: "PRO20", Amount: "200.00", Currency: "CNY", Status: "paid", BizType: "gpt_recharge"},
+		}}
+		svc := newAccessService(db, reader)
+
+		first := seedAccessTask(t, db, seedTaskSpec{
+			contact:  "first@example.com",
+			digest:   "digest-A",
+			status:   gptdomain.StatusAwaitingAuth,
+			parentID: 1007,
+			childID:  2007,
+		})
+		second := seedAccessTask(t, db, seedTaskSpec{
+			contact:  "second@example.com",
+			digest:   "digest-A",
+			status:   gptdomain.StatusAwaitingAuth,
+			parentID: 1008,
+			childID:  2008,
+		})
+
+		code, err := svc.IssueRecoveryCode(pid(first), gptcontract.Actor{
+			TenantID: first.TenantID, BrowserDigest: "digest-A", AccessVersion: 0,
+		})
+		if err != nil {
+			t.Fatalf("issue recovery code failed: %v", err)
+		}
+		if _, err := svc.Recover("first@example.com", code, gptcontract.Actor{
+			TenantID: first.TenantID, BrowserDigest: "digest-B",
+		}); err != nil {
+			t.Fatalf("recover first order failed: %v", err)
+		}
+
+		// 同设备的另一单仍由原浏览器持有，不受首单转移影响。
+		actorA := gptcontract.Actor{TenantID: second.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		summary, err := svc.ReadOrder(pid(second), actorA)
+		if err != nil {
+			t.Fatalf("other order on same device must stay valid: %v", err)
+		}
+		if summary.OrderNo != "RG-1008" {
+			t.Fatalf("unexpected other order summary: %+v", summary)
+		}
+	})
+
+	t.Run("read_without_valid_access_returns_no_detail", func(t *testing.T) {
+		db := setupAccessDB(t)
+		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{
+			1009: {OrderNo: "RG-1009", SKUCode: "PLUS", Amount: "100.00", Currency: "CNY", Status: "paid", BizType: "gpt_recharge"},
+		}}
+		svc := newAccessService(db, reader)
+
+		task := seedAccessTask(t, db, seedTaskSpec{
+			contact:  "buyer@example.com",
+			digest:   "digest-A",
+			status:   gptdomain.StatusAwaitingAuth,
+			parentID: 1009,
+			childID:  2009,
+		})
+
+		empty := gptcontract.Actor{}
+		if _, err := svc.ReadOrder(pid(task), empty); !errors.Is(err, gptapplication.ErrAccessDenied) {
+			t.Fatalf("anonymous read must be denied, got %v", err)
+		}
+		if reader.reads != 0 {
+			t.Fatalf("denied read must not reach the order snapshot reader, reads=%d", reader.reads)
+		}
+	})
+
+	t.Run("recovery_transfer_does_not_touch_submit_generation", func(t *testing.T) {
+		db := setupAccessDB(t)
+		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{}}
+		svc := newAccessService(db, reader)
+
+		task := seedAccessTask(t, db, seedTaskSpec{
+			contact:    "buyer@example.com",
+			digest:     "digest-A",
+			status:     gptdomain.StatusQueued,
+			attemptNo:  3,
+			parentID:   1010,
+			childID:    2010,
+		})
+		code, err := svc.IssueRecoveryCode(pid(task), gptcontract.Actor{
+			TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0,
+		})
+		if err != nil {
+			t.Fatalf("issue recovery code failed: %v", err)
+		}
+		if _, err := svc.Recover("buyer@example.com", code, gptcontract.Actor{
+			TenantID: task.TenantID, BrowserDigest: "digest-B",
+		}); err != nil {
+			t.Fatalf("recover failed: %v", err)
+		}
+
+		var reloaded gptdomain.Task
+		if err := db.First(&reloaded, task.ID).Error; err != nil {
+			t.Fatalf("reload task failed: %v", err)
+		}
+		if reloaded.AttemptNo != 3 {
+			t.Fatalf("submit generation must be preserved, attemptNo=%d", reloaded.AttemptNo)
+		}
+		if reloaded.AccessVersion != 1 {
+			t.Fatalf("access version must be incremented, got %d", reloaded.AccessVersion)
+		}
+	})
+
+	t.Run("frozen_order_rejects_recovery_transfer", func(t *testing.T) {
+		db := setupAccessDB(t)
+		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{}}
+		svc := newAccessService(db, reader)
+
+		task := seedAccessTask(t, db, seedTaskSpec{
+			contact:      "buyer@example.com",
+			digest:       "digest-A",
+			status:       gptdomain.StatusManualReview,
+			parentID:     1011,
+			childID:      2011,
+			frozenReason: "ownership dispute",
+		})
+
+		if _, err := svc.Recover("buyer@example.com", "00000000000000000000000000000000", gptcontract.Actor{
+			TenantID: task.TenantID, BrowserDigest: "digest-B",
+		}); !errors.Is(err, gptapplication.ErrRecoveryInvalid) {
+			t.Fatalf("frozen order must reject recovery, got %v", err)
+		}
+	})
+}

@@ -79,7 +79,7 @@ func (tx transaction) RechargeSecrets() cardsecretcontract.RechargeRepository {
 
 // Recharge 返回绑定同一事务的充值任务仓储。
 func (tx transaction) Recharge() gptcontract.Store {
-	return gptgormstore.New(tx.db)
+	return gptgormstore.New(tx.db, string(tx.guestCredentialSecret))
 }
 
 func (tx transaction) Coupons() couponcontract.Repository {

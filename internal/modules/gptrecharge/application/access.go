@@ -1,0 +1,237 @@
+package application
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/dujiao-next/internal/constants"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+)
+
+var (
+	// ErrAccessDenied 表示当前访问主体不持有该充值单的有效访问权。
+	ErrAccessDenied = errors.New("recharge access denied")
+	// ErrRecoveryInvalid 表示找回凭据无效、已消费、跨租户或订单不可转移。
+	ErrRecoveryInvalid = errors.New("recharge recovery invalid")
+)
+
+// Options 是充值访问与找回服务的构造参数。
+type Options struct {
+	Store  gptcontract.Store
+	Reader gptcontract.OrderSnapshotReader
+	Secret string
+	Now    func() time.Time
+}
+
+// Service 编排匿名访问校验、找回码签发与单笔订单权限转移。
+type Service struct {
+	store    gptcontract.Store
+	reader   gptcontract.OrderSnapshotReader
+	now      func() time.Time
+	indexKey []byte
+}
+
+// NewService 构造访问与找回服务；Secret 派生联系方式索引与找回码摘要密钥。
+func NewService(opts Options) *Service {
+	now := opts.Now
+	if now == nil {
+		now = time.Now().UTC
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(opts.Secret) + "|contact-index"))
+	return &Service{
+		store:    opts.Store,
+		reader:   opts.Reader,
+		now:      now,
+		indexKey: sum[:],
+	}
+}
+
+// NewBrowserCredential 生成 256 位服务端浏览器随机量；raw 仅写入安全 Cookie，
+// digest 为落库摘要，明文随机量不落库、不进日志。
+func NewBrowserCredential(tenantID string) (raw string, digest string, err error) {
+	buf := make([]byte, 32) // 256 位
+	if _, err = rand.Read(buf); err != nil {
+		return "", "", err
+	}
+	raw = hex.EncodeToString(buf)
+	sum := sha256.Sum256([]byte(strings.TrimSpace(tenantID) + "|" + raw))
+	return raw, hex.EncodeToString(sum[:]), nil
+}
+
+// ContactNormalize 归一化联系方式，用于索引与比对。
+func ContactNormalize(contact string) string {
+	return strings.ToLower(strings.TrimSpace(contact))
+}
+
+// IssueRecoveryCode 为当前持有有效访问权的已付订单生成一次性找回码（≥128 位）。
+// 明文仅本次返回，库中只存摘要；响应丢失时持有权设备可重新签发并作废旧码。
+func (s *Service) IssueRecoveryCode(orderID uint, actor gptcontract.Actor) (string, error) {
+	if orderID == 0 || actor.BrowserDigest == "" || actor.TenantID == "" {
+		return "", ErrAccessDenied
+	}
+	task, err := s.store.GetTaskByParentOrderID(orderID)
+	if err != nil {
+		return "", ErrAccessDenied
+	}
+	if task == nil || !sameAccess(task, actor) {
+		return "", ErrAccessDenied
+	}
+	if !transferable(task) || task.FrozenReason != "" {
+		return "", ErrAccessDenied
+	}
+
+	code, err := newRecoveryCode()
+	if err != nil {
+		return "", err
+	}
+	if err := s.store.IssueRecoveryDigest(task.ID, s.digestCode(code), s.now()); err != nil {
+		return "", err
+	}
+	return code, nil
+}
+
+// Recover 凭联系方式与一次性找回码把单笔订单访问权转移到目标浏览器。
+// 目标浏览器必须已保存与原浏览器不同的 Cookie；事务内消费旧码并提升访问版本。
+func (s *Service) Recover(contact, code string, target gptcontract.Actor) (uint, error) {
+	contact = ContactNormalize(contact)
+	code = strings.TrimSpace(code)
+	if contact == "" || code == "" || target.TenantID == "" || target.BrowserDigest == "" {
+		return 0, ErrRecoveryInvalid
+	}
+
+	index := s.contactIndex(contact)
+	candidates, err := s.store.ListTasksByContactIndex(index)
+	if err != nil {
+		return 0, ErrRecoveryInvalid
+	}
+	codeDigest := s.digestCode(code)
+
+	var matched *gptdomain.Task
+	for _, task := range candidates {
+		if task == nil || task.TenantID != target.TenantID {
+			continue
+		}
+		if task.RecoveryDigest == nil || !hmacEqual(*task.RecoveryDigest, codeDigest) {
+			continue
+		}
+		if !transferable(task) || task.FrozenReason != "" {
+			continue
+		}
+		if task.BrowserDigest == target.BrowserDigest {
+			continue
+		}
+		matched = task
+		break
+	}
+	if matched == nil {
+		return 0, ErrRecoveryInvalid
+	}
+
+	ok, err := s.store.TransferOnRecovery(matched.ID, matched.AccessVersion, target.BrowserDigest, s.now())
+	if err != nil {
+		return 0, ErrRecoveryInvalid
+	}
+	if !ok {
+		// 并发竞争失败或版本已过期：统一返回无效，不泄露订单是否存在。
+		return 0, ErrRecoveryInvalid
+	}
+	if matched.ParentOrderID == nil {
+		return 0, ErrRecoveryInvalid
+	}
+	return *matched.ParentOrderID, nil
+}
+
+// ReadOrder 校验访问权后返回订单安全摘要；未验证访问权不返回任何详情。
+func (s *Service) ReadOrder(orderID uint, actor gptcontract.Actor) (gptcontract.SafeSummary, error) {
+	summary := gptcontract.SafeSummary{}
+	if orderID == 0 || actor.BrowserDigest == "" || actor.TenantID == "" {
+		return summary, ErrAccessDenied
+	}
+	task, err := s.store.GetTaskByParentOrderID(orderID)
+	if err != nil {
+		return summary, ErrAccessDenied
+	}
+	if task == nil || !sameAccess(task, actor) {
+		return summary, ErrAccessDenied
+	}
+	if s.reader == nil {
+		return summary, ErrAccessDenied
+	}
+	snapshot, err := s.reader.GetRechargeOrderSnapshot(orderID)
+	if err != nil {
+		return summary, ErrAccessDenied
+	}
+	if snapshot.BizType != constants.FulfillmentTypeGPTRecharge {
+		return summary, ErrAccessDenied
+	}
+	summary.OrderNo = snapshot.OrderNo
+	summary.SKUCode = snapshot.SKUCode
+	summary.Amount = snapshot.Amount
+	summary.Currency = snapshot.Currency
+	summary.Status = snapshot.Status
+	summary.ExpiresAt = snapshot.ExpiresAt
+	summary.AllowedActions = allowedActions(task.Status)
+	return summary, nil
+}
+
+// sameAccess 复核租户、浏览器摘要与访问版本三者一致。
+func sameAccess(task *gptdomain.Task, actor gptcontract.Actor) bool {
+	return task.TenantID == actor.TenantID &&
+		task.BrowserDigest == actor.BrowserDigest &&
+		task.AccessVersion == actor.AccessVersion
+}
+
+// transferable 已付且未履约终态的订单才允许签发找回码或转移访问权。
+func transferable(task *gptdomain.Task) bool {
+	switch task.Status {
+	case gptdomain.StatusPendingPayment, gptdomain.StatusClosed, gptdomain.StatusSucceeded:
+		return false
+	default:
+		return true
+	}
+}
+
+func allowedActions(status gptdomain.Status) []string {
+	switch status {
+	case gptdomain.StatusPendingPayment:
+		return []string{"pay"}
+	case gptdomain.StatusAwaitingAuth:
+		return []string{"authorize"}
+	case gptdomain.StatusQueued, gptdomain.StatusSubmitting, gptdomain.StatusProcessing,
+		gptdomain.StatusVerification, gptdomain.StatusManualReview, gptdomain.StatusRefundPending:
+		return []string{"track"}
+	default:
+		return nil
+	}
+}
+
+// newRecoveryCode 生成 128 位随机找回码，hex 编码为 32 位。
+func newRecoveryCode() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func (s *Service) digestCode(code string) string {
+	mac := hmac.New(sha256.New, s.indexKey)
+	mac.Write([]byte(strings.TrimSpace(code)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Service) contactIndex(contact string) string {
+	mac := hmac.New(sha256.New, s.indexKey)
+	mac.Write([]byte(contact))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func hmacEqual(a, b string) bool {
+	return hmac.Equal([]byte(a), []byte(b))
+}

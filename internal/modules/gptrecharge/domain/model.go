@@ -25,9 +25,23 @@ type Task struct {
 	PendingSlot    *string    `gorm:"type:varchar(128);uniqueIndex" json:"pending_slot,omitempty"`
 	NextActionAt   *time.Time `gorm:"index" json:"next_action_at"`
 	Version        uint64     `gorm:"not null;default:0" json:"version"`
-	CreatedAt      time.Time  `gorm:"index" json:"created_at"`
-	UpdatedAt      time.Time  `gorm:"index" json:"updated_at"`
-	DeletedAt      *time.Time `gorm:"index" json:"-"`
+
+	// BrowserDigest 当前授权浏览器凭证摘要（256 位服务端随机量的摘要）。
+	BrowserDigest string `gorm:"type:varchar(128);not null;index" json:"browser_digest"`
+	// RecoveryDigest 单次找回码摘要；NULL 表示未生成或已消费。
+	RecoveryDigest *string `gorm:"type:varchar(128)" json:"recovery_digest,omitempty"`
+	// AccessVersion 访问版本：权限转移时递增；在途提交代次（AttemptNo）不受其影响。
+	AccessVersion uint64 `gorm:"not null;default:0" json:"access_version"`
+	// ContactCiphertext 联系方式 AES-256-GCM 密文；ContactIndex 为带密钥检索索引。
+	// Contact 为事务内临时明文，仅用于落库加密，本身不持久化。
+	ContactCiphertext string `gorm:"type:text;not null;default:''" json:"-"`
+	ContactIndex      string `gorm:"type:varchar(128);index" json:"-"`
+	Contact           string `gorm:"-" json:"-"`
+	// FrozenReason 争议/冻结原因；空字符串表示未冻结。
+	FrozenReason string     `gorm:"type:varchar(255);not null;default:''" json:"frozen_reason,omitempty"`
+	CreatedAt    time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt    time.Time  `gorm:"index" json:"updated_at"`
+	DeletedAt    *time.Time `gorm:"index" json:"-"`
 }
 
 // TableName 指定表名。

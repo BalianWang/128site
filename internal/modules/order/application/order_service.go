@@ -477,7 +477,7 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			return ErrCardSecretInsufficient
 		}
 
-		// 6) 落库待付款任务。
+		// 6) 落库待付款任务。浏览器摘要绑定本设备；联系方式由充值仓储加密落库。
 		task := &gptdomain.Task{
 			TenantID:      req.SiteID,
 			ParentOrderID: &parentOrder.ID,
@@ -485,6 +485,8 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			RequestKey:    req.RequestKey,
 			Status:        gptdomain.StatusPendingPayment,
 			PendingSlot:   &req.PendingSlot,
+			BrowserDigest: req.BrowserDigest,
+			Contact:       req.Contact,
 			AttemptNo:     0,
 			CreatedAt:     now,
 			UpdatedAt:     now,

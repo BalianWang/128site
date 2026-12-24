@@ -21,6 +21,15 @@ type Store interface {
 	GetTaskByPendingSlot(tenantID, slot string) (*domain.Task, error)
 	// GetTaskByChildOrderID 按子订单 ID 查询任务；不存在返回 (nil, nil)。
 	GetTaskByChildOrderID(childID uint) (*domain.Task, error)
+	// GetTaskByParentOrderID 按父订单 ID 查询任务；不存在返回 (nil, nil)。
+	GetTaskByParentOrderID(parentOrderID uint) (*domain.Task, error)
+	// ListTasksByContactIndex 按联系方式检索索引查询任务；找回码匹配在应用层完成。
+	ListTasksByContactIndex(contactIndex string) ([]*domain.Task, error)
+	// IssueRecoveryDigest 条件写入找回码摘要；调用方须先校验当前访问持有权。
+	IssueRecoveryDigest(id uint, digest string, now time.Time) error
+	// TransferOnRecovery 在事务内消费旧找回码、绑定目标浏览器摘要并递增访问版本；
+	// 租户 / 版本 / 摘要不匹配时返回 (false, nil)。
+	TransferOnRecovery(id uint, expectedVersion uint64, targetDigest string, now time.Time) (bool, error)
 	// ClearPendingSlot 清空任务未付占位摘要，付款或关单后调用。
 	ClearPendingSlot(id uint, now time.Time) error
 

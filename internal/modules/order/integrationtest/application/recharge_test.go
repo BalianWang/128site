@@ -685,6 +685,31 @@ func TestRechargeCheckout(t *testing.T) {
 	})
 }
 
+func TestRechargeOrderSnapshotVisibility(t *testing.T) {
+	f := newRechargeFixture(t, 15, nil, nil)
+	f.addInternalCard(t, "PLUS", "fp-plus-snapshot")
+
+	order, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-snapshot-1", "buyer@example.com"))
+	if err != nil {
+		t.Fatalf("checkout failed: %v", err)
+	}
+
+	snapshot, err := f.svc.GetRechargeOrderSnapshot(order.ID)
+	if err != nil {
+		t.Fatalf("recharge snapshot failed: %v", err)
+	}
+	if snapshot.OrderNo != order.OrderNo || snapshot.BizType != constants.FulfillmentTypeGPTRecharge {
+		t.Fatalf("unexpected snapshot: %+v", snapshot)
+	}
+	if snapshot.SKUCode != "PLUS" || snapshot.Currency == "" || snapshot.Amount == "" {
+		t.Fatalf("snapshot missing safe display fields: %+v", snapshot)
+	}
+	// 未知订单不走充值快照端口。
+	if _, err := f.svc.GetRechargeOrderSnapshot(999999); !errors.Is(err, ErrOrderNotFound) {
+		t.Fatalf("unknown order must be rejected, got %v", err)
+	}
+}
+
 type fakeRechargeRiskController struct {
 	expireMinutes int
 }

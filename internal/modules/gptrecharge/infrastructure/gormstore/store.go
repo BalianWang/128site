@@ -1,10 +1,14 @@
 package gormstore
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"time"
 
+	"github.com/dujiao-next/internal/crypto"
 	"github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	"github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -14,14 +18,25 @@ import (
 
 // Store 是充值领域持久化端口的 GORM 实现。
 type Store struct {
-	db *gorm.DB
+	db       *gorm.DB
+	secret   string
+	aesKey   []byte
+	indexKey []byte
 }
 
 var _ contract.Store = (*Store)(nil)
 
 // New 基于给定数据库句柄创建充值仓储；句柄可以是全局连接或事务句柄。
-func New(db *gorm.DB) *Store {
-	return &Store{db: db}
+// secret 用于联系方式加密与带密钥索引；缺省时仓储不写入联系方式字段。
+func New(db *gorm.DB, secret ...string) *Store {
+	s := &Store{db: db}
+	if len(secret) > 0 {
+		s.secret = strings.TrimSpace(secret[0])
+		s.aesKey = crypto.DeriveKey(s.secret)
+		sum := sha256.Sum256([]byte(s.secret + "|contact-index"))
+		s.indexKey = sum[:]
+	}
+	return s
 }
 
 // BindTx 将充值端口绑定到调用方已打开的事务，不向应用层暴露具体类型。
@@ -29,7 +44,7 @@ func (s *Store) BindTx(tx *gorm.DB) contract.Store {
 	if tx == nil {
 		return s
 	}
-	return &Store{db: tx}
+	return &Store{db: tx, secret: s.secret, aesKey: s.aesKey, indexKey: s.indexKey}
 }
 
 // Claim 在同一事务内完成状态条件更新与事件追加：先按版本与当前状态
@@ -84,11 +99,23 @@ func (s *Store) Claim(id uint, version uint64, from, to domain.Status, now time.
 	return claimed, nil
 }
 
-// CreateTask 在调用方事务内落库任务。
+// CreateTask 在调用方事务内落库任务。临时明文 Contact 在落库前加密为密文与索引。
 func (s *Store) CreateTask(task *domain.Task) error {
 	if task == nil {
 		return errors.New("recharge task is nil")
 	}
+	if strings.TrimSpace(task.Contact) != "" {
+		if len(s.aesKey) == 0 || len(s.indexKey) == 0 {
+			return errors.New("recharge contact encryption key missing")
+		}
+		ciphertext, err := crypto.Encrypt(s.aesKey, strings.TrimSpace(task.Contact))
+		if err != nil {
+			return err
+		}
+		task.ContactCiphertext = ciphertext
+		task.ContactIndex = s.contactIndex(task.Contact)
+	}
+	task.Contact = ""
 	if err := s.db.Create(task).Error; err != nil {
 		if isUniqueViolation(err) {
 			return contract.ErrSlotConflict
@@ -96,6 +123,13 @@ func (s *Store) CreateTask(task *domain.Task) error {
 		return err
 	}
 	return nil
+}
+
+// contactIndex 计算联系方式的带密钥 HMAC 检索索引；不做可逆反查。
+func (s *Store) contactIndex(contact string) string {
+	mac := hmac.New(sha256.New, s.indexKey)
+	mac.Write([]byte(strings.ToLower(strings.TrimSpace(contact))))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 // isUniqueViolation 识别跨方言唯一索引冲突（PG 23505 / MySQL 1062 / SQLite UNIQUE 约束）。
