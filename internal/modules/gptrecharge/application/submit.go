@@ -172,7 +172,7 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	}
 	if !recorded {
 		// 代次已被推进：迟到受理回包不得覆盖当前事实，留证冻结并告警。
-		_, _ = s.store.FreezeLateEvidence(task.ID, task.Version+1, gptdomain.StatusSubmitting, task.AttemptNo, "accepted_stale_generation", accepted.UpstreamUUID, now)
+		_, _ = s.store.FreezeLateEvidence(task.ID, task.AttemptNo, "accepted_stale_generation", accepted.UpstreamUUID, now)
 		s.alert("accepted_stale_generation", task.ID, task.AttemptNo, accepted.UpstreamUUID)
 	}
 	return nil
@@ -228,12 +228,10 @@ func (s *SubmitService) RecordLateEvidence(_ context.Context, taskID uint, attem
 	if reason == "" {
 		reason = "late_evidence"
 	}
-	frozen, err := s.store.FreezeLateEvidence(task.ID, task.Version, task.Status, attemptNo, reason, truncate(evidenceRef, 250), now)
+	// 证据事件先落库；冻结为尽力而为，CAS 未命中不影响留痕，也不覆盖当前事实。
+	_, err = s.store.FreezeLateEvidence(task.ID, attemptNo, reason, truncate(evidenceRef, 250), now)
 	if err != nil {
 		return err
-	}
-	if !frozen {
-		return ErrSubmitNotReady
 	}
 	s.alert("late_generation_evidence", task.ID, attemptNo, truncate(evidenceRef, 200))
 	return nil

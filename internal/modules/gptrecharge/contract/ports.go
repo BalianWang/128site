@@ -66,9 +66,10 @@ type Store interface {
 	// RevokeAndAdvanceAttempt 事务内撤销旧挑战与授权、推进提交代次、作废旧代次，
 	// 状态回到 awaiting_auth；供安全换号使用，条件复核版本 / 状态 / 冻结。
 	RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now time.Time) (bool, error)
-	// FreezeLateEvidence 按版本 + 状态 CAS 登记旧代次迟到结果的脱敏证据并冻结任务；
-	// 不覆盖当前代次、UUID 与状态事实。CAS 未命中返回 (false, nil)。
-	FreezeLateEvidence(id uint, expectedVersion uint64, status domain.Status, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error)
+	// FreezeLateEvidence 登记旧代次迟到结果的脱敏证据并尽力冻结任务：证据事件按
+	// task+attempt 去重，无论冻结 CAS 是否命中都落库；冻结用重读后的当前版本/状态 CAS。
+	// 不覆盖当前代次、UUID 与状态事实；返回是否冻结成功。
+	FreezeLateEvidence(id uint, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error)
 }
 
 // RechargeTx 由已绑定事务的工作单元实现，用于在既有订单/支付事务内

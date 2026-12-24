@@ -278,9 +278,10 @@ func (s *Store) RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now tim
 	return advanced, nil
 }
 
-// FreezeLateEvidence 按版本 + 状态 CAS 登记旧代次迟到结果的脱敏证据并冻结任务；
-// 不覆盖当前代次、UUID 与状态事实。CAS 未命中返回 (false, nil)。
-func (s *Store) FreezeLateEvidence(id uint, expectedVersion uint64, status gptdomain.Status, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error) {
+// FreezeLateEvidence 登记旧代次迟到结果的脱敏证据并尽力冻结任务：证据事件按
+// task+attempt 去重，先落库；冻结用重读后的当前版本/状态 CAS，行已被推进导致
+// 未命中不影响证据留痕。不覆盖当前代次、UUID 与状态事实；返回是否冻结成功。
+func (s *Store) FreezeLateEvidence(id uint, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error) {
 	if id == 0 || reason == "" {
 		return false, nil
 	}
@@ -295,22 +296,8 @@ func (s *Store) FreezeLateEvidence(id uint, expectedVersion uint64, status gptdo
 			return err
 		}
 
-		result := tx.Model(&gptdomain.Task{}).
-			Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL",
-				id, expectedVersion, string(status)).
-			Updates(map[string]any{
-				"frozen_reason": reason,
-				"reason":        reason,
-				"version":       expectedVersion + 1,
-				"updated_at":    now,
-			})
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected != 1 {
-			return nil
-		}
-
+		// 1. 证据事件先落库：仅脱敏字段，按 task+attempt 去重；重复迟到回执不重复写。
+		dedup := fmt.Sprintf("late:%d:%d", id, attemptNo)
 		event := gptdomain.Event{
 			TaskID:      id,
 			AttemptNo:   attemptNo,
@@ -318,12 +305,29 @@ func (s *Store) FreezeLateEvidence(id uint, expectedVersion uint64, status gptdo
 			FromStatus:  task.Status,
 			EvidenceRef: evidenceRef,
 			Operator:    "worker",
+			DedupKey:    &dedup,
 			At:          now,
 		}
 		if err := tx.Create(&event).Error; err != nil {
-			return err
+			if !isUniqueViolation(err) {
+				return err
+			}
 		}
-		frozen = true
+
+		// 2. 尽力冻结：以重读后的当前版本/状态 CAS；未命中保留事件，不覆盖当前事实。
+		result := tx.Model(&gptdomain.Task{}).
+			Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL",
+				id, task.Version, string(task.Status)).
+			Updates(map[string]any{
+				"frozen_reason": reason,
+				"reason":        reason,
+				"version":       task.Version + 1,
+				"updated_at":    now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		frozen = result.RowsAffected == 1
 		return nil
 	})
 	if err != nil {

@@ -773,5 +773,43 @@ func TestRechargeSubmit(t *testing.T) {
 		if len(alerts.kinds()) == 0 {
 			t.Fatalf("late success must raise an alert")
 		}
+
+		// 脱敏证据事件必须落库（旧代次 1），且不覆盖当前 UUID。
+		late := findLateEvent(t, db, task.ID, 1)
+		if late.EvidenceRef != "UP-1-old" {
+			t.Fatalf("evidence ref must be persisted, got %q", late.EvidenceRef)
+		}
+
+		// 重复迟到回执按 task+attempt 去重，不重复写事件。
+		if err := svc.RecordLateEvidence(ctx, task.ID, 1, "late_success", "UP-1-old"); err != nil {
+			t.Fatalf("duplicate late evidence must not error: %v", err)
+		}
+		if countLateEvents(t, db, task.ID) != 1 {
+			t.Fatalf("duplicate late event must be deduped")
+		}
 	})
+}
+
+func findLateEvent(t *testing.T, db *gorm.DB, taskID uint, attemptNo int) gptdomain.Event {
+	t.Helper()
+	var events []gptdomain.Event
+	if err := db.Where("task_id = ?", taskID).Order("id").Find(&events).Error; err != nil {
+		t.Fatalf("query events failed: %v", err)
+	}
+	for i := range events {
+		if events[i].Event == "late_evidence" && events[i].AttemptNo == attemptNo {
+			return events[i]
+		}
+	}
+	t.Fatalf("late_evidence event for attempt %d not found", attemptNo)
+	return gptdomain.Event{}
+}
+
+func countLateEvents(t *testing.T, db *gorm.DB, taskID uint) int {
+	t.Helper()
+	var count int64
+	if err := db.Model(&gptdomain.Event{}).Where("task_id = ? AND event = ?", taskID, "late_evidence").Count(&count).Error; err != nil {
+		t.Fatalf("count events failed: %v", err)
+	}
+	return int(count)
 }

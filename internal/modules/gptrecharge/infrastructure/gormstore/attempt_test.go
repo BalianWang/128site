@@ -131,6 +131,56 @@ func TestClaimSubmitCASMatrix(t *testing.T) {
 		{name: "attempt_no_mismatch", status: gptdomain.StatusQueued, attempt: 3, version: 0, claimVer: 0, claimAtt: 1},
 	}
 
+	t.Run("late_evidence_persists_and_dedupes_regardless_of_freeze_cas", func(t *testing.T) {
+		db := setupAttemptDB(t)
+		store := gptgormstore.New(db, attemptTestSecret)
+		seed := seedAttemptTask(t, db, struct {
+			status       gptdomain.Status
+			attemptNo    int
+			version      uint64
+			frozen       bool
+			upstreamUUID string
+		}{status: gptdomain.StatusProcessing, attemptNo: 2, version: 0, upstreamUUID: "UP-9"})
+
+		frozen, err := store.FreezeLateEvidence(seed.ID, 1, "late_success", "UP-1-old", now)
+		if err != nil {
+			t.Fatalf("freeze must not error: %v", err)
+		}
+		if !frozen {
+			t.Fatalf("first freeze should succeed")
+		}
+		reloaded := reloadAttemptTask(t, db, seed.ID)
+		if reloaded.UpstreamUUID == nil || *reloaded.UpstreamUUID != "UP-9" {
+			t.Fatalf("current UUID must not be overwritten, got %+v", reloaded.UpstreamUUID)
+		}
+		if reloaded.FrozenReason == "" {
+			t.Fatalf("frozen reason must be written")
+		}
+
+		var events []gptdomain.Event
+		if err := db.Where("task_id = ?", seed.ID).Order("id").Find(&events).Error; err != nil {
+			t.Fatalf("query events failed: %v", err)
+		}
+		if len(events) != 1 || events[0].Event != "late_evidence" || events[0].AttemptNo != 1 {
+			t.Fatalf("one redacted late evidence event expected, got %+v", events)
+		}
+		if events[0].EvidenceRef != "UP-1-old" {
+			t.Fatalf("evidence ref persisted, got %q", events[0].EvidenceRef)
+		}
+
+		// 重复迟到回执去重：不重复写事件，不报错。
+		if _, err := store.FreezeLateEvidence(seed.ID, 1, "late_success", "UP-1-old", now); err != nil {
+			t.Fatalf("duplicate must not error: %v", err)
+		}
+		var count int64
+		if err := db.Model(&gptdomain.Event{}).Where("task_id = ? AND event = ?", seed.ID, "late_evidence").Count(&count).Error; err != nil {
+			t.Fatalf("count events failed: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("duplicate late event must be deduped, count=%d", count)
+		}
+	})
+
 	for _, tc := range matrix {
 		t.Run(tc.name, func(t *testing.T) {
 			db := setupAttemptDB(t)
