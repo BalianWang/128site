@@ -14,6 +14,7 @@ import (
 	auditlogapp "github.com/dujiao-next/internal/modules/auditlog/application"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	cardsecretgormstore "github.com/dujiao-next/internal/modules/cardsecret/infrastructure/gormstore"
+	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
@@ -26,9 +27,11 @@ import (
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	ordergormstore "github.com/dujiao-next/internal/modules/order/infrastructure/gormstore"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
+	settingsapp "github.com/dujiao-next/internal/modules/settings/application"
 	"github.com/dujiao-next/internal/platform/database/gormdb"
 	"github.com/dujiao-next/internal/queue"
 	"github.com/dujiao-next/internal/shared/jsonmap"
+	"github.com/shopspring/decimal"
 )
 
 // 装配期错误：缺配置 / 缺能力一律 fail-closed，保持停卖，不静默放行。
@@ -195,6 +198,11 @@ func New(c *container.Container) Handlers {
 		if concrete, ok := c.OrderStore.(*ordergormstore.Store); ok {
 			resolver.store = concrete
 		}
+		plans := &rechargePlanCatalog{
+			skus:      c.ProductSKURepo,
+			productID: c.OrderService.RechargeProductID(),
+			currency:  catalogCurrency(c.SettingService),
+		}
 		storefront = gpthttp.NewStorefrontHandler(
 			accessHandler,
 			c.OrderService,
@@ -202,11 +210,13 @@ func New(c *container.Container) Handlers {
 			c.GptRechargeAuthorize,
 			c.GptRechargeSubmit,
 			c.GptRechargeReconcile,
+			plans,
 			resolver,
 			c.Config.GptRecharge.CSRFTokenSecret(c.Config.App.SecretKey),
 		)
 		admin = gpthttp.NewAdminHandler(
 			c.GptRechargeStore,
+			&orderPaidAtReader{store: c.OrderStore},
 			c.GptRechargeStore,
 			&auditRevealSink{svc: c.AuthzAuditService},
 			c.GptRechargeRefund,
@@ -252,6 +262,25 @@ func (r *orderNoResolver) GetAnyByOrderNo(orderNo string) (*orderdomain.Order, e
 	return r.store.GetAnyByOrderNo(orderNo)
 }
 
+// orderPaidAtReader 把订单仓储适配为后台读取支付时间的窄端口；缺仓储或订单不存在返回 nil。
+type orderPaidAtReader struct {
+	store ordercontract.Store
+}
+
+func (r *orderPaidAtReader) GetOrderPaidAt(orderID uint) (*time.Time, error) {
+	if r == nil || r.store == nil {
+		return nil, nil
+	}
+	order, err := r.store.GetByID(orderID)
+	if err != nil {
+		return nil, err
+	}
+	if order == nil {
+		return nil, nil
+	}
+	return order.PaidAt, nil
+}
+
 // orderSnapshotReader 把订单仓储只读适配为充值访问快照端口。
 type orderSnapshotReader struct {
 	orders ordercontract.Store
@@ -289,6 +318,52 @@ func skuCode(snap jsonmap.JSON) string {
 		}
 	}
 	return ""
+}
+
+// rechargePlanCatalog 把商品 SKU 仓储适配为前台套餐目录读取端口；仅返回首发允许集合内的 SKU。
+type rechargePlanCatalog struct {
+	skus      productcontract.SKURepository
+	productID uint
+	currency  string
+}
+
+func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, error) {
+	if r == nil || r.productID == 0 || r.skus == nil {
+		return nil, nil
+	}
+	list, err := r.skus.ListByProduct(r.productID, true)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]gpthttp.PlanItem, 0, len(list))
+	for _, sku := range list {
+		code, ok := gptcontract.NormalizeSKUCode(sku.SKUCode)
+		if !ok {
+			continue
+		}
+		saleable := sku.IsActive && sku.PriceAmount.Decimal.GreaterThan(decimal.Zero)
+		items = append(items, gpthttp.PlanItem{
+			SKUID:    sku.ID,
+			SKUCode:  code,
+			Name:     code,
+			Price:    sku.PriceAmount.String(),
+			Currency: r.currency,
+			Saleable: saleable,
+		})
+	}
+	return items, nil
+}
+
+// catalogCurrency 读取站点币种；设置服务缺失或读取失败时回落到默认币种。
+func catalogCurrency(svc *settingsapp.Service) string {
+	if svc == nil {
+		return constants.SiteCurrencyDefault
+	}
+	currency, err := svc.GetSiteCurrency(constants.SiteCurrencyDefault)
+	if err != nil {
+		return constants.SiteCurrencyDefault
+	}
+	return currency
 }
 
 // rechargeCards 把内部卡密仓储适配为提交边界预留卡读取端口。

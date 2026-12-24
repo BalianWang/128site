@@ -38,14 +38,30 @@ type AuthorizeService interface {
 	ConfirmGrant(ctx context.Context, orderID uint, actor gptcontract.Actor, challengeID string) error
 }
 
-// ChangeAccountService 安全换号用例窄端口。
+// ChangeAccountService 安全换号用例窄端口。parentOrderID 为充值父订单 ID，
+// 任务由应用层按父订单定位；证据布尔由服务端复核本地事实生成。
 type ChangeAccountService interface {
-	RequestAccountChange(ctx context.Context, taskID uint, proof gptcontract.AttemptProof) error
+	RequestAccountChange(ctx context.Context, parentOrderID uint) error
 }
 
 // SaleGate 开售闸门；下单 / 发起支付前必须通过。
 type SaleGate interface {
 	ReadyForSale(ctx context.Context) error
+}
+
+// PlanItem 套餐目录条目（与前端 RechargePlanItem 契约对齐）。
+type PlanItem struct {
+	SKUID    uint   `json:"sku_id"`
+	SKUCode  string `json:"sku_code"`
+	Name     string `json:"name"`
+	Price    string `json:"price"`
+	Currency string `json:"currency"`
+	Saleable bool   `json:"saleable"`
+}
+
+// PlanCatalog 套餐目录读取窄端口；按商品与 SKU 快照返回可售条目。
+type PlanCatalog interface {
+	Plans(ctx context.Context) ([]PlanItem, error)
 }
 
 // OrderResolver 按订单号解析订单（应用层已完成访问权校验的窄场景）。
@@ -61,6 +77,7 @@ type StorefrontHandler struct {
 	authorize AuthorizeService
 	changes   ChangeAccountService
 	gate      SaleGate
+	plans     PlanCatalog
 	resolver  OrderResolver
 	secret    string
 }
@@ -73,6 +90,7 @@ func NewStorefrontHandler(
 	authorize AuthorizeService,
 	changes ChangeAccountService,
 	gate SaleGate,
+	plans PlanCatalog,
 	resolver OrderResolver,
 	secret string,
 ) *StorefrontHandler {
@@ -83,6 +101,7 @@ func NewStorefrontHandler(
 		authorize: authorize,
 		changes:   changes,
 		gate:      gate,
+		plans:     plans,
 		resolver:  resolver,
 		secret:    secret,
 	}
@@ -107,30 +126,36 @@ func (h *StorefrontHandler) Browser(c *gin.Context) {
 	})
 }
 
-// plansRequest 套餐目录读取。
-type plansRequest struct {
-	SKU string `json:"sku"`
-}
-
-// Plans 返回可售套餐目录；停卖时返回空目录。
+// Plans 返回可售套餐目录（对象数组，含价格 / 币种 / 可售标记）；停卖或目录不可用时返回空目录。
 func (h *StorefrontHandler) Plans(c *gin.Context) {
-	if h.orders == nil {
-		response.Success(c, gin.H{"plans": []string{}})
+	if h.gate != nil {
+		if err := h.gate.ReadyForSale(c.Request.Context()); err != nil {
+			response.Success(c, gin.H{"plans": []PlanItem{}})
+			return
+		}
+	}
+	if h.plans == nil {
+		response.Success(c, gin.H{"plans": []PlanItem{}})
 		return
 	}
-	plans := make([]string, 0, len(gptcontract.SupportedSKUCodes))
-	for code := range gptcontract.SupportedSKUCodes {
-		plans = append(plans, code)
+	items, err := h.plans.Plans(c.Request.Context())
+	if err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_fetch_failed", err)
+		return
 	}
-	response.Success(c, gin.H{"plans": plans})
+	if items == nil {
+		items = []PlanItem{}
+	}
+	response.Success(c, gin.H{"plans": items})
 }
 
-// checkoutRequest 下单请求。
+// checkoutRequest 下单请求。契约兼容 body `sku` 与 `sku_id`；请求键优先读
+// `Idempotency-Key` 头，body `request_key` 兜底。
 type checkoutRequest struct {
-	SKU            string `json:"sku"`
-	Contact        string `json:"contact"`
-	RequestKey     string `json:"request_key"`
-	IdempotencyKey string `json:"idempotency_key"`
+	SKU        string `json:"sku"`
+	SKUID      string `json:"sku_id"`
+	Contact    string `json:"contact"`
+	RequestKey string `json:"request_key"`
 }
 
 // CreateOrder 专用充值下单；开售闸门未通过时拒绝新收款。
@@ -153,12 +178,26 @@ func (h *StorefrontHandler) CreateOrder(c *gin.Context) {
 		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)
 		return
 	}
+
+	sku := strings.TrimSpace(req.SKU)
+	if sku == "" {
+		sku = strings.TrimSpace(req.SKUID)
+	}
+	requestKey := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	if requestKey == "" {
+		requestKey = strings.TrimSpace(req.RequestKey)
+	}
+	if sku == "" || requestKey == "" {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_checkout_invalid", nil)
+		return
+	}
+
 	order, err := h.orders.CreateRechargeOrder(gptcontract.CheckoutInput{
 		SiteID:        defaultSiteID,
-		SKU:           req.SKU,
+		SKU:           sku,
 		Contact:       strings.TrimSpace(req.Contact),
 		BrowserDigest: actor.BrowserDigest,
-		RequestKey:    strings.TrimSpace(req.RequestKey),
+		RequestKey:    requestKey,
 	})
 	if err != nil {
 		h.mapOrderError(c, err)
@@ -276,7 +315,8 @@ func (h *StorefrontHandler) ConfirmGrant(c *gin.Context) {
 	response.Success(c, gin.H{"confirmed": true})
 }
 
-// ChangeAccount 提交安全换号请求。
+// ChangeAccount 提交安全换号请求。任务按父订单定位，证据布尔由服务端复核本地事实生成，
+// 不接受前端传入的自证标记。
 func (h *StorefrontHandler) ChangeAccount(c *gin.Context) {
 	if h.changes == nil {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
@@ -286,14 +326,7 @@ func (h *StorefrontHandler) ChangeAccount(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var req struct {
-		TaskID    uint   `json:"task_id"`
-		AttemptNo int    `json:"attempt_no"`
-		Proof     string `json:"proof"`
-	}
-	_ = c.ShouldBindJSON(&req)
-	proof := gptcontract.AttemptProof{TaskID: order.ID, AttemptNo: req.AttemptNo, EvidenceSource: strings.TrimSpace(req.Proof)}
-	if err := h.changes.RequestAccountChange(c.Request.Context(), order.ID, proof); err != nil {
+	if err := h.changes.RequestAccountChange(c.Request.Context(), order.ID); err != nil {
 		h.mapAuthorizeError(c, err)
 		return
 	}

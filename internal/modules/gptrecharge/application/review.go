@@ -18,43 +18,44 @@ var inFlightStatuses = map[gptdomain.Status]struct{}{
 	gptdomain.StatusVerification: {},
 }
 
-// RequestAccountChange 凭完整证据申请安全换号：先把 proof 与本地事实逐项交叉核对，
+// RequestAccountChange 凭本地事实复核申请安全换号：按父订单 ID 定位任务，四枚证据
+// 布尔由服务端在锁内复核本地事实后生成（取不到即 false），前端不得自证清白；
 // CanChangeAccount 全部成立后，在事务内撤销旧挑战与授权、推进提交代次、作废旧代次，
 // 状态回到 awaiting_auth。证据不全、代次不符、本地事实矛盾、任务冻结或存在在途尝试一律拒绝，
 // 人工备注不能绕过证据校验。
-func (s *SubmitService) RequestAccountChange(_ context.Context, taskID uint, proof gptcontract.AttemptProof) error {
-	task, err := s.store.GetTaskByID(taskID)
+func (s *SubmitService) RequestAccountChange(_ context.Context, parentOrderID uint) error {
+	task, err := s.store.GetTaskByParentOrderID(parentOrderID)
 	if err != nil {
 		return ErrChangeAccountDenied
 	}
 	if task == nil {
 		return ErrChangeAccountDenied
 	}
-	if task.ID != proof.TaskID || task.AttemptNo != proof.AttemptNo {
-		return ErrChangeAccountDenied
-	}
-	if !gptcontract.CanChangeAccount(proof) {
-		return ErrChangeAccountDenied
-	}
 	if task.FrozenReason != "" {
 		return ErrChangeAccountDenied
 	}
 
-	// 本地事实复核：任一与证据矛盾即拒绝。
+	// 本地事实复核：四布尔全部由本地事实推导，事实不可靠时该条件判 false。
 	// 未建单：本地不得已绑定上游 UUID。
-	if task.UpstreamUUID != nil {
-		return ErrChangeAccountDenied
-	}
+	noOrderCreated := task.UpstreamUUID == nil
 	// 授权已终止：本地授权引用密文必须已清空。
-	if task.GrantRefCiphertext != "" {
-		return ErrChangeAccountDenied
-	}
+	grantTerminated := task.GrantRefCiphertext == ""
 	// 无在途：任务不得处于 submitting / processing / verification。
-	if _, inFlight := inFlightStatuses[task.Status]; inFlight {
-		return ErrChangeAccountDenied
-	}
+	_, inFlight := inFlightStatuses[task.Status]
+	noPendingAttempt := !inFlight
 	// 未耗卡：预留内部卡仍归本单且未核销。
-	if err := s.requireReservedCard(task.ChildOrderID); err != nil {
+	cardNotConsumed := s.cardStillReserved(task.ChildOrderID)
+
+	proof := gptcontract.AttemptProof{
+		EvidenceSource:   gptcontract.EvidenceLocalRecord,
+		TaskID:           task.ID,
+		AttemptNo:        task.AttemptNo,
+		NoOrderCreated:   noOrderCreated,
+		CardNotConsumed:  cardNotConsumed,
+		GrantTerminated:  grantTerminated,
+		NoPendingAttempt: noPendingAttempt,
+	}
+	if !gptcontract.CanChangeAccount(proof) {
 		return ErrChangeAccountDenied
 	}
 
@@ -74,17 +75,14 @@ func (s *SubmitService) RequestAccountChange(_ context.Context, taskID uint, pro
 	return nil
 }
 
-// requireReservedCard 复核预留内部卡仍归本单且未核销；端口缺失 / 无预留卡 / 已核销均拒绝。
-func (s *SubmitService) requireReservedCard(childID uint) error {
+// cardStillReserved 复核预留内部卡仍归本单且未核销；端口缺失 / 无预留卡 / 已核销均按 false 处理。
+func (s *SubmitService) cardStillReserved(childID uint) bool {
 	if s.cards == nil {
-		return ErrChangeAccountDenied
+		return false
 	}
 	card, err := s.cards.ReservedRechargeCard(childID)
 	if err != nil {
-		return ErrChangeAccountDenied
+		return false
 	}
-	if card.CardID == 0 || card.CardKey == "" {
-		return ErrChangeAccountDenied
-	}
-	return nil
+	return card.CardID != 0 && card.CardKey != ""
 }

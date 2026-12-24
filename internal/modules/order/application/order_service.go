@@ -137,6 +137,15 @@ func (s *OrderService) SetRechargeExpiryChecker(svc RechargeExpiryChecker) {
 	s.rechargeExpiryChecker = svc
 }
 
+// RechargeProductID 返回装配注入的充值专用商品 ID；0 表示未配置。
+// 供装配层与集成测试核对容器是否已把配置中的商品 ID 注入下单链路。
+func (s *OrderService) RechargeProductID() uint {
+	if s == nil {
+		return 0
+	}
+	return s.rechargeProductID
+}
+
 // NewOrderService 创建订单服务
 func NewOrderService(opts OrderServiceOptions) *OrderService {
 	return &OrderService{

@@ -34,7 +34,7 @@ func RegisterStorefrontRoutes(
 	protected.POST("/orders/:order_id/change-account", storefront.ChangeAccount)
 }
 
-// RegisterAdminRoutes 注册订阅充值后台路由；鉴权与 RBAC 由上层中间件保证。
+// RegisterAdminRoutes 注册订阅充值后台只读路由；鉴权与 RBAC 由上层中间件保证。
 func RegisterAdminRoutes(admin gin.IRoutes, handler *AdminHandler) {
 	admin.GET("/gpt-recharge/orders", handler.ListTasks)
 	admin.GET("/gpt-recharge/orders/:id", handler.GetTask)
@@ -42,6 +42,11 @@ func RegisterAdminRoutes(admin gin.IRoutes, handler *AdminHandler) {
 	admin.POST("/gpt-recharge/orders/:id/query", handler.Query)
 	admin.POST("/gpt-recharge/orders/:id/review", handler.Review)
 	admin.GET("/gpt-recharge/receipts", handler.ListReceipts)
+}
+
+// RegisterAdminFinanceWriteRoutes 注册充值后台财务写路由（认领退款 / 到账落账 /
+// 冲正登记 / 未决解冻），与既有财务写操作同挂支付合规声明闸。
+func RegisterAdminFinanceWriteRoutes(admin gin.IRoutes, handler *AdminHandler) {
 	admin.POST("/gpt-recharge/receipts/:id/begin-refund", handler.BeginRefund)
 	admin.POST("/gpt-recharge/receipts/:id/confirm-refund", handler.ConfirmRefund)
 	admin.POST("/gpt-recharge/receipts/:id/reversal", handler.RecordReversal)

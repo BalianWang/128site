@@ -2,7 +2,12 @@ package container
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 
+	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
 	"github.com/dujiao-next/internal/modules/content/infrastructure/gormstore"
 	"github.com/dujiao-next/internal/platform/database/gormdb"
@@ -104,6 +109,11 @@ func (c *Container) initApplicationServices() {
 		RateLimiter: orderrisklimiter.New(),
 	})
 	orderQueue := orderqueue.New(c.QueueClient)
+	rechargeProductID, err := c.resolveRechargeProductID()
+	if err != nil {
+		logger.Errorw("provider_init_recharge_product_invalid", "error", err)
+		panic(err)
+	}
 	c.OrderService = orderapp.NewOrderService(orderapp.OrderServiceOptions{
 		OrderStore:              c.OrderStore,
 		UserStore:               c.UserStore,
@@ -121,6 +131,7 @@ func (c *Container) initApplicationServices() {
 		ResellerPricingResolver: c.ResellerPricingResolver,
 		ResellerAccounting:      c.ResellerAccountingLedger,
 		RiskControlService:      c.OrderRiskControlService,
+		RechargeProductID:       rechargeProductID,
 		ExpireMinutes:           c.Config.Order.PaymentExpireMinutes,
 	})
 	c.FulfillmentService = fulfillmentapp.New(fulfillmentapp.Options{
@@ -151,4 +162,32 @@ func (c *Container) initApplicationServices() {
 		gormstore.NewBannerStore(gormdb.DB),
 		contentapp.SystemClock{},
 	)
+}
+
+// resolveRechargeProductID 把 gpt_recharge.product_id（字符串）解析为订单服务需要的
+// 充值专用商品 ID，并在启动期校验商品存在、上架且交付类型为 gpt_recharge。
+// 充值未启用时返回 0；启用后任一校验失败由调用方 fail-closed 拒绝启动。
+func (c *Container) resolveRechargeProductID() (uint, error) {
+	if !c.Config.GptRecharge.Enabled {
+		return 0, nil
+	}
+	raw := strings.TrimSpace(c.Config.GptRecharge.ProductID)
+	if raw == "" {
+		return 0, errors.New("gpt recharge: product_id must not be empty when recharge is enabled")
+	}
+	id, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || id == 0 {
+		return 0, fmt.Errorf("gpt recharge: product_id %q is not a valid positive integer id", raw)
+	}
+	if c.ProductRepo == nil {
+		return 0, errors.New("gpt recharge: product repository unavailable")
+	}
+	product, err := c.ProductRepo.GetByID(raw)
+	if err != nil {
+		return 0, fmt.Errorf("gpt recharge: recharge product lookup failed: %w", err)
+	}
+	if product == nil || !product.IsActive || product.FulfillmentType != constants.FulfillmentTypeGPTRecharge {
+		return 0, fmt.Errorf("gpt recharge: product %q is not an active gpt_recharge product", raw)
+	}
+	return uint(id), nil
 }

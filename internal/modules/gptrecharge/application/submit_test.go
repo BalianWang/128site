@@ -530,16 +530,7 @@ func TestRechargeSubmit(t *testing.T) {
 			target    bool
 		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1008, childID: 2008, grant: false, target: true})
 
-		proof := gptcontract.AttemptProof{
-			EvidenceSource:   gptcontract.EvidenceMerchantQuery,
-			TaskID:           task.ID,
-			AttemptNo:        1,
-			NoOrderCreated:   true,
-			CardNotConsumed:  true,
-			GrantTerminated:  true,
-			NoPendingAttempt: true,
-		}
-		if err := svc.RequestAccountChange(ctx, task.ID, proof); err != nil {
+		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID); err != nil {
 			t.Fatalf("account change must succeed: %v", err)
 		}
 		reloaded := reloadSubmitTask(t, db, task.ID)
@@ -557,7 +548,7 @@ func TestRechargeSubmit(t *testing.T) {
 		}
 	})
 
-	t.Run("account_change_denied_when_proof_incomplete", func(t *testing.T) {
+	t.Run("account_change_denied_when_local_fact_missing", func(t *testing.T) {
 		db := setupSubmitDB(t)
 		merchant := &fakeSubmitMerchant{}
 		gate := &fakeSubmitGate{enabled: true, slot: true}
@@ -572,17 +563,8 @@ func TestRechargeSubmit(t *testing.T) {
 			target    bool
 		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1009, childID: 2009, grant: true, target: true})
 
-		proof := gptcontract.AttemptProof{
-			EvidenceSource:   gptcontract.EvidenceMerchantQuery,
-			TaskID:           task.ID,
-			AttemptNo:        1,
-			NoOrderCreated:   false,
-			CardNotConsumed:  true,
-			GrantTerminated:  true,
-			NoPendingAttempt: true,
-		}
-		if err := svc.RequestAccountChange(ctx, task.ID, proof); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
-			t.Fatalf("incomplete proof must be denied, got %v", err)
+		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+			t.Fatalf("missing local fact must be denied, got %v", err)
 		}
 		reloaded := reloadSubmitTask(t, db, task.ID)
 		if reloaded.AttemptNo != 1 || reloaded.Status != gptdomain.StatusAwaitingAuth {
@@ -593,17 +575,6 @@ func TestRechargeSubmit(t *testing.T) {
 		}
 	})
 
-	validProof := func(taskID uint, attemptNo int) gptcontract.AttemptProof {
-		return gptcontract.AttemptProof{
-			EvidenceSource:   gptcontract.EvidenceMerchantQuery,
-			TaskID:           taskID,
-			AttemptNo:        attemptNo,
-			NoOrderCreated:   true,
-			CardNotConsumed:  true,
-			GrantTerminated:  true,
-			NoPendingAttempt: true,
-		}
-	}
 	validCards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 31, SKUID: 41, CardKey: "PLUS-cdk-9"}}
 
 	t.Run("account_change_denied_when_order_already_created", func(t *testing.T) {
@@ -621,8 +592,11 @@ func TestRechargeSubmit(t *testing.T) {
 			Update("upstream_uuid", "UP-11").Error; err != nil {
 			t.Fatalf("seed uuid: %v", err)
 		}
-		if err := svc.RequestAccountChange(ctx, task.ID, validProof(task.ID, 1)); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
 			t.Fatalf("existing order must be denied, got %v", err)
+		}
+		if reloaded := reloadSubmitTask(t, db, task.ID); reloaded.AttemptNo != 1 || reloaded.UpstreamUUID == nil {
+			t.Fatalf("row must remain unchanged after denial: %+v", reloaded)
 		}
 	})
 
@@ -637,8 +611,11 @@ func TestRechargeSubmit(t *testing.T) {
 			grant     bool
 			target    bool
 		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1012, childID: 2012, grant: false, target: false})
-		if err := svc.RequestAccountChange(ctx, task.ID, validProof(task.ID, 1)); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
 			t.Fatalf("consumed card must be denied, got %v", err)
+		}
+		if reloaded := reloadSubmitTask(t, db, task.ID); reloaded.AttemptNo != 1 {
+			t.Fatalf("row must remain unchanged after denial: %+v", reloaded)
 		}
 	})
 
@@ -653,8 +630,12 @@ func TestRechargeSubmit(t *testing.T) {
 			grant     bool
 			target    bool
 		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1013, childID: 2013, grant: true, target: false})
-		if err := svc.RequestAccountChange(ctx, task.ID, validProof(task.ID, 1)); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
 			t.Fatalf("active grant must be denied, got %v", err)
+		}
+		reloaded := reloadSubmitTask(t, db, task.ID)
+		if reloaded.AttemptNo != 1 || reloaded.GrantRefCiphertext == "" {
+			t.Fatalf("grant must remain and generation must not advance: %+v", reloaded)
 		}
 	})
 
@@ -669,8 +650,11 @@ func TestRechargeSubmit(t *testing.T) {
 			grant     bool
 			target    bool
 		}{status: gptdomain.StatusSubmitting, attemptNo: 1, parentID: 1014, childID: 2014, grant: false, target: false})
-		if err := svc.RequestAccountChange(ctx, task.ID, validProof(task.ID, 1)); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
 			t.Fatalf("in-flight attempt must be denied, got %v", err)
+		}
+		if reloaded := reloadSubmitTask(t, db, task.ID); reloaded.AttemptNo != 1 || reloaded.Status != gptdomain.StatusSubmitting {
+			t.Fatalf("row must remain unchanged after denial: %+v", reloaded)
 		}
 	})
 

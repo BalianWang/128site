@@ -67,7 +67,7 @@ func (g fakeSaleGate) ReadyForSale(_ context.Context) error { return g.err }
 
 func newStorefrontRouter(payments RechargePaymentService, resolver OrderResolver, gate SaleGate) *gin.Engine {
 	gin.SetMode(gin.TestMode)
-	handler := NewStorefrontHandler(nil, nil, payments, nil, nil, gate, resolver, "test-secret")
+	handler := NewStorefrontHandler(nil, nil, payments, nil, nil, gate, nil, resolver, "test-secret")
 	router := gin.New()
 	recharge := router.Group("/gpt-recharge")
 	recharge.POST("/orders/:order_id/pay", handler.Pay)

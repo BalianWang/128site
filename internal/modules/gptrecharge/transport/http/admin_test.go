@@ -129,7 +129,7 @@ func TestAdminRevealContactMaskedByDefaultAndAuditedPlaintext(t *testing.T) {
 	auditor := &fakeRevealAuditor{}
 	revealer := &fakeRevealer{plaintext: "buyer@example.com"}
 	reviews := &fakeReviewService{}
-	handler := NewAdminHandler(store, revealer, auditor, nil, nil, reviews)
+	handler := NewAdminHandler(store, nil, revealer, auditor, nil, nil, reviews)
 
 	// 默认读取：联系方式掩码，不回明文。
 	rec := doAdminRequest(handler, http.MethodGet, fmt.Sprintf("/gpt-recharge/orders/%d", task.ID), 7, "")
@@ -172,7 +172,7 @@ func TestAdminRevealContactFailsClosedOnAuditError(t *testing.T) {
 
 	// 审计写入失败：500，响应不含明文。
 	auditor := &fakeRevealAuditor{fail: errors.New("audit sink unavailable")}
-	handler := NewAdminHandler(store, revealer, auditor, nil, nil, &fakeReviewService{})
+	handler := NewAdminHandler(store, nil, revealer, auditor, nil, nil, &fakeReviewService{})
 	rec := doAdminRequest(handler, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/contact", task.ID), 7, "")
 	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
 		t.Fatalf("audit failure status=%d, want 500", got)
@@ -182,7 +182,7 @@ func TestAdminRevealContactFailsClosedOnAuditError(t *testing.T) {
 	}
 
 	// 审计端口缺失同样 fail-closed。
-	handlerNoAudit := NewAdminHandler(store, revealer, nil, nil, nil, &fakeReviewService{})
+	handlerNoAudit := NewAdminHandler(store, nil, revealer, nil, nil, nil, &fakeReviewService{})
 	rec = doAdminRequest(handlerNoAudit, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/contact", task.ID), 7, "")
 	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
 		t.Fatalf("nil auditor status=%d, want 500", got)
@@ -193,7 +193,7 @@ func TestAdminRevealContactFailsClosedOnAuditError(t *testing.T) {
 
 	// 解密失败同样不回明文。
 	revealErr := &fakeRevealer{err: errors.New("decrypt failed")}
-	handlerRevealErr := NewAdminHandler(store, revealErr, &fakeRevealAuditor{}, nil, nil, &fakeReviewService{})
+	handlerRevealErr := NewAdminHandler(store, nil, revealErr, &fakeRevealAuditor{}, nil, nil, &fakeReviewService{})
 	rec = doAdminRequest(handlerRevealErr, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/contact", task.ID), 7, "")
 	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
 		t.Fatalf("decrypt failure status=%d, want 500", got)
@@ -207,7 +207,7 @@ func TestAdminReviewPersistsConclusionAndRejectsInvalid(t *testing.T) {
 	task := &gptdomain.Task{ID: 42, Status: gptdomain.StatusManualReview}
 	store := &fakeAdminReadStore{task: task}
 	reviews := &fakeReviewService{}
-	handler := NewAdminHandler(store, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews)
+	handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews)
 
 	// 合法复核结论落库：原因 + 脱敏证据 + 经办人。
 	body := `{"reason":"manual check: card key mismatch","evidence_ref":"ev-admin-001"}`
@@ -224,7 +224,7 @@ func TestAdminReviewPersistsConclusionAndRejectsInvalid(t *testing.T) {
 
 	// 空结论拒绝。
 	reviews2 := &fakeReviewService{}
-	handler2 := NewAdminHandler(store, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews2)
+	handler2 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews2)
 	rec = doAdminRequest(handler2, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/review", task.ID), 9, `{"reason":"  "}`)
 	if got := decodeStatus(t, rec); got != http.StatusBadRequest {
 		t.Fatalf("empty reason status=%d, want 400", got)
@@ -235,7 +235,7 @@ func TestAdminReviewPersistsConclusionAndRejectsInvalid(t *testing.T) {
 
 	// 非法状态（应用层拒绝哨兵）→ 400。
 	reviews3 := &fakeReviewService{invalid: true}
-	handler3 := NewAdminHandler(store, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews3)
+	handler3 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews3)
 	rec = doAdminRequest(handler3, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/review", task.ID), 9, body)
 	if got := decodeStatus(t, rec); got != http.StatusBadRequest {
 		t.Fatalf("invalid review status=%d, want 400", got)
@@ -243,7 +243,7 @@ func TestAdminReviewPersistsConclusionAndRejectsInvalid(t *testing.T) {
 
 	// 仓储落库失败 → 500。
 	reviews4 := &fakeReviewService{storeError: errors.New("db unavailable")}
-	handler4 := NewAdminHandler(store, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews4)
+	handler4 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews4)
 	rec = doAdminRequest(handler4, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/review", task.ID), 9, body)
 	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
 		t.Fatalf("store error status=%d, want 500", got)

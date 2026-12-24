@@ -169,9 +169,11 @@ func registerAdminRoutes(
 	fulfillmenttransport.RegisterAdminRoutes(authorized, adminFulfillmentHandler)
 
 	// 订阅充值后台入口（订单 / 收款行 / 退款）；未启用时 handler 为 nil，不注册。
+	// 财务写端点（认领退款 / 到账落账 / 冲正 / 解冻）与既有财务写操作同挂合规声明闸。
 	gptRecharge := gptrechargebootstrap.New(c)
 	if gptRecharge.Admin != nil {
 		gpthttp.RegisterAdminRoutes(authorized, gptRecharge.Admin)
+		gpthttp.RegisterAdminFinanceWriteRoutes(paymentProtected, gptRecharge.Admin)
 	}
 	cardsecrettransport.RegisterAdminRoutes(authorized, adminCardSecretHandler)
 	giftcardtransport.RegisterAdminRoutes(authorized, adminGiftCardHandler)

@@ -17,6 +17,8 @@ import (
 	"github.com/dujiao-next/internal/config"
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
+	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
+	complianceapp "github.com/dujiao-next/internal/modules/compliance/application"
 	admindomain "github.com/dujiao-next/internal/modules/identity/admin/domain"
 	adminstore "github.com/dujiao-next/internal/modules/identity/admin/infrastructure/gormstore"
 	adminauthapp "github.com/dujiao-next/internal/modules/identity/adminauth/application"
@@ -76,6 +78,12 @@ func (fakeRechargeVerifier) QueryRecharge(context.Context, jsonmap.JSON, string)
 var _ paymentcontract.EpayRechargeVerifier = fakeRechargeVerifier{}
 
 func setupRechargeContainer(t *testing.T) *container.Container {
+	return setupRechargeContainerCompliance(t, true)
+}
+
+// setupRechargeContainerCompliance 装配充值测试容器；acknowledgeCompliance 控制是否
+// 已确认支付合规声明。财务写端点挂在 PaymentComplianceRequired 闸后，未确认时返回 403。
+func setupRechargeContainerCompliance(t *testing.T, acknowledgeCompliance bool) *container.Container {
 	t.Helper()
 	originalDB, originalLog := gormdb.DB, logger.L
 	t.Cleanup(func() { gormdb.DB, logger.L = originalDB, originalLog })
@@ -105,6 +113,17 @@ func setupRechargeContainer(t *testing.T) *container.Container {
 	c.Config.GptRecharge.RecoveryCodeSecret = "integration-recovery-secret-0123456789abcdef"
 	c.PaymentProviderRegistry.Register(constants.PaymentProviderEpay, "", fakeRechargeVerifier{})
 	require.NoError(t, gptrechargebootstrap.Assemble(c))
+
+	if acknowledgeCompliance {
+		require.NoError(t, c.ComplianceService.Acknowledge(complianceapp.AcknowledgeCommand{
+			Segment1: "我已阅读并理解上述合规声明提醒",
+			Segment2: "知悉相关法律风险",
+			Segment3: "并确认自行承担部署运营和收费行为产生的法律责任",
+			AdminID:  1,
+			Username: "setup",
+			ClientIP: "127.0.0.1",
+		}))
+	}
 	return c
 }
 
@@ -403,4 +422,62 @@ func TestRechargeDisabledGate(t *testing.T) {
 	require.Nil(t, handlers.Storefront)
 	require.Nil(t, handlers.Access)
 	require.Nil(t, handlers.Admin)
+}
+
+// TestRechargeFinanceWriteBlockedWithoutCompliance 校验财务写端点挂在
+// PaymentComplianceRequired 组后：合规声明未确认时，即使持有 finance 角色也返回 403。
+func TestRechargeFinanceWriteBlockedWithoutCompliance(t *testing.T) {
+	c := setupRechargeContainerCompliance(t, false)
+	engine := httpserver.SetupRouter(c.Config, c)
+	adminRepo := adminstore.New(gormdb.DB)
+	finance := &admindomain.Admin{Username: "gpt-compliance", PasswordHash: "hash"}
+	require.NoError(t, adminRepo.Create(finance))
+	require.NoError(t, c.AuthzService.SetAdminRoles(finance.ID, []string{"finance"}))
+	token := signTestAdminToken(t, c.Config.JWT.SecretKey, finance, time.Now().Add(time.Hour))
+
+	endpoints := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/admin/gpt-recharge/receipts/1/begin-refund"},
+		{http.MethodPost, "/admin/gpt-recharge/receipts/1/confirm-refund"},
+		{http.MethodPost, "/admin/gpt-recharge/receipts/1/reversal"},
+		{http.MethodPost, "/admin/gpt-recharge/receipts/1/resolve-unpaid-refund"},
+	}
+	for _, ep := range endpoints {
+		rec := doRechargeRequest(engine, ep.method, ep.path, token)
+		require.Equal(t, http.StatusForbidden, rechargeStatus(t, rec), "compliance must block %s", ep.path)
+	}
+}
+
+// TestRechargeContainerInjectsRechargeProductID 校验真实 NewContainer 装配把配置中的
+// product_id（字符串）解析为 uint 注入 OrderService，而不是留空由下单链路兜底。
+func TestRechargeContainerInjectsRechargeProductID(t *testing.T) {
+	originalDB, originalLog := gormdb.DB, logger.L
+	t.Cleanup(func() { gormdb.DB, logger.L = originalDB, originalLog })
+	logger.L = zap.NewNop()
+	require.NoError(t, gormdb.InitDB("sqlite", ":memory:", gormdb.DBPoolConfig{MaxOpenConns: 1, MaxIdleConns: 1}, "release"))
+	db, err := gormdb.DB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	require.NoError(t, migrations.AutoMigrate())
+
+	product := productdomain.Product{
+		ID:              1001,
+		Slug:            "gpt-recharge-plus",
+		TitleJSON:       jsonmap.JSON{"zh": "PLUS"},
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		IsActive:        true,
+	}
+	require.NoError(t, gormdb.DB.Create(&product).Error)
+
+	cfg := &config.Config{}
+	cfg.App.SecretKey = "integration-test-secret-key-with-32-bytes-long"
+	cfg.JWT.SecretKey = "integration-test-jwt-secret-key-with-32-bytes-long"
+	cfg.GptRecharge.Enabled = true
+	cfg.GptRecharge.ProductID = "1001"
+
+	c, err := container.NewContainer(cfg)
+	require.NoError(t, err)
+	require.Equal(t, uint(1001), c.OrderService.RechargeProductID())
 }
