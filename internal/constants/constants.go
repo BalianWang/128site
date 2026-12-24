@@ -16,8 +16,9 @@ const (
 // 订单退款常量
 
 const (
-	OrderRefundTypeManual = "manual"
-	OrderRefundTypeWallet = "wallet"
+	OrderRefundTypeManual   = "manual"
+	OrderRefundTypeWallet   = "wallet"
+	OrderRefundTypeRecharge = "recharge"
 )
 
 // 交付类型与状态常量

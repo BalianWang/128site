@@ -1,0 +1,226 @@
+package gormstore
+
+import (
+	"errors"
+	"strings"
+	"time"
+
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// refundClaimableDispositions 允许认领本地退款的收款行处置。
+var refundClaimableDispositions = []string{
+	gptdomain.ReceiptDispositionAttributed,
+	gptdomain.ReceiptDispositionException,
+}
+
+// GetReceiptByIDForUpdate 锁内读取收款行；不存在返回 (nil, nil)。
+func (s *Store) GetReceiptByIDForUpdate(id uint) (*gptdomain.Receipt, error) {
+	if id == 0 {
+		return nil, nil
+	}
+	var receipt gptdomain.Receipt
+	err := s.db.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id = ? AND deleted_at IS NULL", id).
+		First(&receipt).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &receipt, nil
+}
+
+// ClaimReceiptRefund 条件认领收款行退款：仅在原处置为 attributed/exception 且尚无
+// 请求号时写入稳定唯一的退款请求号；命中一行返回 true。经办人快照随任务事件留痕。
+func (s *Store) ClaimReceiptRefund(receipt *gptdomain.Receipt, requestNo, operator string, now time.Time) (bool, error) {
+	if receipt == nil || strings.TrimSpace(requestNo) == "" {
+		return false, nil
+	}
+	result := s.db.Model(&gptdomain.Receipt{}).
+		Where("id = ? AND deleted_at IS NULL AND refund_request_no IS NULL AND disposition IN ?",
+			receipt.ID, refundClaimableDispositions).
+		Updates(map[string]any{
+			"refund_request_no": requestNo,
+			"updated_at":        now,
+		})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
+// ConfirmReceiptRefund 渠道退款核实到账后落账：处置置 refunded，持久化可选渠道退款号。
+// 已落账的收款行重复调用由应用层幂等复核，本方法不重复写账本。
+func (s *Store) ConfirmReceiptRefund(receipt *gptdomain.Receipt, channelRefundNo *string, now time.Time) error {
+	if receipt == nil {
+		return errors.New("recharge receipt is nil")
+	}
+	updates := map[string]any{
+		"disposition": gptcontract.ReceiptDispositionRefunded,
+		"updated_at":  now,
+	}
+	if channelRefundNo != nil {
+		updates["channel_refund_no"] = strings.TrimSpace(*channelRefundNo)
+	}
+	result := s.db.Model(&gptdomain.Receipt{}).
+		Where("id = ? AND deleted_at IS NULL", receipt.ID).
+		Updates(updates)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("recharge receipt confirm rejected")
+	}
+	return nil
+}
+
+// MarkReceiptReversed 登记渠道外部退款 / 冲正：处置置 reversed，保留原实收事实与
+// 脱敏证据引用；不回写已成功交付、不释放预留卡。
+func (s *Store) MarkReceiptReversed(receipt *gptdomain.Receipt, channelRefundNo, evidenceRef string, now time.Time) error {
+	if receipt == nil {
+		return errors.New("recharge receipt is nil")
+	}
+	updates := map[string]any{
+		"disposition":  gptcontract.ReceiptDispositionReversed,
+		"audit_reason": "reversal:" + evidenceRef,
+		"updated_at":   now,
+	}
+	if strings.TrimSpace(channelRefundNo) != "" {
+		updates["channel_refund_no"] = strings.TrimSpace(channelRefundNo)
+	}
+	result := s.db.Model(&gptdomain.Receipt{}).
+		Where("id = ? AND deleted_at IS NULL", receipt.ID).
+		Updates(updates)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("recharge receipt reversal rejected")
+	}
+	return nil
+}
+
+// ResolveUnpaidReceiptRefund 未决退款核实渠道已终止且确证未退后解冻：清除在途请求号，
+// 处置回到 refund_cancelled 审计态，记录审计原因；不恢复旧授权或 queued 代次。
+func (s *Store) ResolveUnpaidReceiptRefund(receipt *gptdomain.Receipt, restoreTo gptdomain.Status, now time.Time) error {
+	if receipt == nil {
+		return errors.New("recharge receipt is nil")
+	}
+	result := s.db.Model(&gptdomain.Receipt{}).
+		Where("id = ? AND deleted_at IS NULL AND disposition IN ?",
+			receipt.ID, refundClaimableDispositions).
+		Updates(map[string]any{
+			"disposition":       gptcontract.ReceiptDispositionRefundCancelled,
+			"refund_request_no": nil,
+			"channel_refund_no": nil,
+			"audit_reason":      "unpaid_refund_resolved:" + string(restoreTo),
+			"updated_at":        now,
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("recharge receipt unpaid resolve rejected")
+	}
+	return nil
+}
+
+// ListReceiptsByOrderID 按父单检索全部收款行（含异常款），按 ID 排序供对账复核。
+func (s *Store) ListReceiptsByOrderID(orderID uint) ([]*gptdomain.Receipt, error) {
+	if orderID == 0 {
+		return nil, nil
+	}
+	var receipts []*gptdomain.Receipt
+	err := s.db.Where("order_id = ? AND deleted_at IS NULL", orderID).
+		Order("id ASC").Find(&receipts).Error
+	if err != nil {
+		return nil, err
+	}
+	return receipts, nil
+}
+
+// FreezeReversal 渠道外部冲正冻结任务：状态边允许时推进到 manual_review，否则保留原
+// 状态并置冻结原因；已受理 UUID、授权与历史交付事实一律不擦除、不回池。
+func (s *Store) FreezeReversal(task *gptdomain.Task, reason, evidenceRef string, now time.Time) (bool, error) {
+	if task == nil || task.ID == 0 || strings.TrimSpace(reason) == "" {
+		return false, nil
+	}
+	updates := map[string]any{
+		"frozen_reason": reason,
+		"reason":        reason,
+		"updated_at":    now,
+	}
+	target := task.Status
+	if gptdomain.CanTransition(task.Status, gptdomain.StatusManualReview) {
+		target = gptdomain.StatusManualReview
+		updates["status"] = string(target)
+	}
+	result := s.db.Model(&gptdomain.Task{}).
+		Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL",
+			task.ID, task.Version, string(task.Status)).
+		Updates(updates)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected != 1 {
+		return false, nil
+	}
+	event := gptdomain.Event{
+		TaskID:      task.ID,
+		AttemptNo:   task.AttemptNo,
+		Event:       string(target),
+		FromStatus:  task.Status,
+		ToStatus:    target,
+		Operator:    "reversal",
+		EvidenceRef: evidenceRef,
+		At:          now,
+	}
+	if err := s.db.Create(&event).Error; err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ClaimRefundTransition 退款链路的任务状态 CAS：复核版本 / 原状态 / 未删除，命中一行
+// 推进到目标状态、版本 +1，并追加带经办人的事件。状态机不允许的迁移返回 (false, nil)。
+func (s *Store) ClaimRefundTransition(task *gptdomain.Task, from, to gptdomain.Status, operator string, now time.Time) (bool, error) {
+	if task == nil || task.ID == 0 {
+		return false, nil
+	}
+	if !gptdomain.CanTransition(from, to) {
+		return false, nil
+	}
+	result := s.db.Model(&gptdomain.Task{}).
+		Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL",
+			task.ID, task.Version, string(from)).
+		Updates(map[string]any{
+			"status":     string(to),
+			"version":    task.Version + 1,
+			"updated_at": now,
+		})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected != 1 {
+		return false, nil
+	}
+	event := gptdomain.Event{
+		TaskID:     task.ID,
+		AttemptNo:  task.AttemptNo,
+		Event:      string(to),
+		FromStatus: from,
+		ToStatus:   to,
+		Operator:   operator,
+		At:         now,
+	}
+	if err := s.db.Create(&event).Error; err != nil {
+		return false, err
+	}
+	return true, nil
+}

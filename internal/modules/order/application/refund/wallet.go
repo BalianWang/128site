@@ -38,7 +38,17 @@ func (s *Service) AdminRefundToWallet(
 	if amount.LessThanOrEqual(decimal.Zero) {
 		return nil, nil, nil, walletcontract.ErrInvalidAmount
 	}
-	if s == nil || s.wallets == nil {
+	if s == nil || s.orderStore == nil {
+		return nil, nil, nil, ErrOrderFetchFailed
+	}
+	if preOrder, preErr := s.orderStore.GetByID(input.OrderID); preErr != nil {
+		return nil, nil, nil, ErrOrderFetchFailed
+	} else if preOrder == nil {
+		return nil, nil, nil, ErrOrderNotFound
+	} else if rejectRechargeOrder(preOrder) {
+		return nil, nil, nil, ErrOrderStatusInvalid
+	}
+	if s.wallets == nil {
 		return nil, nil, nil, walletcontract.ErrAccountNotFound
 	}
 
@@ -72,6 +82,9 @@ func (s *Service) AdminRefundToWallet(
 			return ErrOrderNotFound
 		}
 		order := *locked
+		if rejectRechargeOrder(&order) {
+			return ErrOrderStatusInvalid
+		}
 		if order.UserID == 0 {
 			return walletcontract.ErrNotSupportedForGuest
 		}

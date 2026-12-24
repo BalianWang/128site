@@ -92,9 +92,10 @@ func (s *Store) Settle(taskID uint, expectedVersion uint64, attemptNo int, resul
 			child.BizType != constants.FulfillmentTypeGPTRecharge {
 			return nil
 		}
-		// 退款互斥：父 / 子单已退款或部分退款一律拒绝落账，不放卡、不写交付。
-		// T11 引入订单级退款在途标记后，需在此一并纳入拒绝白名单。
-		if isRefundedOrderStatus(parent.Status) || isRefundedOrderStatus(child.Status) {
+		// 退款互斥：父 / 子单已退款或部分退款一律拒绝落账；收款行存在在途退款认领
+		// （refund_pending）同样拒绝，不放卡、不写交付。
+		if isRefundedOrderStatus(parent.Status) || isRefundedOrderStatus(child.Status) ||
+			gptcontract.InFlightRefund(receipt) {
 			return nil
 		}
 

@@ -51,6 +51,25 @@ type Store interface {
 	ConsumeChallengeAndQueue(id uint, expectedVersion uint64, challengeDigest, targetDigest string, now time.Time) (bool, error)
 	// GetAttributedReceipt 按履约父单查询已归属实收；不存在返回 (nil, nil)。
 	GetAttributedReceipt(fulfillmentOrderID uint) (*domain.Receipt, error)
+	// GetReceiptByIDForUpdate 锁内读取收款行；不存在返回 (nil, nil)。
+	GetReceiptByIDForUpdate(id uint) (*domain.Receipt, error)
+	// ClaimReceiptRefund 条件认领收款行退款：仅在原处置为 attributed/exception 且尚无
+	// 请求号时写入退款请求号与经办人快照；命中一行返回 true。
+	ClaimReceiptRefund(receipt *domain.Receipt, requestNo, operator string, now time.Time) (bool, error)
+	// ConfirmReceiptRefund 渠道退款核实到账后落账：处置置 refunded，持久化可选渠道退款号。
+	ConfirmReceiptRefund(receipt *domain.Receipt, channelRefundNo *string, now time.Time) error
+	// MarkReceiptReversed 登记渠道外部冲正：处置置 reversed，保留原实收事实与证据引用。
+	MarkReceiptReversed(receipt *domain.Receipt, channelRefundNo, evidenceRef string, now time.Time) error
+	// ResolveUnpaidReceiptRefund 未决退款核实终止且确证未退后解冻：清除在途标记，记录审计原因。
+	ResolveUnpaidReceiptRefund(receipt *domain.Receipt, restoreTo domain.Status, now time.Time) error
+	// ListReceiptsByOrderID 按父单检索全部收款行（含异常款），供退款额度与对账复核。
+	ListReceiptsByOrderID(orderID uint) ([]*domain.Receipt, error)
+	// FreezeReversal 渠道外部冲正冻结任务：状态边允许时推进到 manual_review，否则仅置
+	// 冻结原因；保留已受理 UUID 与历史交付事实，不释放预留卡。
+	FreezeReversal(task *domain.Task, reason, evidenceRef string, now time.Time) (bool, error)
+	// ClaimRefundTransition 退款链路任务状态 CAS：复核版本 / 原状态后推进到目标状态并
+	// 追加带经办人的事件；状态机不允许的迁移返回 (false, nil)。
+	ClaimRefundTransition(task *domain.Task, from, to domain.Status, operator string, now time.Time) (bool, error)
 
 	// GetTaskByID 按主键查询任务；不存在返回 (nil, nil)。
 	GetTaskByID(id uint) (*domain.Task, error)
