@@ -1,0 +1,109 @@
+package gormstore
+
+import (
+	"errors"
+	"time"
+
+	cardsecretrecharge "github.com/dujiao-next/internal/modules/cardsecret/application/recharge"
+	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
+	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// ErrRechargeHoldNotFound 核销/释放未匹配到本单预留的内部卡。
+var ErrRechargeHoldNotFound = errors.New("recharge hold not found")
+
+// RechargeStore 是充值专用卡密操作端口的 GORM 实现，独立于普通 Store。
+type RechargeStore struct {
+	db *gorm.DB
+}
+
+var _ cardsecretcontract.RechargeRepository = (*RechargeStore)(nil)
+
+// NewRechargeStore 基于给定数据库句柄创建充值仓储；句柄可以是全局连接或事务句柄。
+func NewRechargeStore(db *gorm.DB) *RechargeStore {
+	return &RechargeStore{db: db}
+}
+
+// BindTx 将充值端口绑定到调用方已打开的事务，不向应用层暴露具体类型。
+func (r *RechargeStore) BindTx(tx *gorm.DB) cardsecretcontract.RechargeRepository {
+	if tx == nil {
+		return r
+	}
+	return &RechargeStore{db: tx}
+}
+
+// ReserveRecharge 按同 SKU 可用内部卡 FIFO（id asc）取首张预留给子单。
+// 先锁队首，再以旧状态条件更新判定并发胜者；SQLite 由条件更新受影响行数裁决，
+// PostgreSQL 由行锁 + 条件更新裁决。隔离卡一律不参与分配。
+func (r *RechargeStore) ReserveRecharge(skuID, childID uint, now time.Time) (uint, error) {
+	if skuID == 0 || childID == 0 {
+		return 0, nil
+	}
+	now = now.UTC()
+
+	var card cardsecretdomain.Secret
+	err := r.db.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("sku_id = ? AND purpose = ? AND status = ? AND quarantined_at IS NULL AND deleted_at IS NULL",
+			skuID, cardsecretrecharge.Purpose, cardsecretdomain.StatusAvailable).
+		Order("id asc").First(&card).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	result := r.db.Model(&cardsecretdomain.Secret{}).
+		Where("id = ? AND sku_id = ? AND purpose = ? AND status = ? AND quarantined_at IS NULL AND deleted_at IS NULL",
+			card.ID, skuID, cardsecretrecharge.Purpose, cardsecretdomain.StatusAvailable).
+		Updates(map[string]interface{}{
+			"status":      cardsecretdomain.StatusReserved,
+			"order_id":    childID,
+			"reserved_at": now,
+			"updated_at":  now,
+		})
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	if result.RowsAffected != 1 {
+		// 队首已被并发事务抢先占用，不跳过队首另取。
+		return 0, nil
+	}
+	return card.ID, nil
+}
+
+// FinishRecharge 核销或安全释放本单预留卡。只匹配用途、SKU、卡 ID、reserved
+// 状态与持有子单，恰好更新一行；隔离标志不影响既有占用关系。
+func (r *RechargeStore) FinishRecharge(cardID, skuID, childID uint, consume bool, now time.Time) error {
+	if cardID == 0 || skuID == 0 || childID == 0 {
+		return ErrRechargeHoldNotFound
+	}
+	now = now.UTC()
+
+	updates := map[string]interface{}{"updated_at": now}
+	if consume {
+		updates["status"] = cardsecretdomain.StatusUsed
+		updates["order_id"] = childID
+		updates["used_at"] = now
+		updates["reserved_at"] = nil
+	} else {
+		updates["status"] = cardsecretdomain.StatusAvailable
+		updates["order_id"] = nil
+		updates["reserved_at"] = nil
+	}
+
+	result := r.db.Model(&cardsecretdomain.Secret{}).
+		Where("id = ? AND sku_id = ? AND purpose = ? AND status = ? AND order_id = ? AND deleted_at IS NULL",
+			cardID, skuID, cardsecretrecharge.Purpose, cardsecretdomain.StatusReserved, childID).
+		Updates(updates)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrRechargeHoldNotFound
+	}
+	return nil
+}

@@ -1,6 +1,7 @@
 package application
 
 import (
+	"errors"
 	"strings"
 	"time"
 
@@ -84,6 +85,9 @@ func (s *Service) BatchUpdateCardSecretStatus(ids []uint, batchID uint, filter L
 	}
 	rows, err := s.secretRepo.BatchUpdateStatus(normalizedIDs, normalizedStatus, time.Now())
 	if err != nil {
+		if errors.Is(err, cardsecretcontract.ErrProtectedRechargeSecret) {
+			return 0, err
+		}
 		return 0, ErrUpdateFailed
 	}
 	return rows, nil
@@ -97,6 +101,9 @@ func (s *Service) BatchDeleteCardSecrets(ids []uint, batchID uint, filter ListCa
 	}
 	rows, err := s.secretRepo.BatchDeleteByIDs(normalizedIDs)
 	if err != nil {
+		if errors.Is(err, cardsecretcontract.ErrProtectedRechargeSecret) {
+			return 0, err
+		}
 		return 0, ErrDeleteFailed
 	}
 	return rows, nil
@@ -129,6 +136,9 @@ func (s *Service) UpdateCardSecret(id uint, secret, status string) (*cardsecretd
 	}
 	item.UpdatedAt = time.Now()
 	if err := s.secretRepo.Update(item); err != nil {
+		if errors.Is(err, cardsecretcontract.ErrProtectedRechargeSecret) {
+			return nil, err
+		}
 		return nil, ErrUpdateFailed
 	}
 	return item, nil

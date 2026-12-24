@@ -1,11 +1,16 @@
 package contract
 
 import (
+	"errors"
 	"time"
 
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 )
+
+// ErrProtectedRechargeSecret 表示操作目标包含充值内部卡密；普通路径整批拒绝，
+// 不做部分写入。
+var ErrProtectedRechargeSecret = errors.New("recharge secret is protected")
 
 // Repository 持久化卡密库存并提供订单占用所需的原子状态迁移。
 type Repository interface {
@@ -55,4 +60,15 @@ type ProductSKURepository interface {
 	ListByProduct(productID uint, includeInactive bool) ([]productdomain.ProductSKU, error)
 	GetByID(id uint) (*productdomain.ProductSKU, error)
 	GetByProductAndCode(productID uint, skuCode string) (*productdomain.ProductSKU, error)
+}
+
+// RechargeRepository 充值专用卡密操作端口。独立于普通 Repository，
+// 既有普通接口与测试替身不扩容；实现绑定调用方事务句柄。
+type RechargeRepository interface {
+	// ReserveRecharge 按同 SKU 可用内部卡 FIFO（id asc）预留首张给子单，
+	// 返回卡 ID；无可用卡或并发竞争失败时返回 0。
+	ReserveRecharge(skuID, childID uint, now time.Time) (uint, error)
+	// FinishRecharge 核销或安全释放本单预留卡；仅匹配用途、SKU、卡 ID、
+	// reserved 状态与持有子单，恰好更新一行，否则回滚并返回错误。
+	FinishRecharge(cardID, skuID, childID uint, consume bool, now time.Time) error
 }

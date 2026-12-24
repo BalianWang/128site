@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"strings"
 
+	cardsecretrecharge "github.com/dujiao-next/internal/modules/cardsecret/application/recharge"
 	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 
@@ -11,11 +12,12 @@ import (
 )
 
 type ServiceOptions struct {
-	Secrets      cardsecretcontract.Repository
-	Batches      cardsecretcontract.BatchRepository
-	Transactions cardsecretcontract.UnitOfWork
-	Products     cardsecretcontract.ProductRepository
-	ProductSKUs  cardsecretcontract.ProductSKURepository
+	Secrets        cardsecretcontract.Repository
+	Batches        cardsecretcontract.BatchRepository
+	Transactions   cardsecretcontract.UnitOfWork
+	Products       cardsecretcontract.ProductRepository
+	ProductSKUs    cardsecretcontract.ProductSKURepository
+	RechargePolicy *cardsecretrecharge.Policy
 }
 
 // Service 卡密库存服务。
@@ -25,6 +27,7 @@ type Service struct {
 	transactions   cardsecretcontract.UnitOfWork
 	productRepo    cardsecretcontract.ProductRepository
 	productSKURepo cardsecretcontract.ProductSKURepository
+	rechargePolicy *cardsecretrecharge.Policy
 }
 
 func NewService(options ServiceOptions) *Service {
@@ -34,6 +37,7 @@ func NewService(options ServiceOptions) *Service {
 		transactions:   options.Transactions,
 		productRepo:    options.Products,
 		productSKURepo: options.ProductSKUs,
+		rechargePolicy: options.RechargePolicy,
 	}
 }
 

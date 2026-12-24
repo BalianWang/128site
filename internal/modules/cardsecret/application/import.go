@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	cardsecretrecharge "github.com/dujiao-next/internal/modules/cardsecret/application/recharge"
 	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 )
@@ -57,6 +58,24 @@ func (s *Service) CreateCardSecretBatch(input CreateCardSecretBatchInput) (*card
 		return nil, 0, ErrBatchCreateFailed
 	}
 
+	isRecharge := strings.TrimSpace(product.FulfillmentType) == constants.FulfillmentTypeGPTRecharge
+	if isRecharge {
+		if s.rechargePolicy == nil {
+			return nil, 0, ErrInvalid
+		}
+		for _, plain := range normalized {
+			if _, err := s.rechargePolicy.Validate(product.ID, *sku, plain); err != nil {
+				return nil, 0, err
+			}
+		}
+	} else {
+		for _, plain := range normalized {
+			if _, ok := cardsecretrecharge.ReservedPrefix(plain); ok {
+				return nil, 0, ErrRechargeReservedPrefix
+			}
+		}
+	}
+
 	batchNo := strings.TrimSpace(input.BatchNo)
 	if batchNo == "" {
 		batchNo = generateBatchNo()
@@ -89,16 +108,34 @@ func (s *Service) CreateCardSecretBatch(input CreateCardSecretBatchInput) (*card
 			return ErrBatchCreateFailed
 		}
 		items := make([]cardsecretdomain.Secret, 0, len(normalized))
-		for _, secret := range normalized {
-			items = append(items, cardsecretdomain.Secret{
+		for _, plain := range normalized {
+			row := cardsecretdomain.Secret{
 				ProductID: input.ProductID,
 				SKUID:     sku.ID,
 				BatchID:   &batch.ID,
-				Secret:    secret,
 				Status:    cardsecretdomain.StatusAvailable,
 				CreatedAt: now,
 				UpdatedAt: now,
-			})
+			}
+			if isRecharge {
+				body, err := s.rechargePolicy.Validate(product.ID, *sku, plain)
+				if err != nil {
+					return err
+				}
+				ciphertext, err := s.rechargePolicy.Seal(body)
+				if err != nil {
+					return ErrCreateFailed
+				}
+				fingerprint := s.rechargePolicy.Fingerprint(body)
+				keyVersion := s.rechargePolicy.KeyVersion()
+				row.Secret = ciphertext
+				row.Purpose = cardsecretrecharge.Purpose
+				row.Fingerprint = &fingerprint
+				row.KeyVersion = &keyVersion
+			} else {
+				row.Secret = plain
+			}
+			items = append(items, row)
 		}
 		if err := secretRepo.CreateBatch(items); err != nil {
 			return ErrCreateFailed

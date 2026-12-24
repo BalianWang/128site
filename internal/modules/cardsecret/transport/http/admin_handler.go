@@ -8,6 +8,7 @@ import (
 
 	"github.com/dujiao-next/internal/constants"
 	cardsecretapp "github.com/dujiao-next/internal/modules/cardsecret/application"
+	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	"github.com/dujiao-next/internal/platform/http/ginutil"
 	"github.com/dujiao-next/internal/platform/http/response"
@@ -140,6 +141,8 @@ func (h *AdminHandler) CreateCardSecretBatch(c *gin.Context) {
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
 		case errors.Is(err, cardsecretapp.ErrProductSKUInvalid):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
+		case errors.Is(err, cardsecretapp.ErrRechargeReservedPrefix):
+			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
 		case errors.Is(err, cardsecretapp.ErrInvalid):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
 		case errors.Is(err, cardsecretapp.ErrProductNotFound):
@@ -204,6 +207,8 @@ func (h *AdminHandler) ImportCardSecretCSV(c *gin.Context) {
 		case errors.Is(err, cardsecretapp.ErrProductSKURequired):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
 		case errors.Is(err, cardsecretapp.ErrProductSKUInvalid):
+			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
+		case errors.Is(err, cardsecretapp.ErrRechargeReservedPrefix):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
 		case errors.Is(err, cardsecretapp.ErrInvalid):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
@@ -347,6 +352,8 @@ func (h *AdminHandler) BatchUpdateCardSecretStatus(c *gin.Context) {
 	rows, err := h.service.BatchUpdateCardSecretStatus(req.IDs, req.BatchID, buildCardSecretListInput(req.Filter), req.Status)
 	if err != nil {
 		switch {
+		case errors.Is(err, cardsecretcontract.ErrProtectedRechargeSecret):
+			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_protected", nil)
 		case errors.Is(err, cardsecretapp.ErrInvalid):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
 		case errors.Is(err, cardsecretapp.ErrNotFound):
@@ -375,6 +382,8 @@ func (h *AdminHandler) BatchDeleteCardSecrets(c *gin.Context) {
 	rows, err := h.service.BatchDeleteCardSecrets(req.IDs, req.BatchID, buildCardSecretListInput(req.Filter))
 	if err != nil {
 		switch {
+		case errors.Is(err, cardsecretcontract.ErrProtectedRechargeSecret):
+			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_protected", nil)
 		case errors.Is(err, cardsecretapp.ErrInvalid):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
 		case errors.Is(err, cardsecretapp.ErrNotFound):
