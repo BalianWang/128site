@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,6 +49,11 @@ import (
 
 const flowRechargeSecret = "flow-recharge-secret-with-32-bytes-0123456789ab"
 
+// flowDBSeq 给每个夹具分配独立的内存库名。不能用 time.Now().UnixNano()：
+// 并行子测试可能落在同一时钟刻度上，导致两个夹具共用同一个 cache=shared 内存库，
+// 触发 "table orders already exists" 的随机失败（实测约 1/5 概率）。
+var flowDBSeq atomic.Uint64
+
 func flowTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
 	t.Helper()
 	pgDSN := strings.TrimSpace(os.Getenv("GPT_RECHARGE_TEST_PG_DSN"))
@@ -56,7 +62,7 @@ func flowTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
 	if pgDSN != "" {
 		dialector = postgres.Open(pgDSN)
 	} else {
-		dsn = fmt.Sprintf("file:gpt_flow_%d?mode=memory&cache=shared&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", time.Now().UnixNano())
+		dsn = fmt.Sprintf("file:gpt_flow_%d?mode=memory&cache=shared&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", flowDBSeq.Add(1))
 		dialector = sqlite.Open(dsn)
 	}
 	db, err := gorm.Open(dialector, &gorm.Config{})
