@@ -22,7 +22,7 @@ const AccessCookieName = "gpt_recharge_access"
 // AccessService 是充值访问与找回用例的窄端口。
 type AccessService interface {
 	IssueRecoveryCode(orderID uint, actor gptcontract.Actor) (string, error)
-	Recover(contact, code string, target gptcontract.Actor) (uint, error)
+	RecoverBound(contact, code string, target gptcontract.Actor) (gptcontract.RecoveryResult, error)
 	ReadOrder(orderID uint, actor gptcontract.Actor) (gptcontract.SafeSummary, error)
 }
 
@@ -71,14 +71,29 @@ func ActorFromCookie(c *gin.Context, tenantID string) gptcontract.Actor {
 	return gptcontract.Actor{TenantID: tenantID, BrowserDigest: strings.TrimSpace(parts[0]), AccessVersion: version}
 }
 
-// TrustedOrigin 校验写操作的 Origin 是否可信。非浏览器客户端不带 Origin 时放行；
-// 带 Origin 时必须与当前主机或显式可信来源同源。
+// TrustedOrigin 校验写操作是否同源。
+//
+// 注意：本层只做 Origin / Sec-Fetch-Site / Referer 同源加固；全局 CSRF 令牌
+// 校验必须由 T13 挂载全局中间件落地——在 CSRF 令牌中间件上线之前，不得对外
+// 开放浏览器写入口（签发找回码、找回转移等）。
 func TrustedOrigin(c *gin.Context, trusted []string) bool {
 	origin := strings.TrimSpace(c.GetHeader("Origin"))
-	if origin == "" {
-		return true
+	if origin != "" {
+		return hostTrusted(origin, c, trusted)
 	}
-	parsed, err := url.Parse(origin)
+	// 缺 Origin 时，浏览器跨站 Fetch 会带 Sec-Fetch-Site: cross-site，必须拒绝。
+	if site := strings.ToLower(strings.TrimSpace(c.GetHeader("Sec-Fetch-Site"))); site == "cross-site" {
+		return false
+	}
+	// Referer 兜底：存在则必须可信；缺失视为非浏览器客户端放行。
+	if referer := strings.TrimSpace(c.GetHeader("Referer")); referer != "" {
+		return hostTrusted(referer, c, trusted)
+	}
+	return true
+}
+
+func hostTrusted(source string, c *gin.Context, trusted []string) bool {
+	parsed, err := url.Parse(source)
 	if err != nil || parsed.Host == "" {
 		return false
 	}
@@ -93,9 +108,9 @@ func TrustedOrigin(c *gin.Context, trusted []string) bool {
 	return false
 }
 
-// readOrderRequest 订单详情读取请求。
-type readOrderRequest struct {
-	OrderID uint `json:"order_id"`
+// secureCookie 按请求链路判断是否写 Secure 标志（TLS 或可信代理转发的 HTTPS）。
+func secureCookie(c *gin.Context) bool {
+	return c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
 }
 
 // GetRechargeOrder 校验访问权后返回订单安全摘要；未验证访问权不返回详情。
@@ -152,6 +167,7 @@ type recoverRequest struct {
 }
 
 // Recover 把订单访问权转移到目标浏览器；目标浏览器须已保存不同的 Cookie。
+// 成功后用新摘要 + 新版本刷新访问 Cookie，避免目标设备持旧版本被后续读取拒绝。
 func (h *Handler) Recover(c *gin.Context, tenantID string) {
 	if !TrustedOrigin(c, h.trustedOrigins) {
 		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_csrf_origin", nil)
@@ -162,7 +178,8 @@ func (h *Handler) Recover(c *gin.Context, tenantID string) {
 		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
 		return
 	}
-	orderID, err := h.svc.Recover(strings.TrimSpace(req.Contact), strings.TrimSpace(req.Code), ActorFromCookie(c, tenantID))
+	actor := ActorFromCookie(c, tenantID)
+	result, err := h.svc.RecoverBound(strings.TrimSpace(req.Contact), strings.TrimSpace(req.Code), actor)
 	if err != nil {
 		if errors.Is(err, application.ErrRecoveryInvalid) {
 			// 统一失败响应，不泄露订单是否存在。
@@ -172,5 +189,6 @@ func (h *Handler) Recover(c *gin.Context, tenantID string) {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_recover_failed", err)
 		return
 	}
-	response.Success(c, gin.H{"order_id": orderID})
+	SetAccessCookie(c, actor.BrowserDigest, result.AccessVersion, secureCookie(c))
+	response.Success(c, gin.H{"order_id": result.OrderID})
 }

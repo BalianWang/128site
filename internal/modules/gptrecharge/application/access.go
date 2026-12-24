@@ -17,9 +17,12 @@ import (
 var (
 	// ErrAccessDenied 表示当前访问主体不持有该充值单的有效访问权。
 	ErrAccessDenied = errors.New("recharge access denied")
-	// ErrRecoveryInvalid 表示找回凭据无效、已消费、跨租户或订单不可转移。
+	// ErrRecoveryInvalid 表示找回凭据无效、已消费、已过期、跨租户或订单不可转移。
 	ErrRecoveryInvalid = errors.New("recharge recovery invalid")
 )
+
+// recoveryCodeTTL 是一次性找回码有效期；过期即拒，不可续用。
+const recoveryCodeTTL = 30 * time.Minute
 
 // Options 是充值访问与找回服务的构造参数。
 type Options struct {
@@ -90,8 +93,9 @@ func (s *Service) IssueRecoveryCode(orderID uint, actor gptcontract.Actor) (stri
 	if err != nil {
 		return "", err
 	}
-	if err := s.store.IssueRecoveryDigest(task.ID, s.digestCode(code), s.now()); err != nil {
-		return "", err
+	now := s.now()
+	if err := s.store.IssueRecoveryDigest(task.ID, task.AccessVersion, s.digestCode(code), now.Add(recoveryCodeTTL), now); err != nil {
+		return "", ErrAccessDenied
 	}
 	return code, nil
 }
@@ -99,18 +103,26 @@ func (s *Service) IssueRecoveryCode(orderID uint, actor gptcontract.Actor) (stri
 // Recover 凭联系方式与一次性找回码把单笔订单访问权转移到目标浏览器。
 // 目标浏览器必须已保存与原浏览器不同的 Cookie；事务内消费旧码并提升访问版本。
 func (s *Service) Recover(contact, code string, target gptcontract.Actor) (uint, error) {
+	result, err := s.RecoverBound(contact, code, target)
+	return result.OrderID, err
+}
+
+// RecoverBound 同 Recover，额外返回提升后的访问版本，供传输层刷新目标设备 Cookie。
+func (s *Service) RecoverBound(contact, code string, target gptcontract.Actor) (gptcontract.RecoveryResult, error) {
+	failed := gptcontract.RecoveryResult{}
 	contact = ContactNormalize(contact)
 	code = strings.TrimSpace(code)
 	if contact == "" || code == "" || target.TenantID == "" || target.BrowserDigest == "" {
-		return 0, ErrRecoveryInvalid
+		return failed, ErrRecoveryInvalid
 	}
 
 	index := s.contactIndex(contact)
-	candidates, err := s.store.ListTasksByContactIndex(index)
+	candidates, err := s.store.ListTasksByContactIndex(target.TenantID, index)
 	if err != nil {
-		return 0, ErrRecoveryInvalid
+		return failed, ErrRecoveryInvalid
 	}
 	codeDigest := s.digestCode(code)
+	now := s.now()
 
 	var matched *gptdomain.Task
 	for _, task := range candidates {
@@ -118,6 +130,9 @@ func (s *Service) Recover(contact, code string, target gptcontract.Actor) (uint,
 			continue
 		}
 		if task.RecoveryDigest == nil || !hmacEqual(*task.RecoveryDigest, codeDigest) {
+			continue
+		}
+		if task.RecoveryExpiresAt != nil && !task.RecoveryExpiresAt.After(now) {
 			continue
 		}
 		if !transferable(task) || task.FrozenReason != "" {
@@ -130,21 +145,24 @@ func (s *Service) Recover(contact, code string, target gptcontract.Actor) (uint,
 		break
 	}
 	if matched == nil {
-		return 0, ErrRecoveryInvalid
+		return failed, ErrRecoveryInvalid
 	}
 
-	ok, err := s.store.TransferOnRecovery(matched.ID, matched.AccessVersion, target.BrowserDigest, s.now())
+	ok, err := s.store.TransferOnRecovery(matched.ID, matched.AccessVersion, target.BrowserDigest, now)
 	if err != nil {
-		return 0, ErrRecoveryInvalid
+		return failed, ErrRecoveryInvalid
 	}
 	if !ok {
-		// 并发竞争失败或版本已过期：统一返回无效，不泄露订单是否存在。
-		return 0, ErrRecoveryInvalid
+		// 并发竞争、版本 / 状态 / 冻结 / 有效期复核失败：统一返回无效，不泄露订单是否存在。
+		return failed, ErrRecoveryInvalid
 	}
 	if matched.ParentOrderID == nil {
-		return 0, ErrRecoveryInvalid
+		return failed, ErrRecoveryInvalid
 	}
-	return *matched.ParentOrderID, nil
+	return gptcontract.RecoveryResult{
+		OrderID:       *matched.ParentOrderID,
+		AccessVersion: matched.AccessVersion + 1,
+	}, nil
 }
 
 // ReadOrder 校验访问权后返回订单安全摘要；未验证访问权不返回任何详情。

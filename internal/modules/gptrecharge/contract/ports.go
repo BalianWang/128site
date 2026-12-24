@@ -23,12 +23,13 @@ type Store interface {
 	GetTaskByChildOrderID(childID uint) (*domain.Task, error)
 	// GetTaskByParentOrderID 按父订单 ID 查询任务；不存在返回 (nil, nil)。
 	GetTaskByParentOrderID(parentOrderID uint) (*domain.Task, error)
-	// ListTasksByContactIndex 按联系方式检索索引查询任务；找回码匹配在应用层完成。
-	ListTasksByContactIndex(contactIndex string) ([]*domain.Task, error)
-	// IssueRecoveryDigest 条件写入找回码摘要；调用方须先校验当前访问持有权。
-	IssueRecoveryDigest(id uint, digest string, now time.Time) error
-	// TransferOnRecovery 在事务内消费旧找回码、绑定目标浏览器摘要并递增访问版本；
-	// 租户 / 版本 / 摘要不匹配时返回 (false, nil)。
+	// ListTasksByContactIndex 按站点 + 联系方式检索索引查询任务；找回码匹配在应用层完成。
+	ListTasksByContactIndex(tenantID, contactIndex string) ([]*domain.Task, error)
+	// IssueRecoveryDigest 条件写入找回码摘要与有效期；条件含访问版本、可转移状态与冻结判定，
+	// 版本 / 状态 / 冻结不匹配时影响行数为 0。调用方须先校验当前访问持有权。
+	IssueRecoveryDigest(id uint, expectedVersion uint64, digest string, expiresAt time.Time, now time.Time) error
+	// TransferOnRecovery 在事务内复核状态、冻结、有效期与访问版本后消费旧找回码、
+	// 绑定目标浏览器摘要并递增访问版本；条件不匹配时返回 (false, nil)。
 	TransferOnRecovery(id uint, expectedVersion uint64, targetDigest string, now time.Time) (bool, error)
 	// ClearPendingSlot 清空任务未付占位摘要，付款或关单后调用。
 	ClearPendingSlot(id uint, now time.Time) error

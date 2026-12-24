@@ -21,6 +21,13 @@ type SafeSummary struct {
 	AllowedActions []string
 }
 
+// RecoveryResult 是找回成功后的会话结果：父订单 ID 与提升后的访问版本，
+// 传输层据此刷新目标设备访问 Cookie。
+type RecoveryResult struct {
+	OrderID       uint
+	AccessVersion uint64
+}
+
 // OrderSnapshot 是订单侧只读端口返回的订单快照，只含安全展示字段。
 type OrderSnapshot struct {
 	OrderNo   string

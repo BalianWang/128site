@@ -30,6 +30,8 @@ type Task struct {
 	BrowserDigest string `gorm:"type:varchar(128);not null;index" json:"browser_digest"`
 	// RecoveryDigest 单次找回码摘要；NULL 表示未生成或已消费。
 	RecoveryDigest *string `gorm:"type:varchar(128)" json:"recovery_digest,omitempty"`
+	// RecoveryExpiresAt 找回码有效期截止；NULL 表示无在途找回码。
+	RecoveryExpiresAt *time.Time `gorm:"index" json:"recovery_expires_at,omitempty"`
 	// AccessVersion 访问版本：权限转移时递增；在途提交代次（AttemptNo）不受其影响。
 	AccessVersion uint64 `gorm:"not null;default:0" json:"access_version"`
 	// ContactCiphertext 联系方式 AES-256-GCM 密文；ContactIndex 为带密钥检索索引。
