@@ -202,5 +202,6 @@ gpt_recharge:
   enabled: false
   product_id: ""               # 专用充值商品 ID
   epay_channel_id: 0           # 固定易支付支付宝渠道 ID
+  epay_version: "v1"           # 固定协议版本（ZPAY 仅 V1/MD5）；不自动探测、不降级
   merchant_base_url: ""        # 易支付网关固定地址（HTTPS）
   key_source: "app.secret_key" # 密钥仅引用服务端密钥源，不在此文件落明文

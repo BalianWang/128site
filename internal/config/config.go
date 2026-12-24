@@ -37,10 +37,12 @@ type Config struct {
 }
 
 // GptRechargeConfig 订阅充值收款配置。默认停卖；密钥只引用服务端密钥源，不落明文。
+// EpayVersion 固定本商户对接的易支付协议版本（ZPAY 仅 V1/MD5），不做自动探测/降级。
 type GptRechargeConfig struct {
 	Enabled         bool   `mapstructure:"enabled"`
 	ProductID       string `mapstructure:"product_id"`
 	EpayChannelID   uint   `mapstructure:"epay_channel_id"`
+	EpayVersion     string `mapstructure:"epay_version"`
 	MerchantBaseURL string `mapstructure:"merchant_base_url"`
 	KeySource       string `mapstructure:"key_source"`
 }
@@ -448,6 +450,7 @@ func Load() *Config {
 	viper.SetDefault("gpt_recharge.enabled", false)
 	viper.SetDefault("gpt_recharge.product_id", "")
 	viper.SetDefault("gpt_recharge.epay_channel_id", 0)
+	viper.SetDefault("gpt_recharge.epay_version", "v1")
 	viper.SetDefault("gpt_recharge.merchant_base_url", "")
 	viper.SetDefault("gpt_recharge.key_source", "")
 	viper.SetDefault("reseller.enabled", false)

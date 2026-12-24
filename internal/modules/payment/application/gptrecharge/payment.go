@@ -8,9 +8,11 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	"github.com/dujiao-next/internal/logger"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
+	paymentapp "github.com/dujiao-next/internal/modules/payment/application"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 	"github.com/dujiao-next/internal/shared/jsonmap"
@@ -34,20 +36,20 @@ type Config struct {
 	Enabled         bool
 	ProductID       string
 	EpayChannelID   uint
+	EpayVersion     string
 	MerchantBaseURL string
 	KeySource       string
 }
 
 // Creator 是既有网关创建路径的窄端口；实现由装配层接入，应用层不感知具体适配器。
 type Creator interface {
-	CreatePayment(ctx context.Context, orderID, channelID uint) (paymentcontract.PaymentStart, error)
+	CreatePayment(ctx context.Context, orderID, channelID uint, clientIP string) (paymentcontract.PaymentStart, error)
 }
 
 // Options 构造充值收款服务所需的全部窄端口。
 type Options struct {
 	Config       Config
 	PaymentStore paymentcontract.Store
-	ChannelStore paymentcontract.ChannelStore
 	Creator      Creator
 	Verifier     paymentcontract.EpayRechargeVerifier
 }
@@ -57,7 +59,6 @@ type Options struct {
 type Service struct {
 	cfg          Config
 	paymentStore paymentcontract.Store
-	channelStore paymentcontract.ChannelStore
 	creator      Creator
 	verifier     paymentcontract.EpayRechargeVerifier
 }
@@ -67,7 +68,6 @@ func NewService(opts Options) *Service {
 	return &Service{
 		cfg:          opts.Config,
 		paymentStore: opts.PaymentStore,
-		channelStore: opts.ChannelStore,
 		creator:      opts.Creator,
 		verifier:     opts.Verifier,
 	}
@@ -110,6 +110,13 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 			return ErrRechargeInvalid
 		}
 		if locked.ExpiresAt != nil && !locked.ExpiresAt.After(time.Now()) {
+			return ErrRechargeInvalid
+		}
+		clientIP := strings.TrimSpace(locked.ClientIP)
+		if clientIP == "" {
+			return ErrRechargeInvalid
+		}
+		if locked.Currency != constants.SiteCurrencyDefault {
 			return ErrRechargeInvalid
 		}
 
@@ -157,12 +164,18 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 			return ErrRechargeInvalid
 		}
 
+		onlineAmount := locked.TotalAmount.Decimal.Sub(locked.WalletPaidAmount.Decimal)
+		if onlineAmount.LessThanOrEqual(decimal.Zero) {
+			return ErrRechargeInvalid
+		}
+
 		// 核对全部未决尝试：只认有链接记录的查询会漏掉刚落库的 initiated 尝试，
-		// 必须遍历订单上的全部支付记录。
+		// 必须遍历订单上的全部支付记录。已付终态优先；待决尝试取最新一笔。
 		payments, err := tx.Payments().ListByOrderID(orderID)
 		if err != nil {
 			return ErrRechargeInvalid
 		}
+		var pending []*paymentdomain.Payment
 		for i := range payments {
 			p := &payments[i]
 			switch p.Status {
@@ -172,26 +185,40 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 				reused = true
 				return nil
 			case constants.PaymentStatusInitiated, constants.PaymentStatusPending:
-				if err := s.validateBoundChannel(p); err != nil {
-					return err
-				}
-				attempt = p
-				lockedOrder = locked
-				reused = true
-				return nil
+				pending = append(pending, p)
 			}
 		}
+		if len(pending) > 0 {
+			latest := pending[0]
+			for _, p := range pending[1:] {
+				if p.CreatedAt.After(latest.CreatedAt) || (p.CreatedAt.Equal(latest.CreatedAt) && p.ID > latest.ID) {
+					latest = p
+				}
+			}
+			channel, err := s.resolveChannel(tx, onlineAmount)
+			if err != nil {
+				return err
+			}
+			if err := validateBoundChannel(latest, channel); err != nil {
+				return err
+			}
+			attempt = latest
+			lockedOrder = locked
+			reused = true
+			return nil
+		}
 
-		channel, err := s.resolveChannel()
+		channel, err := s.resolveChannel(tx, onlineAmount)
 		if err != nil {
 			return err
 		}
-		onlineAmount := locked.TotalAmount.Decimal.Sub(locked.WalletPaidAmount.Decimal)
-		if onlineAmount.LessThanOrEqual(decimal.Zero) {
-			return ErrRechargeInvalid
-		}
 
 		gatewayNo := newRechargeGatewayOrderNo()
+		if len(gatewayNo) > 32 {
+			return ErrRechargeInvalid
+		}
+		merchantID, _ := channel.ConfigJSON["merchant_id"].(string)
+		channelVersion, _ := channel.ConfigJSON["epay_version"].(string)
 		now := time.Now()
 		attempt = &paymentdomain.Payment{
 			OrderID:         orderID,
@@ -199,7 +226,7 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 			ProviderType:    channel.ProviderType,
 			ChannelType:     channel.ChannelType,
 			InteractionMode: channel.InteractionMode,
-			Amount:          money.FromDecimal(onlineAmount),
+			Amount:          money.FromDecimal(onlineAmount.Round(2)),
 			FeePolicy:       constants.PaymentFeePolicyNone,
 			Currency:        constants.SiteCurrencyDefault,
 			Status:          constants.PaymentStatusInitiated,
@@ -207,8 +234,9 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 			CreatedAt:       now,
 			UpdatedAt:       now,
 			ProviderPayload: jsonmap.JSON{
-				"merchant_id": channel.ConfigJSON["merchant_id"],
-				"biz_type":    constants.FulfillmentTypeGPTRecharge,
+				"merchant_id":  strings.TrimSpace(merchantID),
+				"epay_version": strings.TrimSpace(channelVersion),
+				"biz_type":     constants.FulfillmentTypeGPTRecharge,
 			},
 		}
 		attempt.PaymentAttemptKey = &gatewayNo
@@ -230,7 +258,7 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 		return paymentcontract.PaymentStart{}, ErrRechargeChannel
 	}
 
-	created, err := s.creator.CreatePayment(ctx, lockedOrder.ID, attempt.ChannelID)
+	created, err := s.creator.CreatePayment(ctx, lockedOrder.ID, attempt.ChannelID, strings.TrimSpace(lockedOrder.ClientIP))
 	if err != nil {
 		// 建单结果不明：先按持久化单号查 G1，不生成第二条链接。
 		return s.recoverAmbiguous(ctx, attempt)
@@ -253,28 +281,35 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 	return start, nil
 }
 
-// validateBoundChannel 核对既有尝试绑定的商户/渠道配置与当前配置一致；
+// validateBoundChannel 核对既有尝试绑定的商户/版本/渠道与当前配置一致；
 // 配置变化不改付、不切商户。
-func (s *Service) validateBoundChannel(p *paymentdomain.Payment) error {
-	channel, err := s.resolveChannel()
-	if err != nil {
-		return err
-	}
+func validateBoundChannel(p *paymentdomain.Payment, channel *paymentdomain.PaymentChannel) error {
 	if p.ChannelID != channel.ID || p.ProviderType != channel.ProviderType || p.ChannelType != channel.ChannelType {
 		return ErrRechargeChannel
 	}
 	if p.PaymentAttemptKey == nil || *p.PaymentAttemptKey != p.GatewayOrderNo {
 		return ErrRechargeChannel
 	}
+	snapshotMerchant, _ := p.ProviderPayload["merchant_id"].(string)
+	currentMerchant, _ := channel.ConfigJSON["merchant_id"].(string)
+	if snapshotMerchant == "" || snapshotMerchant != currentMerchant {
+		return ErrRechargeChannel
+	}
+	snapshotVersion, _ := p.ProviderPayload["epay_version"].(string)
+	currentVersion, _ := channel.ConfigJSON["epay_version"].(string)
+	if snapshotVersion == "" || snapshotVersion != currentVersion {
+		return ErrRechargeChannel
+	}
 	return nil
 }
 
-// resolveChannel 固定校验易支付支付宝渠道：启用、V2、CNY 正额，禁币种换算。
-func (s *Service) resolveChannel() (*paymentdomain.PaymentChannel, error) {
+// resolveChannel 在事务内读取并校验固定易支付支付宝渠道：启用、版本与配置一致、
+// 商户号非空、禁币种换算、CNY 正额且在渠道限额内。
+func (s *Service) resolveChannel(tx paymentcontract.Transaction, onlineAmount decimal.Decimal) (*paymentdomain.PaymentChannel, error) {
 	if s.cfg.EpayChannelID == 0 {
 		return nil, ErrRechargeChannel
 	}
-	channel, err := s.channelStore.GetByID(s.cfg.EpayChannelID)
+	channel, err := tx.PaymentChannels().GetByID(s.cfg.EpayChannelID)
 	if err != nil || channel == nil || !channel.IsActive {
 		return nil, ErrRechargeChannel
 	}
@@ -287,26 +322,41 @@ func (s *Service) resolveChannel() (*paymentdomain.PaymentChannel, error) {
 	if !strings.EqualFold(channel.ChannelType, constants.PaymentChannelTypeAlipay) {
 		return nil, ErrRechargeChannel
 	}
-	version, _ := channel.ConfigJSON["epay_version"].(string)
-	if strings.TrimSpace(version) != "v2" {
+
+	channelVersion, _ := channel.ConfigJSON["epay_version"].(string)
+	if strings.TrimSpace(channelVersion) != strings.TrimSpace(s.cfg.EpayVersion) {
+		logger.Warnw("gpt_recharge channel version mismatch",
+			"channel_id", channel.ID, "channel_version", channelVersion, "configured", s.cfg.EpayVersion)
 		return nil, ErrRechargeChannel
 	}
 	merchantID, _ := channel.ConfigJSON["merchant_id"].(string)
 	if strings.TrimSpace(merchantID) == "" {
 		return nil, ErrRechargeChannel
 	}
+	targetCurrency, _ := channel.ConfigJSON["target_currency"].(string)
+	exchangeRate, _ := channel.ConfigJSON["exchange_rate"].(string)
+	if strings.TrimSpace(targetCurrency) != "" || strings.TrimSpace(exchangeRate) != "" {
+		logger.Warnw("gpt_recharge channel requires currency conversion", "channel_id", channel.ID)
+		return nil, ErrRechargeChannel
+	}
+	if err := paymentapp.ValidatePaymentCurrencyForChannel(constants.SiteCurrencyDefault, channel); err != nil {
+		return nil, ErrRechargeChannel
+	}
+	if err := paymentapp.ValidatePaymentAmountForChannel(onlineAmount.Round(2), channel); err != nil {
+		return nil, ErrRechargeChannel
+	}
 	return channel, nil
 }
 
-// recoverAmbiguous 在外呼结果不明时按原单号查证；商户身份与原尝试不一致或仍未确认时
-// 保持处理中，不生成第二条链接。
+// recoverAmbiguous 在外呼结果不明时按原单号查证；商户身份、金额币种与原尝试一致且
+// 状态确认已付才回写成功，否则保持处理中，不生成第二条链接。
 func (s *Service) recoverAmbiguous(ctx context.Context, attempt *paymentdomain.Payment) (paymentcontract.PaymentStart, error) {
 	if s.verifier == nil {
 		return toPaymentStart(attempt, true), nil
 	}
 	raw := jsonmap.JSON{
 		"merchant_id":  attempt.ProviderPayload["merchant_id"],
-		"epay_version": "v2",
+		"epay_version": attempt.ProviderPayload["epay_version"],
 		"gateway_url":  s.cfg.MerchantBaseURL,
 	}
 	evidence, err := s.verifier.QueryRecharge(ctx, raw, attempt.GatewayOrderNo)
@@ -318,6 +368,13 @@ func (s *Service) recoverAmbiguous(ctx context.Context, attempt *paymentdomain.P
 		return toPaymentStart(attempt, true), nil
 	}
 	if evidence.GatewayOrderNo != attempt.GatewayOrderNo || evidence.Status != constants.EpayTradeStatusSuccess {
+		return toPaymentStart(attempt, true), nil
+	}
+	evidenceAmount, err := decimal.NewFromString(strings.TrimSpace(evidence.AmountRaw))
+	if err != nil || !evidenceAmount.Equal(attempt.Amount.Decimal) {
+		return toPaymentStart(attempt, true), nil
+	}
+	if evidenceCurrency := strings.TrimSpace(evidence.Currency); evidenceCurrency != "" && !strings.EqualFold(evidenceCurrency, attempt.Currency) {
 		return toPaymentStart(attempt, true), nil
 	}
 

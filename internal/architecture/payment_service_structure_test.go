@@ -35,6 +35,7 @@ func TestPaymentServiceImplementationIsSplitByResponsibility(t *testing.T) {
 			"validatePaymentCurrencyForChannel", "resolveExpireMinutes", "normalizePaymentStatus",
 			"isPaymentStatusValid", "shouldAutoFulfill", "isOrderFullyAutoFulfill",
 			"buildOrderSubject",
+			"ValidatePaymentAmountForChannel", "ValidatePaymentCurrencyForChannel",
 		},
 		"payment_service_channel_rules.go": {
 			"computeProductChannelIntersection",

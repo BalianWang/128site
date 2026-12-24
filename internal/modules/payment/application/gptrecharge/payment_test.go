@@ -55,20 +55,22 @@ func setupRechargePaymentDB(t *testing.T) *gorm.DB {
 }
 
 type fakeCreator struct {
-	mu          sync.Mutex
-	calls       int
-	payURL      string
-	err         error
-	lastOrderID uint
-	lastChannel uint
+	mu           sync.Mutex
+	calls        int
+	payURL       string
+	err          error
+	lastOrderID  uint
+	lastChannel  uint
+	lastClientIP string
 }
 
-func (f *fakeCreator) CreatePayment(_ context.Context, orderID, channelID uint) (paymentcontract.PaymentStart, error) {
+func (f *fakeCreator) CreatePayment(_ context.Context, orderID, channelID uint, clientIP string) (paymentcontract.PaymentStart, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
 	f.lastOrderID = orderID
 	f.lastChannel = channelID
+	f.lastClientIP = clientIP
 	return paymentcontract.PaymentStart{
 		PaymentID:      1,
 		GatewayOrderNo: "RGP-FAKE",
@@ -104,6 +106,10 @@ type rechargeOrderOpts struct {
 	ProductID     uint
 	AccessVersion uint64
 	Digest        string
+	Currency      string
+	ClientIP      string
+	TotalAmount   int64
+	OrderNo       string
 }
 
 func seedRechargeOrder(t *testing.T, db *gorm.DB, opts rechargeOrderOpts) uint {
@@ -112,20 +118,36 @@ func seedRechargeOrder(t *testing.T, db *gorm.DB, opts rechargeOrderOpts) uint {
 	if digest == "" {
 		digest = testRechargeDigest
 	}
+	currency := opts.Currency
+	if currency == "" {
+		currency = "CNY"
+	}
+	clientIP := opts.ClientIP
+	if clientIP == "" {
+		clientIP = "203.0.113.10"
+	}
+	total := opts.TotalAmount
+	if total == 0 {
+		total = 100
+	}
 	now := time.Now().UTC().Truncate(time.Second)
 	slot := gptcontract.PendingSlotDigest(testRechargeSiteID, digest, testRechargeSKU)
+	orderNo := opts.OrderNo
+	if orderNo == "" {
+		orderNo = "DJRGP-PARENT-" + fmt.Sprint(opts.ProductID)
+	}
 	parent := &orderdomain.Order{
-		OrderNo:          "DJRGP-PARENT-" + fmt.Sprint(opts.ProductID),
+		OrderNo:          orderNo,
 		UserID:           0,
 		Status:           constants.OrderStatusPendingPayment,
-		Currency:         "CNY",
-		OriginalAmount:   money.FromDecimal(decimal.NewFromInt(100)),
-		TotalAmount:      money.FromDecimal(decimal.NewFromInt(100)),
+		Currency:         currency,
+		OriginalAmount:   money.FromDecimal(decimal.NewFromInt(total)),
+		TotalAmount:      money.FromDecimal(decimal.NewFromInt(total)),
 		WalletPaidAmount: money.FromDecimal(decimal.Zero),
-		OnlinePaidAmount: money.FromDecimal(decimal.NewFromInt(100)),
+		OnlinePaidAmount: money.FromDecimal(decimal.NewFromInt(total)),
 		BizType:          opts.BizType,
 		ExpiresAt:        &opts.ExpiresAt,
-		ClientIP:         "203.0.113.10",
+		ClientIP:         clientIP,
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
@@ -133,18 +155,18 @@ func seedRechargeOrder(t *testing.T, db *gorm.DB, opts rechargeOrderOpts) uint {
 		t.Fatalf("create parent order failed: %v", err)
 	}
 	child := &orderdomain.Order{
-		OrderNo:          "DJRGP-CHILD-" + fmt.Sprint(opts.ProductID),
+		OrderNo:          orderNo + "-CHILD",
 		ParentID:         &parent.ID,
 		UserID:           0,
 		Status:           constants.OrderStatusPendingPayment,
-		Currency:         "CNY",
-		OriginalAmount:   money.FromDecimal(decimal.NewFromInt(100)),
-		TotalAmount:      money.FromDecimal(decimal.NewFromInt(100)),
+		Currency:         currency,
+		OriginalAmount:   money.FromDecimal(decimal.NewFromInt(total)),
+		TotalAmount:      money.FromDecimal(decimal.NewFromInt(total)),
 		WalletPaidAmount: money.FromDecimal(decimal.Zero),
-		OnlinePaidAmount: money.FromDecimal(decimal.NewFromInt(100)),
+		OnlinePaidAmount: money.FromDecimal(decimal.NewFromInt(total)),
 		BizType:          opts.BizType,
 		ExpiresAt:        &opts.ExpiresAt,
-		ClientIP:         "203.0.113.10",
+		ClientIP:         clientIP,
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
@@ -158,8 +180,8 @@ func seedRechargeOrder(t *testing.T, db *gorm.DB, opts rechargeOrderOpts) uint {
 		SKUSnapshotJSON: jsonmap.JSON{"sku_code": testRechargeSKU},
 		TitleJSON:       jsonmap.JSON{"zh-CN": "充值套餐"},
 		Quantity:        1,
-		UnitPrice:       money.FromDecimal(decimal.NewFromInt(100)),
-		TotalPrice:      money.FromDecimal(decimal.NewFromInt(100)),
+		UnitPrice:       money.FromDecimal(decimal.NewFromInt(total)),
+		TotalPrice:      money.FromDecimal(decimal.NewFromInt(total)),
 		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
 		CreatedAt:       now,
 		UpdatedAt:       now,
@@ -171,7 +193,7 @@ func seedRechargeOrder(t *testing.T, db *gorm.DB, opts rechargeOrderOpts) uint {
 		TenantID:      testRechargeSiteID,
 		ParentOrderID: &parent.ID,
 		ChildOrderID:  child.ID,
-		RequestKey:    "req-key-" + fmt.Sprint(opts.ProductID),
+		RequestKey:    "req-key-" + orderNo,
 		Status:        gptdomain.StatusPendingPayment,
 		PendingSlot:   &slot,
 		Version:       opts.Version,
@@ -184,24 +206,53 @@ func seedRechargeOrder(t *testing.T, db *gorm.DB, opts rechargeOrderOpts) uint {
 	return parent.ID
 }
 
-func seedChannel(t *testing.T, db *gorm.DB, providerType, channelType string, active bool) uint {
+type channelOpts struct {
+	ProviderType   string
+	ChannelType    string
+	Active         bool
+	Version        string
+	MerchantID     string
+	TargetCurrency string
+	ExchangeRate   string
+	MinAmount      decimal.Decimal
+	MaxAmount      decimal.Decimal
+}
+
+func seedChannel(t *testing.T, db *gorm.DB, opts channelOpts) uint {
 	t.Helper()
+	version := opts.Version
+	if version == "" {
+		version = "v1"
+	}
+	merchant := opts.MerchantID
+	if merchant == "" {
+		merchant = testRechargeMerchant
+	}
+	configJSON := jsonmap.JSON{
+		"merchant_id":  merchant,
+		"epay_version": version,
+		"gateway_url":  "https://epay.example.com",
+	}
+	if opts.TargetCurrency != "" {
+		configJSON["target_currency"] = opts.TargetCurrency
+	}
+	if opts.ExchangeRate != "" {
+		configJSON["exchange_rate"] = opts.ExchangeRate
+	}
 	channel := &paymentdomain.PaymentChannel{
 		Name:            "易支付支付宝",
-		ProviderType:    providerType,
-		ChannelType:     channelType,
+		ProviderType:    opts.ProviderType,
+		ChannelType:     opts.ChannelType,
 		InteractionMode: constants.PaymentInteractionRedirect,
-		ConfigJSON: jsonmap.JSON{
-			"merchant_id":  testRechargeMerchant,
-			"epay_version": "v2",
-			"gateway_url":  "https://epay.example.com",
-		},
-		IsActive: active,
+		ConfigJSON:      configJSON,
+		MinAmount:       money.FromDecimal(opts.MinAmount),
+		MaxAmount:       money.FromDecimal(opts.MaxAmount),
+		IsActive:        opts.Active,
 	}
 	if err := db.Create(channel).Error; err != nil {
 		t.Fatalf("create channel failed: %v", err)
 	}
-	if err := db.Model(channel).Update("is_active", active).Error; err != nil {
+	if err := db.Model(channel).Update("is_active", opts.Active).Error; err != nil {
 		t.Fatalf("update channel active flag failed: %v", err)
 	}
 	return channel.ID
@@ -209,11 +260,9 @@ func seedChannel(t *testing.T, db *gorm.DB, providerType, channelType string, ac
 
 func newTestService(db *gorm.DB, cfg Config, creator Creator, verifier paymentcontract.EpayRechargeVerifier) *Service {
 	paymentStore := paymentgormstore.New(db, testRechargeSecret)
-	channelStore := paymentgormstore.NewChannelStore(db)
 	return NewService(Options{
 		Config:       cfg,
 		PaymentStore: paymentStore,
-		ChannelStore: channelStore,
 		Creator:      creator,
 		Verifier:     verifier,
 	})
@@ -224,6 +273,7 @@ func defaultConfig(channelID uint) Config {
 		Enabled:         true,
 		ProductID:       "1",
 		EpayChannelID:   channelID,
+		EpayVersion:     "v1",
 		MerchantBaseURL: "https://epay.example.com",
 		KeySource:       "app.secret_key",
 	}
@@ -232,7 +282,7 @@ func defaultConfig(channelID uint) Config {
 func TestEpayRechargeStart(t *testing.T) {
 	t.Run("reuse_pending_attempt_single_outbound", func(t *testing.T) {
 		db := setupRechargePaymentDB(t)
-		channelID := seedChannel(t, db, constants.PaymentProviderEpay, constants.PaymentChannelTypeAlipay, true)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 
 		creator := &fakeCreator{payURL: "https://epay.example.com/pay/RGP-1"}
@@ -247,6 +297,9 @@ func TestEpayRechargeStart(t *testing.T) {
 		}
 		if first.PayURL == "" {
 			t.Fatal("first result should carry provider redirect URL")
+		}
+		if creator.lastClientIP != "203.0.113.10" {
+			t.Fatalf("creator clientIP=%q, want order client IP", creator.lastClientIP)
 		}
 
 		second, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
@@ -263,16 +316,16 @@ func TestEpayRechargeStart(t *testing.T) {
 
 	t.Run("duplicate_gateway_no_second_order_no_outbound", func(t *testing.T) {
 		db := setupRechargePaymentDB(t)
-		channelID := seedChannel(t, db, constants.PaymentProviderEpay, constants.PaymentChannelTypeAlipay, true)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
 
-		// 两个订单各自发起；网关单号生成器在测试中被固定为同一保留号，
-		// 数据库唯一约束必须拦住第二条，且不得产生第二次外呼。
+		// 同商品两个订单；网关单号生成器固定为同一保留号，数据库唯一约束必须拦住第二条，
+		// 且不得产生第二次外呼。
 		oldGenerator := newRechargeGatewayOrderNo
 		defer func() { newRechargeGatewayOrderNo = oldGenerator }()
 		newRechargeGatewayOrderNo = func() string { return "RGP-DUP-1" }
 
 		firstOrder := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
-		secondOrder := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 2, Digest: "browser-digest-def"})
+		secondOrder := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1, Digest: "browser-digest-def", OrderNo: "DJRGP-PARENT-2"})
 
 		creator := &fakeCreator{payURL: "https://epay.example.com/pay/RGP-DUP-1"}
 		svc := newTestService(db, defaultConfig(channelID), creator, nil)
@@ -285,8 +338,8 @@ func TestEpayRechargeStart(t *testing.T) {
 		}
 
 		_, err := svc.StartRechargePayment(context.Background(), secondOrder, []byte("browser-digest-def"), 0)
-		if err == nil {
-			t.Fatal("second order must reject duplicate gateway order no")
+		if !errors.Is(err, ErrRechargeAttemptConflict) {
+			t.Fatalf("err=%v, want ErrRechargeAttemptConflict", err)
 		}
 		if creator.calls != 1 {
 			t.Fatalf("second order outbound calls=%d, want 1 (no second outbound)", creator.calls)
@@ -296,7 +349,7 @@ func TestEpayRechargeStart(t *testing.T) {
 	t.Run("lost_create_response_queries_g1_first", func(t *testing.T) {
 		t.Run("query_reports_paid", func(t *testing.T) {
 			db := setupRechargePaymentDB(t)
-			channelID := seedChannel(t, db, constants.PaymentProviderEpay, constants.PaymentChannelTypeAlipay, true)
+			channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
 			orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 			creator := &fakeCreator{err: paymentcontract.ErrGatewayRequestFailed}
 			verifier := &fakeVerifier{evidence: paymentcontract.EpayEvidence{
@@ -307,6 +360,7 @@ func TestEpayRechargeStart(t *testing.T) {
 				AmountRaw:      "100.00",
 				Currency:       "CNY",
 				Source:         paymentcontract.EpayEvidenceSourceQuery,
+				ProofKind:      paymentcontract.EpayProofQueryKeyAuthenticated,
 				Status:         constants.EpayTradeStatusSuccess,
 			}}
 			svc := newTestService(db, defaultConfig(channelID), creator, verifier)
@@ -329,9 +383,55 @@ func TestEpayRechargeStart(t *testing.T) {
 			}
 		})
 
+		t.Run("query_amount_mismatch_keeps_processing", func(t *testing.T) {
+			db := setupRechargePaymentDB(t)
+			channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+			orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+			creator := &fakeCreator{err: paymentcontract.ErrGatewayRequestFailed}
+			verifier := &fakeVerifier{evidence: paymentcontract.EpayEvidence{
+				MerchantID: testRechargeMerchant,
+				AmountRaw:  "99.00",
+				Currency:   "CNY",
+				Source:     paymentcontract.EpayEvidenceSourceQuery,
+				Status:     constants.EpayTradeStatusSuccess,
+			}}
+			svc := newTestService(db, defaultConfig(channelID), creator, verifier)
+
+			start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+			if err != nil {
+				t.Fatalf("start failed: %v", err)
+			}
+			if !start.Processing {
+				t.Fatal("amount mismatch must stay processing")
+			}
+		})
+
+		t.Run("query_currency_mismatch_keeps_processing", func(t *testing.T) {
+			db := setupRechargePaymentDB(t)
+			channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+			orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+			creator := &fakeCreator{err: paymentcontract.ErrGatewayRequestFailed}
+			verifier := &fakeVerifier{evidence: paymentcontract.EpayEvidence{
+				MerchantID: testRechargeMerchant,
+				AmountRaw:  "100.00",
+				Currency:   "USD",
+				Source:     paymentcontract.EpayEvidenceSourceQuery,
+				Status:     constants.EpayTradeStatusSuccess,
+			}}
+			svc := newTestService(db, defaultConfig(channelID), creator, verifier)
+
+			start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+			if err != nil {
+				t.Fatalf("start failed: %v", err)
+			}
+			if !start.Processing {
+				t.Fatal("currency mismatch must stay processing")
+			}
+		})
+
 		t.Run("query_unknown_keeps_processing_no_second_link", func(t *testing.T) {
 			db := setupRechargePaymentDB(t)
-			channelID := seedChannel(t, db, constants.PaymentProviderEpay, constants.PaymentChannelTypeAlipay, true)
+			channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
 			orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 			creator := &fakeCreator{err: paymentcontract.ErrGatewayRequestFailed}
 			verifier := &fakeVerifier{err: paymentcontract.ErrGatewayResponseInvalid}
@@ -366,7 +466,7 @@ func TestEpayRechargeStart(t *testing.T) {
 
 	t.Run("callback_before_create_returns_success", func(t *testing.T) {
 		db := setupRechargePaymentDB(t)
-		channelID := seedChannel(t, db, constants.PaymentProviderEpay, constants.PaymentChannelTypeAlipay, true)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 
 		now := time.Now().UTC().Truncate(time.Second)
@@ -386,6 +486,7 @@ func TestEpayRechargeStart(t *testing.T) {
 		}
 		key := paid.GatewayOrderNo
 		paid.PaymentAttemptKey = &key
+		paid.ProviderPayload = jsonmap.JSON{"merchant_id": testRechargeMerchant, "epay_version": "v1", "biz_type": constants.FulfillmentTypeGPTRecharge}
 		if err := db.Create(paid).Error; err != nil {
 			t.Fatalf("seed paid payment failed: %v", err)
 		}
@@ -407,7 +508,7 @@ func TestEpayRechargeStart(t *testing.T) {
 
 	t.Run("rejects_disabled", func(t *testing.T) {
 		db := setupRechargePaymentDB(t)
-		channelID := seedChannel(t, db, constants.PaymentProviderEpay, constants.PaymentChannelTypeAlipay, true)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 
 		cfg := defaultConfig(channelID)
@@ -439,7 +540,7 @@ func TestEpayRechargeStart(t *testing.T) {
 			db := setupRechargePaymentDB(t)
 			channelID := uint(999)
 			if !tc.unknownID {
-				channelID = seedChannel(t, db, tc.providerType, tc.channelType, tc.active)
+				channelID = seedChannel(t, db, channelOpts{ProviderType: tc.providerType, ChannelType: tc.channelType, Active: tc.active})
 			}
 			orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 
@@ -456,9 +557,84 @@ func TestEpayRechargeStart(t *testing.T) {
 		})
 	}
 
+	t.Run("rejects_version_mismatch", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true, Version: "v2"})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		if !errors.Is(err, ErrRechargeChannel) {
+			t.Fatalf("err=%v, want ErrRechargeChannel", err)
+		}
+	})
+
+	t.Run("rejects_currency_conversion_channel", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true, TargetCurrency: "USD", ExchangeRate: "7.2"})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		if !errors.Is(err, ErrRechargeChannel) {
+			t.Fatalf("err=%v, want ErrRechargeChannel", err)
+		}
+	})
+
+	t.Run("rejects_below_min_amount", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true, MinAmount: decimal.NewFromInt(200)})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		if !errors.Is(err, ErrRechargeChannel) {
+			t.Fatalf("err=%v, want ErrRechargeChannel", err)
+		}
+	})
+
+	t.Run("rejects_above_max_amount", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true, MaxAmount: decimal.NewFromInt(50)})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		if !errors.Is(err, ErrRechargeChannel) {
+			t.Fatalf("err=%v, want ErrRechargeChannel", err)
+		}
+	})
+
+	t.Run("rejects_missing_client_ip", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+		if err := db.Model(&orderdomain.Order{}).Where("id = ?", orderID).Update("client_ip", "").Error; err != nil {
+			t.Fatalf("clear client ip failed: %v", err)
+		}
+
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		if !errors.Is(err, ErrRechargeInvalid) {
+			t.Fatalf("err=%v, want ErrRechargeInvalid", err)
+		}
+	})
+
+	t.Run("rejects_non_cny_order", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1, Currency: "USD"})
+
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		if !errors.Is(err, ErrRechargeInvalid) {
+			t.Fatalf("err=%v, want ErrRechargeInvalid", err)
+		}
+	})
+
 	t.Run("rejects_expired_order", func(t *testing.T) {
 		db := setupRechargePaymentDB(t)
-		channelID := seedChannel(t, db, constants.PaymentProviderEpay, constants.PaymentChannelTypeAlipay, true)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(-time.Hour), ProductID: 1})
 
 		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
@@ -470,7 +646,7 @@ func TestEpayRechargeStart(t *testing.T) {
 
 	t.Run("rejects_stale_access_version", func(t *testing.T) {
 		db := setupRechargePaymentDB(t)
-		channelID := seedChannel(t, db, constants.PaymentProviderEpay, constants.PaymentChannelTypeAlipay, true)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 3, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 
 		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
@@ -482,13 +658,46 @@ func TestEpayRechargeStart(t *testing.T) {
 
 	t.Run("rejects_non_recharge_order", func(t *testing.T) {
 		db := setupRechargePaymentDB(t)
-		channelID := seedChannel(t, db, constants.PaymentProviderEpay, constants.PaymentChannelTypeAlipay, true)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: "", Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 
 		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
 		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
 		if !errors.Is(err, ErrRechargeInvalid) {
 			t.Fatalf("err=%v, want ErrRechargeInvalid", err)
+		}
+	})
+
+	t.Run("reuse_rejects_merchant_changed", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true, MerchantID: testRechargeMerchant})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+		now := time.Now().UTC().Truncate(time.Second)
+		old := &paymentdomain.Payment{
+			OrderID:         orderID,
+			ChannelID:       channelID,
+			ProviderType:    constants.PaymentProviderEpay,
+			ChannelType:     constants.PaymentChannelTypeAlipay,
+			InteractionMode: constants.PaymentInteractionRedirect,
+			Amount:          money.FromDecimal(decimal.NewFromInt(100)),
+			Currency:        "CNY",
+			Status:          constants.PaymentStatusInitiated,
+			GatewayOrderNo:  "RGP-OLD-1",
+			CreatedAt:       now,
+			UpdatedAt:       now,
+			ProviderPayload: jsonmap.JSON{"merchant_id": "M-OLD", "epay_version": "v1", "biz_type": constants.FulfillmentTypeGPTRecharge},
+		}
+		key := old.GatewayOrderNo
+		old.PaymentAttemptKey = &key
+		if err := db.Create(old).Error; err != nil {
+			t.Fatalf("seed old attempt failed: %v", err)
+		}
+
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		if !errors.Is(err, ErrRechargeChannel) {
+			t.Fatalf("err=%v, want ErrRechargeChannel (merchant changed)", err)
 		}
 	})
 }

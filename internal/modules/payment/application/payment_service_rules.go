@@ -263,3 +263,13 @@ func buildOrderSubject(order *orderdomain.Order) string {
 	}
 	return strings.TrimSpace(order.OrderNo)
 }
+
+// ValidatePaymentAmountForChannel 对外暴露渠道限额校验，供充值专用子包复用同一规则。
+func ValidatePaymentAmountForChannel(amount decimal.Decimal, channel *paymentdomain.PaymentChannel) error {
+	return validatePaymentAmountForChannel(amount, channel)
+}
+
+// ValidatePaymentCurrencyForChannel 对外暴露渠道币种校验，供充值专用子包复用同一规则。
+func ValidatePaymentCurrencyForChannel(currency string, channel *paymentdomain.PaymentChannel) error {
+	return validatePaymentCurrencyForChannel(currency, channel)
+}
