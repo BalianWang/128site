@@ -1833,8 +1833,7 @@
     "errors": {
       "generic": "Something went wrong. Please try again later",
       "rateLimited": "Too many requests. Please try again later",
-      "network": "Network error. Check your connection and retry",
-      "closed": "This order is closed and cannot be acted on"
+      "network": "Network error. Check your connection and retry"
     },
     "stage": {
       "pending_payment": "Awaiting payment",

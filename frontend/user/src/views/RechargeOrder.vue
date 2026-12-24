@@ -85,7 +85,7 @@
           <p class="mb-3 text-xs text-muted-foreground">{{ t('gptRecharge.recoveryCodeHint') }}</p>
           <div class="flex flex-wrap items-center gap-3">
             <code class="rounded-md bg-muted px-3 py-2 text-sm break-all">{{ recoveryCode }}</code>
-            <Button type="button" variant="outline" size="sm" @click="copyRecoveryCode">
+            <Button type="button" variant="outline" size="sm" @click="onCopyRecoveryCode">
               {{ copied ? t('gptRecharge.copied') : t('gptRecharge.copy') }}
             </Button>
           </div>
@@ -138,22 +138,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, onUnmounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Alert, AlertDescription } from '@/components/ui/alert'
-import { Badge, type BadgeVariants } from '@/components/ui/badge'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { usePageSeo } from '../composables/usePageSeo'
-import { gptRechargeAPI, type RechargeOrderSummary } from '../api'
+import { useRechargeOrder } from '../composables/useRechargeOrder'
+import { gptRechargeAPI } from '../api'
 import { copyText } from '../utils/clipboard'
-import {
-  buyerStage,
-  resolveRechargeLookup,
-  resolveRechargeStage,
-  type RechargeStageKey,
-} from '../utils/rechargeStage'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -163,226 +158,45 @@ usePageSeo({
   noindex: () => true,
 })
 
-type ViewState = 'loading' | 'recover' | 'detail' | 'empty' | 'error'
-
-const viewState = ref<ViewState>('loading')
-const order = ref<RechargeOrderSummary | null>(null)
-const error = ref('')
-const acting = ref(false)
-const recovering = ref(false)
-const recoverError = ref('')
-const recoverForm = ref({ contact: '', code: '' })
-const recoveryCode = ref('')
-const grantTarget = ref('')
-const copied = ref(false)
-let pollTimer: ReturnType<typeof setInterval> | null = null
-
-const isPaid = computed(() => (order.value?.status ?? '') !== 'pending_payment')
-const isClosed = computed(() => ['closed', 'refunded'].includes(order.value?.status ?? ''))
-
-const stageKey = computed(() => buyerStage(order.value?.status ?? '', isPaid.value))
-const stageVariant = computed<BadgeVariants['variant']>(() => {
-  const map: Record<RechargeStageKey, BadgeVariants['variant']> = {
-    pending_payment: 'warning',
-    awaiting_auth: 'warning',
-    queued: 'accent',
-    submitting: 'accent',
-    processing: 'info',
-    manual_review: 'warning',
-    refund_pending: 'warning',
-    success: 'success',
-    closed: 'neutral',
-    refunded: 'neutral',
-    unknown: 'neutral',
-  }
-  return map[resolveRechargeStage(order.value?.status ?? '', isPaid.value)] || 'neutral'
+const {
+  viewState,
+  order,
+  error,
+  acting,
+  recovering,
+  recoverError,
+  recoverForm,
+  recoveryCode,
+  grantTarget,
+  copied,
+  isClosed,
+  stageKey,
+  stageVariant,
+  can,
+  formatMoney,
+  formatDate,
+  init,
+  handleRecover,
+  handlePay,
+  handleRecheck,
+  handleIssueRecoveryCode,
+  handlePreviewGrant,
+  handleConfirmGrant,
+  handleChangeAccount,
+  stopPolling,
+} = useRechargeOrder({
+  api: gptRechargeAPI,
+  t,
+  query: route.query as Record<string, unknown>,
+  params: route.params as Record<string, unknown>,
 })
 
-const can = (action: string): boolean => {
-  const allowed = order.value?.allowed_actions ?? []
-  if (allowed.length === 0) return false
-  return allowed.includes(action)
-}
-
-const formatMoney = (amount?: string, currency?: string) => {
-  if (amount === null || amount === undefined || amount === '') return '-'
-  if (!currency) return String(amount)
-  return `${amount} ${currency}`
-}
-
-const formatDate = (raw?: string) => {
-  if (!raw) return ''
-  const date = new Date(raw)
-  if (Number.isNaN(date.getTime())) return raw
-  return date.toLocaleString()
-}
-
-const resolveErrorMessage = (err: any): string => {
-  const status = err?.status ?? err?.statusCode
-  if (status === 403) return t('gptRecharge.accessDenied')
-  if (status === 404) return t('gptRecharge.notFound')
-  if (status === 429) return t('gptRecharge.errors.rateLimited')
-  return err?.message || t('gptRecharge.errors.generic')
-}
-
-const loadOrder = async (orderNo: string) => {
-  viewState.value = 'loading'
-  error.value = ''
-  try {
-    const response = await gptRechargeAPI.getOrder(orderNo)
-    order.value = (response.data.data as RechargeOrderSummary) ?? null
-    viewState.value = order.value ? 'detail' : 'empty'
-    if (order.value && !isClosed.value) startPolling()
-  } catch (err: any) {
-    error.value = resolveErrorMessage(err)
-    viewState.value = 'error'
-  }
-}
-
-const handleRecover = async () => {
-  recoverError.value = ''
-  if (!recoverForm.value.contact.trim() || !recoverForm.value.code.trim()) {
-    recoverError.value = t('gptRecharge.contactRequired')
-    return
-  }
-  recovering.value = true
-  try {
-    const response = await gptRechargeAPI.recover({
-      contact: recoverForm.value.contact.trim(),
-      code: recoverForm.value.code.trim(),
-    })
-    const data = response.data.data || {}
-    const orderNo: string = data.order_no || data.order_id
-    if (!orderNo) {
-      recoverError.value = t('gptRecharge.errors.generic')
-      return
-    }
-    await loadOrder(String(orderNo))
-  } catch (err: any) {
-    const status = err?.status ?? err?.statusCode
-    recoverError.value =
-      status === 403 ? t('gptRecharge.recoverInvalid') : resolveErrorMessage(err)
-  } finally {
-    recovering.value = false
-  }
-}
-
-const handlePay = async () => {
-  if (!order.value) return
-  acting.value = true
-  try {
-    const response = await gptRechargeAPI.pay(order.value.order_no)
-    const data = response.data.data || {}
-    const payUrl: string = data.pay_url || data.pay_link || ''
-    // 支付入口只作跳转入口；付款事实以服务端订单状态为准，不从跳转参数解锁
-    if (payUrl) window.open(payUrl, '_blank', 'noopener')
-    await reloadCurrent()
-  } catch (err: any) {
-    error.value = resolveErrorMessage(err)
-  } finally {
-    acting.value = false
-  }
-}
-
-const handleRecheck = async () => {
-  if (!order.value) return
-  acting.value = true
-  try {
-    await gptRechargeAPI.recheck(order.value.order_no)
-    await reloadCurrent()
-  } catch (err: any) {
-    error.value = resolveErrorMessage(err)
-  } finally {
-    acting.value = false
-  }
-}
-
-const handleIssueRecoveryCode = async () => {
-  if (!order.value) return
-  acting.value = true
-  try {
-    const response = await gptRechargeAPI.issueRecoveryCode(order.value.order_no)
-    const data = response.data.data || {}
-    recoveryCode.value = data.recovery_code || ''
-  } catch (err: any) {
-    error.value = resolveErrorMessage(err)
-  } finally {
-    acting.value = false
-  }
-}
-
-const copyRecoveryCode = async () => {
+const onCopyRecoveryCode = async () => {
   if (!recoveryCode.value) return
   await copyText(recoveryCode.value)
   copied.value = true
 }
 
-const handlePreviewGrant = async () => {
-  if (!order.value) return
-  acting.value = true
-  try {
-    const response = await gptRechargeAPI.previewGrant(order.value.order_no, {})
-    const data = response.data.data || {}
-    grantTarget.value = data.target_masked || data.target || ''
-  } catch (err: any) {
-    error.value = resolveErrorMessage(err)
-  } finally {
-    acting.value = false
-  }
-}
-
-const handleConfirmGrant = async () => {
-  if (!order.value) return
-  acting.value = true
-  try {
-    await gptRechargeAPI.confirmGrant(order.value.order_no, {})
-    grantTarget.value = ''
-    await reloadCurrent()
-  } catch (err: any) {
-    error.value = resolveErrorMessage(err)
-  } finally {
-    acting.value = false
-  }
-}
-
-const handleChangeAccount = async () => {
-  if (!order.value) return
-  acting.value = true
-  try {
-    await gptRechargeAPI.changeAccount(order.value.order_no, {})
-    grantTarget.value = ''
-    await reloadCurrent()
-  } catch (err: any) {
-    error.value = resolveErrorMessage(err)
-  } finally {
-    acting.value = false
-  }
-}
-
-const reloadCurrent = async () => {
-  if (order.value) await loadOrder(order.value.order_no)
-}
-
-const startPolling = () => {
-  stopPolling()
-  pollTimer = setInterval(reloadCurrent, 15000)
-}
-
-const stopPolling = () => {
-  if (pollTimer) {
-    clearInterval(pollTimer)
-    pollTimer = null
-  }
-}
-
-onMounted(() => {
-  const lookup = resolveRechargeLookup(route.query as Record<string, unknown>, route.params as Record<string, unknown>)
-  if (lookup.kind === 'direct' && lookup.orderNo) {
-    void loadOrder(lookup.orderNo)
-  } else {
-    viewState.value = 'recover'
-  }
-})
-
+onMounted(init)
 onUnmounted(stopPolling)
 </script>

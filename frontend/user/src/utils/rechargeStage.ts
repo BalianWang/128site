@@ -104,3 +104,17 @@ export function reuseOrCreateRequestKey(current: string | null, generate: () => 
   const existing = normalize(current)
   return existing || generate()
 }
+
+/** 终态阶段：进入后停止轮询，不再向后端发起在途查询。 */
+const TERMINAL_STAGES: ReadonlySet<RechargeStageKey> = new Set([
+  'success',
+  'closed',
+  'refunded',
+])
+
+/** 判断订单是否已进入终态（成功 / 关闭 / 已退款 / 失败）。 */
+export function isTerminalRechargeStatus(status: string, paid: boolean): boolean {
+  const stage = resolveRechargeStage(status, paid)
+  if (TERMINAL_STAGES.has(stage)) return true
+  return normalize(status) === 'failed'
+}

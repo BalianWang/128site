@@ -1833,8 +1833,7 @@
     "errors": {
       "generic": "操作失败，请稍后重试",
       "rateLimited": "请求过于频繁，请稍后再试",
-      "network": "网络异常，请检查连接后重试",
-      "closed": "该订单已关闭，无法继续操作"
+      "network": "网络异常，请检查连接后重试"
     },
     "stage": {
       "pending_payment": "待付款",

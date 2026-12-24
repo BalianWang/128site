@@ -1226,8 +1226,12 @@ export function usePayment() {
       void redirectToWalletRecharge()
       return
     }
-    if (isGptRechargeReturn.value && orderNoQuery.value) {
-      void router.push(`/recharge/orders/${encodeURIComponent(orderNoQuery.value)}`)
+    if (isGptRechargeReturn.value) {
+      // gpt_recharge 充值单缺单号时也不回落通用游客/会员查询，进入充值找回入口
+      const target = orderNoQuery.value
+        ? `/recharge/orders/${encodeURIComponent(orderNoQuery.value)}`
+        : '/recharge'
+      void router.push(target)
       return
     }
     if (!orderNoQuery.value) return

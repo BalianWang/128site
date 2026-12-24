@@ -10,10 +10,12 @@ import {
   isGptRechargeBizType,
   resolveRechargeLookup,
   reuseOrCreateRequestKey,
+  isTerminalRechargeStatus,
   GPT_RECHARGE_BIZ_TYPE,
   WALLET_RECHARGE_BIZ_TYPE,
 } from '../src/utils/rechargeStage.ts'
 import { createGptRechargeAPI, type RechargeHttp } from '../src/api/gptRecharge.ts'
+import { useRechargeOrder } from '../src/composables/useRechargeOrder.ts'
 
 const srcRoot = fileURLToPath(new URL('../src', import.meta.url))
 
@@ -134,7 +136,13 @@ interface RecordedCall {
   body: any
 }
 
-const makeFakeHttp = () => {
+interface FakeHttpOptions {
+  orderData?: any
+  recoverData?: any
+  recoverError?: any
+}
+
+const makeFakeHttp = (opts: FakeHttpOptions = {}) => {
   const calls: RecordedCall[] = []
   const http: RechargeHttp = {
     async get(path, options) {
@@ -145,7 +153,7 @@ const makeFakeHttp = () => {
         headers: options?.headers || {},
         body: undefined,
       })
-      return { data: { data: {} } }
+      return { data: { data: opts.orderData ?? {} } }
     },
     async post(path, body, options) {
       calls.push({
@@ -155,6 +163,9 @@ const makeFakeHttp = () => {
         headers: options?.headers || {},
         body,
       })
+      if (opts.recoverError && path === '/gpt-recharge/recover') throw opts.recoverError
+      if (path === '/gpt-recharge/recover') return { data: { data: opts.recoverData ?? {} } }
+      if (path.endsWith('/recovery-code')) return { data: { data: { recovery_code: 'RC-128' } } }
       return { data: { data: {} } }
     },
   }
@@ -206,6 +217,211 @@ test('API：发起支付 POST /gpt-recharge/orders/:order_no/pay，不接收客�
   assert.equal(call.path, '/gpt-recharge/orders/R2026001/pay')
   assert.deepEqual(call.body, {})
   assert.equal(call.credentials, 'same-origin')
+})
+
+test('API：套餐列表与浏览器凭证建立的方法/路径/凭据', async () => {
+  const { api, calls } = makeFakeHttp()
+  await api.plans()
+  await api.establishBrowser()
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), [
+    'GET /gpt-recharge/plans',
+    'POST /gpt-recharge/browser',
+  ])
+  assert.deepEqual(calls[1].body, {})
+  assert.ok(calls.every((c) => c.credentials === 'same-origin'))
+})
+
+test('API：查单 / 签发找回码 / 授权预览 / 确认授权 / 换号的方法与路径', async () => {
+  const { api, calls } = makeFakeHttp()
+  await api.recheck('R2026001')
+  await api.issueRecoveryCode('R2026001')
+  await api.previewGrant('R2026001', {})
+  await api.confirmGrant('R2026001', {})
+  await api.changeAccount('R2026001', {})
+  assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), [
+    'POST /gpt-recharge/orders/R2026001/recheck',
+    'POST /gpt-recharge/orders/R2026001/recovery-code',
+    'POST /gpt-recharge/orders/R2026001/preview-grant',
+    'POST /gpt-recharge/orders/R2026001/confirm-grant',
+    'POST /gpt-recharge/orders/R2026001/change-account',
+  ])
+  assert.ok(calls.every((c) => c.credentials === 'same-origin'))
+  assert.ok(calls.every((c) => c.body && Object.keys(c.body).length === 0))
+})
+
+test('终态判定：成功 / 关闭 / 已退款 / 失败停止轮询，在途阶段继续轮询', () => {
+  for (const status of ['succeeded', 'closed', 'refunded', 'failed']) {
+    assert.equal(isTerminalRechargeStatus(status, true), true, `${status} 应为终态`)
+  }
+  for (const status of ['queued', 'submitting', 'processing', 'manual_review', 'awaiting_auth']) {
+    assert.equal(isTerminalRechargeStatus(status, true), false, `${status} 不应为终态`)
+  }
+})
+
+// ---------------------------------------------------------------------------
+// 视图级落地：回跳分流、找回、轮询与静默刷新（composable 状态机 + 伪传输）
+// ---------------------------------------------------------------------------
+
+const tick = () => new Promise((resolve) => setImmediate(resolve))
+
+const SUMMARY = {
+  order_no: 'R2026001',
+  sku_code: 'PLUS',
+  amount: '100.00',
+  currency: 'CNY',
+  status: 'queued',
+  expires_at: null,
+  allowed_actions: ['pay', 'recheck', 'issue_recovery_code', 'preview_grant', 'confirm_grant', 'change_account'],
+}
+
+const makeOrderStore = (opts: {
+  query?: Record<string, unknown>
+  params?: Record<string, unknown>
+  orderData?: any
+  recoverData?: any
+  recoverError?: any
+} = {}) => {
+  const intervalCalls: Array<{ ms: number }> = []
+  const { api, calls } = makeFakeHttp({
+    orderData: opts.orderData,
+    recoverData: opts.recoverData,
+    recoverError: opts.recoverError,
+  })
+  const timers = {
+    setInterval: (cb: () => void, ms: number) => {
+      intervalCalls.push({ ms })
+      return 1 as unknown as ReturnType<typeof setInterval>
+    },
+    clearInterval: () => undefined,
+  }
+  const store = useRechargeOrder({
+    api,
+    t: (key: string) => key,
+    query: opts.query ?? {},
+    params: opts.params ?? {},
+    timers,
+  })
+  return { store, calls, intervalCalls }
+}
+
+test('回跳①：无参数落到找回入口，不发起无凭据的订单查询', async () => {
+  const { store, calls } = makeOrderStore()
+  store.init()
+  await tick()
+  assert.equal(store.viewState.value, 'recover')
+  assert.equal(store.order.value, null)
+  assert.equal(calls.length, 0)
+})
+
+test('回跳②：带 biz_type+order_no 调 getOrder 并渲染订单摘要', async () => {
+  const { store, calls } = makeOrderStore({
+    query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
+    orderData: SUMMARY,
+  })
+  store.init()
+  await tick()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].method, 'GET')
+  assert.equal(calls[0].path, '/gpt-recharge/orders/R2026001')
+  assert.equal(store.viewState.value, 'detail')
+  assert.equal(store.order.value?.order_no, 'R2026001')
+  assert.equal(store.order.value?.sku_code, 'PLUS')
+})
+
+test('回跳③：跨设备找回成功，按返回单号再查订单（order_no 字段）', async () => {
+  const { store, calls } = makeOrderStore({
+    recoverData: { order_no: 'R2026002' },
+    orderData: { ...SUMMARY, order_no: 'R2026002' },
+  })
+  store.recoverForm.value.contact = 'buyer@example.com'
+  store.recoverForm.value.code = 'recovery-code-128'
+  await store.handleRecover()
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].method, 'POST')
+  assert.equal(calls[0].path, '/gpt-recharge/recover')
+  assert.deepEqual(calls[0].body, { contact: 'buyer@example.com', code: 'recovery-code-128' })
+  assert.equal(calls[1].method, 'GET')
+  assert.equal(calls[1].path, '/gpt-recharge/orders/R2026002')
+  assert.equal(store.viewState.value, 'detail')
+  assert.equal(store.order.value?.order_no, 'R2026002')
+})
+
+test('回跳③：找回响应仅回 order_id 时，兜底按该标识再查订单', async () => {
+  const { store, calls } = makeOrderStore({
+    recoverData: { order_id: '77' },
+    orderData: { ...SUMMARY, order_no: 'R2026001' },
+  })
+  store.recoverForm.value.contact = 'buyer@example.com'
+  store.recoverForm.value.code = 'recovery-code-128'
+  await store.handleRecover()
+  const getCall = calls.find((c) => c.method === 'GET')
+  assert.ok(getCall)
+  assert.equal(getCall?.path, '/gpt-recharge/orders/77')
+  assert.equal(store.viewState.value, 'detail')
+})
+
+test('回跳④：找回失败（码过期/不存在）落到错误态，不展示订单、不调 getOrder', async () => {
+  const { store, calls } = makeOrderStore({
+    recoverError: { status: 403 },
+  })
+  store.init()
+  store.recoverForm.value.contact = 'buyer@example.com'
+  store.recoverForm.value.code = 'bad-code'
+  await store.handleRecover()
+  assert.equal(store.viewState.value, 'recover')
+  assert.ok(store.recoverError.value.length > 0)
+  assert.equal(store.order.value, null)
+  assert.equal(calls.filter((c) => c.method === 'GET').length, 0)
+})
+
+test('在途订单建立轮询；终态订单不建定时器、不再发请求', async () => {
+  const ongoing = makeOrderStore({
+    query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
+    orderData: { ...SUMMARY, status: 'queued' },
+  })
+  ongoing.store.init()
+  await tick()
+  assert.equal(ongoing.intervalCalls.length, 1)
+
+  const terminal = makeOrderStore({
+    query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
+    orderData: { ...SUMMARY, status: 'succeeded' },
+  })
+  terminal.store.init()
+  await tick()
+  assert.equal(terminal.intervalCalls.length, 0)
+  assert.equal(terminal.calls.filter((c) => c.method === 'GET').length, 1)
+})
+
+test('已有订单数据静默刷新：第二次加载不进入 loading 骨架态', async () => {
+  const { store } = makeOrderStore({
+    query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
+    orderData: SUMMARY,
+  })
+  store.init()
+  await tick()
+  assert.equal(store.viewState.value, 'detail')
+  await store.loadOrder('R2026001', { silent: true })
+  assert.equal(store.viewState.value, 'detail')
+})
+
+test('确认授权 / 换号后清空一次性找回码，不残留', async () => {
+  const { store } = makeOrderStore({
+    query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
+    orderData: SUMMARY,
+  })
+  store.init()
+  await tick()
+  await store.handleIssueRecoveryCode()
+  assert.ok(store.recoveryCode.value.length > 0)
+  await store.handleConfirmGrant()
+  assert.equal(store.recoveryCode.value, '')
+
+  await store.handleIssueRecoveryCode()
+  assert.ok(store.recoveryCode.value.length > 0)
+  await store.handleChangeAccount()
+  assert.equal(store.recoveryCode.value, '')
 })
 
 // ---------------------------------------------------------------------------
