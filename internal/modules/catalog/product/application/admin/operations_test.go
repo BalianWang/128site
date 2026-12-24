@@ -28,6 +28,23 @@ func TestAdminServiceDeleteStopsBeforeTransactionWhenStockExists(t *testing.T) {
 	}
 }
 
+func TestAdminServiceDeleteStopsWhenRechargeSecretsExist(t *testing.T) {
+	transactions := &unitOfWorkStub{}
+	service := NewAdminService(Options{
+		Products:     &productRepositoryStub{product: &productdomain.Product{ID: 8}},
+		CardSecrets:  stockRepositoryStub{rechargeSecrets: 2},
+		Orders:       orderRepositoryStub{},
+		Transactions: transactions,
+	})
+
+	if err := service.Delete("8"); !errors.Is(err, productcontract.ErrProductHasRechargeSecrets) {
+		t.Fatalf("expected recharge secrets error, got %v", err)
+	}
+	if transactions.called {
+		t.Fatal("delete transaction must not start while recharge secrets exist")
+	}
+}
+
 func TestAdminServiceDeleteUsesAllCascadePorts(t *testing.T) {
 	deleted := make(map[string]int)
 	repositories := DeleteRepositories{
@@ -163,8 +180,9 @@ func (repository categoryRepositoryStub) CountChildren(id string) (int64, error)
 }
 
 type stockRepositoryStub struct {
-	available int64
-	reserved  int64
+	available       int64
+	reserved        int64
+	rechargeSecrets int64
 }
 
 func (repository stockRepositoryStub) CountAvailable(uint, uint) (int64, error) {
@@ -173,6 +191,10 @@ func (repository stockRepositoryStub) CountAvailable(uint, uint) (int64, error) 
 
 func (repository stockRepositoryStub) CountReserved(uint, uint) (int64, error) {
 	return repository.reserved, nil
+}
+
+func (repository stockRepositoryStub) CountRechargeSecrets(uint) (int64, error) {
+	return repository.rechargeSecrets, nil
 }
 
 type orderRepositoryStub struct {

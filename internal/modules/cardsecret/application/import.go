@@ -99,6 +99,9 @@ func (s *Service) CreateCardSecretBatch(input CreateCardSecretBatchInput) (*card
 	if input.AdminID > 0 {
 		batch.CreatedBy = &input.AdminID
 	}
+	if isRecharge {
+		batch.Purpose = cardsecretrecharge.Purpose
+	}
 
 	if s.transactions == nil {
 		return nil, 0, ErrBatchCreateFailed
@@ -138,11 +141,17 @@ func (s *Service) CreateCardSecretBatch(input CreateCardSecretBatchInput) (*card
 			items = append(items, row)
 		}
 		if err := secretRepo.CreateBatch(items); err != nil {
+			if errors.Is(err, cardsecretcontract.ErrDuplicateFingerprint) {
+				return err
+			}
 			return ErrCreateFailed
 		}
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, cardsecretcontract.ErrDuplicateFingerprint) {
+			return nil, 0, err
+		}
 		if errors.Is(err, ErrBatchCreateFailed) {
 			return nil, 0, ErrBatchCreateFailed
 		}

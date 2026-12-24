@@ -840,6 +840,10 @@ func (h *AdminProductHandler) DeleteProduct(c *gin.Context) {
 			ginutil.RespondError(c, response.CodeBadRequest, "error.product_has_order_record", nil)
 			return
 		}
+		if errors.Is(err, productcontract.ErrProductHasRechargeSecrets) {
+			ginutil.RespondError(c, response.CodeBadRequest, "error.product_has_recharge_secrets", nil)
+			return
+		}
 		ginutil.RespondError(c, response.CodeInternal, "error.product_delete_failed", err)
 		return
 	}

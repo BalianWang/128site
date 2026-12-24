@@ -12,6 +12,9 @@ import (
 // 不做部分写入。
 var ErrProtectedRechargeSecret = errors.New("recharge secret is protected")
 
+// ErrDuplicateFingerprint 表示录入的内部卡指纹与既有卡（含已用、软删行）重复。
+var ErrDuplicateFingerprint = errors.New("recharge fingerprint duplicate")
+
 // Repository 持久化卡密库存并提供订单占用所需的原子状态迁移。
 type Repository interface {
 	CreateBatch(items []cardsecretdomain.Secret) error

@@ -2,7 +2,13 @@ package domain
 
 import (
 	"time"
+
+	"github.com/dujiao-next/internal/constants"
 )
+
+// PurposeRecharge 标识充值专用内部卡密；普通卡目的为空字符串。
+// 常量下沉到 domain，infrastructure 与 application 共用，避免基础设施反向依赖应用层。
+const PurposeRecharge = constants.FulfillmentTypeGPTRecharge
 
 const (
 	StatusAvailable = "available"

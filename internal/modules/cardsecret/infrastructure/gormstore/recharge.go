@@ -4,7 +4,6 @@ import (
 	"errors"
 	"time"
 
-	cardsecretrecharge "github.com/dujiao-next/internal/modules/cardsecret/application/recharge"
 	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 
@@ -47,7 +46,7 @@ func (r *RechargeStore) ReserveRecharge(skuID, childID uint, now time.Time) (uin
 	var card cardsecretdomain.Secret
 	err := r.db.Clauses(clause.Locking{Strength: "UPDATE"}).
 		Where("sku_id = ? AND purpose = ? AND status = ? AND quarantined_at IS NULL AND deleted_at IS NULL",
-			skuID, cardsecretrecharge.Purpose, cardsecretdomain.StatusAvailable).
+			skuID, cardsecretdomain.PurposeRecharge, cardsecretdomain.StatusAvailable).
 		Order("id asc").First(&card).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return 0, nil
@@ -58,7 +57,7 @@ func (r *RechargeStore) ReserveRecharge(skuID, childID uint, now time.Time) (uin
 
 	result := r.db.Model(&cardsecretdomain.Secret{}).
 		Where("id = ? AND sku_id = ? AND purpose = ? AND status = ? AND quarantined_at IS NULL AND deleted_at IS NULL",
-			card.ID, skuID, cardsecretrecharge.Purpose, cardsecretdomain.StatusAvailable).
+			card.ID, skuID, cardsecretdomain.PurposeRecharge, cardsecretdomain.StatusAvailable).
 		Updates(map[string]interface{}{
 			"status":      cardsecretdomain.StatusReserved,
 			"order_id":    childID,
@@ -97,7 +96,7 @@ func (r *RechargeStore) FinishRecharge(cardID, skuID, childID uint, consume bool
 
 	result := r.db.Model(&cardsecretdomain.Secret{}).
 		Where("id = ? AND sku_id = ? AND purpose = ? AND status = ? AND order_id = ? AND deleted_at IS NULL",
-			cardID, skuID, cardsecretrecharge.Purpose, cardsecretdomain.StatusReserved, childID).
+			cardID, skuID, cardsecretdomain.PurposeRecharge, cardsecretdomain.StatusReserved, childID).
 		Updates(updates)
 	if result.Error != nil {
 		return result.Error

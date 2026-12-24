@@ -39,6 +39,8 @@ type SKUStore interface {
 // CardSecretStore 是商品事务所需的卡密库存端口与事务绑定能力。
 type CardSecretStore interface {
 	cardsecretcontract.Repository
+	// CountRechargeSecrets 统计未删除的充值内部卡数量，供商品删除预检；不计入普通库存。
+	CountRechargeSecrets(productID uint) (int64, error)
 	BindTx(tx *gorm.DB) cardsecretcontract.Repository
 }
 

@@ -109,7 +109,10 @@ func (s *Service) BatchDeleteCardSecrets(ids []uint, batchID uint, filter ListCa
 	return rows, nil
 }
 
-// UpdateCardSecret 更新卡密
+// UpdateCardSecret 更新卡密。
+// 口径：内部卡对普通后台不可见——先经普通 GetByID 读取，内部卡返回 nil，
+// 服务层返回 ErrNotFound；仓储 Update 的用途守卫作为纵深防御兜底，
+// handler 对 ErrProtectedRechargeSecret 按 400 处理。
 func (s *Service) UpdateCardSecret(id uint, secret, status string) (*cardsecretdomain.Secret, error) {
 	if id == 0 {
 		return nil, ErrInvalid

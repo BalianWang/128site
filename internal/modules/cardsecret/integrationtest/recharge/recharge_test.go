@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -353,14 +354,15 @@ func TestRechargeInventory(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("first recharge batch failed: %v", err)
 		}
-		// 跨批次重复码体必须整批拒绝。
-		if _, _, err := svc.CreateCardSecretBatch(cardsecretapp.CreateCardSecretBatchInput{
+		// 跨批次重复码体必须整批拒绝，且返回类型化的重复指纹错误。
+		_, _, err := svc.CreateCardSecretBatch(cardsecretapp.CreateCardSecretBatchInput{
 			ProductID: product.ID,
 			SKUID:     skus["PLUS"].ID,
 			Secrets:   []string{"PLUS-8001"},
 			BatchNo:   "RECHARGE-DUP-B",
-		}); err == nil {
-			t.Fatal("duplicate fingerprint across batches must be rejected")
+		})
+		if !errors.Is(err, cardsecretcontract.ErrDuplicateFingerprint) {
+			t.Fatalf("duplicate fingerprint across batches must return ErrDuplicateFingerprint, got %v", err)
 		}
 
 		// 指纹唯一覆盖软删行：先软删首行，同码体再次入库仍须冲突。
@@ -372,13 +374,14 @@ func TestRechargeInventory(t *testing.T) {
 		if _, err := firstRepo.BatchDeleteByIDs(firstIDs); err != nil {
 			t.Fatalf("soft delete first batch failed: %v", err)
 		}
-		if _, _, err := svc.CreateCardSecretBatch(cardsecretapp.CreateCardSecretBatchInput{
+		_, _, err = svc.CreateCardSecretBatch(cardsecretapp.CreateCardSecretBatchInput{
 			ProductID: product.ID,
 			SKUID:     skus["PLUS"].ID,
 			Secrets:   []string{"PLUS-8001"},
 			BatchNo:   "RECHARGE-DUP-C",
-		}); err == nil {
-			t.Fatal("fingerprint uniqueness must cover soft-deleted rows")
+		})
+		if !errors.Is(err, cardsecretcontract.ErrDuplicateFingerprint) {
+			t.Fatalf("fingerprint uniqueness covering soft-deleted rows must return ErrDuplicateFingerprint, got %v", err)
 		}
 	})
 
@@ -695,13 +698,20 @@ func TestRechargeInventory(t *testing.T) {
 		internalRows := insertRechargeCards(t, db, product.ID, skus["PLUS"].ID, []string{"PLUS-EDIT-001"})
 		svc := newTestService(db, newTestPolicy())
 
+		// 服务层口径：内部卡不可见，单卡编辑返回 ErrNotFound，而不是泄露存在性。
 		_, err := svc.UpdateCardSecret(internalRows[0].ID, "PLUS-EDIT-002", cardsecretdomain.StatusAvailable)
-		if err == nil {
-			t.Fatal("editing internal card must be rejected")
+		if !errors.Is(err, cardsecretapp.ErrNotFound) {
+			t.Fatalf("editing internal card must return ErrNotFound, got %v", err)
 		}
 		internalRow := loadSecret(t, db, internalRows[0].ID)
 		if internalRow.Secret != internalRows[0].Secret {
-			t.Fatal("internal card secret must be unchanged after rejected edit")
+			t.Fatal("internal card secret ciphertext must be unchanged after rejected edit")
+		}
+		if internalRow.Status != cardsecretdomain.StatusAvailable {
+			t.Fatal("internal card status must be unchanged after rejected edit")
+		}
+		if internalRow.OrderID != nil {
+			t.Fatal("internal card holder must be unchanged after rejected edit")
 		}
 	})
 
@@ -729,5 +739,114 @@ func TestRechargeInventory(t *testing.T) {
 			t.Fatalf("batch summary mismatch: %+v", items)
 		}
 		_ = batch
+	})
+
+	t.Run("batch_list_hides_internal_batches", func(t *testing.T) {
+		db := setupRechargeTestDB(t)
+		product, skus := createRechargeProduct(t, db)
+		ordinary := createOrdinaryAutoProduct(t, db)
+		svc := newTestService(db, newTestPolicy())
+
+		if _, _, err := svc.CreateCardSecretBatch(cardsecretapp.CreateCardSecretBatchInput{
+			ProductID: product.ID,
+			SKUID:     skus["PLUS"].ID,
+			Secrets:   []string{"PLUS-BATCH-001"},
+			BatchNo:   "RECHARGE-BATCH",
+		}); err != nil {
+			t.Fatalf("internal batch import failed: %v", err)
+		}
+		if _, _, err := svc.CreateCardSecretBatch(cardsecretapp.CreateCardSecretBatchInput{
+			ProductID: ordinary.ID,
+			Secrets:   []string{"ORD-BATCH-001"},
+			BatchNo:   "ORD-BATCH",
+		}); err != nil {
+			t.Fatalf("ordinary batch import failed: %v", err)
+		}
+
+		rechargeItems, rechargeTotal, err := svc.ListBatches(product.ID, 0, 1, 20)
+		if err != nil {
+			t.Fatalf("list recharge batches failed: %v", err)
+		}
+		if rechargeTotal != 0 || len(rechargeItems) != 0 {
+			t.Fatalf("batch list must hide internal batches, total=%d items=%+v", rechargeTotal, rechargeItems)
+		}
+		ordinaryItems, ordinaryTotal, err := svc.ListBatches(ordinary.ID, 0, 1, 20)
+		if err != nil {
+			t.Fatalf("list ordinary batches failed: %v", err)
+		}
+		if ordinaryTotal != 1 || len(ordinaryItems) != 1 {
+			t.Fatalf("ordinary batch must remain listed, total=%d items=%+v", ordinaryTotal, ordinaryItems)
+		}
+	})
+
+	t.Run("concurrent_reserve_two_independent_handles_single_winner", func(t *testing.T) {
+		dsn := fmt.Sprintf("file:card_secret_recharge_concurrent_%d?mode=memory&cache=shared", time.Now().UnixNano())
+		db1, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{DisableForeignKeyConstraintWhenMigrating: true})
+		if err != nil {
+			t.Fatalf("open db1 failed: %v", err)
+		}
+		db2, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{DisableForeignKeyConstraintWhenMigrating: true})
+		if err != nil {
+			t.Fatalf("open db2 failed: %v", err)
+		}
+		if err := db1.AutoMigrate(
+			&productdomain.Product{},
+			&productdomain.ProductSKU{},
+			&cardsecretdomain.Batch{},
+			&cardsecretdomain.Secret{},
+		); err != nil {
+			t.Fatalf("auto migrate failed: %v", err)
+		}
+		product, skus := createRechargeProduct(t, db1)
+		rows := insertRechargeCards(t, db1, product.ID, skus["PLUS"].ID, []string{"PLUS-CONC-001"})
+
+		reserve := func(r cardsecretcontract.RechargeRepository, childID uint) (uint, error) {
+			return r.ReserveRecharge(skus["PLUS"].ID, childID, time.Now().UTC())
+		}
+		r1 := cardsecretgormstore.NewRechargeStore(db1)
+		r2 := cardsecretgormstore.NewRechargeStore(db2)
+
+		var wg sync.WaitGroup
+		type reserveResult struct {
+			id  uint
+			err error
+		}
+		results := make(chan reserveResult, 2)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			id, err := reserve(r1, 7101)
+			results <- reserveResult{id: id, err: err}
+		}()
+		go func() {
+			defer wg.Done()
+			id, err := reserve(r2, 7102)
+			results <- reserveResult{id: id, err: err}
+		}()
+		wg.Wait()
+		close(results)
+
+		winners := make([]uint, 0, 2)
+		for res := range results {
+			if res.err != nil {
+				t.Fatalf("concurrent reserve returned error: %v", res.err)
+			}
+			if res.id != 0 {
+				winners = append(winners, res.id)
+			}
+		}
+		if len(winners) != 1 {
+			t.Fatalf("exactly one winner expected, winners=%v", winners)
+		}
+		if winners[0] != rows[0].ID {
+			t.Fatalf("winner want card %d, got %d", rows[0].ID, winners[0])
+		}
+		row := loadSecret(t, db1, rows[0].ID)
+		if row.OrderID == nil || (*row.OrderID != 7101 && *row.OrderID != 7102) {
+			t.Fatalf("holder must belong to the winning child, order_id=%v", row.OrderID)
+		}
+		if row.Status != cardsecretdomain.StatusReserved {
+			t.Fatalf("winner card status want reserved, got %s", row.Status)
+		}
 	})
 }

@@ -14,7 +14,7 @@ import (
 
 // ordinaryPurpose 限定普通卡密（purpose 为空）。充值内部卡目的固定为
 // gpt_recharge，普通读写路径一律在数据库条件中排除。
-const ordinaryPurpose = "(purpose = '' OR purpose IS NULL)"
+const ordinaryPurpose = "(card_secrets.purpose = '' OR card_secrets.purpose IS NULL)"
 
 // Store 是卡密库存端口的 GORM 实现。
 type Store struct {
@@ -45,10 +45,35 @@ func (r *Store) Transaction(fn func(cardsecretcontract.Repository, cardsecretcon
 	})
 }
 
-// CreateBatch 批量创建卡密
+// CreateBatch 批量创建卡密。内部卡指纹先做批次内与跨批次（含已用、软删行）查重，
+// 命中重复返回类型化的 ErrDuplicateFingerprint；数据库唯一索引仍是最终兜底。
 func (r *Store) CreateBatch(items []cardsecretdomain.Secret) error {
 	if len(items) == 0 {
 		return nil
+	}
+	fingerprints := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		if item.Fingerprint == nil || *item.Fingerprint == "" {
+			continue
+		}
+		fp := *item.Fingerprint
+		if _, dup := seen[fp]; dup {
+			return cardsecretcontract.ErrDuplicateFingerprint
+		}
+		seen[fp] = struct{}{}
+		fingerprints = append(fingerprints, fp)
+	}
+	if len(fingerprints) > 0 {
+		var existing int64
+		if err := r.db.Model(&cardsecretdomain.Secret{}).
+			Where("fingerprint IN ?", fingerprints).
+			Count(&existing).Error; err != nil {
+			return err
+		}
+		if existing > 0 {
+			return cardsecretcontract.ErrDuplicateFingerprint
+		}
 	}
 	return r.db.CreateInBatches(&items, 200).Error
 }
@@ -242,12 +267,26 @@ func (r *Store) GetByID(id uint) (*cardsecretdomain.Secret, error) {
 func (r *Store) countProtected(ids []uint) (int64, error) {
 	var n int64
 	err := r.db.Model(&cardsecretdomain.Secret{}).
-		Where("id IN ? AND deleted_at IS NULL AND purpose <> ''", ids).
+		Where("id IN ? AND deleted_at IS NULL AND card_secrets.purpose IS NOT NULL AND card_secrets.purpose <> ''", ids).
 		Count(&n).Error
 	return n, err
 }
 
-// Update 更新卡密；内部卡禁止普通路径写入。
+// CountRechargeSecrets 统计商品下未删除的充值内部卡数量。专用存在性检查，
+// 不计入普通可用/占用库存，供商品删除预检调用。
+func (r *Store) CountRechargeSecrets(productID uint) (int64, error) {
+	if productID == 0 {
+		return 0, nil
+	}
+	var n int64
+	err := r.db.Model(&cardsecretdomain.Secret{}).
+		Where("product_id = ? AND deleted_at IS NULL AND card_secrets.purpose IS NOT NULL AND card_secrets.purpose <> ''", productID).
+		Count(&n).Error
+	return n, err
+}
+
+// Update 更新卡密。纵深防御守卫：即使上游绕过普通 GetByID 的隐藏直接拿到内部卡行，
+// 用途非空也一律拒绝；服务层口径为内部卡不可见（ErrNotFound），handler 将本守卫错误映射为 400。
 func (r *Store) Update(secret *cardsecretdomain.Secret) error {
 	if secret != nil && secret.Purpose != "" {
 		return cardsecretcontract.ErrProtectedRechargeSecret

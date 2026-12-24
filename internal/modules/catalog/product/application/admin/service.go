@@ -18,6 +18,8 @@ type CategoryRepository interface {
 type CardSecretStockRepository interface {
 	CountAvailable(productID, skuID uint) (int64, error)
 	CountReserved(productID, skuID uint) (int64, error)
+	// CountRechargeSecrets 统计未删除的充值内部卡数量；专用存在性检查，不计入普通库存。
+	CountRechargeSecrets(productID uint) (int64, error)
 }
 
 // OrderHistoryRepository 提供删除商品前的成交记录检查。

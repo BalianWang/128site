@@ -32,6 +32,15 @@ func (s *AdminService) Delete(id string) error {
 	if reserved > 0 {
 		return productcontract.ErrProductHasStock
 	}
+	// 充值内部卡不计入普通可用/占用库存；持有未删内部卡的商品必须拒绝删除，
+	// 避免内部卡变 orphan、内部批次被级联软删。
+	rechargeSecrets, err := s.cardSecrets.CountRechargeSecrets(product.ID)
+	if err != nil {
+		return err
+	}
+	if rechargeSecrets > 0 {
+		return productcontract.ErrProductHasRechargeSecrets
+	}
 
 	orderCount, err := s.orders.CountOrderItemsByProduct(product.ID)
 	if err != nil {

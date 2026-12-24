@@ -145,6 +145,8 @@ func (h *AdminHandler) CreateCardSecretBatch(c *gin.Context) {
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
 		case errors.Is(err, cardsecretapp.ErrInvalid):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
+		case errors.Is(err, cardsecretcontract.ErrDuplicateFingerprint):
+			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
 		case errors.Is(err, cardsecretapp.ErrProductNotFound):
 			ginutil.RespondError(c, response.CodeNotFound, "error.product_not_found", nil)
 		case errors.Is(err, cardsecretapp.ErrProductFetchFailed):
@@ -211,6 +213,8 @@ func (h *AdminHandler) ImportCardSecretCSV(c *gin.Context) {
 		case errors.Is(err, cardsecretapp.ErrRechargeReservedPrefix):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
 		case errors.Is(err, cardsecretapp.ErrInvalid):
+			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
+		case errors.Is(err, cardsecretcontract.ErrDuplicateFingerprint):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
 		case errors.Is(err, cardsecretapp.ErrProductNotFound):
 			ginutil.RespondError(c, response.CodeNotFound, "error.product_not_found", nil)
@@ -326,6 +330,9 @@ func (h *AdminHandler) UpdateCardSecret(c *gin.Context) {
 	item, err := h.service.UpdateCardSecret(rawID, secret, status)
 	if err != nil {
 		switch {
+		case errors.Is(err, cardsecretcontract.ErrProtectedRechargeSecret):
+			// 纵深防御：绕过 GetByID 隐藏直接落到仓储守卫的路径也按 400 处理，不落 500。
+			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_protected", nil)
 		case errors.Is(err, cardsecretapp.ErrNotFound):
 			ginutil.RespondError(c, response.CodeNotFound, "error.card_secret_not_found", nil)
 		case errors.Is(err, cardsecretapp.ErrInvalid):

@@ -7,13 +7,13 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/crypto"
+	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 )
 
-// Purpose 标识充值专用内部卡密；普通卡目的为空字符串。
-const Purpose = constants.FulfillmentTypeGPTRecharge
+// Purpose 标识充值专用内部卡密；常量定义在 domain，应用层与基础设施共用。
+const Purpose = cardsecretdomain.PurposeRecharge
 
 // skuPrefixes 套餐标识到保留前缀的固定映射。
 var skuPrefixes = map[string]string{
