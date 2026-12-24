@@ -73,10 +73,12 @@ type Store interface {
 
 	// GetTaskByID 按主键查询任务；不存在返回 (nil, nil)。
 	GetTaskByID(id uint) (*domain.Task, error)
-	// ListTasks 按主键升序分页列出任务，供后台复核；afterID 为游标。
-	ListTasks(afterID uint, limit int) ([]*domain.Task, error)
-	// ListReceipts 按主键升序分页列出实收行，供财务复核；afterID 为游标。
-	ListReceipts(afterID uint, limit int) ([]*domain.Receipt, error)
+	// ListTasksFiltered 按过滤条件分页列出任务，供后台复核；返回当前页任务与满足条件的总数。
+	ListTasksFiltered(filter TaskListFilter) ([]*domain.Task, int64, error)
+	// ListReceiptsFiltered 按过滤条件分页列出实收行，供财务复核；返回当前页收款行与总数。
+	ListReceiptsFiltered(filter ReceiptListFilter) ([]*domain.Receipt, int64, error)
+	// ListTasksByParentOrderIDs 按父订单 ID 批量反查任务；供后台收款行补挂任务嵌套视图。
+	ListTasksByParentOrderIDs(orderIDs []uint) ([]*domain.Task, error)
 	// ClaimSubmit 事务内把 queued 原子领取到 submitting，固化本代次幂等键、
 	// 执行租约与不可变意图事件；版本 / 状态 / 冻结 / 在途条件不匹配返回 (false, nil)。
 	ClaimSubmit(id uint, expectedVersion uint64, attemptNo int, idempotencyKey string, leaseAt, now time.Time) (bool, error)
@@ -193,4 +195,24 @@ type RechargeCardSource interface {
 // AlertSink 充值异常告警出口；装配归 T13，未注入时仅保留本地证据。
 type AlertSink interface {
 	AlertRecharge(kind string, taskID uint, attemptNo int, detail string)
+}
+
+// TaskListFilter 后台任务列表过滤与分页条件。空字段不过滤；时间为闭区间。
+type TaskListFilter struct {
+	Status      string
+	Contact     string
+	CreatedFrom *time.Time
+	CreatedTo   *time.Time
+	Page        int
+	PageSize    int
+}
+
+// ReceiptListFilter 后台收款行列表过滤与分页条件。空字段不过滤；时间为闭区间。
+type ReceiptListFilter struct {
+	Disposition string
+	TradeNo     string
+	CreatedFrom *time.Time
+	CreatedTo   *time.Time
+	Page        int
+	PageSize    int
 }

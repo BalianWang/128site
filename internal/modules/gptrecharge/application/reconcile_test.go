@@ -8,6 +8,7 @@ import (
 	"time"
 
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
 )
 
 type sharedGateHeartbeat struct {
@@ -51,7 +52,10 @@ func (f *fakeGateCoordinator) RateLimiterAvailable(_ context.Context) (bool, err
 }
 
 func newGateService(coord gptcontract.RechargeCoordinator) *ReconcileService {
-	return NewReconcileService(ReconcileOptions{Coordinator: coord})
+	return NewReconcileService(ReconcileOptions{
+		Store:       gptgormstore.New(nil, "test-reconcile-secret"),
+		Coordinator: coord,
+	})
 }
 
 // 开售闸门只依赖共享心跳新鲜度 + 队列启用 + 限流可用；进程内调度器启动位不参与判活。

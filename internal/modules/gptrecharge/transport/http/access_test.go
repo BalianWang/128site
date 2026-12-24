@@ -9,6 +9,7 @@ import (
 
 	"github.com/dujiao-next/internal/modules/gptrecharge/application"
 	"github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 
 	"github.com/gin-gonic/gin"
 )
@@ -105,15 +106,22 @@ func TestTrustedOriginAndCookieActor(t *testing.T) {
 }
 
 type fakeAccessService struct {
-	boundResult contract.RecoveryResult
-	boundErr    error
-	readSummary contract.SafeSummary
-	readErr     error
-	readSeen    contract.Actor
+	boundResult  contract.RecoveryResult
+	boundErr     error
+	readSummary  contract.SafeSummary
+	readErr      error
+	readSeen     contract.Actor
+	readOrderID  uint
+	issueCode    string
+	issueErr     error
+	issueOrderID uint
+	issueSeen    contract.Actor
 }
 
 func (f *fakeAccessService) IssueRecoveryCode(orderID uint, actor contract.Actor) (string, error) {
-	return "", nil
+	f.issueOrderID = orderID
+	f.issueSeen = actor
+	return f.issueCode, f.issueErr
 }
 
 func (f *fakeAccessService) RecoverBound(contact, code string, target contract.Actor) (contract.RecoveryResult, error) {
@@ -123,13 +131,14 @@ func (f *fakeAccessService) RecoverBound(contact, code string, target contract.A
 
 func (f *fakeAccessService) ReadOrder(orderID uint, actor contract.Actor) (contract.SafeSummary, error) {
 	f.readSeen = actor
+	f.readOrderID = orderID
 	return f.readSummary, f.readErr
 }
 
 func TestRecoverHandlerRefreshesCookie(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	svc := &fakeAccessService{boundResult: contract.RecoveryResult{OrderID: 1002, AccessVersion: 1}}
-	h := NewHandler(svc, nil)
+	h := NewHandler(svc, &fakeOrderResolver{order: &orderdomain.Order{ID: 1002, OrderNo: "1002"}}, nil)
 
 	r := gin.New()
 	r.POST("/recharge/recover", func(c *gin.Context) { h.Recover(c, "main.example.test") })
@@ -188,5 +197,97 @@ func TestRecoverHandlerRefreshesCookie(t *testing.T) {
 	}
 	if svc.readSeen.AccessVersion != 1 {
 		t.Fatalf("read actor version=%d, want 1", svc.readSeen.AccessVersion)
+	}
+}
+
+func TestGetRechargeOrderResolvesRealOrderNo(t *testing.T) {
+	const orderNo = "DJ20261225120000000001"
+	gin.SetMode(gin.TestMode)
+	svc := &fakeAccessService{readSummary: contract.SafeSummary{OrderNo: orderNo}}
+	h := NewHandler(svc, &fakeOrderResolver{order: &orderdomain.Order{ID: 1002, OrderNo: orderNo}}, nil)
+	r := gin.New()
+	r.GET("/orders/:order_id", func(c *gin.Context) { h.GetRechargeOrder(c, "main.example.test") })
+
+	req := httptest.NewRequest(http.MethodGet, "/orders/"+orderNo, nil)
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-A|0"})
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if svc.readOrderID != 1002 {
+		t.Fatalf("service got orderID=%d, want 1002 (resolved from orderNo)", svc.readOrderID)
+	}
+	if svc.readSeen.BrowserDigest != "digest-A" || svc.readSeen.AccessVersion != 0 {
+		t.Fatalf("actor=%+v", svc.readSeen)
+	}
+}
+
+func TestGetRechargeOrderUnknownOrderNoIs404(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &fakeAccessService{}
+	h := NewHandler(svc, &fakeOrderResolver{order: nil}, nil)
+	r := gin.New()
+	r.GET("/orders/:order_id", func(c *gin.Context) { h.GetRechargeOrder(c, "main.example.test") })
+
+	req := httptest.NewRequest(http.MethodGet, "/orders/DJ2026122599999999999999", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if got := decodeStatus(t, rec); got != http.StatusNotFound {
+		t.Fatalf("business status=%d body=%s", got, rec.Body.String())
+	}
+	if svc.readOrderID != 0 {
+		t.Fatalf("unknown order must not reach service, readOrderID=%d", svc.readOrderID)
+	}
+}
+
+func TestIssueRecoveryAcceptsEmptyBodyByPathOrderNo(t *testing.T) {
+	const orderNo = "DJ20261225120000000001"
+	gin.SetMode(gin.TestMode)
+	svc := &fakeAccessService{issueCode: "CODE-1"}
+	h := NewHandler(svc, &fakeOrderResolver{order: &orderdomain.Order{ID: 1002, OrderNo: orderNo}}, nil)
+	r := gin.New()
+	r.POST("/orders/:order_id/recovery-code", func(c *gin.Context) { h.IssueRecovery(c, "main.example.test") })
+
+	req := httptest.NewRequest(http.MethodPost, "/orders/"+orderNo+"/recovery-code", nil)
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-A|0"})
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if svc.issueOrderID != 1002 {
+		t.Fatalf("issue orderID=%d, want 1002", svc.issueOrderID)
+	}
+	var body struct {
+		Data struct {
+			RecoveryCode string `json:"recovery_code"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Data.RecoveryCode != "CODE-1" {
+		t.Fatalf("recovery_code=%s body=%s", body.Data.RecoveryCode, rec.Body.String())
+	}
+}
+
+func TestIssueRecoveryAccessDeniedIs403(t *testing.T) {
+	const orderNo = "DJ20261225120000000001"
+	gin.SetMode(gin.TestMode)
+	svc := &fakeAccessService{issueErr: application.ErrAccessDenied}
+	h := NewHandler(svc, &fakeOrderResolver{order: &orderdomain.Order{ID: 1002, OrderNo: orderNo}}, nil)
+	r := gin.New()
+	r.POST("/orders/:order_id/recovery-code", func(c *gin.Context) { h.IssueRecovery(c, "main.example.test") })
+
+	req := httptest.NewRequest(http.MethodPost, "/orders/"+orderNo+"/recovery-code", nil)
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-A|0"})
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if got := decodeStatus(t, rec); got != http.StatusForbidden {
+		t.Fatalf("business status=%d body=%s", got, rec.Body.String())
+	}
+	if svc.issueOrderID != 1002 {
+		t.Fatalf("denied orderID=%d, want 1002", svc.issueOrderID)
 	}
 }

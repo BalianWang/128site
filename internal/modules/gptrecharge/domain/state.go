@@ -89,6 +89,20 @@ func CanRequestRefund(from Status) bool {
 	return CanTransition(from, StatusRefundPending)
 }
 
+// TerminalReviewStatuses 已终态任务不再登记人工复核结论。应用层与仓储层共用
+// 该单点定义，禁止各自复制状态串集合。
+var TerminalReviewStatuses = []Status{StatusSucceeded, StatusClosed}
+
+// IsTerminalReview 判断任务是否处于终态（不再登记人工复核结论）。
+func IsTerminalReview(status Status) bool {
+	for _, terminal := range TerminalReviewStatuses {
+		if status == terminal {
+			return true
+		}
+	}
+	return false
+}
+
 // RefundEligibleStatuses 列出全部可发起退款的任务状态；仅供测试与视图枚举，
 // 真值来源仍是 CanRequestRefund 与迁移表。
 func RefundEligibleStatuses() []Status {

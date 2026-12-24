@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
@@ -16,19 +17,45 @@ import (
 )
 
 type fakeAdminReadStore struct {
-	task *gptdomain.Task
+	task            *gptdomain.Task
+	tasks           []*gptdomain.Task
+	receipts        []*gptdomain.Receipt
+	receiptsByOrder []*gptdomain.Receipt
+	taskFilter      gptcontract.TaskListFilter
+	receiptFilter   gptcontract.ReceiptListFilter
 }
 
 func (f *fakeAdminReadStore) GetTaskByID(id uint) (*gptdomain.Task, error) {
 	return f.task, nil
 }
 
-func (f *fakeAdminReadStore) ListTasks(uint, int) ([]*gptdomain.Task, error) { return nil, nil }
+func (f *fakeAdminReadStore) ListTasksFiltered(filter gptcontract.TaskListFilter) ([]*gptdomain.Task, int64, error) {
+	f.taskFilter = filter
+	return f.tasks, int64(len(f.tasks)), nil
+}
 
-func (f *fakeAdminReadStore) ListReceipts(uint, int) ([]*gptdomain.Receipt, error) { return nil, nil }
+func (f *fakeAdminReadStore) ListReceiptsFiltered(filter gptcontract.ReceiptListFilter) ([]*gptdomain.Receipt, int64, error) {
+	f.receiptFilter = filter
+	return f.receipts, int64(len(f.receipts)), nil
+}
 
 func (f *fakeAdminReadStore) ListReceiptsByOrderID(uint) ([]*gptdomain.Receipt, error) {
+	return f.receiptsByOrder, nil
+}
+
+func (f *fakeAdminReadStore) ListTasksByParentOrderIDs([]uint) ([]*gptdomain.Task, error) {
 	return nil, nil
+}
+
+// countingSummaryReader 统计批量快照读取次数，用于断言列表不产生 N+1。
+type countingSummaryReader struct {
+	summaries map[uint]OrderSummary
+	calls     int
+}
+
+func (r *countingSummaryReader) GetOrderSummariesByIDs(ids []uint) (map[uint]OrderSummary, error) {
+	r.calls++
+	return r.summaries, nil
 }
 
 type fakeRevealer struct {
@@ -251,3 +278,126 @@ func TestAdminReviewPersistsConclusionAndRejectsInvalid(t *testing.T) {
 }
 
 func uintPtr(v uint) *uint { return &v }
+
+func adminListRouter(h *AdminHandler) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/gpt-recharge/orders", h.ListTasks)
+	r.GET("/gpt-recharge/receipts", h.ListReceipts)
+	return r
+}
+
+func adminTask(id, parent uint) *gptdomain.Task {
+	return &gptdomain.Task{ID: id, ParentOrderID: &parent, Status: gptdomain.StatusAwaitingAuth, CreatedAt: time.Now().UTC()}
+}
+
+func TestAdminListTasksPaginatesFiltersAndBatchesSnapshots(t *testing.T) {
+	store := &fakeAdminReadStore{tasks: []*gptdomain.Task{adminTask(1, 101), adminTask(2, 102), adminTask(3, 103)}}
+	summaries := &countingSummaryReader{summaries: map[uint]OrderSummary{
+		101: {OrderNo: "DJ-101", SKUCode: "PLUS-1", Amount: "9.90", Currency: "CNY"},
+		102: {OrderNo: "DJ-102", SKUCode: "PLUS-1", Amount: "9.90", Currency: "CNY"},
+		103: {OrderNo: "DJ-103", SKUCode: "PLUS-1", Amount: "9.90", Currency: "CNY"},
+	}}
+	h := NewAdminHandler(store, summaries, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil)
+	r := adminListRouter(h)
+
+	req := httptest.NewRequest(http.MethodGet,
+		"/gpt-recharge/orders?page=2&page_size=2&status=awaiting_auth&contact=buyer@example.com&created_from=2026-12-25T00:00:00Z&created_to=2026-12-25T23:59:59Z", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if store.taskFilter.Page != 2 || store.taskFilter.PageSize != 2 {
+		t.Fatalf("paging not consumed: %+v", store.taskFilter)
+	}
+	if store.taskFilter.Status != "awaiting_auth" || store.taskFilter.Contact != "buyer@example.com" {
+		t.Fatalf("filters not consumed: %+v", store.taskFilter)
+	}
+	if store.taskFilter.CreatedFrom == nil || store.taskFilter.CreatedTo == nil {
+		t.Fatal("time range must be parsed")
+	}
+	// M5：3 条任务只批量查一次订单快照，查询次数不随行数线性增长。
+	if summaries.calls != 1 {
+		t.Fatalf("summary batch calls=%d, want 1 (no N+1)", summaries.calls)
+	}
+
+	var body struct {
+		Data       []map[string]any `json:"data"`
+		Pagination struct {
+			Page      int   `json:"page"`
+			PageSize  int   `json:"page_size"`
+			Total     int64 `json:"total"`
+			TotalPage int   `json:"total_page"`
+		} `json:"pagination"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Pagination.Page != 2 || body.Pagination.PageSize != 2 || body.Pagination.Total != 3 {
+		t.Fatalf("pagination=%+v body=%s", body.Pagination, rec.Body.String())
+	}
+	if len(body.Data) != 3 || body.Data[0]["order_no"] != "DJ-101" || body.Data[0]["amount"] != "9.90" {
+		t.Fatalf("task views=%v", body.Data)
+	}
+}
+
+func TestAdminListTasksRejectsInvalidTime(t *testing.T) {
+	store := &fakeAdminReadStore{}
+	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil)
+	r := adminListRouter(h)
+	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/orders?created_from=not-a-rfc3339", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if got := decodeStatus(t, rec); got != http.StatusBadRequest {
+		t.Fatalf("business status=%d body=%s", got, rec.Body.String())
+	}
+}
+
+func TestAdminListTasksPageSizeClamped(t *testing.T) {
+	store := &fakeAdminReadStore{}
+	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil)
+	r := adminListRouter(h)
+	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/orders?page_size=500", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if store.taskFilter.PageSize != 100 {
+		t.Fatalf("page_size=%d, want clamped 100", store.taskFilter.PageSize)
+	}
+}
+
+func TestAdminListReceiptsFiltersAndPaginates(t *testing.T) {
+	orderID := uint(101)
+	receipt := &gptdomain.Receipt{ID: 7, OrderID: &orderID, ChannelTradeNo: "T-1", Disposition: "attributed", Currency: "CNY"}
+	store := &fakeAdminReadStore{receipts: []*gptdomain.Receipt{receipt}}
+	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil)
+	r := adminListRouter(h)
+
+	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/receipts?disposition=attributed&trade_no=T-1&page=1&page_size=10", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if store.receiptFilter.Disposition != "attributed" || store.receiptFilter.TradeNo != "T-1" {
+		t.Fatalf("receipt filters not consumed: %+v", store.receiptFilter)
+	}
+	if store.receiptFilter.Page != 1 || store.receiptFilter.PageSize != 10 {
+		t.Fatalf("receipt paging not consumed: %+v", store.receiptFilter)
+	}
+	var body struct {
+		Data       []map[string]any `json:"data"`
+		Pagination struct {
+			Total int64 `json:"total"`
+		} `json:"pagination"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Pagination.Total != 1 || len(body.Data) != 1 {
+		t.Fatalf("body=%s", rec.Body.String())
+	}
+}

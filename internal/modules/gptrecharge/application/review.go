@@ -18,18 +18,16 @@ var inFlightStatuses = map[gptdomain.Status]struct{}{
 	gptdomain.StatusVerification: {},
 }
 
-// RequestAccountChange 凭本地事实复核申请安全换号：按父订单 ID 定位任务，四枚证据
-// 布尔由服务端在锁内复核本地事实后生成（取不到即 false），前端不得自证清白；
-// CanChangeAccount 全部成立后，在事务内撤销旧挑战与授权、推进提交代次、作废旧代次，
-// 状态回到 awaiting_auth。证据不全、代次不符、本地事实矛盾、任务冻结或存在在途尝试一律拒绝，
-// 人工备注不能绕过证据校验。
-func (s *SubmitService) RequestAccountChange(_ context.Context, parentOrderID uint) error {
-	task, err := s.store.GetTaskByParentOrderID(parentOrderID)
+// RequestAccountChange 凭本地事实复核申请安全换号：按父订单 ID 定位任务，先做
+// 归属双校验（租户 + 浏览器摘要 + 访问版本），再由服务端在锁内复核本地事实生成四枚
+// 证据布尔（取不到即 false），前端不得自证清白；CanChangeAccount 全部成立后，在
+// 事务内撤销旧挑战与授权、推进提交代次、作废旧代次，状态回到 awaiting_auth。证据不全、
+// 代次不符、本地事实矛盾、任务冻结或存在在途尝试一律拒绝，人工备注不能绕过证据校验。
+// 归属校验未通过时零副作用：不清挑战、不清授权引用、不推进 attempt、不改卡。
+func (s *SubmitService) RequestAccountChange(_ context.Context, parentOrderID uint, actor gptcontract.Actor) error {
+	task, err := s.loadOwnedTask(parentOrderID, actor)
 	if err != nil {
-		return ErrChangeAccountDenied
-	}
-	if task == nil {
-		return ErrChangeAccountDenied
+		return err
 	}
 	if task.FrozenReason != "" {
 		return ErrChangeAccountDenied
@@ -73,6 +71,25 @@ func (s *SubmitService) RequestAccountChange(_ context.Context, parentOrderID ui
 		return ErrChangeAccountDenied
 	}
 	return nil
+}
+
+// loadOwnedTask 复核访问主体是否持有该父单任务：租户、浏览器摘要、访问版本三者一致，
+// 与 AuthorizeService 的归属校验口径相同。只读操作，不产生任何副作用；
+// 任一不匹配、主体为空或任务不存在一律返回 ErrAccessDenied。
+func (s *SubmitService) loadOwnedTask(parentOrderID uint, actor gptcontract.Actor) (*gptdomain.Task, error) {
+	if parentOrderID == 0 || actor.BrowserDigest == "" || actor.TenantID == "" {
+		return nil, ErrAccessDenied
+	}
+	task, err := s.store.GetTaskByParentOrderID(parentOrderID)
+	if err != nil || task == nil {
+		return nil, ErrAccessDenied
+	}
+	if task.TenantID != actor.TenantID ||
+		task.BrowserDigest != actor.BrowserDigest ||
+		task.AccessVersion != actor.AccessVersion {
+		return nil, ErrAccessDenied
+	}
+	return task, nil
 }
 
 // cardStillReserved 复核预留内部卡仍归本单且未核销；端口缺失 / 无预留卡 / 已核销均按 false 处理。

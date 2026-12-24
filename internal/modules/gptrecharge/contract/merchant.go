@@ -69,19 +69,19 @@ type Merchant interface {
 // Challenge 是服务端签发的一次性授权挑战：绑定订单、访问版本、提交代次与到期时间。
 // 明文挑战 ID 仅本次返回，库中只存摘要；确认时锁内重验，消费后不可复用。
 type Challenge struct {
-	ID            string
-	OrderID       uint
-	AccessVersion uint64
-	AttemptNo     int
-	ExpiresAt     time.Time
+	ID            string    `json:"challenge_id"`
+	OrderID       uint      `json:"order_id"`
+	AccessVersion uint64    `json:"access_version"`
+	AttemptNo     int       `json:"attempt_no"`
+	ExpiresAt     time.Time `json:"expires_at"`
 }
 
 // MaskedTarget 是授权目标的脱敏视图；Digest 为服务端比对用的目标摘要，
-// 不回传完整登录凭据。
+// 不回传完整登录凭据，序列化时永不外泄。
 type MaskedTarget struct {
-	Email     string
-	AccountID string
-	Digest    string
+	Email     string `json:"email_masked"`
+	AccountID string `json:"account_masked"`
+	Digest    string `json:"-"`
 }
 
 // Grant 是上游受限授权引用的核验结果。真实授权线协议未确认前不绑定猜测字段。

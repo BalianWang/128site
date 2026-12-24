@@ -67,6 +67,8 @@ type SubmitService struct {
 // NewSubmitService 构造提交编排服务；AESSecret 派生联系方式解密主密钥，
 // IndexSecret 派生幂等键 / 联系索引摘要密钥；两者必须独立。
 func NewSubmitService(opts SubmitOptions) *SubmitService {
+	requireNonNil(opts.Store, "store")
+	requireNonNil(opts.Merchant, "merchant")
 	now := opts.Now
 	if now == nil {
 		now = time.Now().UTC

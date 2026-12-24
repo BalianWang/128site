@@ -9,6 +9,7 @@ import (
 
 	"github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	"github.com/dujiao-next/internal/platform/http/ginutil"
 	"github.com/dujiao-next/internal/platform/http/response"
 
@@ -29,15 +30,33 @@ type AccessService interface {
 // Handler 处理充值匿名访问、订单安全摘要读取与找回转移 HTTP。
 type Handler struct {
 	svc            AccessService
+	resolver       OrderResolver
 	trustedOrigins []string
 }
 
-// NewHandler 构造充值访问 HTTP 处理器。
-func NewHandler(svc AccessService, trustedOrigins []string) *Handler {
+// NewHandler 构造充值访问 HTTP 处理器；resolver 把路径订单号解析为父单，
+// 与 StorefrontHandler 共用同一解析口径。
+func NewHandler(svc AccessService, resolver OrderResolver, trustedOrigins []string) *Handler {
 	if svc == nil {
 		panic("gpt recharge handler: service is nil")
 	}
-	return &Handler{svc: svc, trustedOrigins: trustedOrigins}
+	return &Handler{svc: svc, resolver: resolver, trustedOrigins: trustedOrigins}
+}
+
+// resolve 按订单号解析父单；缺解析器、订单号为空或订单不存在按 404 处理，
+// 不把路径参数当数字 ID 解析。
+func (h *Handler) resolve(c *gin.Context, orderNo string) (*orderdomain.Order, bool) {
+	orderNo = strings.TrimSpace(orderNo)
+	if h.resolver == nil || orderNo == "" {
+		ginutil.RespondError(c, response.CodeNotFound, "error.order_not_found", nil)
+		return nil, false
+	}
+	order, err := h.resolver.GetAnyByOrderNo(orderNo)
+	if err != nil || order == nil {
+		ginutil.RespondError(c, response.CodeNotFound, "error.order_not_found", nil)
+		return nil, false
+	}
+	return order, true
 }
 
 // SetAccessCookie 写入访问凭据 Cookie：主机限定、HttpOnly、Secure、SameSite=Lax。
@@ -114,13 +133,13 @@ func secureCookie(c *gin.Context) bool {
 }
 
 // GetRechargeOrder 校验访问权后返回订单安全摘要；未验证访问权不返回详情。
+// 路径参数为订单号（DJ+时间戳+随机），先解析父单再按父单 ID 读取，不按数字 ID 解析。
 func (h *Handler) GetRechargeOrder(c *gin.Context, tenantID string) {
-	orderID, _ := strconv.ParseUint(strings.TrimSpace(c.Param("order_id")), 10, 64)
-	if orderID == 0 {
-		ginutil.RespondError(c, response.CodeBadRequest, "error.order_not_found", nil)
+	order, ok := h.resolve(c, c.Param("order_id"))
+	if !ok {
 		return
 	}
-	summary, err := h.svc.ReadOrder(uint(orderID), ActorFromCookie(c, tenantID))
+	summary, err := h.svc.ReadOrder(order.ID, ActorFromCookie(c, tenantID))
 	if err != nil {
 		if errors.Is(err, application.ErrAccessDenied) {
 			ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)
@@ -132,23 +151,18 @@ func (h *Handler) GetRechargeOrder(c *gin.Context, tenantID string) {
 	response.Success(c, summary)
 }
 
-// issueRecoveryRequest 签发找回码请求。
-type issueRecoveryRequest struct {
-	OrderID uint `json:"order_id"`
-}
-
 // IssueRecovery 为持有有效访问权的设备签发一次性找回码（仅显示一次）。
+// 订单号取自路径参数，不要求请求体；空体请求同样放行到访问权校验。
 func (h *Handler) IssueRecovery(c *gin.Context, tenantID string) {
 	if !TrustedOrigin(c, h.trustedOrigins) {
 		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_csrf_origin", nil)
 		return
 	}
-	var req issueRecoveryRequest
-	if err := c.ShouldBindJSON(&req); err != nil || req.OrderID == 0 {
-		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+	order, ok := h.resolve(c, c.Param("order_id"))
+	if !ok {
 		return
 	}
-	code, err := h.svc.IssueRecoveryCode(req.OrderID, ActorFromCookie(c, tenantID))
+	code, err := h.svc.IssueRecoveryCode(order.ID, ActorFromCookie(c, tenantID))
 	if err != nil {
 		if errors.Is(err, application.ErrAccessDenied) {
 			ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)

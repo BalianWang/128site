@@ -12,6 +12,7 @@ import (
 
 	"context"
 
+	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/crypto"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
@@ -55,6 +56,8 @@ type AuthorizeService struct {
 // NewAuthorizeService 构造授权编排服务；AESSecret 派生授权引用加密主密钥，
 // IndexSecret 派生挑战 / 目标摘要密钥；两者必须独立。
 func NewAuthorizeService(opts AuthorizeOptions) *AuthorizeService {
+	requireNonNil(opts.Store, "store")
+	requireNonNil(opts.Merchant, "merchant")
 	now := opts.Now
 	if now == nil {
 		now = time.Now().UTC
@@ -233,7 +236,7 @@ func (s *AuthorizeService) requireAttributed(orderID uint) error {
 	}
 	if s.reader != nil {
 		snapshot, err := s.reader.GetRechargeOrderSnapshot(orderID)
-		if err != nil || snapshot.BizType != "gpt_recharge" {
+		if err != nil || snapshot.BizType != constants.FulfillmentTypeGPTRecharge {
 			return ErrAccessDenied
 		}
 	}

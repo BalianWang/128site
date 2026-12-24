@@ -172,7 +172,6 @@ type Container struct {
 	GptRechargeService            *gptrechargeapp.Service
 	GptRechargeStore              gptcontract.Store
 	GptRechargeCoordinator        gptcontract.RechargeCoordinator
-	GptRechargeMerchant           gptcontract.Merchant
 	GptRechargeAccess             *gptapplication.Service
 	GptRechargeAuthorize          *gptapplication.AuthorizeService
 	GptRechargeSubmit             *gptapplication.SubmitService

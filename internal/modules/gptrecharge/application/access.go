@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	"github.com/dujiao-next/internal/crypto"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 )
@@ -30,6 +31,7 @@ type Options struct {
 	Reader gptcontract.OrderSnapshotReader
 	// IndexSecret 联系索引 HMAC 密钥；RecoverySecret 找回码摘要 HMAC 密钥。
 	// 二者必须相互独立；Secret 为单密钥遗留兼容入口。
+	AESSecret      string
 	IndexSecret    string
 	RecoverySecret string
 	Secret         string
@@ -41,6 +43,7 @@ type Service struct {
 	store    gptcontract.Store
 	reader   gptcontract.OrderSnapshotReader
 	now      func() time.Time
+	aesKey   []byte
 	indexKey []byte
 	codeKey  []byte
 }
@@ -48,10 +51,12 @@ type Service struct {
 // NewService 构造访问与找回服务；IndexSecret 派生联系索引摘要密钥，
 // RecoverySecret 派生找回码摘要密钥；两者必须独立。
 func NewService(opts Options) *Service {
+	requireNonNil(opts.Store, "store")
 	now := opts.Now
 	if now == nil {
 		now = time.Now().UTC
 	}
+	aesSecret := strings.TrimSpace(firstNonEmpty(opts.AESSecret, opts.Secret))
 	indexSecret := strings.TrimSpace(firstNonEmpty(opts.IndexSecret, opts.Secret))
 	recoverySecret := strings.TrimSpace(firstNonEmpty(opts.RecoverySecret, opts.Secret))
 	indexSum := sha256.Sum256([]byte(indexSecret + "|contact-index"))
@@ -60,6 +65,7 @@ func NewService(opts Options) *Service {
 		store:    opts.Store,
 		reader:   opts.Reader,
 		now:      now,
+		aesKey:   crypto.DeriveKey(aesSecret),
 		indexKey: indexSum[:],
 		codeKey:  codeSum[:],
 	}
@@ -204,8 +210,50 @@ func (s *Service) ReadOrder(orderID uint, actor gptcontract.Actor) (gptcontract.
 	summary.Currency = snapshot.Currency
 	summary.Status = snapshot.Status
 	summary.ExpiresAt = snapshot.ExpiresAt
-	summary.AllowedActions = allowedActions(task.Status)
+	summary.ContactMasked = s.maskedContact(task)
+	summary.TargetMasked = maskedLabel(task.TargetAccountID)
+	summary.AllowedActions = allowedActions(task.Status, task.FrozenReason != "")
 	return summary, nil
+}
+
+// maskedContact 解密联系方式后返回脱敏串；密文为空、密钥缺失或解密失败一律回空串，
+// 不向前端泄露解密失败原因。
+func (s *Service) maskedContact(task *gptdomain.Task) string {
+	if task.ContactCiphertext == "" || len(s.aesKey) == 0 {
+		return ""
+	}
+	plain, err := crypto.Decrypt(s.aesKey, task.ContactCiphertext)
+	if err != nil {
+		return ""
+	}
+	return maskEmail(plain)
+}
+
+// maskEmail 邮箱掩码：保留首字符与域名；非邮箱串返回首字符加掩码。
+func maskEmail(plain string) string {
+	plain = strings.TrimSpace(plain)
+	if plain == "" {
+		return ""
+	}
+	if parts := strings.SplitN(plain, "@", 2); len(parts) == 2 {
+		prefix := parts[0]
+		if len(prefix) > 1 {
+			prefix = prefix[:1]
+		}
+		return prefix + "***@" + parts[1]
+	}
+	if len(plain) > 1 {
+		return plain[:1] + "***"
+	}
+	return "***"
+}
+
+// maskedLabel 目标账号掩码展示串：优先邮箱掩码，否则账号 ID 掩码；空值回空串。
+func maskedLabel(accountID *string) string {
+	if accountID == nil || strings.TrimSpace(*accountID) == "" {
+		return ""
+	}
+	return maskEmail(*accountID)
 }
 
 // sameAccess 复核租户、浏览器摘要与访问版本三者一致。
@@ -225,17 +273,23 @@ func transferable(task *gptdomain.Task) bool {
 	}
 }
 
-func allowedActions(status gptdomain.Status) []string {
+// allowedActions 按任务状态派生前端可用能力词表；冻结单不提供任何动作。
+// 词表与前端按钮门控一一对应：待付可发起支付 / 查单；等待授权可找回码、预览授权、
+// 确认授权、安全换号与查单；其余在途 / 人工 / 退款中状态仅可查单；终态为空。
+func allowedActions(status gptdomain.Status, frozen bool) []string {
+	if frozen {
+		return []string{}
+	}
 	switch status {
 	case gptdomain.StatusPendingPayment:
-		return []string{"pay"}
+		return []string{"pay", "recheck"}
 	case gptdomain.StatusAwaitingAuth:
-		return []string{"authorize"}
+		return []string{"issue_recovery_code", "preview_grant", "confirm_grant", "change_account", "recheck"}
 	case gptdomain.StatusQueued, gptdomain.StatusSubmitting, gptdomain.StatusProcessing,
 		gptdomain.StatusVerification, gptdomain.StatusManualReview, gptdomain.StatusRefundPending:
-		return []string{"track"}
+		return []string{"recheck"}
 	default:
-		return nil
+		return []string{}
 	}
 }
 

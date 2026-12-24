@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/crypto"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 
 	"gorm.io/gorm"
@@ -43,14 +44,41 @@ func (s *Store) ListTasksByContactIndex(tenantID, contactIndex string) ([]*gptdo
 	return tasks, nil
 }
 
-// ListTasks 按主键升序分页列出任务，供后台复核；afterID 为游标。
-func (s *Store) ListTasks(afterID uint, limit int) ([]*gptdomain.Task, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
+// ListTasksFiltered 按过滤条件分页列出任务，供后台复核；返回当前页任务与满足条件的总数。
+func (s *Store) ListTasksFiltered(filter gptcontract.TaskListFilter) ([]*gptdomain.Task, int64, error) {
+	q := s.db.Model(&gptdomain.Task{}).Where("deleted_at IS NULL")
+	if status := strings.TrimSpace(filter.Status); status != "" {
+		q = q.Where("status = ?", status)
+	}
+	if contact := strings.TrimSpace(filter.Contact); contact != "" {
+		q = q.Where("contact_index = ?", s.contactIndex(contact))
+	}
+	if filter.CreatedFrom != nil {
+		q = q.Where("created_at >= ?", *filter.CreatedFrom)
+	}
+	if filter.CreatedTo != nil {
+		q = q.Where("created_at <= ?", *filter.CreatedTo)
+	}
+	var total int64
+	if err := q.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	page, pageSize := normalizePage(filter.Page, filter.PageSize)
+	var tasks []*gptdomain.Task
+	err := q.Order("id DESC").Offset((page - 1) * pageSize).Limit(pageSize).Find(&tasks).Error
+	if err != nil {
+		return nil, 0, err
+	}
+	return tasks, total, nil
+}
+
+// ListTasksByParentOrderIDs 按父订单 ID 批量反查任务；供后台收款行补挂任务嵌套视图。
+func (s *Store) ListTasksByParentOrderIDs(orderIDs []uint) ([]*gptdomain.Task, error) {
+	if len(orderIDs) == 0 {
+		return nil, nil
 	}
 	var tasks []*gptdomain.Task
-	err := s.db.Where("deleted_at IS NULL AND id > ?", afterID).
-		Order("id ASC").Limit(limit).Find(&tasks).Error
+	err := s.db.Where("deleted_at IS NULL AND parent_order_id IN ?", orderIDs).Find(&tasks).Error
 	if err != nil {
 		return nil, err
 	}
@@ -124,12 +152,6 @@ func (s *Store) DecryptContactCiphertext(ciphertext string) (string, error) {
 	return strings.TrimSpace(plaintext), nil
 }
 
-// terminalReviewStatuses 不允许再登记后台复核结论的终态。
-var terminalReviewStatuses = []string{
-	string(gptdomain.StatusSucceeded),
-	string(gptdomain.StatusClosed),
-}
-
 // RecordAdminReview 落库后台人工复核结论并追加事件；终态任务返回 (false, nil)。
 func (s *Store) RecordAdminReview(id uint, reason, evidenceRef, operator string, now time.Time) (bool, error) {
 	if id == 0 || strings.TrimSpace(reason) == "" {
@@ -144,14 +166,7 @@ func (s *Store) RecordAdminReview(id uint, reason, evidenceRef, operator string,
 			}
 			return err
 		}
-		isTerminal := false
-		for _, terminal := range terminalReviewStatuses {
-			if string(task.Status) == terminal {
-				isTerminal = true
-				break
-			}
-		}
-		if isTerminal {
+		if gptdomain.IsTerminalReview(task.Status) {
 			return nil
 		}
 		result := tx.Model(&gptdomain.Task{}).

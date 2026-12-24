@@ -22,9 +22,24 @@ import (
 // AdminReadStore 后台复核只读端口。
 type AdminReadStore interface {
 	GetTaskByID(id uint) (*gptdomain.Task, error)
-	ListTasks(afterID uint, limit int) ([]*gptdomain.Task, error)
-	ListReceipts(afterID uint, limit int) ([]*gptdomain.Receipt, error)
+	ListTasksFiltered(filter gptcontract.TaskListFilter) ([]*gptdomain.Task, int64, error)
+	ListReceiptsFiltered(filter gptcontract.ReceiptListFilter) ([]*gptdomain.Receipt, int64, error)
 	ListReceiptsByOrderID(orderID uint) ([]*gptdomain.Receipt, error)
+	ListTasksByParentOrderIDs(orderIDs []uint) ([]*gptdomain.Task, error)
+}
+
+// OrderSummary 订单展示快照，供后台任务 / 收款行列表补挂只读字段。
+type OrderSummary struct {
+	OrderNo  string
+	SKUCode  string
+	Amount   string
+	Currency string
+	PaidAt   *time.Time
+}
+
+// OrderSummaryReader 按父订单 ID 批量读取订单展示快照；一次 IN 查询，避免列表内 N+1 回查。
+type OrderSummaryReader interface {
+	GetOrderSummariesByIDs(orderIDs []uint) (map[uint]OrderSummary, error)
 }
 
 // ContactRevealer 联系方式解密窄端口；仅后台授权审计场景调用。
@@ -66,18 +81,13 @@ type RechargeQueryService interface {
 	Poll(ctx context.Context, taskID uint, attempt uint64) error
 }
 
-// OrderPaidAtReader 按父订单 ID 读取支付时间（只读）；供后台待跟进标记实时计算，不落库状态。
-type OrderPaidAtReader interface {
-	GetOrderPaidAt(orderID uint) (*time.Time, error)
-}
-
 // followUpThreshold 付款后超过该时长仍等待授权即标为待跟进；按 paid_at 实时计算。
 const followUpThreshold = 3 * time.Hour
 
 // AdminHandler 订阅充值后台入口（订单 / 收款行 / 退款）。
 type AdminHandler struct {
 	store    AdminReadStore
-	paidAt   OrderPaidAtReader
+	orders   OrderSummaryReader
 	revealer ContactRevealer
 	auditor  AuditRecorder
 	refunds  RechargeRefundService
@@ -86,30 +96,45 @@ type AdminHandler struct {
 }
 
 // NewAdminHandler 构造后台处理器；缺服务时对应入口按停卖拒绝。
-func NewAdminHandler(store AdminReadStore, paidAt OrderPaidAtReader, revealer ContactRevealer, auditor AuditRecorder,
+func NewAdminHandler(store AdminReadStore, orders OrderSummaryReader, revealer ContactRevealer, auditor AuditRecorder,
 	refunds RechargeRefundService, query RechargeQueryService, reviews ReviewService) *AdminHandler {
-	return &AdminHandler{store: store, paidAt: paidAt, revealer: revealer, auditor: auditor,
+	return &AdminHandler{store: store, orders: orders, revealer: revealer, auditor: auditor,
 		refunds: refunds, query: query, reviews: reviews}
 }
 
 // ListTasks 分页列出充值任务（support / integration / finance 只读）。
+// 筛选：status / contact（按联系方式检索索引精确匹配）/ created_from / created_to（闭区间，RFC3339）。
 func (h *AdminHandler) ListTasks(c *gin.Context) {
 	if h.store == nil {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
 		return
 	}
-	afterID, _ := strconv.ParseUint(strings.TrimSpace(c.Query("after_id")), 10, 64)
-	tasks, err := h.store.ListTasks(uint(afterID), 50)
+	page, pageSize := parsePaging(c)
+	createdFrom, createdTo, ok := parseTimeRange(c)
+	if !ok {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+		return
+	}
+	filter := gptcontract.TaskListFilter{
+		Status:      strings.TrimSpace(c.Query("status")),
+		Contact:     strings.TrimSpace(c.Query("contact")),
+		CreatedFrom: createdFrom,
+		CreatedTo:   createdTo,
+		Page:        page,
+		PageSize:    pageSize,
+	}
+	tasks, total, err := h.store.ListTasksFiltered(filter)
 	if err != nil {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_fetch_failed", err)
 		return
 	}
+	summaries := h.batchOrderSummaries(parentOrderIDs(tasks))
 	now := time.Now().UTC()
 	views := make([]gin.H, 0, len(tasks))
 	for _, task := range tasks {
-		views = append(views, taskView(task, h.paidAtOf(task), now))
+		views = append(views, taskView(task, summaries[parentOrderID(task)], now))
 	}
-	response.Success(c, views)
+	response.SuccessWithPage(c, views, response.BuildPagination(page, pageSize, total))
 }
 
 // GetTask 按主键读取任务详情；联系方式默认掩码。
@@ -118,19 +143,95 @@ func (h *AdminHandler) GetTask(c *gin.Context) {
 	if !ok {
 		return
 	}
-	response.Success(c, taskView(task, h.paidAtOf(task), time.Now().UTC()))
+	summaries := h.batchOrderSummaries([]uint{parentOrderID(task)})
+	response.Success(c, taskView(task, summaries[parentOrderID(task)], time.Now().UTC()))
 }
 
-// paidAtOf 按父订单 ID 读取支付时间；缺读取端口 / 无父单 / 查询失败一律返回 nil（不抛错）。
-func (h *AdminHandler) paidAtOf(task *gptdomain.Task) *time.Time {
-	if task == nil || task.ParentOrderID == nil || h.paidAt == nil {
-		return nil
+// parsePaging 解析 page / page_size；页码 ≥1，页大小默认 20、上限 100，越界收敛。
+func parsePaging(c *gin.Context) (int, int) {
+	page, _ := strconv.ParseInt(strings.TrimSpace(c.Query("page")), 10, 64)
+	pageSize, _ := strconv.ParseInt(strings.TrimSpace(c.Query("page_size")), 10, 64)
+	if page < 1 {
+		page = 1
 	}
-	paidAt, err := h.paidAt.GetOrderPaidAt(*task.ParentOrderID)
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+	return int(page), int(pageSize)
+}
+
+// parseTimeRange 解析 created_from / created_to（RFC3339，闭区间）；任一非法返回 false。
+func parseTimeRange(c *gin.Context) (*time.Time, *time.Time, bool) {
+	var from, to *time.Time
+	if raw := strings.TrimSpace(c.Query("created_from")); raw != "" {
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return nil, nil, false
+		}
+		from = &t
+	}
+	if raw := strings.TrimSpace(c.Query("created_to")); raw != "" {
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return nil, nil, false
+		}
+		to = &t
+	}
+	return from, to, true
+}
+
+func parentOrderID(task *gptdomain.Task) uint {
+	if task == nil || task.ParentOrderID == nil {
+		return 0
+	}
+	return *task.ParentOrderID
+}
+
+func parentOrderIDs(tasks []*gptdomain.Task) []uint {
+	ids := make([]uint, 0, len(tasks))
+	for _, task := range tasks {
+		if id := parentOrderID(task); id != 0 {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// batchOrderSummaries 一次批量读取订单展示快照；端口缺失 / 批量查询失败返回空表，
+// 列表不因此整体失败。
+func (h *AdminHandler) batchOrderSummaries(ids []uint) map[uint]OrderSummary {
+	if h.orders == nil || len(ids) == 0 {
+		return map[uint]OrderSummary{}
+	}
+	summaries, err := h.orders.GetOrderSummariesByIDs(ids)
 	if err != nil {
-		return nil
+		return map[uint]OrderSummary{}
 	}
-	return paidAt
+	if summaries == nil {
+		return map[uint]OrderSummary{}
+	}
+	return summaries
+}
+
+// batchTasksByParent 按父订单 ID 批量反查任务，供收款行补挂嵌套任务视图。
+func (h *AdminHandler) batchTasksByParent(orderIDs []uint) map[uint]*gptdomain.Task {
+	if h.store == nil || len(orderIDs) == 0 {
+		return map[uint]*gptdomain.Task{}
+	}
+	tasks, err := h.store.ListTasksByParentOrderIDs(orderIDs)
+	if err != nil {
+		return map[uint]*gptdomain.Task{}
+	}
+	by := make(map[uint]*gptdomain.Task, len(tasks))
+	for _, task := range tasks {
+		if id := parentOrderID(task); id != 0 {
+			by[id] = task
+		}
+	}
+	return by
 }
 
 // RevealContact 留痕读取联系方式明文：先落审计，审计失败 / 解密失败一律
@@ -214,18 +315,47 @@ func (h *AdminHandler) Review(c *gin.Context) {
 }
 
 // ListReceipts 分页列出收款行（finance）。
+// 筛选：disposition / trade_no（精确）/ created_from / created_to（闭区间，RFC3339）。
 func (h *AdminHandler) ListReceipts(c *gin.Context) {
 	if h.store == nil {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
 		return
 	}
-	afterID, _ := strconv.ParseUint(strings.TrimSpace(c.Query("after_id")), 10, 64)
-	receipts, err := h.store.ListReceipts(uint(afterID), 50)
+	page, pageSize := parsePaging(c)
+	createdFrom, createdTo, ok := parseTimeRange(c)
+	if !ok {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+		return
+	}
+	filter := gptcontract.ReceiptListFilter{
+		Disposition: strings.TrimSpace(c.Query("disposition")),
+		TradeNo:     strings.TrimSpace(c.Query("trade_no")),
+		CreatedFrom: createdFrom,
+		CreatedTo:   createdTo,
+		Page:        page,
+		PageSize:    pageSize,
+	}
+	receipts, total, err := h.store.ListReceiptsFiltered(filter)
 	if err != nil {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_fetch_failed", err)
 		return
 	}
-	response.Success(c, receiptViews(receipts))
+	orderIDs := receiptOrderIDs(receipts)
+	summaries := h.batchOrderSummaries(orderIDs)
+	tasksByParent := h.batchTasksByParent(orderIDs)
+	now := time.Now().UTC()
+	response.SuccessWithPage(c, receiptViews(receipts, summaries, tasksByParent, now),
+		response.BuildPagination(page, pageSize, total))
+}
+
+func receiptOrderIDs(receipts []*gptdomain.Receipt) []uint {
+	ids := make([]uint, 0, len(receipts))
+	for _, receipt := range receipts {
+		if receipt != nil && receipt.OrderID != nil {
+			ids = append(ids, *receipt.OrderID)
+		}
+	}
+	return ids
 }
 
 // BeginRefund 认领收款行退款（finance）。
@@ -291,6 +421,7 @@ func (h *AdminHandler) withRefundProof(c *gin.Context, fn func(receiptID, adminI
 		EvidenceRef       string  `json:"evidence_ref"`
 		ChannelTerminated bool    `json:"channel_terminated"`
 		TerminationRef    string  `json:"termination_ref"`
+		VerifiedAt        string  `json:"verified_at"`
 	}
 	_ = c.ShouldBindJSON(&req)
 
@@ -301,13 +432,23 @@ func (h *AdminHandler) withRefundProof(c *gin.Context, fn func(receiptID, adminI
 		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
 		return
 	}
+	// verified_at 可选：前端传了就按 RFC3339 校验，非法 400；缺省回落服务端当前时间。
+	verifiedAt := time.Now().UTC()
+	if raw := strings.TrimSpace(req.VerifiedAt); raw != "" {
+		parsed, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+			return
+		}
+		verifiedAt = parsed
+	}
 	proof := gptcontract.RefundProof{
 		RefundRequestNo:   strings.TrimSpace(req.RefundRequestNo),
 		OperatorID:        c.GetUint("admin_id"),
 		OriginalTradeNo:   strings.TrimSpace(req.OriginalTradeNo),
 		Amount:            money.FromDecimal(amountDec),
 		Currency:          currency,
-		VerifiedAt:        time.Now().UTC(),
+		VerifiedAt:        verifiedAt,
 		ChannelRefundNo:   req.ChannelRefundNo,
 		EvidenceRef:       strings.TrimSpace(req.EvidenceRef),
 		ChannelTerminated: req.ChannelTerminated,
@@ -343,41 +484,54 @@ func (h *AdminHandler) loadReceiptID(c *gin.Context) (uint, bool) {
 	return uint(id), true
 }
 
-func taskView(task *gptdomain.Task, paidAt *time.Time, now time.Time) gin.H {
+func taskView(task *gptdomain.Task, summary OrderSummary, now time.Time) gin.H {
 	if task == nil {
 		return gin.H{}
 	}
-	contact := "••••"
 	var paidAtJSON any
-	if paidAt != nil {
-		paidAtJSON = paidAt.UTC()
+	if summary.PaidAt != nil {
+		paidAtJSON = summary.PaidAt.UTC()
 	}
 	// 满 3 小时仍等待授权 → 待跟进；按 paid_at 实时计算，不落库状态。
-	needsFollowUp := paidAt != nil &&
+	needsFollowUp := summary.PaidAt != nil &&
 		task.Status == gptdomain.StatusAwaitingAuth &&
-		now.Sub(paidAt.UTC()) >= followUpThreshold
+		now.Sub(summary.PaidAt.UTC()) >= followUpThreshold
 	return gin.H{
 		"id":              task.ID,
 		"parent_order_id": task.ParentOrderID,
 		"child_order_id":  task.ChildOrderID,
+		"order_no":        summary.OrderNo,
+		"sku":             summary.SKUCode,
+		"amount":          summary.Amount,
+		"currency":        summary.Currency,
 		"status":          task.Status,
 		"reason":          task.Reason,
 		"attempt_no":      task.AttemptNo,
 		"merchant_id":     task.MerchantID,
 		"upstream_uuid":   task.UpstreamUUID,
-		"contact":         contact,
+		"contact":         "••••",
 		"frozen_reason":   task.FrozenReason,
+		"next_action_at":  task.NextActionAt,
 		"paid_at":         paidAtJSON,
 		"needs_follow_up": needsFollowUp,
 		"created_at":      task.CreatedAt,
 	}
 }
 
-func receiptViews(receipts []*gptdomain.Receipt) []gin.H {
+func receiptViews(receipts []*gptdomain.Receipt, summaries map[uint]OrderSummary, tasksByParent map[uint]*gptdomain.Task, now time.Time) []gin.H {
 	views := make([]gin.H, 0, len(receipts))
 	for _, receipt := range receipts {
 		if receipt == nil {
 			continue
+		}
+		var summary OrderSummary
+		var taskJSON any
+		if receipt.OrderID != nil {
+			orderID := *receipt.OrderID
+			summary = summaries[orderID]
+			if task, ok := tasksByParent[orderID]; ok {
+				taskJSON = taskView(task, summary, now)
+			}
 		}
 		views = append(views, gin.H{
 			"id":                receipt.ID,
@@ -387,6 +541,8 @@ func receiptViews(receipts []*gptdomain.Receipt) []gin.H {
 			"gateway_order_no":  receipt.GatewayOrderNo,
 			"payment_id":        receipt.PaymentID,
 			"order_id":          receipt.OrderID,
+			"order_no":          summary.OrderNo,
+			"sku":               summary.SKUCode,
 			"amount":            receipt.Amount,
 			"currency":          receipt.Currency,
 			"disposition":       receipt.Disposition,
@@ -394,6 +550,7 @@ func receiptViews(receipts []*gptdomain.Receipt) []gin.H {
 			"proof_kind":        receipt.ProofKind,
 			"refund_request_no": receipt.RefundRequestNo,
 			"channel_refund_no": receipt.ChannelRefundNo,
+			"task":              taskJSON,
 			"created_at":        receipt.CreatedAt,
 		})
 	}

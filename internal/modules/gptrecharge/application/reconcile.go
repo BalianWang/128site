@@ -86,6 +86,8 @@ type ReconcileService struct {
 
 // NewReconcileService 构造补偿扫描服务；缺省时钟取 UTC 当前时间。
 func NewReconcileService(opts ReconcileOptions) *ReconcileService {
+	requireNonNil(opts.Store, "store")
+	requireNonNil(opts.Coordinator, "coordinator")
 	now := opts.Now
 	if now == nil {
 		now = time.Now().UTC

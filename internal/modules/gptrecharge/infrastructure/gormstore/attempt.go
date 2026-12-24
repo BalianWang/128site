@@ -64,7 +64,7 @@ func (s *Store) ClaimSubmit(id uint, expectedVersion uint64, attemptNo int, idem
 			return nil
 		}
 
-		dedup := fmt.Sprintf("submit:%d:%d", id, attemptNo)
+		dedup := dedupKeyFor(fmt.Sprintf("submit:%d:%d", id, attemptNo))
 		event := gptdomain.Event{
 			TaskID:     id,
 			AttemptNo:  task.AttemptNo,
@@ -297,7 +297,7 @@ func (s *Store) FreezeLateEvidence(id uint, attemptNo int, reason, evidenceRef s
 		}
 
 		// 1. 证据事件先落库：仅脱敏字段，按 task+attempt 去重；重复迟到回执不重复写。
-		dedup := fmt.Sprintf("late:%d:%d", id, attemptNo)
+		dedup := dedupKeyFor(fmt.Sprintf("late:%d:%d", id, attemptNo))
 		event := gptdomain.Event{
 			TaskID:      id,
 			AttemptNo:   attemptNo,

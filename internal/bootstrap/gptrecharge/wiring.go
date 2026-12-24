@@ -63,6 +63,10 @@ func Assemble(c *container.Container) error {
 		strings.TrimSpace(cfg.MerchantAPIKey) == "" {
 		return fmt.Errorf("%w: product_id / merchant_base_url / merchant_api_key 均不得为空", errWiringConfigMissing)
 	}
+	// 注意：epay_channel_id 不在 gptrecharge 装配层校验。支付建单链路
+	// payment/gptrecharge.resolveChannel 在 EpayChannelID==0 或渠道未启用/非法时
+	// 返回 ErrRechargeChannel fail-closed；配置缺失即停卖（无法生成支付单），
+	// 不在装配期拒绝进程启动。
 	if !gptcontract.KnownRechargeVersion(strings.TrimSpace(cfg.EpayVersion)) {
 		return fmt.Errorf("%w: unsupported epay version %q", errWiringConfigMissing, cfg.EpayVersion)
 	}
@@ -108,11 +112,12 @@ func Assemble(c *container.Container) error {
 
 	reader := &orderSnapshotReader{orders: c.OrderStore}
 	cards := &rechargeCards{secrets: cardsecretgormstore.NewRechargeStore(gormdb.DB)}
-	alerts := &alertSink{}
+	alerts := &alertSink{store: store, orders: c.OrderStore}
 
 	access := gptapplication.NewService(gptapplication.Options{
 		Store:          store,
 		Reader:         reader,
+		AESSecret:      cfg.AESSecret,
 		IndexSecret:    cfg.ContactIndexSecret,
 		RecoverySecret: cfg.RecoveryCodeSecret,
 	})
@@ -180,7 +185,6 @@ func Assemble(c *container.Container) error {
 
 	c.GptRechargeStore = store
 	c.GptRechargeCoordinator = coordinator
-	c.GptRechargeMerchant = merchantClient
 	c.GptRechargeAccess = access
 	c.GptRechargeAuthorize = authorize
 	c.GptRechargeSubmit = submit
@@ -204,11 +208,11 @@ func New(c *container.Container) Handlers {
 	var accessHandler *gpthttp.Handler
 	var admin *gpthttp.AdminHandler
 	if c.Config.GptRecharge.Enabled {
-		accessHandler = gpthttp.NewHandler(c.GptRechargeAccess, nil)
 		resolver := &orderNoResolver{}
 		if concrete, ok := c.OrderStore.(*ordergormstore.Store); ok {
 			resolver.store = concrete
 		}
+		accessHandler = gpthttp.NewHandler(c.GptRechargeAccess, resolver, nil)
 		plans := &rechargePlanCatalog{
 			skus:      c.ProductSKURepo,
 			productID: c.OrderService.RechargeProductID(),
@@ -227,7 +231,7 @@ func New(c *container.Container) Handlers {
 		)
 		admin = gpthttp.NewAdminHandler(
 			c.GptRechargeStore,
-			&orderPaidAtReader{store: c.OrderStore},
+			&orderSummaryReader{store: c.OrderStore},
 			c.GptRechargeStore,
 			&auditRevealSink{svc: c.AuthzAuditService},
 			c.GptRechargeRefund,
@@ -273,23 +277,35 @@ func (r *orderNoResolver) GetAnyByOrderNo(orderNo string) (*orderdomain.Order, e
 	return r.store.GetAnyByOrderNo(orderNo)
 }
 
-// orderPaidAtReader 把订单仓储适配为后台读取支付时间的窄端口；缺仓储或订单不存在返回 nil。
-type orderPaidAtReader struct {
+// orderSummaryReader 把订单仓储适配为后台批量读取订单展示快照的窄端口；
+// 一次 IN 查询回填 order_no / sku / amount / currency / paid_at，避免列表内 N+1。
+type orderSummaryReader struct {
 	store ordercontract.Store
 }
 
-func (r *orderPaidAtReader) GetOrderPaidAt(orderID uint) (*time.Time, error) {
-	if r == nil || r.store == nil {
-		return nil, nil
+func (r *orderSummaryReader) GetOrderSummariesByIDs(orderIDs []uint) (map[uint]gpthttp.OrderSummary, error) {
+	if r == nil || r.store == nil || len(orderIDs) == 0 {
+		return map[uint]gpthttp.OrderSummary{}, nil
 	}
-	order, err := r.store.GetByID(orderID)
+	orders, err := r.store.GetByIDs(orderIDs)
 	if err != nil {
 		return nil, err
 	}
-	if order == nil {
-		return nil, nil
+	out := make(map[uint]gpthttp.OrderSummary, len(orders))
+	for _, order := range orders {
+		summary := gpthttp.OrderSummary{
+			OrderNo:  order.OrderNo,
+			Currency: order.Currency,
+			PaidAt:   order.PaidAt,
+			// 金额以 decimal String() 输出定长字符串，不经 float64 中转。
+			Amount: order.OnlinePaidAmount.Decimal.String(),
+		}
+		if len(order.Items) > 0 {
+			summary.SKUCode = skuCode(order.Items[0].SKUSnapshotJSON)
+		}
+		out[order.ID] = summary
 	}
-	return order.PaidAt, nil
+	return out, nil
 }
 
 // orderSnapshotReader 把订单仓储只读适配为充值访问快照端口。
@@ -404,10 +420,24 @@ func (r *rechargeCards) ReservedRechargeCard(childID uint) (gptcontract.Reserved
 }
 
 // alertSink 缺通知出口时的兜底告警：只保留本地日志证据，不产生外部副作用。
-type alertSink struct{}
+// store / orders 仅用于在告警时补登订单号，便于跨表排查；解析失败不影响告警本身。
+type alertSink struct {
+	store  gptcontract.Store
+	orders ordercontract.Store
+}
 
-func (alertSink) AlertRecharge(kind string, taskID uint, attemptNo int, detail string) {
-	logger.Warnw("gpt_recharge_alert", "kind", kind, "task_id", taskID, "attempt", attemptNo, "detail", detail)
+func (a *alertSink) AlertRecharge(kind string, taskID uint, attemptNo int, detail string) {
+	orderNo := ""
+	if a != nil && a.store != nil && taskID != 0 {
+		if task, err := a.store.GetTaskByID(taskID); err == nil && task != nil &&
+			task.ParentOrderID != nil && a.orders != nil {
+			if order, err := a.orders.GetByID(*task.ParentOrderID); err == nil && order != nil {
+				orderNo = order.OrderNo
+			}
+		}
+	}
+	logger.Warnw("gpt_recharge_alert", "kind", kind, "task_id", taskID, "attempt", attemptNo,
+		"order_no", orderNo, "detail", detail)
 }
 
 // 编译期确保装配结果满足领域端口。
@@ -416,6 +446,3 @@ var (
 	_ gptcontract.OrderSnapshotReader = (*orderSnapshotReader)(nil)
 	_ gptcontract.AlertSink           = (*alertSink)(nil)
 )
-
-// 保留 context 引用避免未使用导入；ReadyForSale 入口使用。
-var _ = context.Background

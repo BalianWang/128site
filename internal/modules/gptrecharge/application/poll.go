@@ -58,6 +58,8 @@ type PollService struct {
 
 // NewPollService 构造查询 / 落账编排服务；缺省时钟取本地当前时间。
 func NewPollService(opts PollOptions) *PollService {
+	requireNonNil(opts.Store, "store")
+	requireNonNil(opts.Merchant, "merchant")
 	now := opts.Now
 	if now == nil {
 		now = time.Now
@@ -256,12 +258,6 @@ func (s *PollService) dispatch(task *gptdomain.Task, result gptcontract.Result, 
 	}
 }
 
-// reviewTerminalStatuses 已终态任务不再登记人工复核结论。
-var reviewTerminalStatuses = map[gptdomain.Status]struct{}{
-	gptdomain.StatusSucceeded: {},
-	gptdomain.StatusClosed:    {},
-}
-
 // RecordReview 登记后台人工复核结论；任务不存在、已终态或原因为空时拒绝。
 func (s *PollService) RecordReview(taskID uint, reason, evidenceRef, operator string) error {
 	reason = strings.TrimSpace(reason)
@@ -275,7 +271,7 @@ func (s *PollService) RecordReview(taskID uint, reason, evidenceRef, operator st
 	if task == nil {
 		return ErrReviewInvalid
 	}
-	if _, terminal := reviewTerminalStatuses[task.Status]; terminal {
+	if gptdomain.IsTerminalReview(task.Status) {
 		return ErrReviewInvalid
 	}
 	now := s.now().UTC()

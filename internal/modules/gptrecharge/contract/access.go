@@ -12,20 +12,22 @@ type Actor struct {
 
 // SafeSummary 是充值单对外只暴露的安全摘要；未验证访问权时不返回详情。
 type SafeSummary struct {
-	OrderNo        string
-	SKUCode        string
-	Amount         string
-	Currency       string
-	Status         string
-	ExpiresAt      *time.Time
-	AllowedActions []string
+	OrderNo        string     `json:"order_no"`
+	SKUCode        string     `json:"sku_code"`
+	Amount         string     `json:"amount"`
+	Currency       string     `json:"currency"`
+	Status         string     `json:"status"`
+	ExpiresAt      *time.Time `json:"expires_at"`
+	AllowedActions []string   `json:"allowed_actions"`
+	ContactMasked  string     `json:"contact_masked,omitempty"`
+	TargetMasked   string     `json:"target_masked,omitempty"`
 }
 
 // RecoveryResult 是找回成功后的会话结果：父订单 ID 与提升后的访问版本，
 // 传输层据此刷新目标设备访问 Cookie。
 type RecoveryResult struct {
-	OrderID       uint
-	AccessVersion uint64
+	OrderID       uint   `json:"order_id"`
+	AccessVersion uint64 `json:"access_version"`
 }
 
 // OrderSnapshot 是订单侧只读端口返回的订单快照，只含安全展示字段。

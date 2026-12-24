@@ -9,9 +9,9 @@ import (
 	"strings"
 )
 
-// TokenCookie 是 CSRF 令牌 Cookie 名；TokenHeader 是浏览器回带令牌的请求头。
+// TokenHeader 是浏览器回带 CSRF 令牌的请求头。令牌经签发响应体下发，
+// 不落 Cookie，故不存在 Cookie 名常量。
 const (
-	TokenCookie = "gpt_recharge_csrf"
 	TokenHeader = "X-CSRF-Token"
 )
 

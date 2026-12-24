@@ -22,6 +22,9 @@ import (
 
 const testSubmitSecret = "test-recharge-submit-secret-with-32-bytes-0123456789"
 
+// testOwnerActor 与 seedSubmitTask 落库的租户 / 摘要 / 版本一致，用于归属校验放行路径。
+var testOwnerActor = gptcontract.Actor{TenantID: "main.example.test", BrowserDigest: "digest-A", AccessVersion: 0}
+
 func setupSubmitDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	dsn := fmt.Sprintf("file:gpt_submit_%d?mode=memory&cache=shared", time.Now().UnixNano())
@@ -142,6 +145,13 @@ func (f *manualReviewFailStore) MarkManualReview(_ uint, _ uint64, _ int, _, _ s
 // ---- 种子 ----
 
 func ptr[T any](v T) *T { return &v }
+
+func derefStr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
 
 func seedSubmitTask(t *testing.T, db *gorm.DB, spec struct {
 	status    gptdomain.Status
@@ -530,7 +540,7 @@ func TestRechargeSubmit(t *testing.T) {
 			target    bool
 		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1008, childID: 2008, grant: false, target: true})
 
-		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID); err != nil {
+		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID, testOwnerActor); err != nil {
 			t.Fatalf("account change must succeed: %v", err)
 		}
 		reloaded := reloadSubmitTask(t, db, task.ID)
@@ -563,7 +573,7 @@ func TestRechargeSubmit(t *testing.T) {
 			target    bool
 		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1009, childID: 2009, grant: true, target: true})
 
-		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID, testOwnerActor); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
 			t.Fatalf("missing local fact must be denied, got %v", err)
 		}
 		reloaded := reloadSubmitTask(t, db, task.ID)
@@ -592,7 +602,7 @@ func TestRechargeSubmit(t *testing.T) {
 			Update("upstream_uuid", "UP-11").Error; err != nil {
 			t.Fatalf("seed uuid: %v", err)
 		}
-		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID, testOwnerActor); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
 			t.Fatalf("existing order must be denied, got %v", err)
 		}
 		if reloaded := reloadSubmitTask(t, db, task.ID); reloaded.AttemptNo != 1 || reloaded.UpstreamUUID == nil {
@@ -611,7 +621,7 @@ func TestRechargeSubmit(t *testing.T) {
 			grant     bool
 			target    bool
 		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1012, childID: 2012, grant: false, target: false})
-		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID, testOwnerActor); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
 			t.Fatalf("consumed card must be denied, got %v", err)
 		}
 		if reloaded := reloadSubmitTask(t, db, task.ID); reloaded.AttemptNo != 1 {
@@ -630,7 +640,7 @@ func TestRechargeSubmit(t *testing.T) {
 			grant     bool
 			target    bool
 		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1013, childID: 2013, grant: true, target: false})
-		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID, testOwnerActor); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
 			t.Fatalf("active grant must be denied, got %v", err)
 		}
 		reloaded := reloadSubmitTask(t, db, task.ID)
@@ -650,11 +660,50 @@ func TestRechargeSubmit(t *testing.T) {
 			grant     bool
 			target    bool
 		}{status: gptdomain.StatusSubmitting, attemptNo: 1, parentID: 1014, childID: 2014, grant: false, target: false})
-		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+		if err := svc.RequestAccountChange(ctx, *task.ParentOrderID, testOwnerActor); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
 			t.Fatalf("in-flight attempt must be denied, got %v", err)
 		}
 		if reloaded := reloadSubmitTask(t, db, task.ID); reloaded.AttemptNo != 1 || reloaded.Status != gptdomain.StatusSubmitting {
 			t.Fatalf("row must remain unchanged after denial: %+v", reloaded)
+		}
+	})
+
+	t.Run("account_change_rejected_when_actor_mismatched_with_zero_side_effect", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{}
+		svc := newSubmitService(db, merchant, &fakeSubmitGate{enabled: true, slot: true},
+			&fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 31, SKUID: 41, CardKey: "PLUS-cdk-i1"}}, nil)
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1016, childID: 2016, grant: true, target: true})
+
+		before := reloadSubmitTask(t, db, task.ID)
+		denied := []gptcontract.Actor{
+			{TenantID: "main.example.test", BrowserDigest: "digest-B", AccessVersion: 0},  // 摘要不符
+			{TenantID: "main.example.test", BrowserDigest: "digest-A", AccessVersion: 1},  // 版本过期
+			{TenantID: "other.example.test", BrowserDigest: "digest-A", AccessVersion: 0}, // 租户不符
+		}
+		for _, actor := range denied {
+			err := svc.RequestAccountChange(ctx, *task.ParentOrderID, actor)
+			if !errors.Is(err, gptapplication.ErrAccessDenied) {
+				t.Fatalf("actor %+v must be denied with ErrAccessDenied, got %v", actor, err)
+			}
+			if merchant.calls() != 0 {
+				t.Fatalf("denied actor must not call merchant, calls=%d", merchant.calls())
+			}
+			after := reloadSubmitTask(t, db, task.ID)
+			if after.AttemptNo != before.AttemptNo || after.Status != before.Status ||
+				after.GrantRefCiphertext != before.GrantRefCiphertext ||
+				derefStr(after.ChallengeDigest) != derefStr(before.ChallengeDigest) ||
+				derefStr(after.TargetDigest) != derefStr(before.TargetDigest) ||
+				derefStr(after.TargetAccountID) != derefStr(before.TargetAccountID) {
+				t.Fatalf("zero side effect violated for actor %+v:\nbefore=%+v\nafter=%+v", actor, before, after)
+			}
 		}
 	})
 

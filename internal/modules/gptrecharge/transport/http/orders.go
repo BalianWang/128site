@@ -39,9 +39,10 @@ type AuthorizeService interface {
 }
 
 // ChangeAccountService 安全换号用例窄端口。parentOrderID 为充值父订单 ID，
-// 任务由应用层按父订单定位；证据布尔由服务端复核本地事实生成。
+// 任务由应用层按父订单定位；actor 为访问主体，归属双校验在服务层完成；
+// 证据布尔由服务端复核本地事实生成。
 type ChangeAccountService interface {
-	RequestAccountChange(ctx context.Context, parentOrderID uint) error
+	RequestAccountChange(ctx context.Context, parentOrderID uint, actor gptcontract.Actor) error
 }
 
 // SaleGate 开售闸门；下单 / 发起支付前必须通过。
@@ -325,7 +326,8 @@ func (h *StorefrontHandler) ChangeAccount(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := h.changes.RequestAccountChange(c.Request.Context(), order.ID); err != nil {
+	actor := ActorFromCookie(c, defaultSiteID)
+	if err := h.changes.RequestAccountChange(c.Request.Context(), order.ID, actor); err != nil {
 		h.mapAuthorizeError(c, err)
 		return
 	}
