@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	"github.com/dujiao-next/internal/logger"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
@@ -119,16 +120,18 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 			return gptcontract.ErrRefundAlreadyPending
 		}
 
+		var task *gptdomain.Task
+		var order *orderdomain.Order
 		// 异常款不冲订单、不动任务；仅已归属正常实收进入退款审核链路。
 		if receipt.Disposition == gptdomain.ReceiptDispositionAttributed {
-			task, err := rs.GetTaskByParentOrderID(safeUint(receipt.OrderID))
+			task, err = rs.GetTaskByParentOrderID(safeUint(receipt.OrderID))
 			if err != nil {
 				return err
 			}
 			if task == nil || !gptapplication.RefundEligible(task) {
 				return gptcontract.ErrRefundNotEligible
 			}
-			order, err := tx.Orders().GetByIDForUpdate(safeUint(receipt.OrderID))
+			order, err = tx.Orders().GetByIDForUpdate(safeUint(receipt.OrderID))
 			if err != nil {
 				return err
 			}
@@ -146,6 +149,12 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 				return gptcontract.ErrRefundNotEligible
 			}
 		}
+		logger.Infow("gpt_recharge_refund_claimed",
+			"order_no", orderNoOrFallback(order),
+			"task_id", taskIDOrZero(task),
+			"receipt_id", receipt.ID,
+			"trade_no", receipt.ChannelTradeNo,
+		)
 		return nil
 	})
 	if err != nil {
@@ -201,15 +210,17 @@ func (s *RechargeRefundService) ConfirmRefund(receiptID, adminID uint, proof gpt
 		principal, feeRefunded, feeRefundAmount, gross := gptapplication.RefundSnapshot(
 			payment.Amount.Decimal, payment.FeeAmount.Decimal, payment.FeePolicy)
 
+		var order *orderdomain.Order
+		var task *gptdomain.Task
 		if receipt.Disposition == gptdomain.ReceiptDispositionAttributed {
-			order, err := tx.Orders().GetByIDForUpdate(safeUint(receipt.OrderID))
+			order, err = tx.Orders().GetByIDForUpdate(safeUint(receipt.OrderID))
 			if err != nil {
 				return err
 			}
 			if order == nil || order.BizType != constants.FulfillmentTypeGPTRecharge {
 				return gptcontract.ErrRefundNotEligible
 			}
-			task, err := rs.GetTaskByParentOrderID(order.ID)
+			task, err = rs.GetTaskByParentOrderID(order.ID)
 			if err != nil {
 				return err
 			}
@@ -229,8 +240,16 @@ func (s *RechargeRefundService) ConfirmRefund(receiptID, adminID uint, proof gpt
 			}
 		}
 		// 异常款：不写订单账本、不动任务与卡，仅登记收款行退款事实。
-
-		return rs.ConfirmReceiptRefund(receipt, proof.ChannelRefundNo, now)
+		if err := rs.ConfirmReceiptRefund(receipt, proof.ChannelRefundNo, now); err != nil {
+			return err
+		}
+		logger.Infow("gpt_recharge_refund_confirmed",
+			"order_no", orderNoOrFallback(order),
+			"task_id", taskIDOrZero(task),
+			"receipt_id", receipt.ID,
+			"trade_no", receipt.ChannelTradeNo,
+		)
+		return nil
 	})
 }
 
@@ -290,12 +309,25 @@ func (s *RechargeRefundService) RecordReversal(receiptID, adminID uint, proof gp
 				return gptcontract.ErrRefundNotEligible
 			}
 		}
+		order, err := tx.Orders().GetByIDForUpdate(safeUint(receipt.OrderID))
+		if err != nil {
+			return err
+		}
 		var channelRefundNo *string
 		if proof.ChannelRefundNo != nil {
 			refundNo := strings.TrimSpace(*proof.ChannelRefundNo)
 			channelRefundNo = &refundNo
 		}
-		return rs.MarkReceiptReversed(receipt, strValue(channelRefundNo), proof.EvidenceRef, now)
+		if err := rs.MarkReceiptReversed(receipt, strValue(channelRefundNo), proof.EvidenceRef, now); err != nil {
+			return err
+		}
+		logger.Warnw("gpt_recharge_reversal_recorded",
+			"order_no", orderNoOrFallback(order),
+			"task_id", taskIDOrZero(task),
+			"receipt_id", receipt.ID,
+			"trade_no", receipt.ChannelTradeNo,
+		)
+		return nil
 	})
 }
 
@@ -349,7 +381,20 @@ func (s *RechargeRefundService) ResolveUnpaidRefund(receiptID, adminID uint, pro
 		if !advanced {
 			return gptcontract.ErrRefundNotEligible
 		}
-		return rs.ResolveUnpaidReceiptRefund(receipt, restoreTo, now)
+		if err := rs.ResolveUnpaidReceiptRefund(receipt, restoreTo, now); err != nil {
+			return err
+		}
+		order, err := tx.Orders().GetByIDForUpdate(safeUint(receipt.OrderID))
+		if err != nil {
+			return err
+		}
+		logger.Infow("gpt_recharge_refund_resolved",
+			"order_no", orderNoOrFallback(order),
+			"task_id", task.ID,
+			"receipt_id", receipt.ID,
+			"trade_no", receipt.ChannelTradeNo,
+		)
+		return nil
 	})
 }
 
@@ -446,7 +491,16 @@ func (s *RechargeRefundService) refundedGross(orders ordercontract.Store, orderI
 	return sum, nil
 }
 
-// inFlightRefundGross 汇总同父单其他在途退款收款行的实收；排除当前收款行自身。
+// settledRefundDispositions 已落账 / 已冲正 / 已解冻的收款行处置：不再计入在途汇总，
+// 避免已退款金额同时进入账本与在途口径，保守多算误挡第二笔合法退款。
+var settledRefundDispositions = map[string]bool{
+	gptcontract.ReceiptDispositionRefunded:        true,
+	gptcontract.ReceiptDispositionReversed:        true,
+	gptcontract.ReceiptDispositionRefundCancelled: true,
+}
+
+// inFlightRefundGross 汇总同父单其他在途退款收款行的实收；排除当前收款行自身，
+// 也排除已落账（refunded）/已冲正（reversed）/已解冻（refund_cancelled）的行。
 func (s *RechargeRefundService) inFlightRefundGross(rs gptcontract.Store, orderID uint, currentReceiptID uint) (decimal.Decimal, error) {
 	if orderID == 0 {
 		return decimal.Zero, nil
@@ -458,6 +512,9 @@ func (s *RechargeRefundService) inFlightRefundGross(rs gptcontract.Store, orderI
 	sum := decimal.Zero
 	for _, r := range receipts {
 		if r == nil || r.ID == currentReceiptID || r.RefundRequestNo == nil {
+			continue
+		}
+		if settledRefundDispositions[r.Disposition] {
 			continue
 		}
 		sum = sum.Add(r.Amount.Decimal)
@@ -505,6 +562,21 @@ func safeUint(p *uint) uint {
 		return 0
 	}
 	return *p
+}
+
+// orderNoOrFallback 日志只记订单号；订单未加载（异常款路径）时回落空串，不记联系方式。
+func orderNoOrFallback(order *orderdomain.Order) string {
+	if order == nil {
+		return ""
+	}
+	return order.OrderNo
+}
+
+func taskIDOrZero(task *gptdomain.Task) uint {
+	if task == nil {
+		return 0
+	}
+	return task.ID
 }
 
 func strValue(p *string) string {

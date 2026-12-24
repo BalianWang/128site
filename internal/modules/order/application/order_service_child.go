@@ -537,11 +537,11 @@ func (s *OrderService) cancelSingleOrderInTx(tx ordercontract.Transaction, order
 
 // recheckRechargeExpiry 在写事务外按网关单号查证在途充值尝试；已核实到账则返回
 // 刷新后的订单并跳过关单；查证失败仍按原计划关单并保留对账，晚款走异常核实流程。
-func (s *OrderService) recheckRechargeExpiry(order *orderdomain.Order) (*orderdomain.Order, bool) {
+func (s *OrderService) recheckRechargeExpiry(ctx context.Context, order *orderdomain.Order) (*orderdomain.Order, bool) {
 	if order == nil || order.BizType != constants.FulfillmentTypeGPTRecharge || s.rechargeExpiryChecker == nil {
 		return nil, false
 	}
-	paid, err := s.rechargeExpiryChecker.RecheckRechargeOrderPending(context.Background(), order.ID)
+	paid, err := s.rechargeExpiryChecker.RecheckRechargeOrderPending(ctx, order.ID)
 	if err != nil {
 		logger.Warnw("recharge_expiry_recheck_failed", "order_id", order.ID, "error", err)
 		return nil, false
@@ -557,7 +557,7 @@ func (s *OrderService) recheckRechargeExpiry(order *orderdomain.Order) (*orderdo
 }
 
 // CancelExpiredOrder 超时取消订单
-func (s *OrderService) CancelExpiredOrder(orderID uint) (*orderdomain.Order, error) {
+func (s *OrderService) CancelExpiredOrder(ctx context.Context, orderID uint) (*orderdomain.Order, error) {
 	if orderID == 0 {
 		return nil, ErrOrderNotFound
 	}
@@ -578,7 +578,7 @@ func (s *OrderService) CancelExpiredOrder(orderID uint) (*orderdomain.Order, err
 	if order.ExpiresAt.After(now) {
 		return order, nil
 	}
-	if refreshed, ok := s.recheckRechargeExpiry(order); ok {
+	if refreshed, ok := s.recheckRechargeExpiry(ctx, order); ok {
 		return refreshed, nil
 	}
 	if err := s.cancelOrderWithChildren(order, true); err != nil {

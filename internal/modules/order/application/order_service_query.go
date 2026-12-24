@@ -1,6 +1,7 @@
 package application
 
 import (
+	"context"
 	"sort"
 	"strings"
 	"time"
@@ -87,7 +88,9 @@ func (s *OrderService) ensureOrderCanceledIfExpired(order *orderdomain.Order) er
 	if order.ExpiresAt.After(time.Now()) {
 		return nil
 	}
-	if refreshed, ok := s.recheckRechargeExpiry(order); ok {
+	// 读侧懒同步方法签名不携带 request ctx（既有契约）；主动查证在事务外执行，
+	// 取消传导以 worker 关单路径传入的 ctx 为准。
+	if refreshed, ok := s.recheckRechargeExpiry(context.Background(), order); ok {
 		*order = *refreshed
 		return nil
 	}

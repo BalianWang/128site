@@ -171,6 +171,7 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 		if onlineAmount.LessThanOrEqual(decimal.Zero) {
 			return ErrRechargeInvalid
 		}
+		now := time.Now()
 
 		// 核对全部未决尝试：只认有链接记录的查询会漏掉刚落库的 initiated 尝试，
 		// 必须遍历订单上的全部支付记录。已付终态优先；待决尝试取最新一笔。
@@ -188,6 +189,13 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 				reused = true
 				return nil
 			case constants.PaymentStatusInitiated, constants.PaymentStatusPending:
+				// 已被替换或已过期的待决尝试不得复用：落入新建分支生成新链接。
+				if p.SupersededAt != nil {
+					continue
+				}
+				if p.ExpiredAt != nil && !p.ExpiredAt.After(now) {
+					continue
+				}
 				pending = append(pending, p)
 			}
 		}
@@ -222,7 +230,6 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 		}
 		merchantID, _ := channel.ConfigJSON["merchant_id"].(string)
 		channelVersion, _ := channel.ConfigJSON["epay_version"].(string)
-		now := time.Now()
 		attempt = &paymentdomain.Payment{
 			OrderID:         orderID,
 			ChannelID:       channel.ID,

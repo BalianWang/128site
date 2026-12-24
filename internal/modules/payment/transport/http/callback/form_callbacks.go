@@ -49,7 +49,7 @@ func (h *Handler) handleAlipayCallback(c *gin.Context) bool {
 		return true
 	}
 
-	updated, err := h.service.HandleSyncCallback(channel, form, nil)
+	updated, err := h.service.HandleSyncCallback(c.Request.Context(), channel, form, nil)
 	if err != nil {
 		log.Warnw("alipay_callback_handle_failed", "payment_id", payment.ID, "channel_id", channel.ID, "error", err)
 		h.enqueuePaymentExceptionAlert(c, jsonmap.JSON{
@@ -112,7 +112,7 @@ func (h *Handler) handleEpayCallback(c *gin.Context) bool {
 	}
 
 	wasAlreadySuccess := payment.Status == constants.PaymentStatusSuccess
-	updated, err := h.service.HandleSyncCallback(channel, form, nil)
+	updated, err := h.service.HandleSyncCallback(c.Request.Context(), channel, form, nil)
 	if err != nil {
 		log.Warnw("epay_callback_handle_failed", "payment_id", payment.ID, "channel_id", channel.ID, "out_trade_no", outTradeNo, "error", err)
 		h.enqueuePaymentExceptionAlert(c, jsonmap.JSON{
@@ -215,7 +215,7 @@ func (h *Handler) handleRechargeEpayCallback(c *gin.Context, log *zap.SugaredLog
 		return true
 	}
 
-	updated, err := h.service.HandleSyncCallback(channel, form, nil)
+	updated, err := h.service.HandleSyncCallback(c.Request.Context(), channel, form, nil)
 	if err != nil {
 		log.Warnw("recharge_callback_handle_failed", "payment_id", payment.ID, "channel_id", channel.ID, "out_trade_no", outTradeNo, "error", err)
 		h.enqueuePaymentExceptionAlert(c, jsonmap.JSON{

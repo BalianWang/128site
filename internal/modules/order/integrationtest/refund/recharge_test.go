@@ -262,6 +262,8 @@ func TestRechargeRefund(t *testing.T) {
 	t.Run("fee_update_rejected", TestRechargeRefundFeeUpdateRejected)
 	t.Run("frozen_task_refund_blocked", TestRechargeRefundFrozenTaskRefundBlocked)
 	t.Run("cumulative_refund_cap_blocks_second", TestRechargeRefundCumulativeCapBlocksSecond)
+	t.Run("reversal_rejects_in_flight_receipt", TestRechargeRefundReversalRejectsInFlightReceipt)
+	t.Run("confirm_rejects_reversed_receipt", TestRechargeRefundConfirmRejectsReversedReceipt)
 }
 
 // 本金 100、买家另付 2 元手续费：原路退买家实付 102，手续费单列退还。
@@ -887,4 +889,84 @@ func TestRechargeRefundCumulativeCapBlocksSecond(t *testing.T) {
 			t.Fatalf("BeginRefund err = %v, want ErrRefundNotEligible (100 + 100 > 100)", err)
 		}
 	})
+}
+
+// 在途退款中的收款行收到渠道冲正：拒绝冲正，收款行 disposition / 退款号 / 任务状态与冻结原因
+// 全部保持不变，退款与冲正互不抢占（设计 §4 互斥）。
+func TestRechargeRefundReversalRejectsInFlightReceipt(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		PaymentAmount: decimal.NewFromInt(100),
+		ReceiptAmount: decimal.NewFromInt(100),
+	})
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatalf("begin refund failed: %v", err)
+	}
+
+	before := loadReceipt(t, db, receipt.ID)
+	beforeTask := loadTask(t, db, task.ID)
+	if before.RefundRequestNo == nil {
+		t.Fatal("receipt must carry in-flight refund request no")
+	}
+
+	proof := gptcontract.RefundProof{
+		RefundRequestNo: strValue(before.RefundRequestNo),
+		OperatorID:      7,
+		OriginalTradeNo: before.ChannelTradeNo,
+		Amount:          money.FromDecimal(decimal.NewFromInt(100)),
+		Currency:        before.Currency,
+		VerifiedAt:      time.Now().UTC().Truncate(time.Second),
+		EvidenceRef:     "渠道对账冲正记录(脱敏):RGP-TRADE-001",
+		ChannelRefundNo: strPtr("RF-REV-INFLIGHT"),
+	}
+	if err := fx.svc.RecordReversal(receipt.ID, 7, proof); err == nil {
+		t.Fatal("reversal on in-flight refund receipt must be rejected")
+	}
+
+	after := loadReceipt(t, db, receipt.ID)
+	if after.Disposition != gptdomain.ReceiptDispositionAttributed {
+		t.Fatalf("receipt disposition=%s, want attributed", after.Disposition)
+	}
+	if after.RefundRequestNo == nil || *after.RefundRequestNo != *before.RefundRequestNo {
+		t.Fatalf("refund request no changed: before=%v after=%v", before.RefundRequestNo, after.RefundRequestNo)
+	}
+	if after.ChannelRefundNo != nil {
+		t.Fatalf("channel refund no must not be overwritten: %+v", after.ChannelRefundNo)
+	}
+	afterTask := loadTask(t, db, task.ID)
+	if afterTask.Status != beforeTask.Status || afterTask.FrozenReason != beforeTask.FrozenReason {
+		t.Fatalf("task changed: status %s->%s frozen %q->%q", beforeTask.Status, afterTask.Status, beforeTask.FrozenReason, afterTask.FrozenReason)
+	}
+}
+
+// 已 reversed 的收款行再走确认退款：拒绝，处置与退款号保持不变，不得无条件整行翻转成 refunded。
+func TestRechargeRefundConfirmRejectsReversedReceipt(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, _ := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		PaymentAmount: decimal.NewFromInt(100),
+		ReceiptAmount: decimal.NewFromInt(100),
+	})
+	inFlightNo := "RGP-RFD-REVERSED"
+	if err := db.Model(&gptdomain.Receipt{}).Where("id = ?", receipt.ID).
+		Updates(map[string]any{
+			"disposition":       gptcontract.ReceiptDispositionReversed,
+			"refund_request_no": inFlightNo,
+		}).Error; err != nil {
+		t.Fatalf("seed reversed receipt failed: %v", err)
+	}
+
+	proof := refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "RF-CONFIRM-1")
+	if err := fx.svc.ConfirmRefund(receipt.ID, 7, proof); !errors.Is(err, gptcontract.ErrRefundNotPending) {
+		t.Fatalf("confirm on reversed receipt err=%v, want ErrRefundNotPending", err)
+	}
+
+	after := loadReceipt(t, db, receipt.ID)
+	if after.Disposition != gptcontract.ReceiptDispositionReversed {
+		t.Fatalf("receipt disposition=%s, want reversed", after.Disposition)
+	}
+	if after.RefundRequestNo == nil || *after.RefundRequestNo != inFlightNo {
+		t.Fatalf("refund request no changed: %+v", after.RefundRequestNo)
+	}
 }

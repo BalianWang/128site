@@ -5,11 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	"github.com/dujiao-next/internal/logger"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
@@ -20,6 +23,10 @@ import (
 
 	"github.com/shopspring/decimal"
 )
+
+// receiptAmountPattern 限定实收金额原始十进制文本：非负整数或最多两位小数，
+// 不允许指数、负号或超长小数；与适配器侧正则语义一致，作为实收层纵深校验。
+var receiptAmountPattern = regexp.MustCompile(`^[0-9]+(?:\.[0-9]{1,2})?$`)
 
 var (
 	ErrRechargeAttemptNotFound  = errors.New("gpt recharge attempt not found")
@@ -53,7 +60,7 @@ func (s *Service) ApplyRechargeReceipt(ctx context.Context, evidence paymentcont
 	if err != nil {
 		if errors.Is(err, paymentcontract.ErrRechargeAttemptAmbiguous) {
 			_ = s.recordPendingEvidence(evidence, "ambiguous")
-			return nil, ErrRechargeAttemptAmbiguous
+			return nil, fmt.Errorf("%w: %w", paymentcontract.ErrRechargeEvidencePending, ErrRechargeAttemptAmbiguous)
 		}
 		return nil, ErrRechargeUpdateFailed
 	}
@@ -61,13 +68,13 @@ func (s *Service) ApplyRechargeReceipt(ctx context.Context, evidence paymentcont
 		if err := s.recordPendingEvidence(evidence, "unmatched"); err != nil {
 			return nil, err
 		}
-		return nil, ErrRechargeAttemptNotFound
+		return nil, fmt.Errorf("%w: %w", paymentcontract.ErrRechargeEvidencePending, ErrRechargeAttemptNotFound)
 	}
 	if strings.TrimSpace(evidence.TradeNo) == "" {
 		if err := s.recordPendingEvidence(evidence, "missing_trade_no"); err != nil {
 			return nil, err
 		}
-		return nil, ErrRechargeReceiptInvalid
+		return nil, fmt.Errorf("%w: %w", paymentcontract.ErrRechargeEvidencePending, ErrRechargeReceiptInvalid)
 	}
 
 	var applied *paymentdomain.Payment
@@ -123,7 +130,17 @@ func (s *Service) recordPendingEvidence(evidence paymentcontract.EpayEvidence, r
 			Disposition:     gptdomain.ReceiptDispositionPendingEvidence,
 			AuditReason:     reason,
 		}
-		return recharge.CreateReceipt(&receipt)
+		if err := recharge.CreateReceipt(&receipt); err != nil {
+			return err
+		}
+		logger.Warnw("gpt_recharge_evidence_pending",
+			"gateway_order_no", strings.TrimSpace(evidence.GatewayOrderNo),
+			"receipt_id", receipt.ID,
+			"trade_no", channelTradeNo,
+			"reason", reason,
+			"proof_kind", evidence.ProofKind,
+		)
+		return nil
 	})
 }
 
@@ -282,8 +299,12 @@ func validateRechargeReceiptFacts(evidence paymentcontract.EpayEvidence) error {
 		return ErrRechargeReceiptInvalid
 	}
 	switch evidence.ProofKind {
-	case paymentcontract.EpayProofCallbackMD5Signed, paymentcontract.EpayProofQueryKeyAuthenticated:
+	case paymentcontract.EpayProofCallbackMD5Signed, paymentcontract.EpayProofCallbackRSASigned,
+		paymentcontract.EpayProofQueryKeyAuthenticated, paymentcontract.EpayProofQueryRSASigned:
 	default:
+		return ErrRechargeReceiptInvalid
+	}
+	if !receiptAmountPattern.MatchString(strings.TrimSpace(evidence.AmountRaw)) {
 		return ErrRechargeReceiptInvalid
 	}
 	switch evidence.Status {
@@ -531,6 +552,13 @@ func (s *Service) recordAttributed(
 	if err := rechargeStore.CreateReceipt(receipt); err != nil {
 		return nil, err
 	}
+	logger.Infow("gpt_recharge_receipt_attributed",
+		"order_no", parent.OrderNo,
+		"task_id", task.ID,
+		"receipt_id", receipt.ID,
+		"trade_no", strings.TrimSpace(evidence.TradeNo),
+		"proof_kind", evidence.ProofKind,
+	)
 	return lockedPayment, nil
 }
 
@@ -569,6 +597,14 @@ func (s *Service) recordException(
 
 	// 同一交易号已有实收记录（跨笔/跨单冻结）时不重复落库，仅冻结标记。
 	if existing != nil {
+		logger.Errorw("gpt_recharge_receipt_exception",
+			"order_no", parent.OrderNo,
+			"task_id", task.ID,
+			"receipt_id", existing.ID,
+			"trade_no", strings.TrimSpace(evidence.TradeNo),
+			"exception_code", exceptionCode,
+			"duplicate_trade", true,
+		)
 		return lockedPayment, nil
 	}
 	receipt := &gptdomain.Receipt{
@@ -590,6 +626,13 @@ func (s *Service) recordException(
 	if err := rechargeStore.CreateReceipt(receipt); err != nil {
 		return nil, err
 	}
+	logger.Errorw("gpt_recharge_receipt_exception",
+		"order_no", parent.OrderNo,
+		"task_id", task.ID,
+		"receipt_id", receipt.ID,
+		"trade_no", strings.TrimSpace(evidence.TradeNo),
+		"exception_code", exceptionCode,
+	)
 	return lockedPayment, nil
 }
 

@@ -2,10 +2,16 @@ package contract
 
 import (
 	"context"
+	"errors"
 
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 	"github.com/dujiao-next/internal/shared/jsonmap"
 )
+
+// ErrRechargeEvidencePending 可信证据已登记为待核（pending_evidence）：尚未归单、
+// 不产生履约资格，与"本地确无此支付尝试"区分。调用方应按待核告警出口处理，
+// 不得当作未找到支付直接静默丢弃。
+var ErrRechargeEvidencePending = errors.New("gpt recharge evidence pending review")
 
 // 易支付充值证据来源。
 const (

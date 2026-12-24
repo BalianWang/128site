@@ -57,6 +57,9 @@ func (s *Store) ClaimReceiptRefund(receipt *gptdomain.Receipt, requestNo, operat
 
 // ConfirmReceiptRefund 渠道退款核实到账后落账：处置置 refunded，持久化可选渠道退款号。
 // 已落账的收款行重复调用由应用层幂等复核，本方法不重复写账本。
+// CAS 守卫：只允许从已认领在途退款的 attributed/exception 行进入 refunded；
+// 已 reversed / refunded / refund_cancelled 的行不得被无条件翻转，避免退款事实与
+// 冲正账本互相覆盖。
 func (s *Store) ConfirmReceiptRefund(receipt *gptdomain.Receipt, channelRefundNo *string, now time.Time) error {
 	if receipt == nil {
 		return errors.New("recharge receipt is nil")
@@ -69,7 +72,8 @@ func (s *Store) ConfirmReceiptRefund(receipt *gptdomain.Receipt, channelRefundNo
 		updates["channel_refund_no"] = strings.TrimSpace(*channelRefundNo)
 	}
 	result := s.db.Model(&gptdomain.Receipt{}).
-		Where("id = ? AND deleted_at IS NULL", receipt.ID).
+		Where("id = ? AND deleted_at IS NULL AND disposition IN ? AND refund_request_no IS NOT NULL",
+			receipt.ID, refundClaimableDispositions).
 		Updates(updates)
 	if result.Error != nil {
 		return result.Error
@@ -82,20 +86,22 @@ func (s *Store) ConfirmReceiptRefund(receipt *gptdomain.Receipt, channelRefundNo
 
 // MarkReceiptReversed 登记渠道外部退款 / 冲正：处置置 reversed，保留原实收事实与
 // 脱敏证据引用；不回写已成功交付、不释放预留卡。
+// CAS 守卫：已被本地退款认领（refund_request_no 非空）的在途行拒绝冲正，
+// 退款与冲正互不抢占（设计 §4 互斥）。
 func (s *Store) MarkReceiptReversed(receipt *gptdomain.Receipt, channelRefundNo, evidenceRef string, now time.Time) error {
 	if receipt == nil {
 		return errors.New("recharge receipt is nil")
 	}
 	updates := map[string]any{
 		"disposition":  gptcontract.ReceiptDispositionReversed,
-		"audit_reason": "reversal:" + evidenceRef,
+		"audit_reason": auditReasonFor("reversal:" + evidenceRef),
 		"updated_at":   now,
 	}
 	if strings.TrimSpace(channelRefundNo) != "" {
 		updates["channel_refund_no"] = strings.TrimSpace(channelRefundNo)
 	}
 	result := s.db.Model(&gptdomain.Receipt{}).
-		Where("id = ? AND deleted_at IS NULL AND disposition IN ?",
+		Where("id = ? AND deleted_at IS NULL AND disposition IN ? AND refund_request_no IS NULL",
 			receipt.ID, refundClaimableDispositions).
 		Updates(updates)
 	if result.Error != nil {
@@ -119,7 +125,7 @@ func (s *Store) ResolveUnpaidReceiptRefund(receipt *gptdomain.Receipt, restoreTo
 		Updates(map[string]any{
 			"disposition":       gptcontract.ReceiptDispositionRefundCancelled,
 			"refund_request_no": nil,
-			"audit_reason":      "unpaid_refund_resolved:" + string(restoreTo),
+			"audit_reason":      auditReasonFor("unpaid_refund_resolved:" + string(restoreTo)),
 			"updated_at":        now,
 		})
 	if result.Error != nil {

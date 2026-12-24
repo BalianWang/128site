@@ -702,3 +702,91 @@ func TestEpayRechargeStart(t *testing.T) {
 		}
 	})
 }
+
+// 复用待决尝试前排除已过期 / 被替换的尝试：落入新建分支，产生第二次外呼与新链接。
+func TestEpayRechargeStartRejectsExpiredOrSupersededReuse(t *testing.T) {
+	t.Run("expired_pending_attempt_creates_new", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+		now := time.Now().UTC().Truncate(time.Second)
+		expiredAt := now.Add(-time.Hour)
+		old := &paymentdomain.Payment{
+			OrderID:         orderID,
+			ChannelID:       channelID,
+			ProviderType:    constants.PaymentProviderEpay,
+			ChannelType:     constants.PaymentChannelTypeAlipay,
+			InteractionMode: constants.PaymentInteractionRedirect,
+			Amount:          money.FromDecimal(decimal.NewFromInt(100)),
+			Currency:        "CNY",
+			Status:          constants.PaymentStatusInitiated,
+			GatewayOrderNo:  "RGP-OLD-EXPIRED",
+			ExpiredAt:       &expiredAt,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+			ProviderPayload: jsonmap.JSON{"merchant_id": testRechargeMerchant, "epay_version": "v1", "biz_type": constants.FulfillmentTypeGPTRecharge},
+		}
+		key := old.GatewayOrderNo
+		old.PaymentAttemptKey = &key
+		if err := db.Create(old).Error; err != nil {
+			t.Fatalf("seed expired attempt failed: %v", err)
+		}
+
+		creator := &fakeCreator{payURL: "https://epay.example.com/pay/RGP-NEW"}
+		svc := newTestService(db, defaultConfig(channelID), creator, nil)
+
+		start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		if err != nil {
+			t.Fatalf("start failed: %v", err)
+		}
+		if creator.calls != 1 {
+			t.Fatalf("creator outbound calls=%d, want 1 (expired attempt not reused)", creator.calls)
+		}
+		if start.GatewayOrderNo == old.GatewayOrderNo {
+			t.Fatal("expired attempt must not be reused; gateway no must be new")
+		}
+	})
+
+	t.Run("superseded_pending_attempt_creates_new", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+		now := time.Now().UTC().Truncate(time.Second)
+		old := &paymentdomain.Payment{
+			OrderID:         orderID,
+			ChannelID:       channelID,
+			ProviderType:    constants.PaymentProviderEpay,
+			ChannelType:     constants.PaymentChannelTypeAlipay,
+			InteractionMode: constants.PaymentInteractionRedirect,
+			Amount:          money.FromDecimal(decimal.NewFromInt(100)),
+			Currency:        "CNY",
+			Status:          constants.PaymentStatusInitiated,
+			GatewayOrderNo:  "RGP-OLD-SUPERSEDED",
+			SupersededAt:    &now,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+			ProviderPayload: jsonmap.JSON{"merchant_id": testRechargeMerchant, "epay_version": "v1", "biz_type": constants.FulfillmentTypeGPTRecharge},
+		}
+		key := old.GatewayOrderNo
+		old.PaymentAttemptKey = &key
+		if err := db.Create(old).Error; err != nil {
+			t.Fatalf("seed superseded attempt failed: %v", err)
+		}
+
+		creator := &fakeCreator{payURL: "https://epay.example.com/pay/RGP-NEW-2"}
+		svc := newTestService(db, defaultConfig(channelID), creator, nil)
+
+		start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		if err != nil {
+			t.Fatalf("start failed: %v", err)
+		}
+		if creator.calls != 1 {
+			t.Fatalf("creator outbound calls=%d, want 1 (superseded attempt not reused)", creator.calls)
+		}
+		if start.GatewayOrderNo == old.GatewayOrderNo {
+			t.Fatal("superseded attempt must not be reused; gateway no must be new")
+		}
+	})
+}

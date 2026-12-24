@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	"github.com/dujiao-next/internal/logger"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
@@ -17,6 +18,8 @@ import (
 	"github.com/dujiao-next/internal/shared/money"
 
 	"github.com/shopspring/decimal"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"gorm.io/gorm"
 )
 
@@ -827,5 +830,148 @@ func TestEpayRechargeOrphanRecoverySkipsAttributed(t *testing.T) {
 	if countTestReceipts(t, db, gptdomain.ReceiptDispositionAttributed) != before {
 		t.Fatal("attributed payment must not be touched by orphan scan")
 	}
+	_ = attemptID
+}
+
+// V2 RSA 渠道：回调与查单证据等级同样可归属实收；实收层只做类型与事实校验，
+// RSA 验签语义由适配器决定。
+func TestEpayRechargeV2RSAAttribution(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+	attemptID := seedRechargeAttempt(t, db, orderID, channelID, "RGP-V2", constants.PaymentStatusInitiated, nil)
+	svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+
+	callback := receiptEvidence("T-V2", "RGP-V2", "100.00",
+		paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackRSASigned)
+	if _, err := svc.ApplyRechargeReceipt(context.Background(), callback); err != nil {
+		t.Fatalf("v2 callback receipt failed: %v", err)
+	}
+	assertReceiptAttributed(t, db, attemptID, orderID, "T-V2")
+
+	query := receiptEvidence("T-V2", "RGP-V2", "100.00",
+		paymentcontract.EpayEvidenceSourceQuery, paymentcontract.EpayProofQueryRSASigned)
+	if _, err := svc.ApplyRechargeReceipt(context.Background(), query); err != nil {
+		t.Fatalf("v2 query replay failed: %v", err)
+	}
+	assertReceiptCount(t, db, attemptID, 1)
+	replayed := loadTestReceipt(t, db, "T-V2")
+	if replayed.ProofKind != paymentcontract.EpayProofCallbackRSASigned {
+		t.Fatalf("replay must not overwrite original proof_kind=%s", replayed.ProofKind)
+	}
+}
+
+// 实收层金额定点纵深校验：指数、超长小数、负数、零额一律拒绝。
+func TestEpayRechargeReceiptAmountRejected(t *testing.T) {
+	cases := []string{"1e2", "100.001", "-100", "0", "100.000"}
+	for _, amountRaw := range cases {
+		t.Run(amountRaw, func(t *testing.T) {
+			db := setupRechargePaymentDB(t)
+			channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+			orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+			seedRechargeAttempt(t, db, orderID, channelID, "RGP-AMT-"+amountRaw, constants.PaymentStatusInitiated, nil)
+			svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+
+			ev := receiptEvidence("T-AMT", "RGP-AMT-"+amountRaw, amountRaw,
+				paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)
+			if _, err := svc.ApplyRechargeReceipt(context.Background(), ev); !errors.Is(err, ErrRechargeReceiptInvalid) {
+				t.Fatalf("amount %q: err=%v, want ErrRechargeReceiptInvalid", amountRaw, err)
+			}
+		})
+	}
+}
+
+// 待核证据登记后返回独立哨兵：调用方可区分"已登记待核"与"真未找到"。
+func TestEpayRechargePendingEvidenceSentinel(t *testing.T) {
+	t.Run("unmatched_attempt_pending", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+
+		ev := receiptEvidence("T-X", "RGP-MISSING-SENTINEL", "100.00",
+			paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)
+		_, err := svc.ApplyRechargeReceipt(context.Background(), ev)
+		if !errors.Is(err, paymentcontract.ErrRechargeEvidencePending) {
+			t.Fatalf("err=%v, want wrapped ErrRechargeEvidencePending", err)
+		}
+		if !errors.Is(err, ErrRechargeAttemptNotFound) {
+			t.Fatalf("err=%v, want wrapped ErrRechargeAttemptNotFound", err)
+		}
+		if loadTestReceiptByReason(t, db, "unmatched") == nil {
+			t.Fatal("unmatched evidence must persist a pending row")
+		}
+	})
+
+	t.Run("missing_trade_no_pending", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+		seedRechargeAttempt(t, db, orderID, channelID, "RGP-SENTINEL", constants.PaymentStatusInitiated, nil)
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+
+		ev := receiptEvidence("", "RGP-SENTINEL", "100.00",
+			paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)
+		_, err := svc.ApplyRechargeReceipt(context.Background(), ev)
+		if !errors.Is(err, paymentcontract.ErrRechargeEvidencePending) {
+			t.Fatalf("err=%v, want wrapped ErrRechargeEvidencePending", err)
+		}
+		if loadTestReceiptByReason(t, db, "missing_trade_no") == nil {
+			t.Fatal("missing trade_no evidence must persist a pending row")
+		}
+	})
+}
+
+// 归属 / 异常登记写结构化审计日志：必备字段齐全，且不落 key / 联系方式 / 验签原文 / IP 明文。
+func TestEpayRechargeReceiptAuditLogFields(t *testing.T) {
+	core, observed := observer.New(zap.DebugLevel)
+	original := logger.L
+	logger.L = zap.New(core)
+	defer func() { logger.L = original }()
+
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+	attemptID := seedRechargeAttempt(t, db, orderID, channelID, "RGP-LOG", constants.PaymentStatusInitiated, nil)
+	svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+
+	callback := receiptEvidence("T-LOG", "RGP-LOG", "100.00",
+		paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)
+	callback.PayerIP = "203.0.113.99"
+	if _, err := svc.ApplyRechargeReceipt(context.Background(), callback); err != nil {
+		t.Fatalf("attribution failed: %v", err)
+	}
+	// 第二笔不同交易号登记异常。
+	second := receiptEvidence("T-LOG2", "RGP-LOG", "100.00",
+		paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)
+	if _, err := svc.ApplyRechargeReceipt(context.Background(), second); err != nil {
+		t.Fatalf("exception receipt failed: %v", err)
+	}
+
+	required := []string{"order_no", "task_id", "receipt_id", "trade_no"}
+	sensitive := map[string]bool{
+		"payer_ip": true, "ip": true, "secret": true, "key": true,
+		"sign": true, "signature": true, "contact": true, "email": true, "phone": true,
+	}
+	checkMessage := func(msg string) {
+		entries := observed.FilterMessage(msg).All()
+		if len(entries) == 0 {
+			t.Fatalf("log %q missing", msg)
+		}
+		for _, e := range entries {
+			fields := e.ContextMap()
+			for _, key := range required {
+				if _, ok := fields[key]; !ok {
+					t.Errorf("message %q missing field %q", msg, key)
+				}
+			}
+			for key := range fields {
+				if sensitive[strings.ToLower(key)] {
+					t.Errorf("message %q leaks sensitive field %q", msg, key)
+				}
+			}
+		}
+	}
+	checkMessage("gpt_recharge_receipt_attributed")
+	checkMessage("gpt_recharge_receipt_exception")
 	_ = attemptID
 }

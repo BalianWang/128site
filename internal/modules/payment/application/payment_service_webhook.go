@@ -30,6 +30,7 @@ type WebhookCallbackInput struct {
 // 通过 Registry 找到 adapter 的 CallbackVerifier 能力解析并验签 form/body，然后调 HandleCallback。
 // channel 必须由 caller 加载好传入（handler 负责找到 payment→channel 并验证类型）。
 func (s *PaymentService) HandleSyncCallback(
+	ctx context.Context,
 	channel *paymentdomain.PaymentChannel,
 	form map[string][]string,
 	body []byte,
@@ -49,7 +50,7 @@ func (s *PaymentService) HandleSyncCallback(
 	// 充值用途在通用验签/认领短路之前分流：专用验款 → 实收事务，
 	// 不经过通用成功短路、不触发普通自动发货。
 	if gatewayNo := firstFormValue(form, "out_trade_no"); strings.HasPrefix(gatewayNo, constants.RechargeGatewayOrderPrefix) {
-		return s.handleRechargeSyncCallback(channel, p, form)
+		return s.handleRechargeSyncCallback(ctx, channel, p, form)
 	}
 
 	verifier, ok := p.(paymentcontract.GatewayCallbackVerifier)
@@ -96,6 +97,7 @@ func (s *PaymentService) HandleSyncCallback(
 // handleRechargeSyncCallback 走充值专用验款与实收事务；未注入实收端口时拒绝，
 // 绝不回退通用订单认领或普通自动发货。
 func (s *PaymentService) handleRechargeSyncCallback(
+	ctx context.Context,
 	channel *paymentdomain.PaymentChannel,
 	provider paymentcontract.GatewayProvider,
 	form map[string][]string,
@@ -118,9 +120,17 @@ func (s *PaymentService) handleRechargeSyncCallback(
 	if err != nil {
 		return nil, mapProviderErrorToService(err)
 	}
-	payment, err := s.rechargeReceipt.ApplyRechargeReceipt(context.Background(), evidence)
+	payment, err := s.rechargeReceipt.ApplyRechargeReceipt(ctx, evidence)
 	if err != nil {
-		log.Warnw("recharge_receipt_apply_failed", "error", err)
+		if errors.Is(err, paymentcontract.ErrRechargeEvidencePending) {
+			// 可信证据已登记待核：与"本地确无此支付尝试"分开告警，不静默丢弃。
+			log.Warnw("recharge_pending_evidence_registered",
+				"gateway_order_no", firstFormValue(form, "out_trade_no"),
+				"error", err,
+			)
+		} else {
+			log.Warnw("recharge_receipt_apply_failed", "error", err)
+		}
 		return nil, err
 	}
 	if payment == nil {

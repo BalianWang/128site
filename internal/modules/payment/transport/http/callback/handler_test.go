@@ -2,6 +2,7 @@ package paymentcallbackhttp
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -111,11 +112,11 @@ func TestEpusdtFeatureGuardFallsThroughWithoutPID(t *testing.T) {
 }
 
 type stubCallbackService struct {
-	fn func(channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error)
+	fn func(ctx context.Context, channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error)
 }
 
-func (s stubCallbackService) HandleSyncCallback(channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
-	return s.fn(channel, form, body)
+func (s stubCallbackService) HandleSyncCallback(ctx context.Context, channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
+	return s.fn(ctx, channel, form, body)
 }
 
 func (s stubCallbackService) HandleWechatWebhook(WechatWebhookInput) (*paymentdomain.Payment, string, error) {
@@ -176,7 +177,7 @@ func TestEpayCallbackPayerIPMismatchReturnsSuccessAndAlerts(t *testing.T) {
 	alerts := &stubAlertRecorder{}
 	h := NewHandler(
 		stubCallbackService{
-			fn: func(channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
+			fn: func(_ context.Context, channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
 				return &paymentdomain.Payment{
 					ID:            11,
 					OrderID:       22,
@@ -232,7 +233,7 @@ func TestEpayCallbackQueryFailureReturnsFailAndAlerts(t *testing.T) {
 	alerts := &stubAlertRecorder{}
 	h := NewHandler(
 		stubCallbackService{
-			fn: func(channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
+			fn: func(_ context.Context, channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
 				return nil, errors.New("payment gateway request failed")
 			},
 		},
@@ -268,7 +269,7 @@ func TestEpayCallbackDuplicateSuccessDoesNotRequeueIPMismatchAlert(t *testing.T)
 	alerts := &stubAlertRecorder{}
 	h := NewHandler(
 		stubCallbackService{
-			fn: func(channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
+			fn: func(_ context.Context, channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
 				return &paymentdomain.Payment{
 					ID:            13,
 					OrderID:       24,
@@ -318,7 +319,7 @@ func TestRechargeCallbackDispatch(t *testing.T) {
 		ProviderPayload:   jsonmap.JSON{"biz_type": constants.FulfillmentTypeGPTRecharge},
 	}
 
-	build := func(payments stubRechargePayments, alerts *stubAlertRecorder, fn func(*paymentdomain.PaymentChannel, map[string][]string, []byte) (*paymentdomain.Payment, error)) (*Handler, *httptest.ResponseRecorder) {
+	build := func(payments stubRechargePayments, alerts *stubAlertRecorder, fn func(context.Context, *paymentdomain.PaymentChannel, map[string][]string, []byte) (*paymentdomain.Payment, error)) (*Handler, *httptest.ResponseRecorder) {
 		h := NewHandler(
 			stubCallbackService{fn: fn},
 			payments,
@@ -334,8 +335,8 @@ func TestRechargeCallbackDispatch(t *testing.T) {
 		return h, w
 	}
 
-	successFn := func(rec *int) func(*paymentdomain.PaymentChannel, map[string][]string, []byte) (*paymentdomain.Payment, error) {
-		return func(channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
+	successFn := func(rec *int) func(context.Context, *paymentdomain.PaymentChannel, map[string][]string, []byte) (*paymentdomain.Payment, error) {
+		return func(_ context.Context, channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
 			*rec++
 			return &paymentdomain.Payment{ID: 21, OrderID: 31, Status: constants.PaymentStatusSuccess}, nil
 		}
@@ -420,7 +421,7 @@ func TestRechargeCallbackDispatch(t *testing.T) {
 	t.Run("second_trade_exception_recorded_acknowledged", func(t *testing.T) {
 		alerts := &stubAlertRecorder{}
 		var called int
-		exceptionFn := func(*paymentdomain.PaymentChannel, map[string][]string, []byte) (*paymentdomain.Payment, error) {
+		exceptionFn := func(context.Context, *paymentdomain.PaymentChannel, map[string][]string, []byte) (*paymentdomain.Payment, error) {
 			called++
 			return &paymentdomain.Payment{
 				ID:            21,
@@ -445,7 +446,7 @@ func TestRechargeCallbackDispatch(t *testing.T) {
 	t.Run("persisted_failure_returns_fail_ack_no_success", func(t *testing.T) {
 		alerts := &stubAlertRecorder{}
 		var called int
-		failFn := func(*paymentdomain.PaymentChannel, map[string][]string, []byte) (*paymentdomain.Payment, error) {
+		failFn := func(context.Context, *paymentdomain.PaymentChannel, map[string][]string, []byte) (*paymentdomain.Payment, error) {
 			called++
 			return nil, errors.New("injected receipt persistence failure")
 		}

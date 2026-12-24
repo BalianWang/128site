@@ -1,6 +1,7 @@
 package paymentcallback_test
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -53,8 +54,8 @@ type callbackServiceTestAdapter struct {
 	payments *paymentapp.PaymentService
 }
 
-func (a callbackServiceTestAdapter) HandleSyncCallback(channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
-	return a.payments.HandleSyncCallback(channel, form, body)
+func (a callbackServiceTestAdapter) HandleSyncCallback(ctx context.Context, channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
+	return a.payments.HandleSyncCallback(ctx, channel, form, body)
 }
 
 func (a callbackServiceTestAdapter) HandleWechatWebhook(input paymentcallback.WechatWebhookInput) (*paymentdomain.Payment, string, error) {
