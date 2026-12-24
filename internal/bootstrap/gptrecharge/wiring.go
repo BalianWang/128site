@@ -145,14 +145,22 @@ func Assemble(c *container.Container) error {
 		Alerts:   alerts,
 	})
 
+	// 孤儿收款行回收：支付已标记成功但未产生归属收款行的记录（歧义恢复、回调丢失）
+	// 必须由补偿扫描兜住。端口 nil 会让该类别静默失效，因此这里显式装配并在下方断言。
+	var orphanRecovery gptapplication.OrphanReceiptRecovery
+	if c.GptRechargeService != nil {
+		orphanRecovery = c.GptRechargeService
+	}
+
 	reconcile := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
-		Store:       store,
-		Submitter:   submit,
-		Poller:      poll,
-		Merchant:    merchantClient,
-		Coordinator: coordinator,
-		Versions:    resolver,
-		Alerts:      alerts,
+		Store:          store,
+		Submitter:      submit,
+		Poller:         poll,
+		Merchant:       merchantClient,
+		Coordinator:    coordinator,
+		Versions:       resolver,
+		Alerts:         alerts,
+		OrphanRecovery: orphanRecovery,
 	})
 
 	refund := orderrefund.NewRechargeRefundService(orderrefund.RechargeRefundOptions{
@@ -165,6 +173,9 @@ func Assemble(c *container.Container) error {
 	// 禁止运行时静默 nil。心跳新鲜度由 ReadyForSale 在入口处 fail-closed 判断。
 	if coordinator == nil || resolver == nil || merchantClient == nil {
 		return errors.New("gpt recharge: coordinator / version resolver / merchant must not be nil")
+	}
+	if orphanRecovery == nil {
+		return errors.New("gpt recharge: orphan receipt recovery must not be nil")
 	}
 
 	c.GptRechargeStore = store
