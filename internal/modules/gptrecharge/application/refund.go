@@ -29,10 +29,12 @@ func RefundEligible(task *gptdomain.Task) bool {
 
 // RefundSnapshot 按收款行绑定的该笔支付快照计算退款口径。
 //
-// 买家承担手续费（customer_surcharge / legacy_customer_surcharge，或历史空策略
-// 带正数手续费）：买家实付含加收部分，本金与手续费一并原路退还；商户承担或无手续费：
-// 手续费是商户成本，不得加给买家退还。只取该笔 payment_id 快照，不汇总整单其他支付。
-func RefundSnapshot(amount, fee decimal.Decimal, feePolicy string) (refundAmount money.Amount, feeRefunded bool, feeRefundAmount money.Amount) {
+// 返回本金（账本 Amount）、手续费是否退还、手续费退还额、买家实付总额（退款额度与
+// refunded_amount 累加口径）。买家承担手续费（customer_surcharge /
+// legacy_customer_surcharge，或历史空策略带正数手续费）：本金 = 实付 − 加收，手续费单列
+// 退还；商户承担或无手续费：手续费是商户成本，不加给买家退还。只取该笔 payment_id 快照，
+// 不汇总整单其他支付。
+func RefundSnapshot(amount, fee decimal.Decimal, feePolicy string) (principal money.Amount, feeRefunded bool, feeRefundAmount money.Amount, gross money.Amount) {
 	zero := money.FromDecimal(decimal.Zero)
 	amount = amount.Round(2)
 	fee = fee.Round(2)
@@ -46,7 +48,11 @@ func RefundSnapshot(amount, fee decimal.Decimal, feePolicy string) (refundAmount
 		}
 	}
 	if buyerBorne && fee.IsPositive() {
-		return money.FromDecimal(amount), true, money.FromDecimal(fee)
+		principal := amount.Sub(fee)
+		if principal.IsNegative() {
+			principal = decimal.Zero
+		}
+		return money.FromDecimal(principal), true, money.FromDecimal(fee), money.FromDecimal(amount)
 	}
-	return money.FromDecimal(amount), false, zero
+	return money.FromDecimal(amount), false, zero, money.FromDecimal(amount)
 }

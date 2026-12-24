@@ -86,11 +86,11 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 		if err != nil {
 			return err
 		}
-		refundAmount, _, _ := gptapplication.RefundSnapshot(
+		_, _, _, gross := gptapplication.RefundSnapshot(
 			payment.Amount.Decimal, payment.FeeAmount.Decimal, payment.FeePolicy)
 
 		// 已退 + 在途不得超过该笔实收；首发仅全额，收款行不支持部分退款。
-		if refundAmount.GreaterThan(receipt.Amount.Decimal) {
+		if gross.Decimal.GreaterThan(receipt.Amount.Decimal) {
 			return gptcontract.ErrRefundNotEligible
 		}
 
@@ -165,8 +165,11 @@ func (s *RechargeRefundService) ConfirmRefund(receiptID, adminID uint, proof gpt
 			return gptcontract.ErrRefundNotFound
 		}
 
-		// 幂等：已到账收款行复核凭证一致后直接返回，不重复写账本。
+		// 幂等：已到账收款行复核凭证与经办人一致后直接返回，不重复写账本。
 		if receipt.Disposition == gptcontract.ReceiptDispositionRefunded {
+			if proof.OperatorID != adminID {
+				return gptcontract.ErrRefundProofInvalid
+			}
 			return proof.Validate(receipt)
 		}
 		if !gptcontract.InFlightRefund(receipt) {
@@ -183,7 +186,7 @@ func (s *RechargeRefundService) ConfirmRefund(receiptID, adminID uint, proof gpt
 		if err != nil {
 			return err
 		}
-		refundAmount, feeRefunded, feeRefundAmount := gptapplication.RefundSnapshot(
+		principal, feeRefunded, feeRefundAmount, gross := gptapplication.RefundSnapshot(
 			payment.Amount.Decimal, payment.FeeAmount.Decimal, payment.FeePolicy)
 
 		if receipt.Disposition == gptdomain.ReceiptDispositionAttributed {
@@ -194,21 +197,23 @@ func (s *RechargeRefundService) ConfirmRefund(receiptID, adminID uint, proof gpt
 			if order == nil || order.BizType != constants.FulfillmentTypeGPTRecharge {
 				return gptcontract.ErrRefundNotEligible
 			}
-			if err := s.writeRechargeRefundRecord(tx.Orders(), order, refundAmount, feeRefunded, feeRefundAmount, now); err != nil {
-				return err
-			}
 			task, err := rs.GetTaskByParentOrderID(order.ID)
 			if err != nil {
 				return err
 			}
-			if task != nil {
-				closed, err := rs.ClaimRefundTransition(task, task.Status, gptdomain.StatusClosed, strconv.FormatUint(uint64(adminID), 10), now)
-				if err != nil {
-					return err
-				}
-				if !closed {
-					return gptcontract.ErrRefundNotEligible
-				}
+			// 正常实收找不到任务属数据不一致：拒绝落账，不静默写账本、不置订单 refunded。
+			if task == nil {
+				return gptcontract.ErrRefundNotEligible
+			}
+			if err := s.writeRechargeRefundRecord(tx.Orders(), order, principal, gross, feeRefunded, feeRefundAmount, now); err != nil {
+				return err
+			}
+			closed, err := rs.ClaimRefundTransition(task, task.Status, gptdomain.StatusClosed, strconv.FormatUint(uint64(adminID), 10), now)
+			if err != nil {
+				return err
+			}
+			if !closed {
+				return gptcontract.ErrRefundNotEligible
 			}
 		}
 		// 异常款：不写订单账本、不动任务与卡，仅登记收款行退款事实。
@@ -239,12 +244,19 @@ func (s *RechargeRefundService) RecordReversal(receiptID, adminID uint, proof gp
 		if receipt == nil {
 			return gptcontract.ErrRefundNotFound
 		}
-		if receipt.Disposition == gptcontract.ReceiptDispositionReversed {
+		switch receipt.Disposition {
+		case gptdomain.ReceiptDispositionAttributed, gptdomain.ReceiptDispositionException:
+			// 可冲正源处置：尚未退款 / 冲正的实收行。
+		case gptcontract.ReceiptDispositionReversed:
 			// 按渠道退款流水去重：同一冲正重复通知只复核，不重复冻结。
 			if proof.ChannelRefundNo != nil && receipt.ChannelRefundNo != nil &&
 				*proof.ChannelRefundNo == *receipt.ChannelRefundNo {
 				return nil
 			}
+			return gptcontract.ErrRefundNotEligible
+		default:
+			// 已正常退款 / 已解冻等处置不得再被冲正凭证改写，避免与账本事实冲突。
+			return gptcontract.ErrRefundNotEligible
 		}
 		if err := proof.ValidateReversal(receipt); err != nil {
 			return err
@@ -300,7 +312,7 @@ func (s *RechargeRefundService) ResolveUnpaidRefund(receiptID, adminID uint, pro
 		if !gptcontract.InFlightRefund(receipt) {
 			return gptcontract.ErrRefundNotPending
 		}
-		if err := proof.Validate(receipt); err != nil {
+		if err := proof.ValidateUnpaidResolution(receipt); err != nil {
 			return err
 		}
 		if proof.OperatorID != adminID {
@@ -340,7 +352,8 @@ func rejectRechargeOrder(order *orderdomain.Order) bool {
 func (s *RechargeRefundService) writeRechargeRefundRecord(
 	orders ordercontract.Store,
 	order *orderdomain.Order,
-	refundAmount money.Amount,
+	principal money.Amount,
+	gross money.Amount,
 	feeRefunded bool,
 	feeRefundAmount money.Amount,
 	now time.Time,
@@ -354,7 +367,7 @@ func (s *RechargeRefundService) writeRechargeRefundRecord(
 		GuestEmail:               order.GuestEmail,
 		OrderID:                  order.ID,
 		Type:                     constants.OrderRefundTypeRecharge,
-		Amount:                   money.FromDecimal(refundAmount.Round(2)),
+		Amount:                   money.FromDecimal(principal.Round(2)),
 		PaymentFeeRefunded:       feeRefunded,
 		PaymentFeeRefundedAmount: feeRefundAmount,
 		Currency:                 currency,
@@ -366,7 +379,7 @@ func (s *RechargeRefundService) writeRechargeRefundRecord(
 		return ErrRefundRecordCreateFailed
 	}
 
-	newRefunded := order.RefundedAmount.Decimal.Add(refundAmount.Decimal).Round(2)
+	newRefunded := order.RefundedAmount.Decimal.Add(gross.Decimal).Round(2)
 	updates := map[string]interface{}{
 		"refunded_amount": money.FromDecimal(newRefunded),
 		"status":          constants.OrderStatusRefunded,
@@ -379,6 +392,7 @@ func (s *RechargeRefundService) writeRechargeRefundRecord(
 }
 
 // boundPayment 只读收款行绑定的该笔 payment_id 快照；不调用整单汇总手续费快照。
+// 同时核对支付单归属与收款行订单一致，防止串单退款。
 func (s *RechargeRefundService) boundPayment(receipt *gptdomain.Receipt) (*paymentdomain.Payment, error) {
 	if s.payments == nil || receipt.PaymentID == nil {
 		return nil, gptcontract.ErrRefundNotEligible
@@ -389,6 +403,13 @@ func (s *RechargeRefundService) boundPayment(receipt *gptdomain.Receipt) (*payme
 	}
 	if payment == nil || payment.Status != constants.PaymentStatusSuccess {
 		return nil, gptcontract.ErrRefundNotEligible
+	}
+	orderID := safeUint(receipt.OrderID)
+	if orderID == 0 {
+		orderID = safeUint(receipt.FulfillmentOrderID)
+	}
+	if orderID == 0 || payment.OrderID != orderID {
+		return nil, gptcontract.ErrRefundProofInvalid
 	}
 	return payment, nil
 }

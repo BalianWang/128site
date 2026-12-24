@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
@@ -50,6 +51,7 @@ func setupRechargeRefundDB(t *testing.T) *gorm.DB {
 		&gptdomain.Task{},
 		&gptdomain.Receipt{},
 		&gptdomain.Event{},
+		&cardsecretdomain.Secret{},
 	); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
 	}
@@ -250,10 +252,14 @@ func TestRechargeRefund(t *testing.T) {
 	t.Run("mutex_with_active_attempt", TestRechargeRefundMutexWithActiveAttempt)
 	t.Run("confirm_idempotent_no_double_ledger", TestRechargeRefundConfirmIdempotentNoDoubleLedger)
 	t.Run("record_reversal_freezes_task", TestRechargeRefundRecordReversalFreezesTask)
+	t.Run("reversal_rejects_refunded_receipt", TestRechargeRefundReversalRejectsRefundedReceipt)
+	t.Run("reversal_dedup_by_channel_no", TestRechargeRefundReversalDedupByChannelNo)
 	t.Run("resolve_unpaid_restores_without_reviving_grant", TestRechargeRefundResolveUnpaidRestoresWithoutRevivingGrant)
+	t.Run("resolve_requires_termination_evidence", TestRechargeRefundResolveRequiresTerminationEvidence)
 	t.Run("partial_refund_rejected", TestRechargeRefundPartialRefundRejected)
 	t.Run("blocks_settlement_while_in_flight", TestRechargeRefundBlocksSettlementWhileInFlight)
 	t.Run("generic_refund_paths_rejected", TestRechargeRefundGenericPathsRejected)
+	t.Run("fee_update_rejected", TestRechargeRefundFeeUpdateRejected)
 }
 
 // 本金 100、买家另付 2 元手续费：原路退买家实付 102，手续费单列退还。
@@ -288,11 +294,19 @@ func TestRechargeRefundBuyerPaidFeeRefundsGross(t *testing.T) {
 		t.Fatalf("channel refund no not persisted: %+v", refreshed.ChannelRefundNo)
 	}
 	record := lastRefundRecord(t, db, *refreshed.OrderID)
-	if !record.Amount.Decimal.Equal(decimal.NewFromInt(102)) {
-		t.Fatalf("refund amount=%s, want 102", record.Amount.String())
+	// 账本 Amount 记本金 100，手续费 2 单列；refunded_amount 按实付总额 102 累加。
+	if !record.Amount.Decimal.Equal(decimal.NewFromInt(100)) {
+		t.Fatalf("refund principal=%s, want 100", record.Amount.String())
 	}
 	if !record.PaymentFeeRefunded || !record.PaymentFeeRefundedAmount.Decimal.Equal(decimal.NewFromInt(2)) {
 		t.Fatalf("buyer-paid fee must be refunded: %+v", record)
+	}
+	refreshedParent, err := fx.orderStore.GetByID(*refreshed.OrderID)
+	if err != nil {
+		t.Fatalf("reload parent failed: %v", err)
+	}
+	if !refreshedParent.RefundedAmount.Decimal.Equal(decimal.NewFromInt(102)) {
+		t.Fatalf("refunded_amount=%s, want gross 102", refreshedParent.RefundedAmount.String())
 	}
 	refreshedTask := loadTask(t, db, task.ID)
 	if refreshedTask.Status != gptdomain.StatusClosed {
@@ -320,10 +334,17 @@ func TestRechargeRefundMerchantAbsorbedFeeRefundsPrincipal(t *testing.T) {
 	}
 	record := lastRefundRecord(t, db, *receipt.OrderID)
 	if !record.Amount.Decimal.Equal(decimal.NewFromInt(100)) {
-		t.Fatalf("refund amount=%s, want 100", record.Amount.String())
+		t.Fatalf("refund principal=%s, want 100", record.Amount.String())
 	}
 	if record.PaymentFeeRefunded || !record.PaymentFeeRefundedAmount.Decimal.IsZero() {
 		t.Fatalf("merchant-absorbed fee must not be refunded to buyer: %+v", record)
+	}
+	refreshedParent, err := fx.orderStore.GetByID(*receipt.OrderID)
+	if err != nil {
+		t.Fatalf("reload parent failed: %v", err)
+	}
+	if !refreshedParent.RefundedAmount.Decimal.Equal(decimal.NewFromInt(100)) {
+		t.Fatalf("refunded_amount=%s, want 100", refreshedParent.RefundedAmount.String())
 	}
 }
 
@@ -470,6 +491,22 @@ func TestRechargeRefundRecordReversalFreezesTask(t *testing.T) {
 		ReceiptAmount: decimal.NewFromInt(100),
 		UpstreamUUID:  &upstream,
 	})
+	now := time.Now().UTC().Truncate(time.Second)
+	reserved := &cardsecretdomain.Secret{
+		ProductID:   1,
+		SKUID:       1,
+		Secret:      "reserved-card-001",
+		Status:      cardsecretdomain.StatusReserved,
+		OrderID:     &task.ChildOrderID,
+		Purpose:     cardsecretdomain.PurposeRecharge,
+		ReservedAt:  &now,
+		Fingerprint: strPtr("fp-rev-001"),
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := db.Create(reserved).Error; err != nil {
+		t.Fatalf("seed reserved card failed: %v", err)
+	}
 
 	proof := gptcontract.RefundProof{
 		RefundRequestNo: "REV-001",
@@ -477,7 +514,7 @@ func TestRechargeRefundRecordReversalFreezesTask(t *testing.T) {
 		OriginalTradeNo: receipt.ChannelTradeNo,
 		Amount:          money.FromDecimal(decimal.NewFromInt(100)),
 		Currency:        receipt.Currency,
-		VerifiedAt:      time.Now().UTC().Truncate(time.Second),
+		VerifiedAt:      now,
 		EvidenceRef:     "渠道对账冲正记录(脱敏):RGP-TRADE-001",
 		ChannelRefundNo: strPtr("RF-REV-1"),
 	}
@@ -496,6 +533,81 @@ func TestRechargeRefundRecordReversalFreezesTask(t *testing.T) {
 	if refreshedTask.UpstreamUUID == nil || *refreshedTask.UpstreamUUID != upstream {
 		t.Fatalf("upstream UUID must be preserved: %+v", refreshedTask.UpstreamUUID)
 	}
+	// 预留卡隔离不回池：冲正不释放占用，卡密仍为 reserved。
+	var card cardsecretdomain.Secret
+	if err := db.Where("order_id = ?", task.ChildOrderID).First(&card).Error; err != nil {
+		t.Fatalf("load reserved card failed: %v", err)
+	}
+	if card.Status != cardsecretdomain.StatusReserved {
+		t.Fatalf("reserved card must stay reserved after reversal, status=%s", card.Status)
+	}
+}
+
+// 已正常退款的收款行不得再被冲正凭证改写；源处置守卫拒绝且行不变。
+func TestRechargeRefundReversalRejectsRefundedReceipt(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, _ := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		TaskStatus:    gptdomain.StatusProcessing,
+		PaymentAmount: decimal.NewFromInt(100),
+		ReceiptAmount: decimal.NewFromInt(100),
+	})
+	if err := db.Model(&gptdomain.Receipt{}).Where("id = ?", receipt.ID).
+		Update("disposition", gptcontract.ReceiptDispositionRefunded).Error; err != nil {
+		t.Fatalf("seed refunded receipt failed: %v", err)
+	}
+
+	proof := gptcontract.RefundProof{
+		RefundRequestNo: "REV-002",
+		OperatorID:      7,
+		OriginalTradeNo: receipt.ChannelTradeNo,
+		Amount:          money.FromDecimal(decimal.NewFromInt(100)),
+		Currency:        receipt.Currency,
+		VerifiedAt:      time.Now().UTC().Truncate(time.Second),
+		EvidenceRef:     "渠道对账冲正记录(脱敏):RGP-TRADE-001",
+		ChannelRefundNo: strPtr("RF-REV-2"),
+	}
+	if err := fx.svc.RecordReversal(receipt.ID, 7, proof); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+		t.Fatalf("reversal on refunded receipt must be rejected, got %v", err)
+	}
+	refreshed := loadReceipt(t, db, receipt.ID)
+	if refreshed.Disposition != gptcontract.ReceiptDispositionRefunded {
+		t.Fatalf("receipt must stay refunded, disposition=%s", refreshed.Disposition)
+	}
+	if refreshed.ChannelRefundNo != nil {
+		t.Fatalf("channel refund no must not be overwritten: %+v", refreshed.ChannelRefundNo)
+	}
+}
+
+// 同一渠道退款流水重复冲正通知按流水去重，第二次幂等返回、不重复冻结。
+func TestRechargeRefundReversalDedupByChannelNo(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		TaskStatus:    gptdomain.StatusProcessing,
+		PaymentAmount: decimal.NewFromInt(100),
+		ReceiptAmount: decimal.NewFromInt(100),
+	})
+	proof := gptcontract.RefundProof{
+		RefundRequestNo: "REV-003",
+		OperatorID:      7,
+		OriginalTradeNo: receipt.ChannelTradeNo,
+		Amount:          money.FromDecimal(decimal.NewFromInt(100)),
+		Currency:        receipt.Currency,
+		VerifiedAt:      time.Now().UTC().Truncate(time.Second),
+		EvidenceRef:     "渠道对账冲正记录(脱敏):RGP-TRADE-001",
+		ChannelRefundNo: strPtr("RF-REV-3"),
+	}
+	if err := fx.svc.RecordReversal(receipt.ID, 7, proof); err != nil {
+		t.Fatalf("first reversal failed: %v", err)
+	}
+	if err := fx.svc.RecordReversal(receipt.ID, 7, proof); err != nil {
+		t.Fatalf("duplicate reversal must be idempotent, got %v", err)
+	}
+	refreshedTask := loadTask(t, db, task.ID)
+	if refreshedTask.Status != gptdomain.StatusManualReview {
+		t.Fatalf("task status=%s, want manual_review", refreshedTask.Status)
+	}
 }
 
 // 未决退款核实终止且确证未退后解冻：无外发历史回 awaiting_auth，已撤销授权不复活。
@@ -513,6 +625,8 @@ func TestRechargeRefundResolveUnpaidRestoresWithoutRevivingGrant(t *testing.T) {
 		t.Fatalf("begin refund failed: %v", err)
 	}
 	proof := refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "")
+	proof.ChannelTerminated = true
+	proof.TerminationRef = "epay终止单号(脱敏):RGP-TERM-001"
 	if err := fx.svc.ResolveUnpaidRefund(receipt.ID, 7, proof); err != nil {
 		t.Fatalf("resolve unpaid refund failed: %v", err)
 	}
@@ -524,8 +638,35 @@ func TestRechargeRefundResolveUnpaidRestoresWithoutRevivingGrant(t *testing.T) {
 		t.Fatalf("revoked grant must not be revived: %q", refreshedTask.GrantRefCiphertext)
 	}
 	refreshedReceipt := loadReceipt(t, db, receipt.ID)
-	if refreshedReceipt.Disposition == gptdomain.ReceiptDispositionAttributed && refreshedReceipt.RefundRequestNo != nil {
+	if refreshedReceipt.Disposition != gptcontract.ReceiptDispositionRefundCancelled {
+		t.Fatalf("receipt disposition=%s, want refund_cancelled", refreshedReceipt.Disposition)
+	}
+	if refreshedReceipt.RefundRequestNo != nil {
 		t.Fatalf("in-flight refund marker must be cleared after resolve: %+v", refreshedReceipt)
+	}
+}
+
+// 解冻缺结构化终止证据（渠道已终止 + 确证未退）必须拒绝，自由文本截图不足为凭。
+func TestRechargeRefundResolveRequiresTerminationEvidence(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, _ := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		TaskStatus:    gptdomain.StatusQueued,
+		PaymentAmount: decimal.NewFromInt(100),
+		ReceiptAmount: decimal.NewFromInt(100),
+	})
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatalf("begin refund failed: %v", err)
+	}
+	// 仅自由文本回执、无终止结构化证据。
+	proof := refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "")
+	if err := fx.svc.ResolveUnpaidRefund(receipt.ID, 7, proof); !errors.Is(err, gptcontract.ErrRefundProofInvalid) {
+		t.Fatalf("missing termination evidence must be rejected, got %v", err)
+	}
+	// 缺终止引用同样拒绝。
+	proof.ChannelTerminated = true
+	if err := fx.svc.ResolveUnpaidRefund(receipt.ID, 7, proof); !errors.Is(err, gptcontract.ErrRefundProofInvalid) {
+		t.Fatalf("missing termination ref must be rejected, got %v", err)
 	}
 }
 
@@ -603,5 +744,44 @@ func TestRechargeRefundGenericPathsRejected(t *testing.T) {
 	}
 	if _, _, _, err := svc.AdminRefundToWallet(AdminRefundToWalletInput{OrderID: order.ID, Amount: amount}); !errors.Is(err, ErrOrderStatusInvalid) {
 		t.Fatalf("wallet refund must be rejected, got %v", err)
+	}
+}
+
+// 事后修改手续费记账对充值专用订单一律拒绝（绕行拦截）。
+func TestRechargeRefundFeeUpdateRejected(t *testing.T) {
+	svc, db := setupOrderRefundServiceTest(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	order := &orderdomain.Order{
+		OrderNo:          "RGP-FEE-001",
+		BizType:          constants.FulfillmentTypeGPTRecharge,
+		Status:           constants.OrderStatusPaid,
+		Currency:         "CNY",
+		OriginalAmount:   money.FromDecimal(decimal.NewFromInt(100)),
+		TotalAmount:      money.FromDecimal(decimal.NewFromInt(100)),
+		OnlinePaidAmount: money.FromDecimal(decimal.NewFromInt(100)),
+		RefundedAmount:   money.FromDecimal(decimal.Zero),
+		PaidAt:           &now,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	if err := db.Create(order).Error; err != nil {
+		t.Fatalf("create recharge order failed: %v", err)
+	}
+	record := &orderdomain.OrderRefundRecord{
+		OrderID:   order.ID,
+		Type:      constants.OrderRefundTypeManual,
+		Amount:    money.FromDecimal(decimal.NewFromInt(100)),
+		Currency:  "CNY",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := db.Create(record).Error; err != nil {
+		t.Fatalf("create refund record failed: %v", err)
+	}
+	if _, err := svc.UpdatePaymentFeeRefunded(UpdatePaymentFeeRefundedInput{
+		RefundRecordID:     record.ID,
+		PaymentFeeRefunded: true,
+	}); !errors.Is(err, ErrOrderStatusInvalid) {
+		t.Fatalf("fee update on recharge order must be rejected, got %v", err)
 	}
 }

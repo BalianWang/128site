@@ -95,7 +95,8 @@ func (s *Store) MarkReceiptReversed(receipt *gptdomain.Receipt, channelRefundNo,
 		updates["channel_refund_no"] = strings.TrimSpace(channelRefundNo)
 	}
 	result := s.db.Model(&gptdomain.Receipt{}).
-		Where("id = ? AND deleted_at IS NULL", receipt.ID).
+		Where("id = ? AND deleted_at IS NULL AND disposition IN ?",
+			receipt.ID, refundClaimableDispositions).
 		Updates(updates)
 	if result.Error != nil {
 		return result.Error
@@ -118,7 +119,6 @@ func (s *Store) ResolveUnpaidReceiptRefund(receipt *gptdomain.Receipt, restoreTo
 		Updates(map[string]any{
 			"disposition":       gptcontract.ReceiptDispositionRefundCancelled,
 			"refund_request_no": nil,
-			"channel_refund_no": nil,
 			"audit_reason":      "unpaid_refund_resolved:" + string(restoreTo),
 			"updated_at":        now,
 		})

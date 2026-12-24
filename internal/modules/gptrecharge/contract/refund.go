@@ -52,6 +52,10 @@ type RefundProof struct {
 	ChannelRefundNo *string
 	// EvidenceRef 渠道回执引用（截图 / 单号，脱敏），不落完整凭据。
 	EvidenceRef string
+	// ChannelTerminated 渠道已终止该笔退款且确证未退；仅解冻（ResolveUnpaidRefund）场景必填。
+	ChannelTerminated bool
+	// TerminationRef 渠道终止 / 未退核实引用（脱敏），与 ChannelTerminated 配对留痕。
+	TerminationRef string
 }
 
 // Validate 把凭证与收款行快照逐项交叉核对；任一关键字段缺失或矛盾即拒绝。
@@ -81,6 +85,18 @@ func (p RefundProof) Validate(receipt *domain.Receipt) error {
 	}
 	if !p.Amount.Decimal.Equal(receipt.Amount.Decimal) {
 		return ErrRefundPartialUnsupported
+	}
+	return nil
+}
+
+// ValidateUnpaidResolution 解冻场景复核：除通用凭证外，强制要求结构化终止证据——
+// 渠道已终止该笔退款且确证未退，自由文本截图不足以作为解冻依据。
+func (p RefundProof) ValidateUnpaidResolution(receipt *domain.Receipt) error {
+	if err := p.Validate(receipt); err != nil {
+		return err
+	}
+	if !p.ChannelTerminated || strings.TrimSpace(p.TerminationRef) == "" {
+		return ErrRefundProofInvalid
 	}
 	return nil
 }
