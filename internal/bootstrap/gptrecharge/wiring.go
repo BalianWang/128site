@@ -287,7 +287,7 @@ func (r *orderSummaryReader) GetOrderSummariesByIDs(orderIDs []uint) (map[uint]g
 	if r == nil || r.store == nil || len(orderIDs) == 0 {
 		return map[uint]gpthttp.OrderSummary{}, nil
 	}
-	orders, err := r.store.GetByIDs(orderIDs)
+	orders, err := r.store.GetByIDsWithChildren(orderIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -298,10 +298,8 @@ func (r *orderSummaryReader) GetOrderSummariesByIDs(orderIDs []uint) (map[uint]g
 			Currency: order.Currency,
 			PaidAt:   order.PaidAt,
 			// 金额以 decimal String() 输出定长字符串，不经 float64 中转。
-			Amount: order.OnlinePaidAmount.Decimal.String(),
-		}
-		if len(order.Items) > 0 {
-			summary.SKUCode = skuCode(order.Items[0].SKUSnapshotJSON)
+			Amount:  order.OnlinePaidAmount.Decimal.String(),
+			SKUCode: orderSKUCode(&order),
 		}
 		out[order.ID] = summary
 	}
@@ -328,20 +326,33 @@ func (r *orderSnapshotReader) GetRechargeOrderSnapshot(orderID uint) (gptcontrac
 		Status:    order.Status,
 		ExpiresAt: order.ExpiresAt,
 		BizType:   order.BizType,
-	}
-	if len(order.Items) > 0 {
-		snapshot.SKUCode = skuCode(order.Items[0].SKUSnapshotJSON)
+		SKUCode:   orderSKUCode(order),
 	}
 	return snapshot, nil
 }
 
-func skuCode(snap jsonmap.JSON) string {
-	if len(snap) == 0 {
+// orderSKUCode 取订单的套餐编码：专用下单把订单项挂在子单上，父单本身无订单项，
+// 因此先看父单、再按子单顺序找第一个带订单项的子单。两处只读展示共用同一口径。
+func orderSKUCode(order *orderdomain.Order) string {
+	if order == nil {
 		return ""
 	}
-	for _, key := range []string{"code", "sku_code", "SKUCode"} {
-		if value, ok := snap[key].(string); ok && strings.TrimSpace(value) != "" {
-			return value
+	if code := skuCodeOfItems(order.Items); code != "" {
+		return code
+	}
+	for i := range order.Children {
+		if code := skuCodeOfItems(order.Children[i].Items); code != "" {
+			return code
+		}
+	}
+	return ""
+}
+
+func skuCodeOfItems(items []orderdomain.OrderItem) string {
+	for i := range items {
+		// 下单快照写入键见 order/application 的 SKUSnapshotJSON 构造，唯一口径为 sku_code。
+		if code, ok := items[i].SKUSnapshotJSON["sku_code"].(string); ok && strings.TrimSpace(code) != "" {
+			return code
 		}
 	}
 	return ""

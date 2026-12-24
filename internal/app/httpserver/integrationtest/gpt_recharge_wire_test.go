@@ -282,6 +282,9 @@ func TestRechargeWireThroughRealContainer(t *testing.T) {
 		_, ok := summaryData[want]
 		require.True(t, ok, "摘要响应缺少键 %q", want)
 	}
+	// 套餐编码必须取到真实值：专用下单把订单项挂在子单上，父单本身没有订单项，
+	// 只按父单取会静默返回空串（详情页看不到所购套餐）。
+	require.Equal(t, "PLUS", summaryData["sku_code"], "摘要 sku_code 必须回填真实套餐编码: %v", summaryData)
 	_, isArray := summaryData["allowed_actions"].([]interface{})
 	require.True(t, isArray, "allowed_actions 必须是数组")
 	if expires, ok := summaryData["expires_at"]; ok && expires != nil {

@@ -198,6 +198,19 @@ func (r *Store) GetByIDs(ids []uint) ([]orderdomain.Order, error) {
 	return orders, nil
 }
 
+// GetByIDsWithChildren 批量读取订单并预加载订单项、子单与子单订单项。
+// 一次 IN 查询 + GORM 批量预加载（不产生逐行回查），供只读展示按子单取套餐编码。
+func (r *Store) GetByIDsWithChildren(ids []uint) ([]orderdomain.Order, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var orders []orderdomain.Order
+	if err := r.withChildren(r.db).Where("orders.id IN ?", ids).Find(&orders).Error; err != nil {
+		return nil, err
+	}
+	return orders, nil
+}
+
 // ResolveReceiverEmailByOrderID 根据订单 ID 解析状态通知的收件邮箱。
 func (r *Store) ResolveReceiverEmailByOrderID(orderID uint) (string, error) {
 	if orderID == 0 {

@@ -27,6 +27,9 @@ type Store interface {
 	Create(order *orderdomain.Order, items []orderdomain.OrderItem) error
 	GetByID(id uint) (*orderdomain.Order, error)
 	GetByIDs(ids []uint) ([]orderdomain.Order, error)
+	// GetByIDsWithChildren 与 GetByIDs 同口径，但一并预加载订单项、子单及其订单项：
+	// 专用下单把订单项挂在子单上，只读展示需要子单项才能取到套餐编码。
+	GetByIDsWithChildren(ids []uint) ([]orderdomain.Order, error)
 	ResolveReceiverEmailByOrderID(orderID uint) (string, error)
 	GetByIDAndUser(id uint, userID uint) (*orderdomain.Order, error)
 	GetByOrderNoAndUser(orderNo string, userID uint) (*orderdomain.Order, error)

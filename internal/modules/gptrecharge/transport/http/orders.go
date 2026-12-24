@@ -369,10 +369,22 @@ func (h *StorefrontHandler) mapPaymentError(c *gin.Context, err error) {
 	}
 }
 
+// mapAuthorizeError 把授权 / 换号用例错误按四类映射为稳定业务码：归属或状态不允许、
+// 客户端可自行纠正的挑战失效、授权目标不符、上游暂不可用。客户端可纠正类按 4xx 返回且
+// 不带 err（避免把预期拒绝记成 handler_error 噪音），服务端类保留 err 便于定位。
 func (h *StorefrontHandler) mapAuthorizeError(c *gin.Context, err error) {
 	switch {
-	case errors.Is(err, application.ErrAccessDenied):
-		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", err)
+	case errors.Is(err, application.ErrAccessDenied), errors.Is(err, application.ErrChangeAccountDenied):
+		// 归属、冻结、代次与在途证据不满足统一按无权处理，不区分具体原因以免探测。
+		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)
+	case errors.Is(err, application.ErrChallengeInvalid):
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_challenge_invalid", nil)
+	case errors.Is(err, gptcontract.ErrGrantTargetMismatch), errors.Is(err, gptcontract.ErrGrantUncomparable):
+		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_grant_target_mismatch", nil)
+	case errors.Is(err, application.ErrAuthorizationUnavailable),
+		errors.Is(err, gptcontract.ErrMerchantGrantNotConfigured),
+		errors.Is(err, gptcontract.ErrMerchantNotConfigured):
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_authorization_unavailable", err)
 	default:
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_authorize_failed", err)
 	}
