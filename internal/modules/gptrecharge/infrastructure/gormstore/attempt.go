@@ -1,0 +1,322 @@
+package gormstore
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+
+	"gorm.io/gorm"
+)
+
+// GetTaskByID 按主键查询任务；不存在返回 (nil, nil)。
+func (s *Store) GetTaskByID(id uint) (*gptdomain.Task, error) {
+	if id == 0 {
+		return nil, nil
+	}
+	var task gptdomain.Task
+	err := s.db.Where("deleted_at IS NULL").First(&task, id).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &task, nil
+}
+
+// ClaimSubmit 事务内把 queued 原子领取到 submitting，固化本代次幂等键、执行租约与
+// 不可变意图事件。版本 / 状态 / 冻结 / 已绑定 UUID 不匹配返回 (false, nil)。
+func (s *Store) ClaimSubmit(id uint, expectedVersion uint64, attemptNo int, idempotencyKey string, leaseAt, now time.Time) (bool, error) {
+	if id == 0 || idempotencyKey == "" {
+		return false, nil
+	}
+	if !gptdomain.CanTransition(gptdomain.StatusQueued, gptdomain.StatusSubmitting) {
+		return false, nil
+	}
+
+	claimed := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var task gptdomain.Task
+		if err := tx.Where("deleted_at IS NULL").First(&task, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+
+		result := tx.Model(&gptdomain.Task{}).
+			Where("id = ? AND version = ? AND status = ? AND frozen_reason = ? AND upstream_uuid IS NULL AND deleted_at IS NULL",
+				id, expectedVersion, string(gptdomain.StatusQueued), "").
+			Updates(map[string]any{
+				"status":           string(gptdomain.StatusSubmitting),
+				"version":          expectedVersion + 1,
+				"idempotency_key":  idempotencyKey,
+				"next_action_at":   leaseAt,
+				"updated_at":       now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return nil
+		}
+
+		dedup := fmt.Sprintf("submit:%d:%d", id, attemptNo)
+		event := gptdomain.Event{
+			TaskID:     id,
+			AttemptNo:  task.AttemptNo,
+			Event:      "submit_intent",
+			FromStatus: gptdomain.StatusQueued,
+			ToStatus:   gptdomain.StatusSubmitting,
+			Operator:   "worker",
+			DedupKey:   &dedup,
+			At:         now,
+		}
+		if err := tx.Create(&event).Error; err != nil {
+			return err
+		}
+		claimed = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return claimed, nil
+}
+
+// RecordAccepted 事务内保存受理 UUID、擦除在途授权与挑战，并 submitting→processing。
+// 版本 / 状态 / 已绑定 UUID 不匹配返回 (false, nil)。
+func (s *Store) RecordAccepted(id uint, expectedVersion uint64, accepted gptcontract.Accepted, now time.Time) (bool, error) {
+	if id == 0 || accepted.UpstreamUUID == "" {
+		return false, nil
+	}
+
+	recorded := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var task gptdomain.Task
+		if err := tx.Where("deleted_at IS NULL").First(&task, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+
+		result := tx.Model(&gptdomain.Task{}).
+			Where("id = ? AND version = ? AND status = ? AND upstream_uuid IS NULL AND deleted_at IS NULL",
+				id, expectedVersion, string(gptdomain.StatusSubmitting)).
+			Updates(map[string]any{
+				"status":               string(gptdomain.StatusProcessing),
+				"version":              expectedVersion + 1,
+				"upstream_uuid":        accepted.UpstreamUUID,
+				"challenge_digest":     nil,
+				"challenge_expires_at": nil,
+				"target_digest":        nil,
+				"target_account_id":    nil,
+				"grant_ref_ciphertext": "",
+				"grant_expires_at":     nil,
+				"next_action_at":       nil,
+				"updated_at":           now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return nil
+		}
+
+		event := gptdomain.Event{
+			TaskID:      id,
+			AttemptNo:   task.AttemptNo,
+			Event:       "accepted",
+			FromStatus:  gptdomain.StatusSubmitting,
+			ToStatus:    gptdomain.StatusProcessing,
+			Operator:    "worker",
+			EvidenceRef: accepted.UpstreamUUID,
+			At:          now,
+		}
+		if err := tx.Create(&event).Error; err != nil {
+			return err
+		}
+		recorded = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return recorded, nil
+}
+
+// MarkManualReview 事务内把不确定结果冻结到 manual_review，保留脱敏证据；
+// 不擦除已有授权事实。版本 / 状态不匹配返回 (false, nil)。
+func (s *Store) MarkManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error) {
+	if id == 0 || reason == "" {
+		return false, nil
+	}
+
+	marked := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var task gptdomain.Task
+		if err := tx.Where("deleted_at IS NULL").First(&task, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+
+		result := tx.Model(&gptdomain.Task{}).
+			Where("id = ? AND version = ? AND status IN ? AND deleted_at IS NULL",
+				id, expectedVersion, []string{string(gptdomain.StatusQueued), string(gptdomain.StatusSubmitting)}).
+			Updates(map[string]any{
+				"status":         string(gptdomain.StatusManualReview),
+				"version":       expectedVersion + 1,
+				"reason":         reason,
+				"frozen_reason": reason,
+				"next_action_at": nil,
+				"updated_at":    now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return nil
+		}
+
+		event := gptdomain.Event{
+			TaskID:      id,
+			AttemptNo:   attemptNo,
+			Event:       string(gptdomain.StatusManualReview),
+			FromStatus:  task.Status,
+			ToStatus:    gptdomain.StatusManualReview,
+			Operator:    "worker",
+			EvidenceRef: evidenceRef,
+			At:          now,
+		}
+		if err := tx.Create(&event).Error; err != nil {
+			return err
+		}
+		marked = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return marked, nil
+}
+
+// RevokeAndAdvanceAttempt 事务内撤销旧挑战与授权、推进提交代次、作废旧代次，
+// 状态回到 awaiting_auth。条件复核版本 / 状态 / 冻结；不匹配返回 (false, nil)。
+func (s *Store) RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now time.Time) (bool, error) {
+	if id == 0 {
+		return false, nil
+	}
+
+	advanced := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var task gptdomain.Task
+		if err := tx.Where("deleted_at IS NULL").First(&task, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+
+		result := tx.Model(&gptdomain.Task{}).
+			Where("id = ? AND version = ? AND status IN ? AND frozen_reason = ? AND deleted_at IS NULL",
+				id, expectedVersion,
+				[]string{string(gptdomain.StatusQueued), string(gptdomain.StatusSubmitting), string(gptdomain.StatusAwaitingAuth)},
+				"").
+			Updates(map[string]any{
+				"status":               string(gptdomain.StatusAwaitingAuth),
+				"version":              expectedVersion + 1,
+				"attempt_no":           task.AttemptNo + 1,
+				"challenge_digest":     nil,
+				"challenge_expires_at": nil,
+				"target_digest":        nil,
+				"target_account_id":    nil,
+				"grant_ref_ciphertext": "",
+				"grant_expires_at":     nil,
+				"next_action_at":       nil,
+				"updated_at":           now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return nil
+		}
+
+		event := gptdomain.Event{
+			TaskID:     id,
+			AttemptNo:  task.AttemptNo,
+			Event:      "account_change",
+			FromStatus: task.Status,
+			ToStatus:   gptdomain.StatusAwaitingAuth,
+			Operator:   "customer",
+			At:         now,
+		}
+		if err := tx.Create(&event).Error; err != nil {
+			return err
+		}
+		advanced = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return advanced, nil
+}
+
+// FreezeLateEvidence 登记旧代次迟到结果的脱敏证据并冻结任务；不覆盖当前代次、
+// UUID 与状态事实。
+func (s *Store) FreezeLateEvidence(id uint, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error) {
+	if id == 0 || reason == "" {
+		return false, nil
+	}
+
+	frozen := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var task gptdomain.Task
+		if err := tx.Where("deleted_at IS NULL").First(&task, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+
+		result := tx.Model(&gptdomain.Task{}).
+			Where("id = ? AND deleted_at IS NULL", id).
+			Updates(map[string]any{
+				"frozen_reason": reason,
+				"reason":        reason,
+				"updated_at":    now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return nil
+		}
+
+		event := gptdomain.Event{
+			TaskID:      id,
+			AttemptNo:   attemptNo,
+			Event:       "late_evidence",
+			FromStatus:  task.Status,
+			EvidenceRef: evidenceRef,
+			Operator:    "worker",
+			At:          now,
+		}
+		if err := tx.Create(&event).Error; err != nil {
+			return err
+		}
+		frozen = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return frozen, nil
+}

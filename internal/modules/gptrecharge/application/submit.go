@@ -1,0 +1,313 @@
+package application
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/dujiao-next/internal/constants"
+	"github.com/dujiao-next/internal/crypto"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+)
+
+var (
+	// ErrSubmitDisabled 提交开关关闭或闸门端口缺失，拒绝新提交。
+	ErrSubmitDisabled = errors.New("recharge submit disabled")
+	// ErrSubmitBusy 共享额度不足或闸门不可用，任务保持排队等待重试。
+	ErrSubmitBusy = errors.New("recharge submit quota busy")
+	// ErrSubmitNotReady 任务当前状态不可提交或不存在。
+	ErrSubmitNotReady = errors.New("recharge submit not ready")
+	// ErrSubmitConflict 并发领取竞争失败，另一 Worker 已领取当前代次。
+	ErrSubmitConflict = errors.New("recharge submit conflict")
+	// ErrStaleAttempt 携带的代次与当前代次不符；旧回包不得覆盖新代次。
+	ErrStaleAttempt = errors.New("recharge stale attempt")
+	// ErrSubmitInvalid 授权、卡、实收等前置事实不满足。
+	ErrSubmitInvalid = errors.New("recharge submit invalid")
+)
+
+// submitLeaseTTL 领取后执行租约；到期未决按未知请求转人工，不恢复 queued。
+const submitLeaseTTL = 5 * time.Minute
+
+// SubmitOptions 提交编排服务的构造参数。
+type SubmitOptions struct {
+	Store    gptcontract.Store
+	Merchant gptcontract.Merchant
+	Gate     gptcontract.SubmitGate
+	Cards    gptcontract.RechargeCardSource
+	Alerts   gptcontract.AlertSink
+	Reader   gptcontract.OrderSnapshotReader
+	Secret   string
+	Now      func() time.Time
+}
+
+// SubmitService 编排排队任务的上游建单领取、受理留证与不确定结果隔离。
+// 事务内不访问上游；建单外呼在领取事务之后，受理回执在独立事务内落库。
+type SubmitService struct {
+	store    gptcontract.Store
+	merchant gptcontract.Merchant
+	gate     gptcontract.SubmitGate
+	cards    gptcontract.RechargeCardSource
+	alerts   gptcontract.AlertSink
+	reader   gptcontract.OrderSnapshotReader
+	now      func() time.Time
+	aesKey   []byte
+	indexKey []byte
+}
+
+// NewSubmitService 构造提交编排服务；Secret 派生联系方式解密密钥与幂等键摘要密钥。
+func NewSubmitService(opts SubmitOptions) *SubmitService {
+	now := opts.Now
+	if now == nil {
+		now = time.Now().UTC
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(opts.Secret) + "|contact-index"))
+	return &SubmitService{
+		store:    opts.Store,
+		merchant: opts.Merchant,
+		gate:     opts.Gate,
+		cards:    opts.Cards,
+		alerts:   opts.Alerts,
+		reader:   opts.Reader,
+		now:      now,
+		aesKey:   crypto.DeriveKey(opts.Secret),
+		indexKey: sum[:],
+	}
+}
+
+// Submit 领取一个排队任务并向上游建单。同代次仅一个 Worker 领取成功；
+// 外呼失败、无受理 UUID 或结果不确定一律转人工留证，绝不重放建单。
+func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64) error {
+	// 1. 闸门先于一切库操作：缺实现即拒，不得默认放行。
+	if s.gate == nil || !s.gate.SubmissionAllowed() {
+		return ErrSubmitDisabled
+	}
+	slot, err := s.gate.TakeMerchantSlot(ctx, s.egress(taskID))
+	if err != nil {
+		return ErrSubmitBusy
+	}
+	if !slot {
+		return ErrSubmitBusy
+	}
+	defer s.gate.ReleaseMerchantSlot(ctx)
+
+	now := s.now()
+	task, err := s.store.GetTaskByID(taskID)
+	if err != nil {
+		return ErrSubmitNotReady
+	}
+	if task == nil {
+		return ErrSubmitNotReady
+	}
+
+	// 代次复核：旧进程的迟到投递不得作用于当前代次。
+	if uint64(task.AttemptNo) != attempt {
+		return ErrStaleAttempt
+	}
+	if task.Status != gptdomain.StatusQueued || task.FrozenReason != "" {
+		return ErrSubmitNotReady
+	}
+	if task.ParentOrderID == nil || task.TargetAccountID == nil {
+		return ErrSubmitInvalid
+	}
+	if task.GrantRefCiphertext == "" || task.GrantExpiresAt == nil || !task.GrantExpiresAt.After(now) {
+		return ErrSubmitInvalid
+	}
+	if err := s.requireAttributed(*task.ParentOrderID); err != nil {
+		return err
+	}
+	card, err := s.reservedCard(task.ChildOrderID)
+	if err != nil {
+		return ErrSubmitInvalid
+	}
+	if card.CardKey == "" {
+		return ErrSubmitInvalid
+	}
+
+	// 每代一次幂等键；先持久化领取意图，再事务外建单。
+	idemKey := s.idempotencyKey(task.ID, task.AttemptNo)
+	leaseAt := now.Add(submitLeaseTTL)
+	claimed, err := s.store.ClaimSubmit(task.ID, task.Version, task.AttemptNo, idemKey, leaseAt, now)
+	if err != nil {
+		return err
+	}
+	if !claimed {
+		return ErrSubmitConflict
+	}
+
+	email, err := s.decryptContact(task)
+	if err != nil {
+		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "contact_decrypt_failed", "", now)
+		return ErrSubmitInvalid
+	}
+	input := gptcontract.CreateInput{
+		MerchantID:     strings.TrimSpace(merchantID(task.MerchantID)),
+		IdempotencyKey: idemKey,
+		CardKey:        card.CardKey,
+		Email:          email,
+		AccountID:     strings.TrimSpace(*task.TargetAccountID),
+	}
+
+	accepted, err := s.merchant.Create(ctx, input)
+	if err != nil {
+		// 结果不确定：不重放，按原请求留证转人工。
+		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "submit_upstream_error", truncate(err.Error(), 250), now)
+		s.alert("submit_unknown", task.ID, task.AttemptNo, truncate(err.Error(), 200))
+		return err
+	}
+	if accepted.UpstreamUUID == "" {
+		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "submit_missing_uuid", "", now)
+		s.alert("submit_missing_uuid", task.ID, task.AttemptNo, "accepted without upstream uuid")
+		return ErrSubmitInvalid
+	}
+
+	recorded, err := s.store.RecordAccepted(task.ID, task.Version+1, accepted, now)
+	if err != nil {
+		return err
+	}
+	if !recorded {
+		// 代次已被推进：迟到受理回包不得覆盖当前事实，留证冻结并告警。
+		_, _ = s.store.FreezeLateEvidence(task.ID, task.AttemptNo, "accepted_stale_generation", accepted.UpstreamUUID, now)
+		s.alert("accepted_stale_generation", task.ID, task.AttemptNo, accepted.UpstreamUUID)
+	}
+	return nil
+}
+
+// ResolveUnknown 把领取后崩溃、租约过期或结果不确定的任务转入人工核查；
+// 只按原代次核实，不恢复 queued、不重发建单。
+func (s *SubmitService) ResolveUnknown(_ context.Context, taskID uint, attempt uint64, reason string) error {
+	now := s.now()
+	task, err := s.store.GetTaskByID(taskID)
+	if err != nil {
+		return ErrSubmitNotReady
+	}
+	if task == nil {
+		return ErrSubmitNotReady
+	}
+	if uint64(task.AttemptNo) != attempt {
+		return ErrStaleAttempt
+	}
+	if task.Status != gptdomain.StatusSubmitting && task.Status != gptdomain.StatusQueued {
+		return ErrSubmitNotReady
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "unknown_attempt"
+	}
+	marked, err := s.store.MarkManualReview(task.ID, task.Version, task.AttemptNo, reason, "", now)
+	if err != nil {
+		return err
+	}
+	if !marked {
+		return ErrSubmitConflict
+	}
+	s.alert("submit_unknown_resolved", task.ID, task.AttemptNo, reason)
+	return nil
+}
+
+// RecordLateEvidence 登记旧代次迟到结果的脱敏证据并冻结任务；
+// 不覆盖当前代次、UUID 与状态事实。当前代次回执不走本路径。
+func (s *SubmitService) RecordLateEvidence(_ context.Context, taskID uint, attemptNo int, reason, evidenceRef string) error {
+	now := s.now()
+	task, err := s.store.GetTaskByID(taskID)
+	if err != nil {
+		return ErrSubmitNotReady
+	}
+	if task == nil {
+		return ErrSubmitNotReady
+	}
+	if task.AttemptNo == attemptNo {
+		return ErrSubmitConflict
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "late_evidence"
+	}
+	frozen, err := s.store.FreezeLateEvidence(task.ID, attemptNo, reason, truncate(evidenceRef, 250), now)
+	if err != nil {
+		return err
+	}
+	if !frozen {
+		return ErrSubmitNotReady
+	}
+	s.alert("late_generation_evidence", task.ID, attemptNo, truncate(evidenceRef, 200))
+	return nil
+}
+
+func (s *SubmitService) requireAttributed(parentOrderID uint) error {
+	receipt, err := s.store.GetAttributedReceipt(parentOrderID)
+	if err != nil || receipt == nil {
+		return ErrSubmitInvalid
+	}
+	if s.reader != nil {
+		snapshot, err := s.reader.GetRechargeOrderSnapshot(parentOrderID)
+		if err != nil || snapshot.BizType != constants.FulfillmentTypeGPTRecharge {
+			return ErrSubmitInvalid
+		}
+	}
+	return nil
+}
+
+func (s *SubmitService) reservedCard(childID uint) (gptcontract.ReservedCard, error) {
+	if s.cards == nil {
+		return gptcontract.ReservedCard{}, ErrSubmitInvalid
+	}
+	card, err := s.cards.ReservedRechargeCard(childID)
+	if err != nil {
+		return gptcontract.ReservedCard{}, err
+	}
+	return card, nil
+}
+
+func (s *SubmitService) decryptContact(task *gptdomain.Task) (string, error) {
+	if task.ContactCiphertext == "" {
+		return "", ErrSubmitInvalid
+	}
+	contact, err := crypto.Decrypt(s.aesKey, task.ContactCiphertext)
+	if err != nil {
+		return "", err
+	}
+	return ContactNormalize(contact), nil
+}
+
+func (s *SubmitService) markManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) {
+	_, _ = s.store.MarkManualReview(id, expectedVersion, attemptNo, reason, evidenceRef, now)
+}
+
+func (s *SubmitService) alert(kind string, taskID uint, attemptNo int, detail string) {
+	if s.alerts == nil {
+		return
+	}
+	s.alerts.AlertRecharge(kind, taskID, attemptNo, truncate(detail, 200))
+}
+
+// idempotencyKey 按任务与代次生成稳定的每代一次幂等键；同代次重试复用同一键。
+func (s *SubmitService) idempotencyKey(taskID uint, attemptNo int) string {
+	mac := hmac.New(sha256.New, s.indexKey)
+	fmt.Fprintf(mac, "%d|%d", taskID, attemptNo)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *SubmitService) egress(taskID uint) string {
+	return fmt.Sprintf("task-%d", taskID)
+}
+
+func merchantID(id *uint) string {
+	if id == nil {
+		return ""
+	}
+	return fmt.Sprintf("%d", *id)
+}
+
+func truncate(value string, limit int) string {
+	value = strings.TrimSpace(value)
+	if len(value) <= limit {
+		return value
+	}
+	return value[:limit]
+}

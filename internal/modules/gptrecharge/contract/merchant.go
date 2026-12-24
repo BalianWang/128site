@@ -130,6 +130,49 @@ func (r Result) IsDeliverable() bool {
 	return r.Status == MerchantStatusSuccess && r.PaymentConfirmed
 }
 
+// 实证来源标识：安全换号 / 退款准入只接受可核验证据；人工备注本身不构成证据。
+const (
+	// EvidenceMerchantQuery 上游商户查询返回的终止 / 未建单证据。
+	EvidenceMerchantQuery = "merchant_query"
+	// EvidenceLocalRecord 本地留证（受理记录、事件、库存事实）。
+	EvidenceLocalRecord = "local_record"
+	// EvidenceControlledReview 受控人工登记的终止证据（已登记留痕，非随手备注）。
+	EvidenceControlledReview = "controlled_review"
+)
+
+// AttemptProof 是一次提交代次的安全留证，供安全换号 / 退款准入复核。
+// 全部标记必须来自可核验证据；人工备注、自查结论本身不能置位任一标记。
+type AttemptProof struct {
+	// EvidenceSource 实证来源（EvidenceMerchantQuery / EvidenceLocalRecord / EvidenceControlledReview），空表示无证据。
+	EvidenceSource string
+	// TaskID 任务 ID。
+	TaskID uint
+	// AttemptNo 留证对应的提交代次。
+	AttemptNo int
+	// NoOrderCreated 上游未为本代次建立订单（无 UUID，或查询确认不存在）。
+	NoOrderCreated bool
+	// CardNotConsumed 预留内部卡未被核销（仍处于预留状态）。
+	CardNotConsumed bool
+	// GrantTerminated 旧授权已不可逆撤销或彻底失效，迟醒 Worker 无法继续使用。
+	GrantTerminated bool
+	// NoPendingAttempt 不存在其他在途或未决的提交尝试。
+	NoPendingAttempt bool
+}
+
+// CanChangeAccount 仅当未建单、未耗卡、旧授权不可继续且无在途尝试全部成立时，
+// 才允许安全换号；证据来源不可识别或任一标记缺失一律拒绝，人工备注不能绕过。
+func CanChangeAccount(proof AttemptProof) bool {
+	switch proof.EvidenceSource {
+	case EvidenceMerchantQuery, EvidenceLocalRecord, EvidenceControlledReview:
+	default:
+		return false
+	}
+	return proof.NoOrderCreated &&
+		proof.CardNotConsumed &&
+		proof.GrantTerminated &&
+		proof.NoPendingAttempt
+}
+
 // NeedsManualReview 待核验待人工、失败或未知状态需要人工介入。
 func (r Result) NeedsManualReview() bool {
 	switch r.Status {

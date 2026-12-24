@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"context"
 	"time"
 
 	"github.com/dujiao-next/internal/modules/gptrecharge/domain"
@@ -50,10 +51,57 @@ type Store interface {
 	ConsumeChallengeAndQueue(id uint, expectedVersion uint64, challengeDigest, targetDigest string, now time.Time) (bool, error)
 	// GetAttributedReceipt 按履约父单查询已归属实收；不存在返回 (nil, nil)。
 	GetAttributedReceipt(fulfillmentOrderID uint) (*domain.Receipt, error)
+
+	// GetTaskByID 按主键查询任务；不存在返回 (nil, nil)。
+	GetTaskByID(id uint) (*domain.Task, error)
+	// ClaimSubmit 事务内把 queued 原子领取到 submitting，固化本代次幂等键、
+	// 执行租约与不可变意图事件；版本 / 状态 / 冻结 / 在途条件不匹配返回 (false, nil)。
+	ClaimSubmit(id uint, expectedVersion uint64, attemptNo int, idempotencyKey string, leaseAt, now time.Time) (bool, error)
+	// RecordAccepted 事务内保存受理 UUID、擦除在途授权与挑战，并 submitting→processing；
+	// 版本 / 状态 / 已绑定 UUID 不匹配返回 (false, nil)。
+	RecordAccepted(id uint, expectedVersion uint64, accepted Accepted, now time.Time) (bool, error)
+	// MarkManualReview 事务内把不确定结果冻结到 manual_review，保留脱敏证据；
+	// 不擦除已有授权事实。版本 / 状态不匹配返回 (false, nil)。
+	MarkManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error)
+	// RevokeAndAdvanceAttempt 事务内撤销旧挑战与授权、推进提交代次、作废旧代次，
+	// 状态回到 awaiting_auth；供安全换号使用，条件复核版本 / 状态 / 冻结。
+	RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now time.Time) (bool, error)
+	// FreezeLateEvidence 登记旧代次迟到结果的脱敏证据并冻结任务；不覆盖当前代次事实。
+	FreezeLateEvidence(id uint, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error)
 }
 
 // RechargeTx 由已绑定事务的工作单元实现，用于在既有订单/支付事务内
 // 获取充值领域端口；缺能力时调用方中止充值事务。
 type RechargeTx interface {
 	Recharge() Store
+}
+
+// SubmitGate 提交闸门：新提交开关与共享外呼额度。真实限流实现归 T12、装配归 T13；
+// 端口缺失时调用方一律按关闭处理，拒绝新提交，不得默认放行。
+type SubmitGate interface {
+	// SubmissionAllowed 新提交开关是否开启。
+	SubmissionAllowed() bool
+	// TakeMerchantSlot 取一个共享外呼额度；(false, nil) 表示额度不足，任务保持排队。
+	// egress 为出口商户标识，用于按出口归集额度。
+	TakeMerchantSlot(ctx context.Context, egress string) (bool, error)
+	// ReleaseMerchantSlot 归还占用的额度；未取到额度不得调用。
+	ReleaseMerchantSlot(ctx context.Context)
+}
+
+// ReservedCard 提交边界读取的本单预留内部卡信息。
+type ReservedCard struct {
+	CardID  uint
+	SKUID   uint
+	CardKey string
+}
+
+// RechargeCardSource 提交边界读取预留内部卡的窄端口；适配器位于卡密模块装配层。
+type RechargeCardSource interface {
+	// ReservedRechargeCard 按子单读取预留内部卡；无预留卡或已核销返回零值 CardKey。
+	ReservedRechargeCard(childID uint) (ReservedCard, error)
+}
+
+// AlertSink 充值异常告警出口；装配归 T13，未注入时仅保留本地证据。
+type AlertSink interface {
+	AlertRecharge(kind string, taskID uint, attemptNo int, detail string)
 }

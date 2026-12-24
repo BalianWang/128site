@@ -1,0 +1,623 @@
+package application_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
+
+	"github.com/glebarez/sqlite"
+	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
+
+	"github.com/dujiao-next/internal/shared/money"
+)
+
+const testSubmitSecret = "test-recharge-submit-secret-with-32-bytes-0123456789"
+
+func setupSubmitDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	dsn := fmt.Sprintf("file:gpt_submit_%d?mode=memory&cache=shared", time.Now().UnixNano())
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open sqlite failed: %v", err)
+	}
+	// SQLite 单写者：连接池串行化事务，CAS 条件更新裁决同代次竞争，避免多写事务死锁。
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("get sqlDB failed: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+	if err := db.AutoMigrate(&gptdomain.Task{}, &gptdomain.Receipt{}, &gptdomain.Event{}); err != nil {
+		t.Fatalf("auto migrate failed: %v", err)
+	}
+	return db
+}
+
+// ---- 测试替身 ----
+
+type fakeSubmitSnapshotReader struct{}
+
+func (f *fakeSubmitSnapshotReader) GetRechargeOrderSnapshot(orderID uint) (gptcontract.OrderSnapshot, error) {
+	return gptcontract.OrderSnapshot{OrderNo: fmt.Sprintf("RG-%d", orderID), SKUCode: "PLUS", Amount: "100.00", Currency: "CNY", Status: "paid", BizType: "gpt_recharge"}, nil
+}
+
+type fakeSubmitMerchant struct {
+	mu        sync.Mutex
+	createN   int
+	accepted  gptcontract.Accepted
+	err       error
+	lastInput gptcontract.CreateInput
+}
+
+func (f *fakeSubmitMerchant) VerifyGrant(_ context.Context, _ string) (gptcontract.Grant, error) {
+	return gptcontract.Grant{}, gptcontract.ErrMerchantGrantNotConfigured
+}
+
+func (f *fakeSubmitMerchant) Create(_ context.Context, input gptcontract.CreateInput) (gptcontract.Accepted, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.createN++
+	f.lastInput = input
+	return f.accepted, f.err
+}
+
+func (f *fakeSubmitMerchant) Query(_ context.Context, _ []string) ([]gptcontract.Result, error) {
+	return nil, nil
+}
+
+func (f *fakeSubmitMerchant) calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.createN
+}
+
+type fakeSubmitGate struct {
+	mu        sync.Mutex
+	enabled   bool
+	slot      bool
+	slotErr   error
+	taken     int
+	released  int
+}
+
+func (g *fakeSubmitGate) SubmissionAllowed() bool { return g.enabled }
+
+func (g *fakeSubmitGate) TakeMerchantSlot(_ context.Context, _ string) (bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.taken++
+	return g.slot, g.slotErr
+}
+
+func (g *fakeSubmitGate) ReleaseMerchantSlot(_ context.Context) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.released++
+}
+
+type fakeSubmitCards struct {
+	card gptcontract.ReservedCard
+	err  error
+}
+
+func (c *fakeSubmitCards) ReservedRechargeCard(_ uint) (gptcontract.ReservedCard, error) {
+	return c.card, c.err
+}
+
+type fakeSubmitAlerts struct {
+	mu    sync.Mutex
+	items []string
+}
+
+func (a *fakeSubmitAlerts) AlertRecharge(kind string, _ uint, _ int, _ string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.items = append(a.items, kind)
+}
+
+func (a *fakeSubmitAlerts) kinds() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.items...)
+}
+
+// ---- 种子 ----
+
+func ptr[T any](v T) *T { return &v }
+
+func seedSubmitTask(t *testing.T, db *gorm.DB, spec struct {
+	status    gptdomain.Status
+	attemptNo int
+	parentID  uint
+	childID   uint
+	grant     bool
+	target    bool
+}) *gptdomain.Task {
+	t.Helper()
+	now := time.Now().UTC()
+	task := &gptdomain.Task{
+		TenantID:      "main.example.test",
+		ParentOrderID: &spec.parentID,
+		ChildOrderID:  spec.childID,
+		RequestKey:    fmt.Sprintf("req-%d", spec.childID),
+		Status:        spec.status,
+		AttemptNo:     spec.attemptNo,
+		BrowserDigest: "digest-A",
+		AccessVersion: 0,
+		Contact:       "buyer@example.com",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if spec.grant {
+		task.GrantRefCiphertext = "grant-ciphertext"
+		task.GrantExpiresAt = ptr(now.Add(time.Hour))
+	}
+	if spec.target {
+		task.TargetAccountID = ptr("acct-1")
+		task.TargetDigest = ptr("target-digest")
+		task.ChallengeDigest = ptr("challenge-digest")
+		task.ChallengeExpiresAt = ptr(now.Add(time.Hour))
+	}
+	store := gptgormstore.New(db, testSubmitSecret)
+	if err := store.CreateTask(task); err != nil {
+		t.Fatalf("seed task failed: %v", err)
+	}
+	receipt := &gptdomain.Receipt{
+		Provider:           "epay",
+		MerchantAccount:    "merchant-001",
+		ChannelTradeNo:     fmt.Sprintf("trade-%d", spec.childID),
+		FulfillmentOrderID: &spec.parentID,
+		Amount:             money.FromDecimal(decimal.NewFromInt(100)),
+		Currency:           "CNY",
+		Disposition:        gptdomain.ReceiptDispositionAttributed,
+		EvidenceSource:     "callback",
+	}
+	if err := store.CreateReceipt(receipt); err != nil {
+		t.Fatalf("seed receipt failed: %v", err)
+	}
+	return task
+}
+
+func newSubmitService(db *gorm.DB, m gptcontract.Merchant, gate gptcontract.SubmitGate, cards gptcontract.RechargeCardSource, alerts gptcontract.AlertSink) *gptapplication.SubmitService {
+	return gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+		Store:    gptgormstore.New(db, testSubmitSecret),
+		Merchant: m,
+		Gate:     gate,
+		Cards:    cards,
+		Alerts:   alerts,
+		Reader:   &fakeSubmitSnapshotReader{},
+		Secret:   testSubmitSecret,
+		Now:      time.Now().UTC,
+	})
+}
+
+func reloadSubmitTask(t *testing.T, db *gorm.DB, id uint) gptdomain.Task {
+	t.Helper()
+	var task gptdomain.Task
+	if err := db.First(&task, id).Error; err != nil {
+		t.Fatalf("reload task failed: %v", err)
+	}
+	return task
+}
+
+func TestRechargeSubmit(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("two_workers_same_generation_only_one_outbound", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-1", CardKey: "PLUS-1", OrderType: "card_key"}}
+		gate := &fakeSubmitGate{enabled: true, slot: true}
+		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 11, SKUID: 21, CardKey: "PLUS-cdk-1"}}
+		svc := newSubmitService(db, merchant, gate, cards, nil)
+
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1001, childID: 2001, grant: true, target: true})
+
+		var wg sync.WaitGroup
+		results := make(chan error, 2)
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				results <- svc.Submit(ctx, task.ID, 0)
+			}()
+		}
+		wg.Wait()
+		close(results)
+
+		var winners, losers int
+		for err := range results {
+			switch {
+			case err == nil:
+				winners++
+			case errors.Is(err, gptapplication.ErrSubmitConflict):
+				losers++
+			default:
+				t.Fatalf("unexpected submit error: %v", err)
+			}
+		}
+		if winners != 1 || losers != 1 {
+			t.Fatalf("expected one winner one loser, got winners=%d losers=%d", winners, losers)
+		}
+		if merchant.calls() != 1 {
+			t.Fatalf("merchant Create must be called exactly once, got %d", merchant.calls())
+		}
+
+		reloaded := reloadSubmitTask(t, db, task.ID)
+		if reloaded.Status != gptdomain.StatusProcessing {
+			t.Fatalf("winner task must be processing, got %s", reloaded.Status)
+		}
+		if reloaded.UpstreamUUID == nil || *reloaded.UpstreamUUID != "UP-1" {
+			t.Fatalf("accepted UUID must be persisted, got %+v", reloaded.UpstreamUUID)
+		}
+		// 受理后授权引用与挑战必须擦除。
+		if reloaded.GrantRefCiphertext != "" || reloaded.GrantExpiresAt != nil {
+			t.Fatalf("grant must be erased after acceptance: %+v", reloaded)
+		}
+		if reloaded.ChallengeDigest != nil || reloaded.TargetAccountID != nil {
+			t.Fatalf("challenge/target must be erased after acceptance: %+v", reloaded)
+		}
+		if reloaded.IdempotencyKey == nil || *reloaded.IdempotencyKey == "" {
+			t.Fatalf("generation idempotency key must be persisted")
+		}
+	})
+
+	t.Run("disabled_gate_rejects_new_submission_without_outbound", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-2"}}
+		gate := &fakeSubmitGate{enabled: false, slot: true}
+		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: "PLUS-cdk-2"}}
+		svc := newSubmitService(db, merchant, gate, cards, nil)
+
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1002, childID: 2002, grant: true, target: true})
+
+		if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptapplication.ErrSubmitDisabled) {
+			t.Fatalf("disabled gate must reject, got %v", err)
+		}
+		if merchant.calls() != 0 {
+			t.Fatalf("disabled gate must not call merchant, calls=%d", merchant.calls())
+		}
+		if reloaded := reloadSubmitTask(t, db, task.ID); reloaded.Status != gptdomain.StatusQueued {
+			t.Fatalf("task must stay queued, got %s", reloaded.Status)
+		}
+
+		// 闸门端口缺失同样按关闭处理，不得默认放行。
+		svcNoGate := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+			Store:    gptgormstore.New(db, testSubmitSecret),
+			Merchant: merchant,
+			Cards:    cards,
+			Reader:   &fakeSubmitSnapshotReader{},
+			Secret:   testSubmitSecret,
+			Now:      time.Now().UTC,
+		})
+		if err := svcNoGate.Submit(ctx, task.ID, 0); !errors.Is(err, gptapplication.ErrSubmitDisabled) {
+			t.Fatalf("missing gate must reject, got %v", err)
+		}
+		if merchant.calls() != 0 {
+			t.Fatalf("missing gate must not call merchant, calls=%d", merchant.calls())
+		}
+	})
+
+	t.Run("quota_busy_keeps_task_queued", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-3"}}
+		gate := &fakeSubmitGate{enabled: true, slot: false}
+		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: "PLUS-cdk-3"}}
+		svc := newSubmitService(db, merchant, gate, cards, nil)
+
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1003, childID: 2003, grant: true, target: true})
+
+		if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptapplication.ErrSubmitBusy) {
+			t.Fatalf("quota busy must be reported, got %v", err)
+		}
+		if merchant.calls() != 0 {
+			t.Fatalf("busy slot must not call merchant, calls=%d", merchant.calls())
+		}
+		if reloaded := reloadSubmitTask(t, db, task.ID); reloaded.Status != gptdomain.StatusQueued {
+			t.Fatalf("task must stay queued, got %s", reloaded.Status)
+		}
+	})
+
+	t.Run("upstream_error_marks_manual_review_without_replay", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{err: gptcontract.ErrMerchantRejected}
+		gate := &fakeSubmitGate{enabled: true, slot: true}
+		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: "PLUS-cdk-4"}}
+		alerts := &fakeSubmitAlerts{}
+		svc := newSubmitService(db, merchant, gate, cards, alerts)
+
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1004, childID: 2004, grant: true, target: true})
+
+		if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptcontract.ErrMerchantRejected) {
+			t.Fatalf("upstream error must surface, got %v", err)
+		}
+		if merchant.calls() != 1 {
+			t.Fatalf("no replay: Create must be called once, got %d", merchant.calls())
+		}
+		reloaded := reloadSubmitTask(t, db, task.ID)
+		if reloaded.Status != gptdomain.StatusManualReview {
+			t.Fatalf("unknown upstream result must go manual_review, got %s", reloaded.Status)
+		}
+		if reloaded.FrozenReason == "" {
+			t.Fatalf("manual review must carry a frozen reason")
+		}
+		if len(alerts.kinds()) == 0 {
+			t.Fatalf("unknown submit must raise an alert")
+		}
+	})
+
+	t.Run("missing_uuid_marks_manual_review_no_replay", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "", CardKey: "PLUS-5"}}
+		gate := &fakeSubmitGate{enabled: true, slot: true}
+		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: "PLUS-cdk-5"}}
+		svc := newSubmitService(db, merchant, gate, cards, nil)
+
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1005, childID: 2005, grant: true, target: true})
+
+		if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptapplication.ErrSubmitInvalid) {
+			t.Fatalf("missing UUID must be invalid, got %v", err)
+		}
+		if merchant.calls() != 1 {
+			t.Fatalf("no replay: Create must be called once, got %d", merchant.calls())
+		}
+		reloaded := reloadSubmitTask(t, db, task.ID)
+		if reloaded.Status != gptdomain.StatusManualReview {
+			t.Fatalf("missing UUID must go manual_review, got %s", reloaded.Status)
+		}
+		if reloaded.UpstreamUUID != nil {
+			t.Fatalf("no UUID must be bound, got %+v", reloaded.UpstreamUUID)
+		}
+	})
+
+	t.Run("crashed_after_claim_resolves_to_manual_review_not_queued", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{}
+		gate := &fakeSubmitGate{enabled: true, slot: true}
+		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: "PLUS-cdk-6"}}
+		svc := newSubmitService(db, merchant, gate, cards, nil)
+
+		// Worker 已领取到 submitting 后崩溃（或租约过期）：本地无受理事实。
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusSubmitting, attemptNo: 0, parentID: 1006, childID: 2006, grant: true, target: true})
+
+		if err := svc.ResolveUnknown(ctx, task.ID, 0, "lease_expired"); err != nil {
+			t.Fatalf("resolve unknown must succeed: %v", err)
+		}
+		reloaded := reloadSubmitTask(t, db, task.ID)
+		if reloaded.Status != gptdomain.StatusManualReview {
+			t.Fatalf("crashed claim must go manual_review, got %s", reloaded.Status)
+		}
+		// 租约过期不得恢复成 queued 等待重发。
+		if reloaded.Status == gptdomain.StatusQueued {
+			t.Fatalf("expired submitting must not return to queued")
+		}
+		if merchant.calls() != 0 {
+			t.Fatalf("resolving unknown must not call merchant, calls=%d", merchant.calls())
+		}
+	})
+
+	t.Run("stale_attempt_rejected_without_overwrite", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-7"}}
+		gate := &fakeSubmitGate{enabled: true, slot: true}
+		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: "PLUS-cdk-7"}}
+		svc := newSubmitService(db, merchant, gate, cards, nil)
+
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusQueued, attemptNo: 3, parentID: 1007, childID: 2007, grant: true, target: true})
+
+		// 旧代次（attempt=1）的迟到投递不得作用于当前代次 3。
+		if err := svc.Submit(ctx, task.ID, 1); !errors.Is(err, gptapplication.ErrStaleAttempt) {
+			t.Fatalf("stale attempt must be rejected, got %v", err)
+		}
+		if merchant.calls() != 0 {
+			t.Fatalf("stale attempt must not call merchant, calls=%d", merchant.calls())
+		}
+		reloaded := reloadSubmitTask(t, db, task.ID)
+		if reloaded.AttemptNo != 3 || reloaded.Status != gptdomain.StatusQueued {
+			t.Fatalf("row must remain unchanged: %+v", reloaded)
+		}
+	})
+
+	t.Run("can_change_account_requires_all_verified_evidence", func(t *testing.T) {
+		valid := gptcontract.AttemptProof{
+			EvidenceSource:  gptcontract.EvidenceMerchantQuery,
+			TaskID:          1,
+			AttemptNo:       1,
+			NoOrderCreated:   true,
+			CardNotConsumed: true,
+			GrantTerminated: true,
+			NoPendingAttempt: true,
+		}
+		if !gptcontract.CanChangeAccount(valid) {
+			t.Fatalf("full evidence must allow account change")
+		}
+
+		missing := []gptcontract.AttemptProof{
+			{EvidenceSource: gptcontract.EvidenceMerchantQuery, NoOrderCreated: false, CardNotConsumed: true, GrantTerminated: true, NoPendingAttempt: true},
+			{EvidenceSource: gptcontract.EvidenceMerchantQuery, NoOrderCreated: true, CardNotConsumed: false, GrantTerminated: true, NoPendingAttempt: true},
+			{EvidenceSource: gptcontract.EvidenceMerchantQuery, NoOrderCreated: true, CardNotConsumed: true, GrantTerminated: false, NoPendingAttempt: true},
+			{EvidenceSource: gptcontract.EvidenceMerchantQuery, NoOrderCreated: true, CardNotConsumed: true, GrantTerminated: true, NoPendingAttempt: false},
+			{EvidenceSource: "", NoOrderCreated: true, CardNotConsumed: true, GrantTerminated: true, NoPendingAttempt: true},
+			{EvidenceSource: "admin_note", NoOrderCreated: true, CardNotConsumed: true, GrantTerminated: true, NoPendingAttempt: true},
+		}
+		for i, proof := range missing {
+			if gptcontract.CanChangeAccount(proof) {
+				t.Fatalf("proof %d must not allow account change", i)
+			}
+		}
+	})
+
+	t.Run("account_change_revokes_grant_and_advances_generation", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{}
+		gate := &fakeSubmitGate{enabled: true, slot: true}
+		svc := newSubmitService(db, merchant, gate, &fakeSubmitCards{}, nil)
+
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1008, childID: 2008, grant: true, target: true})
+
+		proof := gptcontract.AttemptProof{
+			EvidenceSource:  gptcontract.EvidenceMerchantQuery,
+			TaskID:          task.ID,
+			AttemptNo:       1,
+			NoOrderCreated:   true,
+			CardNotConsumed: true,
+			GrantTerminated: true,
+			NoPendingAttempt: true,
+		}
+		if err := svc.RequestAccountChange(ctx, task.ID, proof); err != nil {
+			t.Fatalf("account change must succeed: %v", err)
+		}
+		reloaded := reloadSubmitTask(t, db, task.ID)
+		if reloaded.Status != gptdomain.StatusAwaitingAuth {
+			t.Fatalf("account change must return to awaiting_auth, got %s", reloaded.Status)
+		}
+		if reloaded.AttemptNo != 2 {
+			t.Fatalf("generation must advance, got %d", reloaded.AttemptNo)
+		}
+		if reloaded.GrantRefCiphertext != "" || reloaded.GrantExpiresAt != nil || reloaded.ChallengeDigest != nil {
+			t.Fatalf("old challenge/grant must be revoked: %+v", reloaded)
+		}
+		if reloaded.TargetAccountID != nil || reloaded.TargetDigest != nil {
+			t.Fatalf("old target must be cleared: %+v", reloaded)
+		}
+	})
+
+	t.Run("account_change_denied_when_proof_incomplete", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{}
+		gate := &fakeSubmitGate{enabled: true, slot: true}
+		svc := newSubmitService(db, merchant, gate, &fakeSubmitCards{}, nil)
+
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1009, childID: 2009, grant: true, target: true})
+
+		proof := gptcontract.AttemptProof{
+			EvidenceSource:  gptcontract.EvidenceMerchantQuery,
+			TaskID:          task.ID,
+			AttemptNo:       1,
+			NoOrderCreated:   false,
+			CardNotConsumed: true,
+			GrantTerminated: true,
+			NoPendingAttempt: true,
+		}
+		if err := svc.RequestAccountChange(ctx, task.ID, proof); !errors.Is(err, gptapplication.ErrChangeAccountDenied) {
+			t.Fatalf("incomplete proof must be denied, got %v", err)
+		}
+		reloaded := reloadSubmitTask(t, db, task.ID)
+		if reloaded.AttemptNo != 1 || reloaded.Status != gptdomain.StatusAwaitingAuth {
+			t.Fatalf("row must remain unchanged: %+v", reloaded)
+		}
+		if reloaded.GrantRefCiphertext == "" {
+			t.Fatalf("old grant must remain after denied change")
+		}
+	})
+
+	t.Run("late_old_generation_success_is_frozen_without_overwriting_current", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{}
+		gate := &fakeSubmitGate{enabled: true, slot: true}
+		alerts := &fakeSubmitAlerts{}
+		svc := newSubmitService(db, merchant, gate, &fakeSubmitCards{}, alerts)
+
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusProcessing, attemptNo: 2, parentID: 1010, childID: 2010, grant: false, target: false})
+		// 当前代次已绑定 UUID。
+		if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+			Updates(map[string]any{"upstream_uuid": "UP-9"}).Error; err != nil {
+			t.Fatalf("seed uuid: %v", err)
+		}
+
+		if err := svc.RecordLateEvidence(ctx, task.ID, 1, "late_success", "UP-1-old"); err != nil {
+			t.Fatalf("record late evidence must succeed: %v", err)
+		}
+		reloaded := reloadSubmitTask(t, db, task.ID)
+		if reloaded.AttemptNo != 2 {
+			t.Fatalf("current generation must not be replaced, got %d", reloaded.AttemptNo)
+		}
+		if reloaded.UpstreamUUID == nil || *reloaded.UpstreamUUID != "UP-9" {
+			t.Fatalf("current UUID must not be overwritten, got %+v", reloaded.UpstreamUUID)
+		}
+		if reloaded.FrozenReason == "" {
+			t.Fatalf("late conflict must freeze the task")
+		}
+		if len(alerts.kinds()) == 0 {
+			t.Fatalf("late success must raise an alert")
+		}
+	})
+}
