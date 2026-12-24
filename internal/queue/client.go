@@ -247,6 +247,56 @@ func (c *Client) EnqueueTelegramBroadcast(payload TelegramBroadcastPayload, opts
 	return err
 }
 
+// EnqueueGptRechargeSubmit 推送充值建单任务。建单任务禁自动重试：崩溃后由补偿扫描
+// 按未知请求处置，不允许队列层隐式重放建单。
+func (c *Client) EnqueueGptRechargeSubmit(payload RechargeTaskPayload, opts ...asynq.Option) error {
+	if !c.Enabled() {
+		return nil
+	}
+	task, err := NewGptRechargeSubmitTask(payload)
+	if err != nil {
+		return err
+	}
+	options := append([]asynq.Option{
+		asynq.Queue(c.defaultQueue),
+		asynq.MaxRetry(0),
+		asynq.TaskID(fmt.Sprintf("gpt-submit:%d:%d", payload.TaskID, payload.Attempt)),
+	}, opts...)
+	_, err = c.client.Enqueue(task, options...)
+	return err
+}
+
+// EnqueueGptRechargeQuery 推送充值单笔查询任务，delay 为退避延迟。
+func (c *Client) EnqueueGptRechargeQuery(payload RechargeTaskPayload, delay time.Duration) error {
+	if !c.Enabled() {
+		return nil
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	task, err := NewGptRechargeQueryTask(payload)
+	if err != nil {
+		return err
+	}
+	_, err = c.client.Enqueue(task,
+		asynq.Queue(c.defaultQueue),
+		asynq.MaxRetry(3),
+		asynq.ProcessIn(delay),
+		asynq.TaskID(fmt.Sprintf("gpt-query:%d:%d", payload.TaskID, payload.Attempt)),
+	)
+	return err
+}
+
+// EnqueueGptRechargeReconcile 推送一次充值周期补偿扫描。
+func (c *Client) EnqueueGptRechargeReconcile() error {
+	if !c.Enabled() {
+		return nil
+	}
+	task := NewGptRechargeReconcileTask()
+	_, err := c.client.Enqueue(task, asynq.Queue(c.defaultQueue), asynq.MaxRetry(0))
+	return err
+}
+
 // BuildServerConfig 生成队列服务配置
 func BuildServerConfig(cfg *config.QueueConfig) (asynq.RedisClientOpt, asynq.Config) {
 	opt := buildRedisOpt(cfg)

@@ -8,6 +8,12 @@ import (
 )
 
 const (
+	// TaskGptRechargeSubmit 充值建单任务；载荷仅携带任务 ID 与代次，禁自动重试。
+	TaskGptRechargeSubmit = constants.TaskGptRechargeSubmit
+	// TaskGptRechargeQuery 充值单笔查询任务；载荷仅携带任务 ID 与代次。
+	TaskGptRechargeQuery = constants.TaskGptRechargeQuery
+	// TaskGptRechargeReconcile 充值周期补偿扫描任务；不带业务凭证。
+	TaskGptRechargeReconcile = constants.TaskGptRechargeReconcile
 	// TaskWalletRechargeRefundEmail 钱包充值退款邮件通知任务。
 	TaskWalletRechargeRefundEmail = constants.TaskWalletRechargeRefundEmail
 	// TaskOrderStatusEmail 订单状态邮件通知任务
@@ -265,6 +271,35 @@ func NewBotNotifyTask(payload BotNotifyPayload) (*asynq.Task, error) {
 		return nil, err
 	}
 	return asynq.NewTask(TaskBotNotify, body), nil
+}
+
+// RechargeTaskPayload 充值建单 / 查询任务载荷；仅携带任务 ID 与提交代次，不带业务凭证。
+type RechargeTaskPayload struct {
+	TaskID  uint   `json:"task_id"`
+	Attempt uint64 `json:"attempt"`
+}
+
+// NewGptRechargeSubmitTask 创建充值建单任务。
+func NewGptRechargeSubmitTask(payload RechargeTaskPayload) (*asynq.Task, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return asynq.NewTask(TaskGptRechargeSubmit, body), nil
+}
+
+// NewGptRechargeQueryTask 创建充值单笔查询任务。
+func NewGptRechargeQueryTask(payload RechargeTaskPayload) (*asynq.Task, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return asynq.NewTask(TaskGptRechargeQuery, body), nil
+}
+
+// NewGptRechargeReconcileTask 创建充值周期补偿扫描任务。
+func NewGptRechargeReconcileTask() *asynq.Task {
+	return asynq.NewTask(TaskGptRechargeReconcile, nil)
 }
 
 // TelegramBroadcastPayload Telegram 群发任务载荷。

@@ -83,19 +83,10 @@ func NewSubmitService(opts SubmitOptions) *SubmitService {
 // Submit 领取一个排队任务并向上游建单。同代次仅一个 Worker 领取成功；
 // 外呼失败、无受理 UUID 或结果不确定一律转人工留证，绝不重放建单。
 func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64) error {
-	// 1. 闸门先于一切库操作：缺实现即拒，不得默认放行。
+	// 1. 闸门先于外呼：缺实现即拒，不得默认放行。
 	if s.gate == nil || !s.gate.SubmissionAllowed() {
 		return ErrSubmitDisabled
 	}
-	slot, err := s.gate.TakeMerchantSlot(ctx, s.egress(taskID))
-	if err != nil {
-		return ErrSubmitBusy
-	}
-	if !slot {
-		return ErrSubmitBusy
-	}
-	defer s.gate.ReleaseMerchantSlot(ctx)
-
 	now := s.now()
 	task, err := s.store.GetTaskByID(taskID)
 	if err != nil {
@@ -112,6 +103,14 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	if task.Status != gptdomain.StatusQueued || task.FrozenReason != "" {
 		return ErrSubmitNotReady
 	}
+	slot, err := s.gate.TakeMerchantSlot(ctx, s.egress(task))
+	if err != nil {
+		return ErrSubmitBusy
+	}
+	if !slot {
+		return ErrSubmitBusy
+	}
+	defer s.gate.ReleaseMerchantSlot(ctx)
 	if task.ParentOrderID == nil || task.TargetAccountID == nil {
 		return ErrSubmitInvalid
 	}
@@ -295,8 +294,11 @@ func (s *SubmitService) idempotencyKey(taskID uint, attemptNo int) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func (s *SubmitService) egress(taskID uint) string {
-	return fmt.Sprintf("task-%d", taskID)
+func (s *SubmitService) egress(task *gptdomain.Task) string {
+	if task.MerchantID != nil {
+		return fmt.Sprintf("merchant-%d", *task.MerchantID)
+	}
+	return "merchant-default"
 }
 
 func merchantID(id *uint) string {

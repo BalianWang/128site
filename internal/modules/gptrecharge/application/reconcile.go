@@ -1,0 +1,333 @@
+package application
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"strings"
+	"time"
+
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+)
+
+var (
+	// ErrSaleDisabled 充值收款开关 / 队列配置关闭，拒绝新收款与发起支付。
+	ErrSaleDisabled = errors.New("recharge sale disabled")
+	// ErrSaleNotReady 队列启用但 Worker / 调度器 / 心跳未就绪，拒绝新收款。
+	ErrSaleNotReady = errors.New("recharge worker not ready")
+	// ErrSaleStale 共享心跳超过 3 个周期未刷新，判定 Worker 失活，拒绝新收款。
+	ErrSaleStale = errors.New("recharge worker heartbeat stale")
+)
+
+// 补偿扫描与查询退避参数。
+const (
+	reconcilePageSize = 100
+	maxQueryBatch     = 100
+	// queryInitialDelay 新受理任务首次查询间隔。
+	queryInitialDelay = 3 * time.Second
+	// queryLateWindow 受理超过该窗口后切换到长退避。
+	queryLateWindow   = 30 * time.Second
+	queryLateMinDelay = 5 * time.Second
+	queryLateMaxDelay = 10 * time.Second
+	// stallTimeout 累计无进展超过该时长转人工复核。
+	stallTimeout = 30 * time.Minute
+	// heartbeatMaxAge 心跳最大允许年龄；超过即判定 Worker 失活。
+	heartbeatMaxAge = 3 * time.Minute
+)
+
+// ReconcileSubmitter 建单编排窄端口；实现为 SubmitService。
+type ReconcileSubmitter interface {
+	Submit(ctx context.Context, taskID uint, attempt uint64) error
+	// ResolveUnknown 把领取后崩溃 / 租约过期的任务按未知请求处置，不恢复 queued。
+	ResolveUnknown(ctx context.Context, taskID uint, attempt uint64, reason string) error
+}
+
+// ReconcilePoller 查询 / 落账编排窄端口；实现为 PollService。
+type ReconcilePoller interface {
+	Poll(ctx context.Context, taskID uint, attempt uint64) error
+	ApplyResults(ctx context.Context, results []gptcontract.Result) error
+}
+
+// ReconcileOptions 补偿扫描服务构造参数。
+type ReconcileOptions struct {
+	Store       gptcontract.Store
+	Submitter   ReconcileSubmitter
+	Poller      ReconcilePoller
+	Merchant    gptcontract.Merchant
+	Coordinator gptcontract.RechargeCoordinator
+	Alerts      gptcontract.AlertSink
+	Now         func() time.Time
+}
+
+// ReconcileService 周期补偿编排：过期租约回收、卡死转人工、到期任务入队与合并查询。
+// 所有 Redis 操作（额度 / 心跳）均在数据库事务之外；收款落账不依赖 Redis。
+type ReconcileService struct {
+	store       gptcontract.Store
+	submitter   ReconcileSubmitter
+	poller      ReconcilePoller
+	merchant    gptcontract.Merchant
+	coordinator gptcontract.RechargeCoordinator
+	alerts      gptcontract.AlertSink
+	now         func() time.Time
+	rng         *rand.Rand
+}
+
+// NewReconcileService 构造补偿扫描服务；缺省时钟取 UTC 当前时间。
+func NewReconcileService(opts ReconcileOptions) *ReconcileService {
+	now := opts.Now
+	if now == nil {
+		now = time.Now().UTC
+	}
+	return &ReconcileService{
+		store:       opts.Store,
+		submitter:   opts.Submitter,
+		poller:      opts.Poller,
+		merchant:    opts.Merchant,
+		coordinator: opts.Coordinator,
+		alerts:      opts.Alerts,
+		now:         now,
+		rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
+	}
+}
+
+// Reconcile 执行一次补偿扫描：回收过期租约、卡死转人工、补发到期建单 / 查询任务，
+// 合并同商户同窗口的在途查询。扫描走完才刷新共享心跳；单项失败不中断整轮。
+func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
+	now = now.UTC()
+
+	// 过期租约：submitting 按未知请求处置，不恢复 queued、不重放建单。
+	afterID := uint(0)
+	for {
+		page, err := s.store.ListExpiredSubmitting(now, afterID, reconcilePageSize)
+		if err != nil {
+			return err
+		}
+		for _, task := range page {
+			if err := s.submitter.ResolveUnknown(ctx, task.ID, uint64(task.AttemptNo), "lease_expired"); err != nil {
+				s.alert("lease_expired_resolve_failed", task, err)
+			}
+			afterID = task.ID
+		}
+		if len(page) < reconcilePageSize {
+			break
+		}
+	}
+
+	// 卡死在途超过 30 分钟转人工。
+	afterID = 0
+	for {
+		page, err := s.store.ListStuckInFlight(now, stallTimeout, afterID, reconcilePageSize)
+		if err != nil {
+			return err
+		}
+		for _, task := range page {
+			s.markStuck(task, now)
+			afterID = task.ID
+		}
+		if len(page) < reconcilePageSize {
+			break
+		}
+	}
+
+	// 到期排队任务补发建单任务；领取前取额由 Submit 闸门负责，耗尽保持 queued。
+	afterID = 0
+	for {
+		page, err := s.store.ListDueQueued(now, afterID, reconcilePageSize)
+		if err != nil {
+			return err
+		}
+		for _, task := range page {
+			if err := s.coordinator.EnqueueSubmit(task.ID, task.AttemptNo, 0); err != nil {
+				s.alert("enqueue_submit_failed", task, err)
+			}
+			afterID = task.ID
+		}
+		if len(page) < reconcilePageSize {
+			break
+		}
+	}
+
+	// 到期在途任务合并查询。
+	afterID = 0
+	for {
+		page, err := s.store.ListDueInProgress(now, afterID, reconcilePageSize)
+		if err != nil {
+			return err
+		}
+		s.reconcileQueries(ctx, page, now)
+		if len(page) < reconcilePageSize {
+			break
+		}
+		afterID = page[len(page)-1].ID
+	}
+
+	// 仅在本轮扫描实际走完后刷新心跳；写心跳失败不回滚已完成的补偿。
+	if err := s.coordinator.MarkAlive(ctx); err != nil {
+		s.alert("heartbeat_write_failed", nil, err)
+	}
+	return nil
+}
+
+// ReadyForSale 判断是否允许新收款：队列启用、调度器已启动、共享心跳新鲜可读。
+// 任一不满足即拒绝新单与发起支付；回调、原单核查与售后保留不受影响。
+func (s *ReconcileService) ReadyForSale(ctx context.Context) error {
+	if s.coordinator == nil {
+		return ErrSaleNotReady
+	}
+	if !s.coordinator.QueueEnabled() {
+		return ErrSaleDisabled
+	}
+	if !s.coordinator.SchedulerStarted() {
+		return ErrSaleNotReady
+	}
+	last, err := s.coordinator.LastAlive(ctx)
+	if err != nil {
+		return ErrSaleNotReady
+	}
+	if last.IsZero() {
+		return ErrSaleNotReady
+	}
+	if s.now().UTC().Sub(last) > heartbeatMaxAge {
+		return ErrSaleStale
+	}
+	return nil
+}
+
+// reconcileQueries 按商户 + 授权到期窗口分组，每组按 100 个 UUID 分批合并查询。
+func (s *ReconcileService) reconcileQueries(ctx context.Context, tasks []*gptdomain.Task, now time.Time) {
+	groups := make(map[string][]*gptdomain.Task)
+	for _, task := range tasks {
+		groups[s.groupKey(task)] = append(groups[s.groupKey(task)], task)
+	}
+	for _, group := range groups {
+		for start := 0; start < len(group); start += maxQueryBatch {
+			end := start + maxQueryBatch
+			if end > len(group) {
+				end = len(group)
+			}
+			s.queryChunk(ctx, group[start:end], now)
+		}
+	}
+}
+
+func (s *ReconcileService) queryChunk(ctx context.Context, chunk []*gptdomain.Task, now time.Time) {
+	if len(chunk) == 0 {
+		return
+	}
+	slot, err := s.coordinator.TakeMerchantSlot(ctx, s.egress(chunk[0]))
+	if err != nil || !slot {
+		// 额度不足或限流不可用：保持在途，下一轮再来；不释放、不对外呼。
+		for _, task := range chunk {
+			s.scheduleNext(task, now, 0)
+		}
+		if err != nil {
+			s.alert("query_slot_unavailable", chunk[0], err)
+		}
+		return
+	}
+
+	ids := make([]string, 0, len(chunk))
+	for _, task := range chunk {
+		if task.UpstreamUUID != nil {
+			ids = append(ids, strings.TrimSpace(*task.UpstreamUUID))
+		}
+	}
+	results, err := s.merchant.Query(ctx, ids)
+	retryAfter := retryAfterDelay(err)
+	if err != nil {
+		s.alert("reconcile_query_failed", chunk[0], err)
+		for _, task := range chunk {
+			s.scheduleNext(task, now, retryAfter)
+		}
+		return
+	}
+	_ = s.poller.ApplyResults(ctx, results)
+	for _, task := range chunk {
+		s.scheduleNext(task, now, retryAfter)
+	}
+}
+
+// markStuck 把超过 30 分钟无进展的在途任务转人工；状态机不允许的迁移由仓储 CAS 兜底。
+func (s *ReconcileService) markStuck(task *gptdomain.Task, now time.Time) {
+	ok, err := s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
+		"stalled:"+string(task.Status), gptcontract.EvidenceLocalRecord, now)
+	if err != nil || !ok {
+		s.alert("stuck_review_failed", task, err)
+	}
+}
+
+// scheduleNext 按退避策略推进下次动作时间；尊重上游 Retry-After。
+func (s *ReconcileService) scheduleNext(task *gptdomain.Task, now time.Time, retryAfter time.Duration) {
+	delay := s.queryDelay(task, now, retryAfter)
+	_, _ = s.store.ScheduleNextAction(task.ID, task.Version, now.Add(delay), now)
+}
+
+func (s *ReconcileService) queryDelay(task *gptdomain.Task, now time.Time, retryAfter time.Duration) time.Duration {
+	base := task.UpdatedAt
+	if base.IsZero() {
+		base = task.CreatedAt
+	}
+	age := now.Sub(base)
+	var delay time.Duration
+	if age < queryLateWindow {
+		delay = queryInitialDelay
+	} else {
+		jitter := s.rng.Float64()
+		delay = queryLateMinDelay + time.Duration(jitter*float64(queryLateMaxDelay-queryLateMinDelay))
+	}
+	if retryAfter > delay {
+		delay = retryAfter
+	}
+	if delay < queryInitialDelay {
+		delay = queryInitialDelay
+	}
+	return delay
+}
+
+// groupKey 按商户 + 授权到期窗口分组；同组内 UUID 合并到同一批查询。
+func (s *ReconcileService) groupKey(task *gptdomain.Task) string {
+	merchant := "default"
+	if task.MerchantID != nil {
+		merchant = fmt.Sprintf("%d", *task.MerchantID)
+	}
+	expiry := "none"
+	if task.GrantExpiresAt != nil {
+		expiry = task.GrantExpiresAt.Truncate(10 * time.Minute).Format(time.RFC3339)
+	}
+	return merchant + "|" + expiry
+}
+
+func (s *ReconcileService) egress(task *gptdomain.Task) string {
+	if task.MerchantID != nil {
+		return fmt.Sprintf("merchant-%d", *task.MerchantID)
+	}
+	return "merchant-default"
+}
+
+func (s *ReconcileService) alert(kind string, task *gptdomain.Task, detail error) {
+	if s.alerts == nil {
+		return
+	}
+	attempt := 0
+	id := uint(0)
+	if task != nil {
+		attempt = task.AttemptNo
+		id = task.ID
+	}
+	detailText := ""
+	if detail != nil {
+		detailText = detail.Error()
+	}
+	s.alerts.AlertRecharge(kind, id, attempt, detailText)
+}
+
+// retryAfterDelay 从错误链中提取上游 Retry-After；没有则返回 0。
+func retryAfterDelay(err error) time.Duration {
+	var ra *gptcontract.RetryAfterError
+	if errors.As(err, &ra) {
+		return ra.RetryAfter()
+	}
+	return 0
+}

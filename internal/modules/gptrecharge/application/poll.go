@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -27,11 +28,17 @@ const (
 	verificationStateFailed         = "failed"
 )
 
+// RechargeSlotGate 外呼额度窄端口；实现为共享协调器。
+type RechargeSlotGate interface {
+	TakeMerchantSlot(ctx context.Context, egress string) (bool, error)
+}
+
 // PollOptions 查询 / 落账编排服务的构造参数。
 type PollOptions struct {
 	Store    gptcontract.Store
 	Merchant gptcontract.Merchant
 	Cards    gptcontract.RechargeCardSource
+	Gate     RechargeSlotGate
 	Alerts   gptcontract.AlertSink
 	Now      func() time.Time
 }
@@ -41,6 +48,7 @@ type PollService struct {
 	store    gptcontract.Store
 	merchant gptcontract.Merchant
 	cards    gptcontract.RechargeCardSource
+	gate     RechargeSlotGate
 	alerts   gptcontract.AlertSink
 	now      func() time.Time
 }
@@ -55,6 +63,7 @@ func NewPollService(opts PollOptions) *PollService {
 		store:    opts.Store,
 		merchant: opts.Merchant,
 		cards:    opts.Cards,
+		gate:     opts.Gate,
 		alerts:   opts.Alerts,
 		now:      now,
 	}
@@ -84,6 +93,15 @@ func (s *PollService) Poll(ctx context.Context, taskID uint, attempt uint64) err
 		return ErrPollNotReady
 	}
 
+	// 后台单笔查询同样消耗共享外呼额度；额度不足 / 限流不可用时保持在途，不对外呼。
+	if s.gate != nil {
+		slot, err := s.gate.TakeMerchantSlot(ctx, pollEgress(task))
+		if err != nil || !slot {
+			_, _ = s.store.ScheduleNextAction(task.ID, task.Version, now.Add(queryInitialDelay), now)
+			return nil
+		}
+	}
+
 	results, err := s.merchant.Query(ctx, []string{strings.TrimSpace(*task.UpstreamUUID)})
 	if err != nil {
 		s.alert("query_failed", task, err.Error())
@@ -96,6 +114,40 @@ func (s *PollService) Poll(ctx context.Context, taskID uint, attempt uint64) err
 		return nil
 	}
 	return s.dispatch(task, *result, now)
+}
+
+// ApplyResults 批量查询结果逐 UUID 匹配分流；缺项保持在途，重复项只取首条，不串单。
+// 供周期补偿合并查询后复用 T10 分流 / 落账逻辑；结果未覆盖的任务不被改写。
+func (s *PollService) ApplyResults(_ context.Context, results []gptcontract.Result) error {
+	now := s.now().UTC()
+	seen := make(map[string]struct{})
+	for i := range results {
+		result := results[i]
+		uuid := strings.TrimSpace(result.UpstreamUUID)
+		if uuid == "" {
+			continue
+		}
+		if _, dup := seen[uuid]; dup {
+			continue
+		}
+		seen[uuid] = struct{}{}
+
+		task, err := s.store.GetTaskByUpstreamUUID(uuid)
+		if err != nil {
+			s.alert("apply_lookup_failed", nil, err.Error())
+			continue
+		}
+		if task == nil || task.FrozenReason != "" {
+			continue
+		}
+		if task.Status != gptdomain.StatusProcessing && task.Status != gptdomain.StatusVerification {
+			continue
+		}
+		if err := s.dispatch(task, result, now); err != nil {
+			s.alert("apply_dispatch_failed", task, err.Error())
+		}
+	}
+	return nil
 }
 
 // Settle 复核本地受理事实后把上游成功结果原子落账；重复回包幂等，不二次核销 / 交付。
@@ -208,6 +260,14 @@ func (s *PollService) markReview(task *gptdomain.Task, reason, evidenceRef strin
 		return ErrSettleConflict
 	}
 	return nil
+}
+
+// pollEgress 按商户归集查询额度出口；未绑定商户时归默认出口。
+func pollEgress(task *gptdomain.Task) string {
+	if task.MerchantID != nil {
+		return fmt.Sprintf("merchant-%d", *task.MerchantID)
+	}
+	return "merchant-default"
 }
 
 // matchResultByUUID 按上游 UUID 匹配结果；重复项只取首条，未知 / 缺项返回 nil，绝不串单。

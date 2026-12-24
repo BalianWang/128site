@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -237,11 +238,39 @@ func (c *Client) post(ctx context.Context, path string, payload any, headers map
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil, fmt.Errorf("%w: %v", gptcontract.ErrMerchantProtocol, err)
 	}
+	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("%w: http %d: %s", gptcontract.ErrMerchantProtocol, resp.StatusCode, envelope.Message)
+		return nil, withRetryAfter(retryAfter,
+			fmt.Errorf("%w: http %d: %s", gptcontract.ErrMerchantProtocol, resp.StatusCode, envelope.Message))
 	}
 	if envelope.Code != 0 {
-		return nil, fmt.Errorf("%w: code %d: %s", gptcontract.ErrMerchantRejected, envelope.Code, envelope.Message)
+		return nil, withRetryAfter(retryAfter,
+			fmt.Errorf("%w: code %d: %s", gptcontract.ErrMerchantRejected, envelope.Code, envelope.Message))
 	}
 	return envelope.Data, nil
+}
+
+// parseRetryAfter 解析 Retry-After 头：支持秒数整数与 HTTP 日期；无法解析返回 0。
+func parseRetryAfter(header string) time.Duration {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(header); err == nil && seconds >= 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	if t, err := http.ParseTime(header); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// withRetryAfter 携带上游 Retry-After 间隔；为 0 时原样返回错误。
+func withRetryAfter(retryAfter time.Duration, cause error) error {
+	if retryAfter <= 0 {
+		return cause
+	}
+	return &gptcontract.RetryAfterError{Delay: retryAfter, Cause: cause}
 }

@@ -409,6 +409,9 @@ const (
 	TaskDownstreamCallback          = "downstream:callback"
 	TaskBotNotify                   = "bot:notify"
 	TaskTelegramBroadcast           = "telegram:broadcast"
+	TaskGptRechargeSubmit           = "gpt:submit"
+	TaskGptRechargeQuery            = "gpt:query"
+	TaskGptRechargeReconcile        = "gpt:reconcile"
 )
 
 // Telegram Bot 群发常量

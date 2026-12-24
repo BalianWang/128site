@@ -98,6 +98,47 @@ type Store interface {
 	// MarkReviewAfterQuery 把 processing / verification 任务按上游查询结果冻结到
 	// manual_review，保留脱敏证据；版本 / 状态 / 冻结不匹配返回 (false, nil)。
 	MarkReviewAfterQuery(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error)
+
+	// GetTaskByUpstreamUUID 按上游 UUID 反查任务；不存在返回 (nil, nil)。
+	GetTaskByUpstreamUUID(uuid string) (*domain.Task, error)
+	// ListDueQueued 列出到期可提交的排队任务（next_action_at 为空或已到期），按主键升序、afterID 之后分页。
+	ListDueQueued(now time.Time, afterID uint, limit int) ([]*domain.Task, error)
+	// ListDueInProgress 列出到期待查询的在途任务（processing / verification，已绑定 UUID），按主键升序、afterID 之后分页。
+	ListDueInProgress(now time.Time, afterID uint, limit int) ([]*domain.Task, error)
+	// ListExpiredSubmitting 列出领取租约已过期的 submitting 任务（next_action_at 即租约截止），按主键升序分页。
+	ListExpiredSubmitting(now time.Time, afterID uint, limit int) ([]*domain.Task, error)
+	// ListStuckInFlight 列出超过 stallAfter 无进展的在途任务（processing / verification），按主键升序分页。
+	ListStuckInFlight(now time.Time, stallAfter time.Duration, afterID uint, limit int) ([]*domain.Task, error)
+	// ScheduleNextAction 条件推进下次动作时间；版本 / 状态不匹配返回 (false, nil)。
+	ScheduleNextAction(id uint, expectedVersion uint64, nextAt time.Time, now time.Time) (bool, error)
+}
+
+// RechargeTaskQueue 充值异步任务入队端口（T12）。提交 / 查询载荷仅携带任务 ID 与代次，
+// 周期补偿不带业务凭证；实现位于模块基础设施队列适配器。
+type RechargeTaskQueue interface {
+	// EnqueueSubmit 入队建单任务；delay 为首次延迟。建单任务禁自动重试由实现固定。
+	EnqueueSubmit(taskID uint, attempt int, delay time.Duration) error
+	// EnqueueQuery 入队单笔查询任务；delay 为退避延迟。
+	EnqueueQuery(taskID uint, attempt int, delay time.Duration) error
+	// EnqueueReconcile 入队一次周期补偿扫描。
+	EnqueueReconcile() error
+}
+
+// RechargeCoordinator 共享协调原语：任务入队、外呼额度、共享心跳与队列 / 调度器状态。
+// 所有 Redis 操作均在数据库事务之外；Redis 不可用时额度取失败保持排队、收款不依赖 Redis。
+type RechargeCoordinator interface {
+	RechargeTaskQueue
+	SubmitGate
+	// MarkAlive 在一次成功扫描完成后写入本环境 / 本队列共享心跳；扫描未成功不得写。
+	MarkAlive(ctx context.Context) error
+	// LastAlive 读取最近一次成功扫描心跳；不存在或读取失败返回零值与错误。
+	LastAlive(ctx context.Context) (time.Time, error)
+	// QueueEnabled 队列配置是否启用。队列禁用时入队返回 nil，但不得被当作可用。
+	QueueEnabled() bool
+	// SchedulerStarted 调度器是否已在本进程成功启动。
+	SchedulerStarted() bool
+	// MarkSchedulerStarted 标记调度器已在本进程成功启动；Worker 启动流程调用。
+	MarkSchedulerStarted()
 }
 
 // RechargeTx 由已绑定事务的工作单元实现，用于在既有订单/支付事务内

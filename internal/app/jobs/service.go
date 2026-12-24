@@ -115,6 +115,15 @@ func registerPeriodicTasks(scheduler *asynq.Scheduler, consumer *jobconsumer.Con
 			logger.Infow("scheduler_register_procurement_sync_accepted_ok", "entry_id", entryID)
 		}
 	}
+	if consumer.GptReconciler != nil {
+		task := queue.NewGptRechargeReconcileTask()
+		entryID, err := scheduler.Register("@every 1m", task, asynq.Queue(queue.DefaultQueue))
+		if err != nil {
+			logger.Warnw("scheduler_register_gpt_reconcile_failed", "error", err)
+		} else {
+			logger.Infow("scheduler_register_gpt_reconcile_ok", "entry_id", entryID)
+		}
+	}
 }
 
 // Name 服务名称
@@ -133,6 +142,8 @@ func (s *Service) Start(ctx context.Context) error {
 	if s.scheduler != nil {
 		if err := s.scheduler.Start(); err != nil {
 			logger.Warnw("scheduler_start_failed", "error", err)
+		} else if s.consumer != nil && s.consumer.GptCoordinator != nil {
+			s.consumer.GptCoordinator.MarkSchedulerStarted()
 		}
 	}
 	return s.server.Run(s.mux)

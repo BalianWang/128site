@@ -3,6 +3,8 @@ package consumer
 import (
 	"github.com/dujiao-next/internal/app/container"
 	"github.com/dujiao-next/internal/logger"
+	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	"github.com/dujiao-next/internal/queue"
 	"github.com/hibiken/asynq"
 
@@ -16,6 +18,12 @@ type Consumer struct {
 	*container.Container
 	orderReader orderReader
 	emailSender orderStatusEmailSender
+
+	// GptReconciler 充值周期补偿编排；装配归 T13，未注入时对应任务静默跳过。
+	GptReconciler  *gptapplication.ReconcileService
+	GptSubmitter   gptapplication.ReconcileSubmitter
+	GptPoller      gptapplication.ReconcilePoller
+	GptCoordinator gptcontract.RechargeCoordinator
 }
 
 // orderStatusEmailSender 为订单及充值退款通知提供状态邮件发送能力。
@@ -76,4 +84,7 @@ func (c *Consumer) Register(mux *asynq.ServeMux) {
 	mux.HandleFunc(queue.TaskReconciliationRun, withPanicRecovery(queue.TaskReconciliationRun, c.handleReconciliationRun))
 	mux.HandleFunc(queue.TaskBotNotify, withPanicRecovery(queue.TaskBotNotify, c.handleBotNotify))
 	mux.HandleFunc(queue.TaskTelegramBroadcast, withPanicRecovery(queue.TaskTelegramBroadcast, c.handleTelegramBroadcast))
+	mux.HandleFunc(queue.TaskGptRechargeSubmit, withPanicRecovery(queue.TaskGptRechargeSubmit, c.handleGptRechargeSubmit))
+	mux.HandleFunc(queue.TaskGptRechargeQuery, withPanicRecovery(queue.TaskGptRechargeQuery, c.handleGptRechargeQuery))
+	mux.HandleFunc(queue.TaskGptRechargeReconcile, withPanicRecovery(queue.TaskGptRechargeReconcile, c.handleGptRechargeReconcile))
 }
