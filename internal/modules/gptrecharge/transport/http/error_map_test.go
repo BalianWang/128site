@@ -28,6 +28,8 @@ func TestMapAuthorizeErrorClassification(t *testing.T) {
 		{"access_denied", application.ErrAccessDenied, 403},
 		{"account_change_denied", application.ErrChangeAccountDenied, 403},
 		{"challenge_invalid", application.ErrChallengeInvalid, 400},
+		{"grant_invalid", contract.ErrGrantInvalid, 400},
+		{"grant_expired", contract.ErrGrantExpired, 400},
 		{"grant_target_mismatch", contract.ErrGrantTargetMismatch, 403},
 		{"grant_uncomparable", contract.ErrGrantUncomparable, 403},
 		{"authorization_unavailable", application.ErrAuthorizationUnavailable, 500},

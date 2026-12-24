@@ -2,8 +2,8 @@ package container
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/dujiao-next/internal/config"
 	"github.com/dujiao-next/internal/constants"
@@ -16,9 +16,13 @@ import (
 	"gorm.io/gorm"
 )
 
+// rechargeWiringDBSeq 给每个夹具分配独立内存库名；用原子序号而非时间戳，
+// 避免同纳秒并发取到同名库互相串数据。
+var rechargeWiringDBSeq atomic.Uint64
+
 func openRechargeWiringDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := fmt.Sprintf("file:recharge_wiring_%d?mode=memory&cache=shared", time.Now().UnixNano())
+	dsn := fmt.Sprintf("file:recharge_wiring_%d?mode=memory&cache=shared", rechargeWiringDBSeq.Add(1))
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&productdomain.Product{}, &productdomain.ProductSKU{}))

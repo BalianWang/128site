@@ -2,6 +2,7 @@ package integrationtest
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -320,6 +321,16 @@ func TestRechargeWireThroughRealContainer(t *testing.T) {
 	taskAfter := wireLoadTask(t, uint(orderID))
 	require.Equal(t, taskBefore.Version, taskAfter.Version, "未授权 Actor 不得改动任务 version")
 	require.Equal(t, taskBefore.UpdatedAt.Unix(), taskAfter.UpdatedAt.Unix(), "未授权 Actor 不得改动任务 updated_at")
+	// 越权路径必须在写任何东西之前就拒绝：挑战摘要、授权密文、提交代次、访问版本、
+	// 状态与预留卡都不得变化（否则越权请求能清掉他人的挑战/授权并推进代次）。
+	require.Equal(t, taskBefore.ChallengeDigest, taskAfter.ChallengeDigest, "未授权换号不得清/改挑战摘要")
+	require.Equal(t, taskBefore.GrantRefCiphertext, taskAfter.GrantRefCiphertext, "未授权换号不得清/改授权密文")
+	require.Equal(t, taskBefore.AttemptNo, taskAfter.AttemptNo, "未授权换号不得推进提交代次")
+	require.Equal(t, taskBefore.AccessVersion, taskAfter.AccessVersion, "未授权换号不得改动访问版本")
+	require.Equal(t, taskBefore.Status, taskAfter.Status, "未授权换号不得改动任务状态")
+	cardsBefore := wireReservedCardStatuses(t, taskBefore.ChildOrderID)
+	require.NotEmpty(t, cardsBefore, "夹具必须存在挂在子单上的预留卡，否则该断言无意义")
+	require.Equal(t, cardsBefore, wireReservedCardStatuses(t, taskAfter.ChildOrderID), "未授权换号不得改动预留卡")
 
 	// 8) 不存在的纯数字订单号：404/403，不泄露存在性。
 	unknownRec, _ := f.wireDo(t, &recs, owner, http.MethodGet, "/gpt-recharge/orders/99999999999999", "", nil)
@@ -388,4 +399,17 @@ func wirePromoteToAwaitingAuth(t *testing.T, parentOrderID uint) {
 		UpdatedAt:          now,
 	}
 	require.NoError(t, gormdb.DB.Create(&receipt).Error)
+}
+
+// wireReservedCardStatuses 返回该子单名下预留卡的 "id:status" 列表，用于断言越权请求
+// 未改动预留卡（既不核销也不释放）。
+func wireReservedCardStatuses(t *testing.T, childOrderID uint) []string {
+	t.Helper()
+	var cards []cardsecretdomain.Secret
+	require.NoError(t, gormdb.DB.Where("order_id = ?", childOrderID).Order("id").Find(&cards).Error)
+	out := make([]string, 0, len(cards))
+	for _, card := range cards {
+		out = append(out, fmt.Sprintf("%d:%s", card.ID, card.Status))
+	}
+	return out
 }

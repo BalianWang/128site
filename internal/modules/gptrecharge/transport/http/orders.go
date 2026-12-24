@@ -379,6 +379,9 @@ func (h *StorefrontHandler) mapAuthorizeError(c *gin.Context, err error) {
 		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)
 	case errors.Is(err, application.ErrChallengeInvalid):
 		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_challenge_invalid", nil)
+	case errors.Is(err, gptcontract.ErrGrantInvalid), errors.Is(err, gptcontract.ErrGrantExpired):
+		// 授权引用本身不合法或过期：买家可换一条引用重试，属客户端可纠正类。
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_grant_invalid", nil)
 	case errors.Is(err, gptcontract.ErrGrantTargetMismatch), errors.Is(err, gptcontract.ErrGrantUncomparable):
 		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_grant_target_mismatch", nil)
 	case errors.Is(err, application.ErrAuthorizationUnavailable),

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -229,9 +230,12 @@ func (a *fakeRechargeAlerts) AlertRecharge(kind string, _ uint, _ int, _ string)
 	a.kinds = append(a.kinds, kind)
 }
 
+// rechargeJobsDBSeq 给每个夹具分配独立内存库名；原子序号避免同纳秒撞库。
+var rechargeJobsDBSeq atomic.Uint64
+
 func setupRechargeJobsDB(t *testing.T) *gorm.DB {
 	t.Helper()
-	dsn := fmt.Sprintf("file:gpt_recharge_jobs_%d?mode=memory&cache=shared", time.Now().UnixNano())
+	dsn := fmt.Sprintf("file:gpt_recharge_jobs_%d?mode=memory&cache=shared", rechargeJobsDBSeq.Add(1))
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	if err != nil {
 		t.Fatalf("open sqlite failed: %v", err)
