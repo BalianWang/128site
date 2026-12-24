@@ -81,3 +81,73 @@ func (s *Store) Claim(id uint, version uint64, from, to domain.Status, now time.
 	}
 	return claimed, nil
 }
+
+// CreateTask 在调用方事务内落库任务。
+func (s *Store) CreateTask(task *domain.Task) error {
+	if task == nil {
+		return errors.New("recharge task is nil")
+	}
+	return s.db.Create(task).Error
+}
+
+// GetTaskByRequestKey 按站点 + 请求键查询任务；不存在返回 (nil, nil)。
+func (s *Store) GetTaskByRequestKey(tenantID, requestKey string) (*domain.Task, error) {
+	var task domain.Task
+	err := s.db.Where("deleted_at IS NULL AND tenant_id = ? AND request_key = ?", tenantID, requestKey).
+		First(&task).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &task, nil
+}
+
+// GetTaskByPendingSlot 按站点 + 占位摘要查询在途任务；不存在返回 (nil, nil)。
+func (s *Store) GetTaskByPendingSlot(tenantID, slot string) (*domain.Task, error) {
+	var task domain.Task
+	err := s.db.Where("deleted_at IS NULL AND tenant_id = ? AND pending_slot = ?", tenantID, slot).
+		First(&task).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &task, nil
+}
+
+// GetTaskByChildOrderID 按子订单 ID 查询任务；不存在返回 (nil, nil)。
+func (s *Store) GetTaskByChildOrderID(childID uint) (*domain.Task, error) {
+	var task domain.Task
+	err := s.db.Where("deleted_at IS NULL AND child_order_id = ?", childID).
+		First(&task).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &task, nil
+}
+
+// ClearPendingSlot 条件清空未付占位摘要。
+func (s *Store) ClearPendingSlot(id uint, now time.Time) error {
+	if id == 0 {
+		return nil
+	}
+	result := s.db.Model(&domain.Task{}).
+		Where("id = ? AND deleted_at IS NULL", id).
+		Updates(map[string]interface{}{
+			"pending_slot": nil,
+			"updated_at":   now,
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("recharge task slot clear failed")
+	}
+	return nil
+}

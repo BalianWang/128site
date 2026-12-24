@@ -422,6 +422,18 @@ func (r *Store) ListChildren(parentID uint) ([]orderdomain.Order, error) {
 	return orders, nil
 }
 
+// ListItemsByOrderID 在同一事务连接上重新加载订单订单项，供锁后复核使用。
+func (r *Store) ListItemsByOrderID(orderID uint) ([]orderdomain.OrderItem, error) {
+	var items []orderdomain.OrderItem
+	if orderID == 0 {
+		return items, nil
+	}
+	if err := r.db.Where("order_id = ?", orderID).Order("id ASC").Find(&items).Error; err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 // ListAdmin 管理端订单列表
 func (r *Store) ListAdmin(filter ordercontract.ListFilter) ([]orderdomain.Order, int64, error) {
 	var orders []orderdomain.Order
@@ -515,9 +527,20 @@ func resolveAdminOrderSort(sortBy, sortOrder string) string {
 }
 
 // UpdateStatus 更新订单状态
+// rejectBizTypeChange 守卫订单用途不可变：通用写路径不得通过 updates 改写 biz_type。
+func rejectBizTypeChange(updates map[string]interface{}) error {
+	if _, ok := updates["biz_type"]; ok {
+		return ordercontract.ErrOrderBizTypeImmutable
+	}
+	return nil
+}
+
 func (r *Store) UpdateStatus(id uint, status string, updates map[string]interface{}) error {
 	if updates == nil {
 		updates = map[string]interface{}{}
+	}
+	if err := rejectBizTypeChange(updates); err != nil {
+		return err
 	}
 	updates["status"] = status
 	return r.db.Model(&orderdomain.Order{}).Where("orders.deleted_at IS NULL AND id = ?", id).Updates(updates).Error
@@ -792,6 +815,9 @@ func (r *Store) UpdateFields(id uint, updates map[string]interface{}) error {
 	if id == 0 || len(updates) == 0 {
 		return nil
 	}
+	if err := rejectBizTypeChange(updates); err != nil {
+		return err
+	}
 	return r.db.Model(&orderdomain.Order{}).Where("orders.deleted_at IS NULL AND id = ?", id).Updates(updates).Error
 }
 
@@ -815,6 +841,9 @@ func (r *Store) UpdateChildrenStatus(parentID uint, targetStatus string, now tim
 func (r *Store) UpdateFieldsWhereWalletPaid(id uint, updates map[string]interface{}) (int64, error) {
 	if id == 0 || len(updates) == 0 {
 		return 0, nil
+	}
+	if err := rejectBizTypeChange(updates); err != nil {
+		return 0, err
 	}
 	result := r.db.Model(&orderdomain.Order{}).
 		Where("orders.deleted_at IS NULL AND id = ? AND wallet_paid_amount > 0", id).

@@ -106,3 +106,15 @@ func (r *RechargeStore) FinishRecharge(cardID, skuID, childID uint, consume bool
 	}
 	return nil
 }
+
+// ListReservedByChildOrderID 列出持有该子单的预留内部卡（id asc）。
+func (r *RechargeStore) ListReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error) {
+	if childID == 0 {
+		return nil, nil
+	}
+	var items []cardsecretdomain.Secret
+	err := r.db.Where("order_id = ? AND purpose = ? AND status = ? AND deleted_at IS NULL",
+		childID, cardsecretdomain.PurposeRecharge, cardsecretdomain.StatusReserved).
+		Order("id asc").Find(&items).Error
+	return items, err
+}

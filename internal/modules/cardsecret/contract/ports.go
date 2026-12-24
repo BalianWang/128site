@@ -74,4 +74,7 @@ type RechargeRepository interface {
 	// FinishRecharge 核销或安全释放本单预留卡；仅匹配用途、SKU、卡 ID、
 	// reserved 状态与持有子单，恰好更新一行，否则回滚并返回错误。
 	FinishRecharge(cardID, skuID, childID uint, consume bool, now time.Time) error
+	// ListReservedByChildOrderID 列出持有该子单的预留内部卡；普通卡目的为空，
+	// 不经过本端口。
+	ListReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error)
 }

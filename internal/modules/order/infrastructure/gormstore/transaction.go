@@ -16,6 +16,8 @@ import (
 	coupongormstore "github.com/dujiao-next/internal/modules/coupon/infrastructure/gormstore"
 	fulfillmentcontract "github.com/dujiao-next/internal/modules/fulfillment/contract"
 	fulfillmentgormstore "github.com/dujiao-next/internal/modules/fulfillment/infrastructure/gormstore"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
 	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
 	resellercontract "github.com/dujiao-next/internal/modules/reseller/contract"
 	resellergormstore "github.com/dujiao-next/internal/modules/reseller/infrastructure/gormstore"
@@ -68,6 +70,16 @@ func (tx transaction) ProductSKUs() productcontract.SKURepository {
 
 func (tx transaction) CardSecrets() cardsecretcontract.Repository {
 	return cardsecretgormstore.New(tx.db)
+}
+
+// RechargeSecrets 返回绑定同一事务的充值卡密仓储。
+func (tx transaction) RechargeSecrets() cardsecretcontract.RechargeRepository {
+	return cardsecretgormstore.NewRechargeStore(tx.db)
+}
+
+// Recharge 返回绑定同一事务的充值任务仓储。
+func (tx transaction) Recharge() gptcontract.Store {
+	return gptgormstore.New(tx.db)
 }
 
 func (tx transaction) Coupons() couponcontract.Repository {

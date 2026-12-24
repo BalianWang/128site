@@ -35,6 +35,7 @@ type Order struct {
 	ResellerID              *uint        `gorm:"index" json:"reseller_id,omitempty"`                                               // 分销商ID，主站订单为 NULL
 	ResellerDomain          string       `gorm:"type:varchar(255);index" json:"reseller_domain,omitempty"`                         // 下单分销域名快照
 	ResellerProfitAmount    money.Amount `gorm:"type:decimal(20,2);not null;default:0" json:"reseller_profit_amount"`              // 分销差价快照
+	BizType                 string       `gorm:"type:varchar(32);not null;default:'';index" json:"biz_type"`                       // 订单用途：空字符串为普通订单，gpt_recharge 为充值专用，创建后不可改
 	ClientIP                string       `gorm:"type:varchar(64)" json:"client_ip,omitempty"`                                      // 下单客户端IP
 	RiskIP                  string       `gorm:"type:varchar(80);index;index:idx_orders_risk_pending,priority:1" json:"-"`         // 规范化风控IP（IPv6按/64）
 	ExpiresAt               *time.Time   `gorm:"index" json:"expires_at"`                                                          // 过期时间

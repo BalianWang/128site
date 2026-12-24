@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"errors"
 	"time"
 
 	"github.com/dujiao-next/internal/shared/money"
@@ -16,6 +17,9 @@ import (
 	resellerdomain "github.com/dujiao-next/internal/modules/reseller/domain"
 	walletcontract "github.com/dujiao-next/internal/modules/wallet/contract"
 )
+
+// ErrOrderBizTypeImmutable 表示通用写路径试图修改创建后不可变的订单用途。
+var ErrOrderBizTypeImmutable = errors.New("order biz_type is immutable")
 
 // Store 是订单应用层所需的完整持久化端口。
 // 事务通过 WithinTransaction 暴露模块端口，不向应用层泄漏 ORM 连接。
@@ -56,6 +60,7 @@ type Store interface {
 	UpdateFieldsWhereWalletPaid(id uint, updates map[string]interface{}) (int64, error)
 	GetByIDForUpdate(id uint) (*orderdomain.Order, error)
 	GetByIDForUpdateWithChildren(id uint) (*orderdomain.Order, error)
+	ListItemsByOrderID(orderID uint) ([]orderdomain.OrderItem, error)
 
 	CreateRefundRecord(record *orderdomain.OrderRefundRecord) error
 	ApplyOrderRefund(userID uint, amount decimal.Decimal) error

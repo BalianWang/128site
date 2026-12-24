@@ -12,6 +12,17 @@ type Store interface {
 	// Claim 按版本条件把任务从 from 迁移到 to，并在同一事务内追加事件。
 	// 版本或当前状态不匹配、迁移不被状态机允许时返回 (false, nil)。
 	Claim(id uint, version uint64, from, to domain.Status, now time.Time) (bool, error)
+
+	// CreateTask 在调用方事务内落库待付款任务。
+	CreateTask(task *domain.Task) error
+	// GetTaskByRequestKey 按站点 + 购买请求键查询任务；不存在返回 (nil, nil)。
+	GetTaskByRequestKey(tenantID, requestKey string) (*domain.Task, error)
+	// GetTaskByPendingSlot 按站点 + 未付占位摘要查询在途任务；不存在返回 (nil, nil)。
+	GetTaskByPendingSlot(tenantID, slot string) (*domain.Task, error)
+	// GetTaskByChildOrderID 按子订单 ID 查询任务；不存在返回 (nil, nil)。
+	GetTaskByChildOrderID(childID uint) (*domain.Task, error)
+	// ClearPendingSlot 清空任务未付占位摘要，付款或关单后调用。
+	ClearPendingSlot(id uint, now time.Time) error
 }
 
 // RechargeTx 由已绑定事务的工作单元实现，用于在既有订单/支付事务内
