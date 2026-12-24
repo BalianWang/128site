@@ -187,6 +187,12 @@ const navGroups = computed<NavGroup[]>(() => {
           icon: ReceiptText,
           permission: 'GET:/admin/order-refunds',
         },
+        {
+          label: t('admin.navItems.gptRecharge'),
+          to: '/gpt-recharge',
+          icon: ListOrdered,
+          permission: 'GET:/admin/gpt-recharge/orders',
+        },
       ],
     },
     {

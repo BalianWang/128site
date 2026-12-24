@@ -85,6 +85,12 @@ const routes = [
         meta: { permission: 'GET:/admin/order-refunds' },
       },
       {
+        path: 'gpt-recharge',
+        name: 'gpt-recharge',
+        component: () => import('@/views/admin/GptRecharge.vue'),
+        meta: { permission: 'GET:/admin/gpt-recharge/orders' },
+      },
+      {
         path: 'payments',
         name: 'payments',
         component: () => import('@/views/admin/Payments.vue'),

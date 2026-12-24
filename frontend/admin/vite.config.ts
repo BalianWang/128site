@@ -84,6 +84,6 @@ export default defineConfig({
   // DOMPurify 只能在有 DOM 的环境里跑，因此 sanitizer 的单测需要 jsdom
   test: {
     environment: 'jsdom',
-    include: ['src/**/*.test.ts'],
+    include: ['src/**/*.test.ts', 'tests/gptRecharge.test.ts'],
   },
 })
