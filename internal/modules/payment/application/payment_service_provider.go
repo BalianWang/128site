@@ -84,6 +84,12 @@ func buildPaymentReturnQuery(input CreatePaymentInput, order *orderdomain.Order,
 	}
 	params["biz_type"] = bizType
 	switch bizType {
+	case constants.FulfillmentTypeGPTRecharge:
+		// 充值回跳只带 biz_type 与本站订单号；即使 ReturnGuest=true 也不带 guest、
+		// recharge_no 或任何凭证，避免身份标识暴露到网关回跳参数。
+		if businessNo != "" {
+			params["order_no"] = businessNo
+		}
 	case "recharge":
 		if businessNo != "" {
 			params["recharge_no"] = businessNo

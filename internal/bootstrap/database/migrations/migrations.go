@@ -258,6 +258,33 @@ func ensurePaymentFeePolicyMigration() error {
 	})
 }
 
+// ensurePaymentAttemptKeyMigration 为支付记录补齐充值尝试唯一键。普通支付保持
+// NULL，充值尝试的键与 gateway_order_no、out_trade_no 逐字相同。建唯一索引前
+// 预检历史 RGP 保留前缀是否已有重复单号，避免唯一索引在存量数据上静默收敛失败。
+func ensurePaymentAttemptKeyMigration() error {
+	if gormdb.DB == nil {
+		return errors.New("database is not initialized")
+	}
+
+	type duplicateGatewayNo struct {
+		GatewayOrderNo string
+		Count          int64
+	}
+	var duplicates []duplicateGatewayNo
+	if err := gormdb.DB.Model(&paymentdomain.Payment{}).
+		Where("gateway_order_no LIKE ?", "RGP-%").
+		Select("gateway_order_no, COUNT(*) AS count").
+		Group("gateway_order_no").
+		Having("COUNT(*) > 1").
+		Scan(&duplicates).Error; err != nil {
+		return err
+	}
+	if len(duplicates) > 0 {
+		return fmt.Errorf("cannot add payment_attempt_key: %d duplicate RGP gateway order no(s); inspect SELECT id, gateway_order_no FROM payments WHERE gateway_order_no LIKE 'RGP-%%'", len(duplicates))
+	}
+	return gormdb.DB.AutoMigrate(&paymentdomain.Payment{})
+}
+
 // ensureOrderRefundPaymentFeeMigration backfills manual refunds created before
 // the per-refund accounting flag existed. Only merchant-absorbed fee snapshots
 // are considered; legacy customer surcharges remain outside merchant costs.

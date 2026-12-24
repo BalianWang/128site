@@ -95,6 +95,10 @@ func (s *PaymentService) CreatePayment(input CreatePaymentInput) (*CreatePayment
 		if lockedOrder.ParentID != nil {
 			return ErrPaymentInvalid
 		}
+		if lockedOrder.BizType == constants.FulfillmentTypeGPTRecharge {
+			// 充值用途必须走专用收款入口，通用支付入口不得绕行。
+			return ErrPaymentInvalid
+		}
 		if lockedOrder.Status != constants.OrderStatusPendingPayment {
 			return orderapp.ErrOrderStatusInvalid
 		}

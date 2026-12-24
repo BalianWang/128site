@@ -137,6 +137,9 @@ func AutoMigrate() error {
 	if err := ensurePaymentFeePolicyMigration(); err != nil {
 		return err
 	}
+	if err := ensurePaymentAttemptKeyMigration(); err != nil {
+		return err
+	}
 	if err := ensureOrderRefundPaymentFeeMigration(); err != nil {
 		return err
 	}

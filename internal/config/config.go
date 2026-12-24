@@ -33,6 +33,16 @@ type Config struct {
 	Captcha      CaptchaConfig      `mapstructure:"captcha"`
 	Web          WebConfig          `mapstructure:"web"`
 	Reseller     ResellerConfig     `mapstructure:"reseller"`
+	GptRecharge  GptRechargeConfig  `mapstructure:"gpt_recharge"`
+}
+
+// GptRechargeConfig 订阅充值收款配置。默认停卖；密钥只引用服务端密钥源，不落明文。
+type GptRechargeConfig struct {
+	Enabled         bool   `mapstructure:"enabled"`
+	ProductID       string `mapstructure:"product_id"`
+	EpayChannelID   uint   `mapstructure:"epay_channel_id"`
+	MerchantBaseURL string `mapstructure:"merchant_base_url"`
+	KeySource       string `mapstructure:"key_source"`
 }
 
 // AppConfig 应用级配置
@@ -435,6 +445,11 @@ func Load() *Config {
 	viper.SetDefault("captcha.turnstile.verify_url", "https://challenges.cloudflare.com/turnstile/v0/siteverify")
 	viper.SetDefault("captcha.turnstile.timeout_ms", 2000)
 	viper.SetDefault("web.admin_path", "/admin")
+	viper.SetDefault("gpt_recharge.enabled", false)
+	viper.SetDefault("gpt_recharge.product_id", "")
+	viper.SetDefault("gpt_recharge.epay_channel_id", 0)
+	viper.SetDefault("gpt_recharge.merchant_base_url", "")
+	viper.SetDefault("gpt_recharge.key_source", "")
 	viper.SetDefault("reseller.enabled", false)
 	viper.SetDefault("reseller.main_hosts", []string{"localhost", "127.0.0.1", "::1"})
 	viper.SetDefault("reseller.trusted_forwarded_host", false)

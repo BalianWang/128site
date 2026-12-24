@@ -39,3 +39,15 @@ type EpayRechargeVerifier interface {
 	// 产出充值收款证据。
 	QueryRecharge(ctx context.Context, raw jsonmap.JSON, gatewayNo string) (EpayEvidence, error)
 }
+
+// PaymentStart 是充值支付尝试对授权买家返回的最小视图：只含尝试标识、当前状态与
+// 经校验的支付入口。Processing=true 表示网关尚未返回可跳转链接（处理中），
+// 前端不得再生成第二条链接。
+type PaymentStart struct {
+	PaymentID      uint
+	GatewayOrderNo string
+	Status         string
+	PayURL         string
+	QRCode         string
+	Processing     bool
+}

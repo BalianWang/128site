@@ -196,3 +196,11 @@ web:
   # 强烈建议改成不易猜测的字符串以降低自动化扫描风险
   # 例如: "/dj-mgmt-7x9k2" 或 "/console-private"
   admin_path: "/admin"
+
+# 订阅充值收款（默认停卖；真实易支付渠道与沙箱验收通过后再开启）
+gpt_recharge:
+  enabled: false
+  product_id: ""               # 专用充值商品 ID
+  epay_channel_id: 0           # 固定易支付支付宝渠道 ID
+  merchant_base_url: ""        # 易支付网关固定地址（HTTPS）
+  key_source: "app.secret_key" # 密钥仅引用服务端密钥源，不在此文件落明文

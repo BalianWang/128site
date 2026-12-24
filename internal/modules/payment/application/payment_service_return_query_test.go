@@ -65,3 +65,36 @@ func TestBuildPaymentReturnQueryForRecharge(t *testing.T) {
 		t.Fatalf("guest should be absent: %#v", params)
 	}
 }
+
+func TestBuildPaymentReturnQueryForGptRecharge(t *testing.T) {
+	order := &orderdomain.Order{
+		OrderNo: "DJRGP-PARENT-1",
+		UserID:  0,
+	}
+	input := CreatePaymentInput{
+		ReturnBizType:    "gpt_recharge",
+		ReturnBusinessNo: "DJRGP-PARENT-1",
+		ReturnGuest:      true,
+	}
+
+	params := buildPaymentReturnQuery(input, order, "alipay_return", "SESSION-RGP-1")
+
+	if got := params["biz_type"]; got != "gpt_recharge" {
+		t.Fatalf("biz_type want gpt_recharge got %q", got)
+	}
+	if got := params["order_no"]; got != "DJRGP-PARENT-1" {
+		t.Fatalf("order_no want DJRGP-PARENT-1 got %q", got)
+	}
+	if _, exists := params["guest"]; exists {
+		t.Fatalf("guest must be absent even when ReturnGuest=true: %#v", params)
+	}
+	if _, exists := params["recharge_no"]; exists {
+		t.Fatalf("recharge_no must be absent: %#v", params)
+	}
+	if got := params["alipay_return"]; got != "1" {
+		t.Fatalf("alipay_return want 1 got %q", got)
+	}
+	if got := params["session_id"]; got != "SESSION-RGP-1" {
+		t.Fatalf("session_id want SESSION-RGP-1 got %q", got)
+	}
+}

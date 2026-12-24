@@ -1,0 +1,349 @@
+package gptrecharge
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/dujiao-next/internal/constants"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
+	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
+	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
+	"github.com/dujiao-next/internal/shared/jsonmap"
+	"github.com/dujiao-next/internal/shared/money"
+	"github.com/dujiao-next/internal/shared/serial"
+
+	"github.com/shopspring/decimal"
+)
+
+var (
+	ErrRechargeDisabled         = errors.New("gpt recharge payment disabled")
+	ErrRechargeInvalid          = errors.New("gpt recharge order invalid")
+	ErrRechargeChannel          = errors.New("gpt recharge channel not allowed")
+	ErrRechargeAccessVersion    = errors.New("gpt recharge access version mismatch")
+	ErrRechargeTxAdapterMissing = errors.New("gpt recharge transaction adapter missing")
+	ErrRechargeAttemptConflict  = errors.New("gpt recharge attempt conflict")
+)
+
+// Config 充值收款配置快照，由装配层从全局配置注入。
+type Config struct {
+	Enabled         bool
+	ProductID       string
+	EpayChannelID   uint
+	MerchantBaseURL string
+	KeySource       string
+}
+
+// Creator 是既有网关创建路径的窄端口；实现由装配层接入，应用层不感知具体适配器。
+type Creator interface {
+	CreatePayment(ctx context.Context, orderID, channelID uint) (paymentcontract.PaymentStart, error)
+}
+
+// Options 构造充值收款服务所需的全部窄端口。
+type Options struct {
+	Config       Config
+	PaymentStore paymentcontract.Store
+	ChannelStore paymentcontract.ChannelStore
+	Creator      Creator
+	Verifier     paymentcontract.EpayRechargeVerifier
+}
+
+// Service 订阅充值的支付尝试编排：复用待决/已付尝试，固定易支付支付宝渠道，
+// 建单结果不明时先按持久化单号查证，不生成第二条链接。
+type Service struct {
+	cfg          Config
+	paymentStore paymentcontract.Store
+	channelStore paymentcontract.ChannelStore
+	creator      Creator
+	verifier     paymentcontract.EpayRechargeVerifier
+}
+
+// NewService 构造充值收款服务。
+func NewService(opts Options) *Service {
+	return &Service{
+		cfg:          opts.Config,
+		paymentStore: opts.PaymentStore,
+		channelStore: opts.ChannelStore,
+		creator:      opts.Creator,
+		verifier:     opts.Verifier,
+	}
+}
+
+// 包级生成器便于测试固定保留单号；生产走 serial.Generate("RGP")。
+var newRechargeGatewayOrderNo = func() string { return serial.Generate("RGP") }
+
+// StartRechargePayment 为指定充值父单发起（或复用）一笔支付尝试。
+func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browserDigest []byte, accessVersion uint64) (paymentcontract.PaymentStart, error) {
+	if !s.cfg.Enabled {
+		return paymentcontract.PaymentStart{}, ErrRechargeDisabled
+	}
+	if orderID == 0 {
+		return paymentcontract.PaymentStart{}, ErrRechargeInvalid
+	}
+
+	var attempt *paymentdomain.Payment
+	var lockedOrder *orderdomain.Order
+	reused := false
+
+	err := s.paymentStore.WithinTransaction(func(tx paymentcontract.Transaction) error {
+		rechargePort, ok := any(tx).(gptcontract.RechargeTx)
+		if !ok {
+			return ErrRechargeTxAdapterMissing
+		}
+		rechargeStore := rechargePort.Recharge()
+
+		locked, err := tx.Orders().GetByIDForUpdate(orderID)
+		if err != nil || locked == nil {
+			return ErrRechargeInvalid
+		}
+		if locked.ParentID != nil {
+			return ErrRechargeInvalid
+		}
+		if locked.BizType != constants.FulfillmentTypeGPTRecharge {
+			return ErrRechargeInvalid
+		}
+		if locked.Status != constants.OrderStatusPendingPayment {
+			return ErrRechargeInvalid
+		}
+		if locked.ExpiresAt != nil && !locked.ExpiresAt.After(time.Now()) {
+			return ErrRechargeInvalid
+		}
+
+		children, err := tx.Orders().ListChildren(orderID)
+		if err != nil || len(children) != 1 {
+			return ErrRechargeInvalid
+		}
+		lockedChild, err := tx.Orders().GetByIDForUpdate(children[0].ID)
+		if err != nil || lockedChild == nil {
+			return ErrRechargeInvalid
+		}
+		if lockedChild.ParentID == nil || *lockedChild.ParentID != orderID {
+			return ErrRechargeInvalid
+		}
+		if lockedChild.BizType != constants.FulfillmentTypeGPTRecharge {
+			return ErrRechargeInvalid
+		}
+
+		task, err := rechargeStore.GetTaskByChildOrderID(lockedChild.ID)
+		if err != nil || task == nil {
+			return ErrRechargeInvalid
+		}
+		if task.ParentOrderID == nil || *task.ParentOrderID != orderID {
+			return ErrRechargeInvalid
+		}
+		switch task.Status {
+		case gptdomain.StatusPendingPayment, gptdomain.StatusAwaitingAuth, gptdomain.StatusQueued:
+		default:
+			return ErrRechargeInvalid
+		}
+		if task.Version != accessVersion {
+			return ErrRechargeAccessVersion
+		}
+
+		items, err := tx.Orders().ListItemsByOrderID(lockedChild.ID)
+		if err != nil || len(items) != 1 {
+			return ErrRechargeInvalid
+		}
+		skuCode, _ := items[0].SKUSnapshotJSON["sku_code"].(string)
+		slot := gptcontract.PendingSlotDigest(task.TenantID, string(browserDigest), strings.ToUpper(strings.TrimSpace(skuCode)))
+		if task.PendingSlot == nil || *task.PendingSlot != slot {
+			return ErrRechargeInvalid
+		}
+		if s.cfg.ProductID != "" && strconv.FormatUint(uint64(items[0].ProductID), 10) != s.cfg.ProductID {
+			return ErrRechargeInvalid
+		}
+
+		// 核对全部未决尝试：只认有链接记录的查询会漏掉刚落库的 initiated 尝试，
+		// 必须遍历订单上的全部支付记录。
+		payments, err := tx.Payments().ListByOrderID(orderID)
+		if err != nil {
+			return ErrRechargeInvalid
+		}
+		for i := range payments {
+			p := &payments[i]
+			switch p.Status {
+			case constants.PaymentStatusSuccess:
+				attempt = p
+				lockedOrder = locked
+				reused = true
+				return nil
+			case constants.PaymentStatusInitiated, constants.PaymentStatusPending:
+				if err := s.validateBoundChannel(p); err != nil {
+					return err
+				}
+				attempt = p
+				lockedOrder = locked
+				reused = true
+				return nil
+			}
+		}
+
+		channel, err := s.resolveChannel()
+		if err != nil {
+			return err
+		}
+		onlineAmount := locked.TotalAmount.Decimal.Sub(locked.WalletPaidAmount.Decimal)
+		if onlineAmount.LessThanOrEqual(decimal.Zero) {
+			return ErrRechargeInvalid
+		}
+
+		gatewayNo := newRechargeGatewayOrderNo()
+		now := time.Now()
+		attempt = &paymentdomain.Payment{
+			OrderID:         orderID,
+			ChannelID:       channel.ID,
+			ProviderType:    channel.ProviderType,
+			ChannelType:     channel.ChannelType,
+			InteractionMode: channel.InteractionMode,
+			Amount:          money.FromDecimal(onlineAmount),
+			FeePolicy:       constants.PaymentFeePolicyNone,
+			Currency:        constants.SiteCurrencyDefault,
+			Status:          constants.PaymentStatusInitiated,
+			GatewayOrderNo:  gatewayNo,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+			ProviderPayload: jsonmap.JSON{
+				"merchant_id": channel.ConfigJSON["merchant_id"],
+				"biz_type":    constants.FulfillmentTypeGPTRecharge,
+			},
+		}
+		attempt.PaymentAttemptKey = &gatewayNo
+		if err := tx.Payments().Create(attempt); err != nil {
+			return ErrRechargeAttemptConflict
+		}
+		lockedOrder = locked
+		return nil
+	})
+	if err != nil {
+		return paymentcontract.PaymentStart{}, err
+	}
+
+	if reused {
+		return toPaymentStart(attempt, attempt.PayURL == "" && attempt.QRCode == ""), nil
+	}
+
+	if s.creator == nil {
+		return paymentcontract.PaymentStart{}, ErrRechargeChannel
+	}
+
+	created, err := s.creator.CreatePayment(ctx, lockedOrder.ID, attempt.ChannelID)
+	if err != nil {
+		// 建单结果不明：先按持久化单号查 G1，不生成第二条链接。
+		return s.recoverAmbiguous(ctx, attempt)
+	}
+
+	reloaded, err := s.paymentStore.GetByIDForUpdate(attempt.ID)
+	if err != nil || reloaded == nil {
+		return paymentcontract.PaymentStart{}, ErrRechargeInvalid
+	}
+	start := toPaymentStart(reloaded, reloaded.PayURL == "" && reloaded.QRCode == "")
+	if created.PayURL != "" {
+		start.PayURL = created.PayURL
+	}
+	if created.QRCode != "" {
+		start.QRCode = created.QRCode
+	}
+	if created.Status != "" {
+		start.Status = created.Status
+	}
+	return start, nil
+}
+
+// validateBoundChannel 核对既有尝试绑定的商户/渠道配置与当前配置一致；
+// 配置变化不改付、不切商户。
+func (s *Service) validateBoundChannel(p *paymentdomain.Payment) error {
+	channel, err := s.resolveChannel()
+	if err != nil {
+		return err
+	}
+	if p.ChannelID != channel.ID || p.ProviderType != channel.ProviderType || p.ChannelType != channel.ChannelType {
+		return ErrRechargeChannel
+	}
+	if p.PaymentAttemptKey == nil || *p.PaymentAttemptKey != p.GatewayOrderNo {
+		return ErrRechargeChannel
+	}
+	return nil
+}
+
+// resolveChannel 固定校验易支付支付宝渠道：启用、V2、CNY 正额，禁币种换算。
+func (s *Service) resolveChannel() (*paymentdomain.PaymentChannel, error) {
+	if s.cfg.EpayChannelID == 0 {
+		return nil, ErrRechargeChannel
+	}
+	channel, err := s.channelStore.GetByID(s.cfg.EpayChannelID)
+	if err != nil || channel == nil || !channel.IsActive {
+		return nil, ErrRechargeChannel
+	}
+	if strings.EqualFold(channel.ProviderType, constants.PaymentProviderWallet) {
+		return nil, ErrRechargeChannel
+	}
+	if !strings.EqualFold(channel.ProviderType, constants.PaymentProviderEpay) {
+		return nil, ErrRechargeChannel
+	}
+	if !strings.EqualFold(channel.ChannelType, constants.PaymentChannelTypeAlipay) {
+		return nil, ErrRechargeChannel
+	}
+	version, _ := channel.ConfigJSON["epay_version"].(string)
+	if strings.TrimSpace(version) != "v2" {
+		return nil, ErrRechargeChannel
+	}
+	merchantID, _ := channel.ConfigJSON["merchant_id"].(string)
+	if strings.TrimSpace(merchantID) == "" {
+		return nil, ErrRechargeChannel
+	}
+	return channel, nil
+}
+
+// recoverAmbiguous 在外呼结果不明时按原单号查证；商户身份与原尝试不一致或仍未确认时
+// 保持处理中，不生成第二条链接。
+func (s *Service) recoverAmbiguous(ctx context.Context, attempt *paymentdomain.Payment) (paymentcontract.PaymentStart, error) {
+	if s.verifier == nil {
+		return toPaymentStart(attempt, true), nil
+	}
+	raw := jsonmap.JSON{
+		"merchant_id":  attempt.ProviderPayload["merchant_id"],
+		"epay_version": "v2",
+		"gateway_url":  s.cfg.MerchantBaseURL,
+	}
+	evidence, err := s.verifier.QueryRecharge(ctx, raw, attempt.GatewayOrderNo)
+	if err != nil {
+		return toPaymentStart(attempt, true), nil
+	}
+	merchant, _ := attempt.ProviderPayload["merchant_id"].(string)
+	if evidence.MerchantID == "" || evidence.MerchantID != merchant {
+		return toPaymentStart(attempt, true), nil
+	}
+	if evidence.GatewayOrderNo != attempt.GatewayOrderNo || evidence.Status != constants.EpayTradeStatusSuccess {
+		return toPaymentStart(attempt, true), nil
+	}
+
+	reloaded, err := s.paymentStore.GetByIDForUpdate(attempt.ID)
+	if err != nil || reloaded == nil {
+		return paymentcontract.PaymentStart{}, ErrRechargeInvalid
+	}
+	if reloaded.Status != constants.PaymentStatusSuccess {
+		now := time.Now()
+		reloaded.Status = constants.PaymentStatusSuccess
+		reloaded.PaidAt = &now
+		reloaded.UpdatedAt = now
+		if err := s.paymentStore.Update(reloaded); err != nil {
+			return paymentcontract.PaymentStart{}, ErrRechargeInvalid
+		}
+	}
+	return toPaymentStart(reloaded, false), nil
+}
+
+func toPaymentStart(p *paymentdomain.Payment, processing bool) paymentcontract.PaymentStart {
+	return paymentcontract.PaymentStart{
+		PaymentID:      p.ID,
+		GatewayOrderNo: p.GatewayOrderNo,
+		Status:         p.Status,
+		PayURL:         p.PayURL,
+		QRCode:         p.QRCode,
+		Processing:     processing,
+	}
+}
