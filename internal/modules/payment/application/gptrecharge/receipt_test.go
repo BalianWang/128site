@@ -306,6 +306,49 @@ func TestEpayRechargeReceipt(t *testing.T) {
 		}
 	})
 
+	t.Run("legacy_local_provider_ref_is_rebound", func(t *testing.T) {
+		// 历史跳转建单没有渠道 trade_no，曾把本站网关单号兜底写进 ProviderRef。首次可信
+		// 证据到达时必须能认款，并把 ProviderRef 逐笔纠正成真实渠道流水，而不是判成
+		// "原交易号被改"（缺陷 N01）。这条分支只在该笔归属事务内生效，不做批量清空。
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+		attemptID := seedRechargeAttempt(t, db, orderID, channelID, "RGP-LEGACY", constants.PaymentStatusPending, func(row *paymentdomain.Payment) {
+			row.ProviderRef = "RGP-LEGACY"
+		})
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+
+		if _, err := svc.ApplyRechargeReceipt(context.Background(), receiptEvidence("TP-REAL", "RGP-LEGACY", "100.00",
+			paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)); err != nil {
+			t.Fatalf("legacy local ref must not block attribution: %v", err)
+		}
+		assertReceiptAttributed(t, db, attemptID, orderID, "TP-REAL")
+		if ref := loadPayment(t, db, attemptID).ProviderRef; ref != "TP-REAL" {
+			t.Fatalf("provider_ref=%q, want rebound to real channel trade no", ref)
+		}
+	})
+
+	t.Run("bound_channel_ref_still_strict", func(t *testing.T) {
+		// 已经绑定过真实渠道流水的支付（还没有 attributed 收款行时也一样），换成另一条
+		// 流水必须继续拒绝：boundChannelRef 的回退只针对"本站单号兜底值"，不能变成放行开关。
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+		attemptID := seedRechargeAttempt(t, db, orderID, channelID, "RGP-BOUND", constants.PaymentStatusInitiated, func(row *paymentdomain.Payment) {
+			row.ProviderRef = "TP-FIRST"
+		})
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+
+		_, _ = svc.ApplyRechargeReceipt(context.Background(), receiptEvidence("TP-OTHER", "RGP-BOUND", "100.00",
+			paymentcontract.EpayEvidenceSourceQuery, paymentcontract.EpayProofQueryKeyAuthenticated))
+		if got := countTestReceipts(t, db, gptdomain.ReceiptDispositionAttributed); got != 0 {
+			t.Fatalf("attributed receipts=%d, want 0: bound channel ref became a bypass", got)
+		}
+		if ref := loadPayment(t, db, attemptID).ProviderRef; ref != "TP-FIRST" {
+			t.Fatalf("provider_ref=%q, want TP-FIRST preserved", ref)
+		}
+	})
+
 	t.Run("second_trade_no_independent_exception", func(t *testing.T) {
 		db := setupRechargePaymentDB(t)
 		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})

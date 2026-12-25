@@ -169,3 +169,23 @@ func TestSettleAttributionGapRejectsUnprovableResults(t *testing.T) {
 		})
 	}
 }
+
+// 下面两个用例来自第二轮复核补丁（原文件 review912_test.go）。合并进本文件是因为
+// `gptrecharge/application` 的 Go 文件预算 total 20 已满（补丁新增文件会撑到 21），
+// 架构守卫 TestGoPackagesStayWithinFileBudgets 不允许放宽。断言与用例名保持原样。
+func TestReAuditCardMismatch(t *testing.T) {
+	_, gap := buildAttribution(&gptdomain.Task{}, gptcontract.ReservedCard{CardKey: "PLUS-test-A"}, "buyer@example.test", gptcontract.Accepted{CardKey: "PLUS-test-B", OrderType: "card_key", PlanType: "plus", Email: "buyer@example.test"})
+	if gap == "" {
+		t.Error("different accepted card ignored")
+	}
+}
+func TestReAuditResultOrder(t *testing.T) {
+	a := gptcontract.Result{UpstreamUUID: "same", Status: "success", PaymentConfirmed: true}
+	b := a
+	b.Status = "SUCCESS"
+	x, c1 := pickConsistentResult([]gptcontract.Result{a, b})
+	y, c2 := pickConsistentResult([]gptcontract.Result{b, a})
+	if c1 != c2 || (!c1 && x.IsDeliverable() != y.IsDeliverable()) {
+		t.Error("delivery depends on response order")
+	}
+}
