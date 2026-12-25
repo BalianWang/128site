@@ -71,7 +71,11 @@ func (a *epayAdapter) VerifyRecharge(raw jsonmap.JSON, form map[string][]string)
 	if !strings.EqualFold(payType, constants.PaymentChannelTypeAlipay) {
 		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge channel type %q", paymentcontract.ErrGatewayResponseInvalid, payType)
 	}
-	if tradeStatus != constants.EpayTradeStatusSuccess && tradeStatus != "TRADE_FINISHED" {
+	// 适配器只做"这一个状态值是否属于已完成类"的粗筛，判定成功语义不在这里：
+	// ZPay 契约只有 TRADE_SUCCESS 算成功（文档 237/505 行），TRADE_FINISHED 是支付宝
+	// 原生语义。放行"已完成类"状态是为了让应用层能落待核证据行，而不是把它当成功
+	// 入账（缺陷 18）；未付款 / 已关闭状态仍在此拒绝。
+	if tradeStatus != constants.EpayTradeStatusSuccess && tradeStatus != constants.AlipayTradeStatusFinished {
 		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge trade status %q", paymentcontract.ErrGatewayResponseInvalid, tradeStatus)
 	}
 	if err := validateRechargeAmount(moneyRaw); err != nil {

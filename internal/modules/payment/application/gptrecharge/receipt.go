@@ -32,7 +32,15 @@ var (
 	ErrRechargeChannelMismatch  = errors.New("gpt recharge channel mismatch")
 	ErrRechargeLookupMissing    = errors.New("gpt recharge lookup capability missing")
 	ErrRechargeUpdateFailed     = errors.New("gpt recharge persistence failed")
+	// ErrRechargeTradeStatusUnexpected 渠道回传了已完成但**不是** ZPay 契约成功值的状态
+	// （如 TRADE_FINISHED）。这类通知不能当成功入账，也不能当无效证据丢弃，只能待核。
+	ErrRechargeTradeStatusUnexpected = errors.New("gpt recharge trade status not contractual success")
 )
+
+// rechargeContractTradeStatus 是 ZPay 文档（第 237/505 行）唯一认可的成功状态：
+// "trade_status 支付状态 String 只有 TRADE_SUCCESS 是成功"。V1 通用易支付语义里的
+// TRADE_FINISHED 属于支付宝原生状态，不能套到 ZPay 上（缺陷 18）。
+const rechargeContractTradeStatus = constants.EpayTradeStatusSuccess
 
 // ApplyRechargeReceipt 在同一事务内完成证据复核、实收归属或可信异常登记。
 // 回调（验签）与查单（key 鉴权）两条证据路径共用本方法与同一记账事务。
@@ -42,6 +50,14 @@ func (s *Service) ApplyRechargeReceipt(ctx context.Context, evidence paymentcont
 	// 总开关只拦新收款（StartRechargePayment）。已发出支付链接的订单，其回调/查单
 	// 证据仍必须能核对入账，否则关一次开关就把在途资金变成孤儿（缺陷 14）。
 	if err := validateRechargeReceiptFacts(evidence); err != nil {
+		if errors.Is(err, ErrRechargeTradeStatusUnexpected) && isCompletedTradeStatus(evidence.Status) {
+			// 签名/鉴权通过、渠道自称已完成，但不是 ZPay 契约成功值：钱可能真到了，
+			// 却无法据此入账。落待核证据行交财务核对，绝不标记支付成功（缺陷 18）。
+			if pendingErr := s.recordPendingEvidence(evidence, "unexpected_trade_status"); pendingErr != nil {
+				return nil, pendingErr
+			}
+			return nil, fmt.Errorf("%w: %w", paymentcontract.ErrRechargeEvidencePending, err)
+		}
 		return nil, err
 	}
 
@@ -342,15 +358,28 @@ func validateRechargeReceiptFacts(evidence paymentcontract.EpayEvidence) error {
 	if !money.IsValidFixed2(evidence.AmountRaw) {
 		return ErrRechargeReceiptInvalid
 	}
-	switch evidence.Status {
-	case constants.EpayTradeStatusSuccess, constants.AlipayTradeStatusFinished:
+	switch strings.TrimSpace(evidence.Status) {
+	case rechargeContractTradeStatus:
 	default:
-		return ErrRechargeReceiptInvalid
+		// 非契约成功值（含 TRADE_FINISHED / TRADE_CLOSED / WAIT_BUYER_PAY）：一律不得
+		// 当成功放行。已完成类状态由调用方落待核证据行，其余按无效证据拒绝。
+		return ErrRechargeTradeStatusUnexpected
 	}
 	if !strings.EqualFold(evidence.PaymentType, constants.PaymentChannelTypeAlipay) {
 		return ErrRechargeChannelMismatch
 	}
 	return nil
+}
+
+// isCompletedTradeStatus 判断渠道状态是否属于"已完成"一类（钱可能已到账）：
+// 只有这类状态值得落待核证据行；未付款 / 已关闭的重复通知不应产生待核记录。
+func isCompletedTradeStatus(status string) bool {
+	switch strings.TrimSpace(status) {
+	case constants.EpayTradeStatusSuccess, constants.AlipayTradeStatusFinished:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Service) applyReceiptInTx(
