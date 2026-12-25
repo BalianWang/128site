@@ -26,6 +26,7 @@ import (
 	gptrechargeapp "github.com/dujiao-next/internal/modules/payment/application/gptrecharge"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	paymentqueue "github.com/dujiao-next/internal/modules/payment/infrastructure/queueadapter"
+	"github.com/dujiao-next/internal/modules/payment/infrastructure/rechargecreator"
 	procurementapp "github.com/dujiao-next/internal/modules/procurement/application"
 	procurementmapping "github.com/dujiao-next/internal/modules/procurement/infrastructure/mappingreader"
 	procurementnotification "github.com/dujiao-next/internal/modules/procurement/infrastructure/notificationadapter"
@@ -125,6 +126,17 @@ func (c *Container) initIntegrationServices() {
 			rechargeVerifier = verifier
 		}
 	}
+	rechargeCreator, err := rechargecreator.New(rechargecreator.Options{
+		Payments: c.PaymentStore,
+		Channels: c.PaymentChannelStore,
+		Orders:   c.OrderStore,
+		Registry: c.PaymentProviderRegistry,
+	})
+	if err != nil {
+		// 依赖缺失即拒绝装配：不留下"能开售但拿不到链接"的收款链路。
+		logger.Errorw("gpt_recharge_payment_creator_unavailable", "error", err)
+		return
+	}
 	c.GptRechargeService = gptrechargeapp.NewService(gptrechargeapp.Options{
 		Config: gptrechargeapp.Config{
 			Enabled:         c.Config.GptRecharge.Enabled,
@@ -135,7 +147,9 @@ func (c *Container) initIntegrationServices() {
 		},
 		PaymentStore: c.PaymentStore,
 		ChannelStore: c.PaymentChannelStore,
-		Verifier:     rechargeVerifier,
+		// 建单器复用既有网关注册表，但只以原尝试的原网关号建单并条件回写该行（缺陷 03）。
+		Creator:  rechargeCreator,
+		Verifier: rechargeVerifier,
 	})
 	c.ProcurementOrderService = procurementapp.NewService(procurementapp.Options{
 		Repository:         c.ProcurementOrderRepo,

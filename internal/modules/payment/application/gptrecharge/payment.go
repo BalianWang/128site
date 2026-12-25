@@ -42,8 +42,9 @@ type Config struct {
 }
 
 // Creator 是既有网关创建路径的窄端口；实现由装配层接入，应用层不感知具体适配器。
+// 入参必须带原尝试标识与原网关单号：建单与回写都只能落在这一条尝试上（缺陷 03）。
 type Creator interface {
-	CreatePayment(ctx context.Context, orderID, channelID uint, clientIP string) (paymentcontract.PaymentStart, error)
+	CreateRechargePayment(ctx context.Context, input paymentcontract.RechargeCreateInput) (paymentcontract.PaymentStart, error)
 }
 
 // Options 构造充值收款服务所需的全部窄端口。
@@ -76,6 +77,12 @@ func NewService(opts Options) *Service {
 	}
 }
 
+// PaymentCreatorReady 报告建单器依赖是否已装配。装配层在开售时必须据此预检：
+// 缺失即拒绝装配，避免运行期先落库 initiated 尝试、再在拿链接时才发现无法建单（缺陷 03）。
+func (s *Service) PaymentCreatorReady() bool {
+	return s != nil && s.creator != nil
+}
+
 // 包级生成器便于测试固定保留单号；生产走 serial.Generate("RGP")。
 var newRechargeGatewayOrderNo = func() string { return serial.Generate("RGP") }
 
@@ -86,6 +93,11 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 	}
 	if orderID == 0 {
 		return paymentcontract.PaymentStart{}, ErrRechargeInvalid
+	}
+	if s.creator == nil {
+		// 依赖预检前移：建单器缺失必须在落库 initiated 尝试之前拒绝，
+		// 否则库里会留下一条永远拿不到链接的尝试，重试只能返回 processing（缺陷 03）。
+		return paymentcontract.PaymentStart{}, ErrRechargeChannel
 	}
 
 	var attempt *paymentdomain.Payment
@@ -264,11 +276,13 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 		return toPaymentStart(attempt, attempt.PayURL == "" && attempt.QRCode == ""), nil
 	}
 
-	if s.creator == nil {
-		return paymentcontract.PaymentStart{}, ErrRechargeChannel
-	}
-
-	created, err := s.creator.CreatePayment(ctx, lockedOrder.ID, attempt.ChannelID, strings.TrimSpace(lockedOrder.ClientIP))
+	created, err := s.creator.CreateRechargePayment(ctx, paymentcontract.RechargeCreateInput{
+		OrderID:        lockedOrder.ID,
+		PaymentID:      attempt.ID,
+		ChannelID:      attempt.ChannelID,
+		GatewayOrderNo: attempt.GatewayOrderNo,
+		ClientIP:       strings.TrimSpace(lockedOrder.ClientIP),
+	})
 	if err != nil {
 		// 建单结果不明：先按持久化单号查 G1，不生成第二条链接。
 		return s.recoverAmbiguous(ctx, attempt)
@@ -341,6 +355,14 @@ func (s *Service) resolveChannel(tx paymentcontract.Transaction, onlineAmount de
 	}
 	merchantID, _ := channel.ConfigJSON["merchant_id"].(string)
 	if strings.TrimSpace(merchantID) == "" {
+		return nil, ErrRechargeChannel
+	}
+	// 充值尝试固定 FeePolicyNone（金额即上游应付），带手续费的渠道会让"收款额 ≠ 应付额"，
+	// 在上游记账与退款口径上都对不上，因此明确拒绝而不是静默忽略（缺陷 03）。
+	// 任何非零费率/固定费都拒绝：负值同样是配置错误，不能当"免费"放行。
+	if !channel.FeeRate.Decimal.IsZero() || !channel.FixedFee.Decimal.IsZero() {
+		logger.Warnw("gpt_recharge channel carries fee",
+			"channel_id", channel.ID, "fee_rate", channel.FeeRate.String(), "fixed_fee", channel.FixedFee.String())
 		return nil, ErrRechargeChannel
 	}
 	targetCurrency, _ := channel.ConfigJSON["target_currency"].(string)

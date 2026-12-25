@@ -88,6 +88,17 @@ type RechargeReceiptApplier interface {
 // PaymentStart 是充值支付尝试对授权买家返回的最小视图：只含尝试标识、当前状态与
 // 经校验的支付入口。Processing=true 表示网关尚未返回可跳转链接（处理中），
 // 前端不得再生成第二条链接。
+// RechargeCreateInput 以已持久化的充值支付尝试为基准请求上游建单。
+// 必须携带原尝试标识与原网关单号：建单只能用这条尝试的 out_trade_no，
+// 回写也只能落到这一行（缺陷 03）。
+type RechargeCreateInput struct {
+	OrderID        uint
+	PaymentID      uint
+	ChannelID      uint
+	GatewayOrderNo string
+	ClientIP       string
+}
+
 type PaymentStart struct {
 	PaymentID      uint   `json:"payment_id"`
 	GatewayOrderNo string `json:"gateway_order_no"`

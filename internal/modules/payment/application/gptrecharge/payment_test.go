@@ -55,25 +55,29 @@ func setupRechargePaymentDB(t *testing.T) *gorm.DB {
 }
 
 type fakeCreator struct {
-	mu           sync.Mutex
-	calls        int
-	payURL       string
-	err          error
-	lastOrderID  uint
-	lastChannel  uint
-	lastClientIP string
+	mu            sync.Mutex
+	calls         int
+	payURL        string
+	err           error
+	lastOrderID   uint
+	lastChannel   uint
+	lastClientIP  string
+	lastPaymentID uint
+	lastGatewayNo string
 }
 
-func (f *fakeCreator) CreatePayment(_ context.Context, orderID, channelID uint, clientIP string) (paymentcontract.PaymentStart, error) {
+func (f *fakeCreator) CreateRechargePayment(_ context.Context, input paymentcontract.RechargeCreateInput) (paymentcontract.PaymentStart, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
-	f.lastOrderID = orderID
-	f.lastChannel = channelID
-	f.lastClientIP = clientIP
+	f.lastOrderID = input.OrderID
+	f.lastChannel = input.ChannelID
+	f.lastClientIP = input.ClientIP
+	f.lastPaymentID = input.PaymentID
+	f.lastGatewayNo = input.GatewayOrderNo
 	return paymentcontract.PaymentStart{
-		PaymentID:      1,
-		GatewayOrderNo: "RGP-FAKE",
+		PaymentID:      input.PaymentID,
+		GatewayOrderNo: input.GatewayOrderNo,
 		Status:         constants.PaymentStatusPending,
 		PayURL:         f.payURL,
 	}, f.err
@@ -216,6 +220,8 @@ type channelOpts struct {
 	ExchangeRate   string
 	MinAmount      decimal.Decimal
 	MaxAmount      decimal.Decimal
+	FeeRate        decimal.Decimal
+	FixedFee       decimal.Decimal
 }
 
 func seedChannel(t *testing.T, db *gorm.DB, opts channelOpts) uint {
@@ -247,6 +253,8 @@ func seedChannel(t *testing.T, db *gorm.DB, opts channelOpts) uint {
 		ConfigJSON:      configJSON,
 		MinAmount:       money.FromDecimal(opts.MinAmount),
 		MaxAmount:       money.FromDecimal(opts.MaxAmount),
+		FeeRate:         money.FromDecimal(opts.FeeRate),
+		FixedFee:        money.FromDecimal(opts.FixedFee),
 		IsActive:        opts.Active,
 	}
 	if err := db.Create(channel).Error; err != nil {
@@ -789,4 +797,105 @@ func TestEpayRechargeStartRejectsExpiredOrSupersededReuse(t *testing.T) {
 			t.Fatal("superseded attempt must not be reused; gateway no must be new")
 		}
 	})
+}
+
+// TestRechargeStartPrecheckCreatorBeforePersisting 守住缺陷 03：
+// 建单器缺失必须在落库 initiated 尝试之前拒绝——否则库里会留下一条永远拿不到
+// 链接的尝试，买家重试只能拿到 processing。
+func TestRechargeStartPrecheckCreatorBeforePersisting(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+	svc := newTestService(db, defaultConfig(channelID), nil, nil)
+
+	if _, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0); !errors.Is(err, ErrRechargeChannel) {
+		t.Fatalf("err=%v, want ErrRechargeChannel", err)
+	}
+
+	var count int64
+	if err := db.Model(&paymentdomain.Payment{}).Where("order_id = ?", orderID).Count(&count).Error; err != nil {
+		t.Fatalf("count payments failed: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("payments persisted = %d, want 0（建单器缺失不得落库尝试）", count)
+	}
+}
+
+// TestRechargeStartRejectsFeeChannel 守住缺陷 03：充值尝试固定 FeePolicyNone，
+// 任何非零费率/固定费（含负值）都必须在落库前拒绝，否则"收款额 ≠ 上游应付额"。
+func TestRechargeStartRejectsFeeChannel(t *testing.T) {
+	cases := []struct {
+		name string
+		opts channelOpts
+	}{
+		{name: "fee_rate", opts: channelOpts{FeeRate: decimal.NewFromInt(2)}},
+		{name: "fixed_fee", opts: channelOpts{FixedFee: decimal.NewFromInt(1)}},
+		{name: "negative_fee_rate", opts: channelOpts{FeeRate: decimal.NewFromInt(-2)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupRechargePaymentDB(t)
+			opts := tc.opts
+			opts.ProviderType = constants.PaymentProviderEpay
+			opts.ChannelType = constants.PaymentChannelTypeAlipay
+			opts.Active = true
+			channelID := seedChannel(t, db, opts)
+			orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+			creator := &fakeCreator{payURL: "https://epay.example.com/pay/RGP"}
+			svc := newTestService(db, defaultConfig(channelID), creator, nil)
+
+			if _, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0); !errors.Is(err, ErrRechargeChannel) {
+				t.Fatalf("err=%v, want ErrRechargeChannel", err)
+			}
+			if creator.calls != 0 {
+				t.Fatalf("creator calls=%d, want 0（手续费渠道不得外呼）", creator.calls)
+			}
+			var count int64
+			if err := db.Model(&paymentdomain.Payment{}).Where("order_id = ?", orderID).Count(&count).Error; err != nil {
+				t.Fatalf("count payments failed: %v", err)
+			}
+			if count != 0 {
+				t.Fatalf("payments persisted = %d, want 0（拒绝必须发生在落库之前）", count)
+			}
+		})
+	}
+}
+
+// TestRechargeStartBindsOriginalAttemptToCreator 守住缺陷 03：建单必须带上原尝试标识与
+// 原网关单号，双击复用同一尝试时只外呼一次；建单器拿到的是持久化事实而非新生成的编号。
+func TestRechargeStartBindsOriginalAttemptToCreator(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+	creator := &fakeCreator{payURL: "https://epay.example.com/pay/RGP"}
+	svc := newTestService(db, defaultConfig(channelID), creator, nil)
+
+	start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+	if err != nil {
+		t.Fatalf("start payment failed: %v", err)
+	}
+	if start.PayURL == "" {
+		t.Fatal("pay url must be returned to the buyer")
+	}
+	if creator.calls != 1 {
+		t.Fatalf("creator calls = %d, want 1", creator.calls)
+	}
+	if creator.lastPaymentID != start.PaymentID {
+		t.Fatalf("creator payment id = %d, want persisted attempt %d", creator.lastPaymentID, start.PaymentID)
+	}
+	persisted := ""
+	if err := db.Model(&paymentdomain.Payment{}).Where("id = ?", start.PaymentID).Pluck("gateway_order_no", &persisted).Error; err != nil {
+		t.Fatalf("load gateway order no failed: %v", err)
+	}
+	if creator.lastGatewayNo != persisted || persisted == "" {
+		t.Fatalf("creator gateway no = %q, persisted = %q（必须是原网关单号）", creator.lastGatewayNo, persisted)
+	}
+
+	// 双击：复用同一尝试，不再外呼。
+	if _, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0); err != nil {
+		t.Fatalf("second start failed: %v", err)
+	}
+	if creator.calls != 1 {
+		t.Fatalf("creator calls after double click = %d, want 1", creator.calls)
+	}
 }

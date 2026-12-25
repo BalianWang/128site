@@ -8,6 +8,7 @@ import (
 	"github.com/dujiao-next/internal/app/container"
 	"github.com/dujiao-next/internal/config"
 	"github.com/dujiao-next/internal/constants"
+	rechargepaymentapp "github.com/dujiao-next/internal/modules/payment/application/gptrecharge"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	"github.com/dujiao-next/internal/modules/payment/infrastructure/gateway/provider"
 	"github.com/dujiao-next/internal/shared/jsonmap"
@@ -54,10 +55,18 @@ func completeRechargeConfig() config.GptRechargeConfig {
 	return cfg
 }
 
+// stubRechargeCreator 建单器替身：装配期只关心"有没有"，不外呼。
+type stubRechargeCreator struct{}
+
+func (stubRechargeCreator) CreateRechargePayment(context.Context, paymentcontract.RechargeCreateInput) (paymentcontract.PaymentStart, error) {
+	return paymentcontract.PaymentStart{}, nil
+}
+
 func rechargeContainerWithVerifier(cfg config.GptRechargeConfig, withVerifier bool) *container.Container {
 	c := &container.Container{Config: &config.Config{}}
 	c.Config.GptRecharge = cfg
 	c.Config.App.SecretKey = "app-secret"
+	c.GptRechargeService = rechargepaymentapp.NewService(rechargepaymentapp.Options{Creator: stubRechargeCreator{}})
 	if withVerifier {
 		registry := provider.NewRegistry()
 		// 与真实装配一致：epay 是单一渠道类型，按 (providerType, "") 注册。
@@ -77,6 +86,13 @@ func TestAssemblyBlockerSeparatesSaleFromCapability(t *testing.T) {
 
 	t.Run("missing_verifier_blocks", func(t *testing.T) {
 		require.ErrorIs(t, assemblyBlocker(rechargeContainerWithVerifier(completeRechargeConfig(), false)), errWiringVerifier)
+	})
+
+	t.Run("missing_payment_creator_blocks", func(t *testing.T) {
+		// 缺陷 03：没有建单器的收款链路只会在落库 initiated 尝试后才失败，必须启动期拒绝。
+		c := rechargeContainerWithVerifier(completeRechargeConfig(), true)
+		c.GptRechargeService = rechargepaymentapp.NewService(rechargepaymentapp.Options{})
+		require.ErrorIs(t, assemblyBlocker(c), errWiringPaymentCreator)
 	})
 
 	t.Run("missing_merchant_config_blocks", func(t *testing.T) {

@@ -205,8 +205,16 @@ func assemblyBlocker(c *container.Container) error {
 		// 验款能力断言：启动期拒绝 nil 且未实现主动查单能力的验款器。
 		return errWiringVerifier
 	}
+	if c.GptRechargeService == nil || !c.GptRechargeService.PaymentCreatorReady() {
+		// 建单能力断言：没有建单器的收款链路只会在落库 initiated 尝试之后才失败，
+		// 重试也只会返回 processing。开售前必须拒绝装配（缺陷 03）。
+		return errWiringPaymentCreator
+	}
 	return nil
 }
+
+// errWiringPaymentCreator 建单器缺失：充值收款无法生成支付链接。
+var errWiringPaymentCreator = errors.New("gpt recharge: payment creator (recharge creation path) not assembled")
 
 // rechargeVerifier 取出实现了充值主动查单能力的 epay 验款器；缺失返回 nil。
 func rechargeVerifier(c *container.Container) paymentcontract.EpayRechargeVerifier {
