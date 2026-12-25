@@ -56,3 +56,70 @@ test('each benefit line gets its own icon, extra lines fall back to a check', ()
   assert.match(home, /icons\[index\] \?\? Check/)
   assert.match(card, /:is="benefit\.icon \?\? Check"/)
 })
+/**
+ * 文案必须和官方套餐页逐字一致（用户明确要求不要自行推导）：
+ * 这里把截图原文钉住，改动文案时会先撞到测试。
+ */
+test('plan copy stays verbatim to the official plan cards', () => {
+  const plans = readJson('../src/i18n/locales/zh-CN.json').home.plans
+  const official = {
+    plus: {
+      title: '高级功能',
+      tagline: '个性化 AI，助力生活与工作。',
+      benefits: [
+        '高级模型，可处理复杂任务',
+        '配有为你提供帮助的主动型助手“Dots”',
+        '生成更高质量的图像',
+        '由智能体跨应用和文件执行操作',
+        '用 Codex 实现编程自动化',
+        '更大的记忆容量和 20 GB 存储空间',
+        '更大的项目空间，助你有条理管理工作',
+        '用于个人财务管理和数据分析的工具',
+        '无广告',
+      ],
+    },
+    pro100: {
+      title: '前沿智能',
+      tagline: '我们最强大的模型和智能体。',
+      benefits: [
+        '我们最强大的前沿 Pro 模型',
+        '能承担更多任务的 Dots',
+        '每周用量高于 Plus',
+        '最高记忆容量和 100 GB 存储空间',
+        '抢先体验新工具和模型',
+        '无广告',
+      ],
+    },
+    pro200: {
+      title: '前沿智能',
+      tagline: '我们最强大的模型和智能体。',
+      benefits: [
+        '超快响应速度',
+        '我们最强大的前沿 Pro 模型',
+        '能承担更多任务的 Dots',
+        '更多每周用量',
+        '最高记忆容量和 100 GB 存储空间',
+        '抢先体验新工具和模型',
+        '无广告',
+      ],
+    },
+    pro500: {
+      title: '前沿智能',
+      tagline: '我们最强大的模型和智能体。',
+      benefits: [
+        '超快响应速度',
+        '我们最强大的前沿 Pro 模型',
+        '能承担更多任务的 Dots',
+        '每周最高用量',
+        '最高记忆容量和 100 GB 存储空间',
+        '抢先体验新工具和模型',
+        '无广告',
+      ],
+    },
+  }
+  for (const [key, expected] of Object.entries(official)) {
+    assert.equal(plans[key].title, expected.title, `${key} title drifted from the official copy`)
+    assert.equal(plans[key].tagline, expected.tagline, `${key} tagline drifted from the official copy`)
+    assert.deepEqual(plans[key].benefits, expected.benefits, `${key} benefits drifted from the official copy`)
+  }
+})
