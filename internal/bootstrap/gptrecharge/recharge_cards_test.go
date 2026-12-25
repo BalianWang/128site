@@ -1,6 +1,7 @@
 package gptrecharge
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -16,9 +17,11 @@ import (
 	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	cardsecretgormstore "github.com/dujiao-next/internal/modules/cardsecret/infrastructure/gormstore"
+	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	productgormstore "github.com/dujiao-next/internal/modules/catalog/product/store/gormstore"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gpthttp "github.com/dujiao-next/internal/modules/gptrecharge/transport/http"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	"github.com/dujiao-next/internal/shared/jsonmap"
 	"github.com/dujiao-next/internal/shared/money"
@@ -436,4 +439,198 @@ func TestNewRechargeInventoryRequiresAllPorts(t *testing.T) {
 	if newRechargeInventory(&fakeInventoryProducts{}, &fakeInventorySKUs{}, nil) != nil {
 		t.Fatal("missing stock reader must not build inventory")
 	}
+}
+
+// fakePlanSKUs 只实现目录读取用得到的 ListByProduct；其余 SKU 仓储方法留空，
+// 一旦 Plans 越界调用会立刻 panic，而不是悄悄走到真实库。
+type fakePlanSKUs struct {
+	productcontract.SKURepository
+	skus []productdomain.ProductSKU
+	err  error
+}
+
+func (f fakePlanSKUs) ListByProduct(uint, bool) ([]productdomain.ProductSKU, error) {
+	return f.skus, f.err
+}
+
+// newTestPlanCatalog 组一套可售判定场景：products/skus/stock 三个替身 + 可切换币种闭包。
+func newTestPlanCatalog(t *testing.T, product *productdomain.Product, skus []productdomain.ProductSKU,
+	counts []cardsecretcontract.RechargeStockCount, currency *string) *rechargePlanCatalog {
+	t.Helper()
+	return &rechargePlanCatalog{
+		skus:      fakePlanSKUs{skus: skus},
+		products:  &fakeInventoryProducts{product: product},
+		stock:     &fakeInventoryStock{counts: counts},
+		currency:  func() string { return *currency },
+		productID: 7,
+	}
+}
+
+func rechargeProduct(active bool) *productdomain.Product {
+	return &productdomain.Product{
+		ID:              7,
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		IsActive:        active,
+	}
+}
+
+func rechargeSKU(id uint, code string, price float64, active bool) productdomain.ProductSKU {
+	return productdomain.ProductSKU{
+		ID:          id,
+		ProductID:   7,
+		SKUCode:     code,
+		IsActive:    active,
+		PriceAmount: money.Amount{Decimal: decimal.NewFromFloat(price)},
+	}
+}
+
+func availableCount(skuID uint, total int64) cardsecretcontract.RechargeStockCount {
+	return cardsecretcontract.RechargeStockCount{
+		SKUID:  skuID,
+		Status: cardsecretdomain.StatusAvailable,
+		Total:  total,
+	}
+}
+
+// 缺陷 31：可售标记必须复用实际可售条件——商品下架、缺货、卡全被隔离都不能显示可售，
+// 币种要随站点设置即时变化，而不是停在装配那一刻。
+func TestRechargePlanCatalogMatchesActualSaleability(t *testing.T) {
+	currency := "CNY"
+	plansOf := func(t *testing.T, catalog *rechargePlanCatalog) []gpthttp.PlanItem {
+		t.Helper()
+		items, err := catalog.Plans(context.Background())
+		if err != nil {
+			t.Fatalf("plans failed: %v", err)
+		}
+		return items
+	}
+
+	t.Run("in_stock_sku_is_saleable", func(t *testing.T) {
+		catalog := newTestPlanCatalog(t, rechargeProduct(true),
+			[]productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true)},
+			[]cardsecretcontract.RechargeStockCount{availableCount(11, 3)}, &currency)
+		items := plansOf(t, catalog)
+		if len(items) != 1 || !items[0].Saleable {
+			t.Fatalf("want one saleable plan, got %+v", items)
+		}
+		if items[0].Currency != "CNY" || items[0].SKUCode != "PLUS" {
+			t.Fatalf("want CNY/PLUS, got %+v", items[0])
+		}
+	})
+
+	t.Run("offline_product_hides_all_plans", func(t *testing.T) {
+		catalog := newTestPlanCatalog(t, rechargeProduct(false),
+			[]productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true)},
+			[]cardsecretcontract.RechargeStockCount{availableCount(11, 3)}, &currency)
+		if items := plansOf(t, catalog); len(items) != 0 {
+			t.Fatalf("offline product must not expose plans, got %+v", items)
+		}
+	})
+
+	t.Run("foreign_fulfillment_type_hides_all_plans", func(t *testing.T) {
+		product := rechargeProduct(true)
+		product.FulfillmentType = constants.FulfillmentTypeAuto
+		catalog := newTestPlanCatalog(t, product,
+			[]productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true)},
+			[]cardsecretcontract.RechargeStockCount{availableCount(11, 3)}, &currency)
+		if items := plansOf(t, catalog); len(items) != 0 {
+			t.Fatalf("non-recharge product must not expose plans, got %+v", items)
+		}
+	})
+
+	t.Run("out_of_stock_sku_stays_listed_but_unsaleable", func(t *testing.T) {
+		catalog := newTestPlanCatalog(t, rechargeProduct(true),
+			[]productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true), rechargeSKU(12, "PRO20", 899, true)},
+			[]cardsecretcontract.RechargeStockCount{availableCount(11, 2)}, &currency)
+		items := plansOf(t, catalog)
+		if len(items) != 2 {
+			t.Fatalf("want two plans listed, got %+v", items)
+		}
+		if !items[0].Saleable || items[1].Saleable {
+			t.Fatalf("only the SKU with available cards is saleable, got %+v", items)
+		}
+	})
+
+	t.Run("quarantined_cards_do_not_make_plans_saleable", func(t *testing.T) {
+		quarantined := availableCount(11, 5)
+		quarantined.Quarantined = true
+		catalog := newTestPlanCatalog(t, rechargeProduct(true),
+			[]productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true)},
+			[]cardsecretcontract.RechargeStockCount{quarantined}, &currency)
+		items := plansOf(t, catalog)
+		if len(items) != 1 || items[0].Saleable {
+			t.Fatalf("quarantined stock must not be saleable, got %+v", items)
+		}
+	})
+
+	t.Run("reserved_and_used_cards_are_not_available", func(t *testing.T) {
+		reserved := availableCount(11, 4)
+		reserved.Status = cardsecretdomain.StatusReserved
+		used := availableCount(11, 6)
+		used.Status = cardsecretdomain.StatusUsed
+		catalog := newTestPlanCatalog(t, rechargeProduct(true),
+			[]productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true)},
+			[]cardsecretcontract.RechargeStockCount{reserved, used}, &currency)
+		items := plansOf(t, catalog)
+		if len(items) != 1 || items[0].Saleable {
+			t.Fatalf("reserved/used cards must not be saleable, got %+v", items)
+		}
+	})
+
+	t.Run("non_positive_price_is_not_saleable", func(t *testing.T) {
+		catalog := newTestPlanCatalog(t, rechargeProduct(true),
+			[]productdomain.ProductSKU{rechargeSKU(11, "PLUS", 0, true)},
+			[]cardsecretcontract.RechargeStockCount{availableCount(11, 3)}, &currency)
+		items := plansOf(t, catalog)
+		if len(items) != 1 || items[0].Saleable {
+			t.Fatalf("zero price must not be saleable, got %+v", items)
+		}
+	})
+
+	t.Run("currency_follows_site_setting_per_call", func(t *testing.T) {
+		catalog := newTestPlanCatalog(t, rechargeProduct(true),
+			[]productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true)},
+			[]cardsecretcontract.RechargeStockCount{availableCount(11, 3)}, &currency)
+		if items := plansOf(t, catalog); items[0].Currency != "CNY" {
+			t.Fatalf("want CNY, got %+v", items[0])
+		}
+		currency = "USD"
+		if items := plansOf(t, catalog); items[0].Currency != "USD" {
+			t.Fatalf("currency change must take effect immediately, got %+v", items[0])
+		}
+	})
+
+	t.Run("missing_ports_or_product_hide_plans", func(t *testing.T) {
+		if items, err := (&rechargePlanCatalog{skus: fakePlanSKUs{}, productID: 7}).Plans(context.Background()); err != nil || len(items) != 0 {
+			t.Fatalf("missing inventory ports must hide plans, got %+v err=%v", items, err)
+		}
+		missing := newTestPlanCatalog(t, nil, []productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true)},
+			[]cardsecretcontract.RechargeStockCount{availableCount(11, 3)}, &currency)
+		if items := plansOf(t, missing); len(items) != 0 {
+			t.Fatalf("missing product must hide plans, got %+v", items)
+		}
+	})
+
+	t.Run("stock_read_failure_surfaces", func(t *testing.T) {
+		catalog := &rechargePlanCatalog{
+			skus:      fakePlanSKUs{skus: []productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true)}},
+			products:  &fakeInventoryProducts{product: rechargeProduct(true)},
+			stock:     &fakeInventoryStock{err: errors.New("db down")},
+			currency:  func() string { return currency },
+			productID: 7,
+		}
+		if _, err := catalog.Plans(context.Background()); err == nil {
+			t.Fatalf("stock read failure must surface instead of showing everything unsaleable")
+		}
+	})
+
+	t.Run("unsupported_sku_code_is_skipped", func(t *testing.T) {
+		catalog := newTestPlanCatalog(t, rechargeProduct(true),
+			[]productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true), rechargeSKU(13, "UNKNOWN", 10, true)},
+			[]cardsecretcontract.RechargeStockCount{availableCount(11, 1), availableCount(13, 1)}, &currency)
+		items := plansOf(t, catalog)
+		if len(items) != 1 || items[0].SKUCode != "PLUS" {
+			t.Fatalf("want only PLUS, got %+v", items)
+		}
+	})
 }

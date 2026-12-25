@@ -311,8 +311,11 @@ func New(c *container.Container) Handlers {
 		accessHandler = gpthttp.NewHandler(c.GptRechargeAccess, resolver, nil)
 		plans := &rechargePlanCatalog{
 			skus:      c.ProductSKURepo,
+			products:  c.ProductRepo,
+			stock:     c.CardSecretRepo,
 			productID: c.OrderService.RechargeProductID(),
-			currency:  catalogCurrency(c.SettingService),
+			// 每次取目录都现读站点币种：装配期缓存会让后台改币种对前台完全不生效。
+			currency: func() string { return catalogCurrency(c.SettingService) },
 		}
 		storefront = gpthttp.NewStorefrontHandler(
 			accessHandler,
@@ -464,20 +467,55 @@ func skuCodeOfItems(items []orderdomain.OrderItem) string {
 	return ""
 }
 
-// rechargePlanCatalog 把商品 SKU 仓储适配为前台套餐目录读取端口；仅返回首发允许集合内的 SKU。
+// rechargePlanCatalog 把商品 / SKU 仓储与内部卡库存拼成前台套餐目录读取端口。
+//
+// 可售标记与实际下单侧同口径（缺陷 31）：商品必须存在且已上架、SKU 启用、价格为正，
+// 并且该 SKU 还有可用内部卡。只看"SKU 启用 + 正价"会让商品下架、缺货、卡全被隔离的套餐
+// 依然显示可售，买家点进去必然失败。币种每次读取，运营改站点币种后立即生效，不再停在
+// 装配那一刻。展示只是提示，成交仍由下单事务内的校验与预占最终裁决。
 type rechargePlanCatalog struct {
 	skus      productcontract.SKURepository
+	products  inventoryProductReader
+	stock     cardsecretcontract.RechargeStockReader
+	currency  func() string
 	productID uint
-	currency  string
 }
 
 func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, error) {
 	if r == nil || r.productID == 0 || r.skus == nil {
 		return nil, nil
 	}
+	// 缺端口时不猜库存：直接按"无可售套餐"处理，宁可少展示也不展示点了必失败的条目。
+	if r.products == nil || r.stock == nil {
+		return nil, nil
+	}
+	product, err := r.products.GetByID(strconv.FormatUint(uint64(r.productID), 10))
+	if err != nil || product == nil {
+		return nil, nil
+	}
+	// 商品下架或不再是充值用途：整体不可售，返回空目录（前端按"暂未开放"渲染）。
+	if !product.IsActive || strings.TrimSpace(product.FulfillmentType) != constants.FulfillmentTypeGPTRecharge {
+		return nil, nil
+	}
 	list, err := r.skus.ListByProduct(r.productID, true)
 	if err != nil {
 		return nil, err
+	}
+	counts, err := r.stock.CountRechargeBySKU(r.productID)
+	if err != nil {
+		return nil, err
+	}
+	// 隔离卡不解除占用但也不能发，只有 available 且未隔离的卡算可用余量。
+	available := make(map[uint]int64, len(counts))
+	for _, count := range counts {
+		if count.Quarantined || count.Status != cardsecretdomain.StatusAvailable {
+			continue
+		}
+		available[count.SKUID] += count.Total
+	}
+	currency := constants.SiteCurrencyDefault
+	if r.currency != nil {
+		currency = r.currency()
 	}
 	items := make([]gpthttp.PlanItem, 0, len(list))
 	for _, sku := range list {
@@ -485,13 +523,15 @@ func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, erro
 		if !ok {
 			continue
 		}
-		saleable := sku.IsActive && sku.PriceAmount.Decimal.GreaterThan(decimal.Zero)
+		saleable := sku.IsActive &&
+			sku.PriceAmount.Decimal.GreaterThan(decimal.Zero) &&
+			available[sku.ID] > 0
 		items = append(items, gpthttp.PlanItem{
 			SKUID:    sku.ID,
 			SKUCode:  code,
 			Name:     code,
 			Price:    sku.PriceAmount.String(),
-			Currency: r.currency,
+			Currency: currency,
 			Saleable: saleable,
 		})
 	}
