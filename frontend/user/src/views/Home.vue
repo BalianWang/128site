@@ -146,11 +146,12 @@
       </div>
     </section>
 
-    <div id="home-catalog">
+    <!-- 首页不再有商品区；列表模式的 /products、/categories/:slug 仍复用本视图 -->
+    <div v-if="!isHomeRoute" id="home-catalog">
       <ProductCatalog
         class="pb-14 pt-12 lg:pt-16"
         :layout="isListMode ? 'list' : 'grid'"
-        :show-filters="isListMode || route.name !== 'home'"
+        show-filters
         @category-name="seoCategoryName = $event"
       />
     </div>
@@ -225,6 +226,7 @@ const blogEnabled = computed(() => navBuiltin.value?.blog !== false)
 const noticeEnabled = computed(() => navBuiltin.value?.notice !== false)
 const latestSectionVisible = computed(() => blogEnabled.value || noticeEnabled.value)
 const isListMode = computed(() => templateMode.value === 'list')
+const isHomeRoute = computed(() => route.name === 'home')
 
 // ==================== 套餐 / 背书 / FAQ 文案 ====================
 /** benefits 是字符串数组：tm 只取长度，逐条走 t() 的常规解析（预编译 AST 下同样成立） */

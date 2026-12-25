@@ -201,9 +201,7 @@
       },
       "testimonials": {
         "title": "客户怎么说",
-        "ariaLabel": "客户评价",
-        "pause": "暂停滚动",
-        "play": "继续滚动"
+        "ariaLabel": "客户评价"
       },
       "faq": {
         "title": "常见问题",

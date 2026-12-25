@@ -23,10 +23,13 @@ test('existing home copy survives and three locales agree on the new keys', () =
 
 test('home ends at the FAQ and keeps no leftover closing CTA', () => {
   const home = read(new URL('../src/views/Home.vue', import.meta.url))
-  const order = ['home-hero', 'home-plans', 'home-catalog', 'home-evidence', 'home-faq']
+  const order = ['home-hero', 'home-plans', 'home-evidence', 'home-faq']
     .map((id) => home.indexOf(`id="${id}"`))
   assert.ok(order.every((i) => i >= 0), 'missing a section id')
   assert.deepEqual([...order].sort((a, b) => a - b), order)
+  // 首页不再有商品区：目录块只在列表模式的 /products、/categories/:slug 渲染
+  assert.match(home, /v-if="!isHomeRoute"[^>]*id="home-catalog"/, 'catalog block is not guarded by the route')
+  assert.match(home, /const isHomeRoute = computed\(\(\) => route\.name === 'home'\)/)
   // 「准备好开始了吗」整段下线，文案键也一并删除，避免留下无人使用的死文案
   assert.doesNotMatch(home, /home-cta-band|home\.cta\./)
   const zh = readJson('../src/i18n/locales/zh-CN.json')
@@ -91,10 +94,11 @@ test('home hero never disappears when no banner is configured', () => {
   assert.doesNotMatch(fallback, /home\.hero\.cta/)
 })
 
-test('home catalog drops the search rail, but keeps it where the page is the shop', () => {
+test('home ships no catalog at all, but list mode still gets its search rail', () => {
   const home = read(new URL('../src/views/Home.vue', import.meta.url))
-  // 只有首页（card 模式）收掉筛选栏；list 模式下 Home 兼作 /products 与 /categories/:slug
-  assert.match(home, /:show-filters="isListMode \|\| route\.name !== 'home'"/)
+  // 首页整块商品区下线；list 模式下 Home 兼作 /products 与 /categories/:slug，那里筛选栏照旧
+  assert.match(home, /v-if="!isHomeRoute"[^>]*id="home-catalog"/)
+  assert.match(home, /\n\s+show-filters\n/)
   const catalog = read(new URL('../src/components/ProductCatalog.vue', import.meta.url))
   assert.match(catalog, /<aside v-if="showFilters"/)
   assert.match(catalog, /showFilters: true/)

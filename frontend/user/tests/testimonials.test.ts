@@ -84,12 +84,13 @@ test('testimonial copy avoids absolute claims and promises the product cannot ba
 
 test('home places the wall between the proof band and the FAQ', () => {
   const home = read('../src/views/Home.vue')
-  const order = ['home-hero', 'home-plans', 'home-catalog', 'home-evidence', 'home-faq']
+  const order = ['home-hero', 'home-plans', 'home-evidence', 'home-faq']
     .map((id) => home.indexOf(`id="${id}"`))
   assert.ok(order.every((i) => i >= 0), 'missing a section id')
   const wall = home.indexOf('<Testimonials />')
   assert.ok(wall > 0, 'home does not mount the testimonial wall')
-  assert.ok(wall > order[3] && wall < order[4], 'wall is not between the proof band and the FAQ')
+  // order = [hero, plans, evidence, faq]：证言墙要落在 evidence 之后、FAQ 之前
+  assert.ok(wall > order[2] && wall < order[3], 'wall is not between the proof band and the FAQ')
 })
 
 test('the wall animates safely: seamless loop, pause control, static under reduced motion', () => {
@@ -97,11 +98,11 @@ test('the wall animates safely: seamless loop, pause control, static under reduc
   // 循环靠「内容渲染两遍 + 位移一半（再补半个 gap）」拼无缝，第二次渲染必须对读屏隐藏
   assert.match(wall, /aria-hidden="entry\.clone/)
   assert.match(wall, /translateX\(calc\(-50% - 0\.5rem\)\)/)
-  // 触屏没有 hover：必须有可见的暂停控件，且状态真的驱动 animation-play-state
+  // 没有可见暂停按钮：触屏靠点击整条带在停/继续之间切换，状态真的驱动 animation-play-state
   assert.match(wall, /const paused = ref\(false\)/)
   assert.match(wall, /animationPlayState: paused \? 'paused' : undefined/)
-  assert.match(wall, /t\('home\.testimonials\.pause'\)/)
-  assert.match(wall, /t\('home\.testimonials\.play'\)/)
+  assert.match(wall, /@click="paused = !paused"/)
+  assert.doesNotMatch(wall, /<button/, 'the wall must not carry a visible pause button')
   // 第二行必须从中途起跑，否则首帧读成一张对齐的两行网格
   assert.match(wall, /delay: '-18s'/)
   // 键盘路径：整条带一个焦点位（聚焦即暂停），行容器不再各自可聚焦
@@ -114,8 +115,6 @@ test('the wall animates safely: seamless loop, pause control, static under reduc
   assert.match(wall, /prefers-reduced-motion: reduce/)
   assert.match(wall, /animation: none/)
   assert.match(wall, /overflow-x: auto/)
-  // 没有动画可暂停时，按钮必须一起消失，而不是留个空转开关
-  assert.match(wall, /\.pause-toggle/)
   assert.doesNotMatch(wall, /marquee-row \{\s*overflow-x: auto/, 'each row must not scroll on its own')
   // 卡片里不许出现硬编码文案：模板去掉注释后不应残留任何中文
   const template = wall.slice(wall.indexOf('<template>'), wall.indexOf('</template>')).replace(/<!--[\s\S]*?-->/g, '')
@@ -137,7 +136,7 @@ test('the section copy exists in every locale', () => {
   for (const locale of TESTIMONIAL_LOCALES) {
     const section = readJson(`../src/i18n/locales/${locale}.json`).home.testimonials
     assert.ok(section, `${locale} has no home.testimonials`)
-    for (const field of ['title', 'ariaLabel', 'pause', 'play'] as const) {
+    for (const field of ['title', 'ariaLabel'] as const) {
       assert.ok(typeof section[field] === 'string' && section[field].length > 0, `${locale} home.testimonials.${field} missing`)
     }
   }

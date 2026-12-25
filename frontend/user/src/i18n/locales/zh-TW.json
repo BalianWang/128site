@@ -201,9 +201,7 @@
       },
       "testimonials": {
         "title": "客戶怎麼說",
-        "ariaLabel": "客戶評價",
-        "pause": "暫停捲動",
-        "play": "繼續捲動"
+        "ariaLabel": "客戶評價"
       },
       "faq": {
         "title": "常見問題",
