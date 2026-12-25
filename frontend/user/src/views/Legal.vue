@@ -14,7 +14,7 @@
         </h1>
 
         <div
-          class="prose prose-gray max-w-none dark:prose-invert md:prose-lg prose-headings:font-bold prose-headings: prose-a:no-underline transition-colors theme-prose"
+          class="prose prose-gray max-w-none dark:prose-invert md:prose-lg prose-headings:font-bold prose-a:no-underline transition-colors theme-prose"
           v-html="content"></div>
 
         <div v-if="!content" class="text-center text-muted-foreground py-20 flex flex-col items-center">

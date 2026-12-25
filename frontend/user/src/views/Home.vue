@@ -339,6 +339,11 @@ onUnmounted(() => {
   opacity: 0;
 }
 
+/* Safari 不给 <summary> 支持 list-none，箭头要单独关掉 */
+summary::-webkit-details-marker {
+  display: none;
+}
+
 .hero-title {
   line-height: 1.1;
   letter-spacing: -0.03em;

@@ -51,3 +51,16 @@ test('product pages use editorial type roles and a visible list heading', () => 
     assert.doesNotMatch(src, /text-(4xl|5xl)/)
   }
 })
+
+test('plan benefits stay non-empty string arrays in every locale', () => {
+  // Home 用 tm(取长度) + t(key.index) 渲染；数组结构一旦被改成字符串或对象就会静默渲染空列表
+  for (const loc of ['zh-CN', 'zh-TW', 'en-US']) {
+    const home = readJson(`../src/i18n/locales/${loc}.json`).home
+    for (const plan of ['plus', 'pro20', 'pro50']) {
+      const benefits = home.plans[plan].benefits
+      assert.ok(Array.isArray(benefits), `${loc}/${plan} benefits is not an array`)
+      assert.ok(benefits.length >= 3, `${loc}/${plan} has too few benefits`)
+      assert.ok(benefits.every((b: unknown) => typeof b === 'string' && b.length > 0), `${loc}/${plan} has an empty benefit`)
+    }
+  }
+})

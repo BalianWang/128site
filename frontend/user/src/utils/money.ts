@@ -73,8 +73,13 @@ export const parseInteger = (value: unknown): number | null => {
 /** 展示层金额格式化：locale 决定符号与千分位；非法输入原样带币种返回，不吞成 NaN。 */
 export const formatMoney = (amount: string, currency: string, locale: string): string => {
   const cur = currency.trim().toUpperCase()
-  if (!cur) return amount
   const value = Number(amount)
+  // 空币种：只输出分组后的纯数字（调用方自己排币种），atelier 的 splitPrice 也靠这一支拆分
+  if (!cur) {
+    return Number.isFinite(value)
+      ? new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value)
+      : amount
+  }
   if (!Number.isFinite(value)) return `${amount} ${cur}`
   try {
     return new Intl.NumberFormat(locale, {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buttonVariants } from '../src/components/ui/button/variants.ts'
+import { cn } from '../src/lib/utils.ts'
 import { readSource } from './helpers/fsWalk.ts'
 
 test('button gains xl / 2xl without touching existing sizes', () => {
@@ -38,4 +39,13 @@ test('textarea stays a plain 6px field', () => {
   const textarea = readSource(new URL('../src/components/ui/textarea/Textarea.vue', import.meta.url))
   assert.match(textarea, /border-input/)
   assert.doesNotMatch(textarea, /shape/)
+})
+test('pill shape actually wins over the base field classes', () => {
+  // 只断言类名出现是不够的：必须确认 tailwind-merge 真的把冲突的 h-9 / rounded-md / border-input 去掉了
+  const merged = cn('h-9 rounded-md border border-input px-3', 'h-14 rounded-full border-[color:var(--ui-border-control)] px-5')
+  assert.match(merged, /h-14/)
+  assert.match(merged, /rounded-full/)
+  assert.doesNotMatch(merged, /\bh-9\b/)
+  assert.doesNotMatch(merged, /rounded-md/)
+  assert.doesNotMatch(merged, /border-input/)
 })
