@@ -124,7 +124,7 @@
     "label": "购买流程进度"
   },
   "footer": {
-    "description": "专业的在线工作室，为您提供优质的产品和服务。",
+    "description": "长期专注于Codex / ChatGPT订阅服务。",
     "quickLinks": "快速链接",
     "contact": "联系我们",
     "rights": "保留所有权利",
@@ -143,7 +143,7 @@
   "home": {
     "hero": {
       "title": "128PLUS",
-      "subtitle": "专业的产品与服务提供商",
+      "subtitle": "专业的Codex / ChatGPT订阅服务提供商",
       "cta": "浏览商品",
       "badge": "新一代数字商店"
     },
@@ -164,7 +164,6 @@
     },
       "plans": {
         "title": "选择一个订阅方案",
-        "description": "按月订阅，随时可停；四档方案共用同一套交付与售后。",
         "perMonth": "/ 月",
         "cta": "订阅",
         "select": "选择此方案",
@@ -196,7 +195,6 @@
       },
       "evidence": {
         "title": "为什么选择 128PLUS",
-        "partnersLabel": "已服务的团队",
         "delivery": { "title": "交付", "description": "付款后自动发货，凭证即时可查。" },
         "warranty": { "title": "保障", "description": "订阅期内若失效，可在订单页提交售后，凭证随单保留。" },
         "receipt": { "title": "凭证", "description": "每笔订单都可下载交付凭证。" }

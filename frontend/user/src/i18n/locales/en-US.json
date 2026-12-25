@@ -124,7 +124,7 @@
     "label": "Checkout progress"
   },
   "footer": {
-    "description": "Professional online studio providing quality products and services.",
+    "description": "Focused on Codex / ChatGPT subscriptions, for the long run.",
     "quickLinks": "Quick Links",
     "contact": "Contact Us",
     "rights": "All rights reserved",
@@ -143,7 +143,7 @@
   "home": {
     "hero": {
       "title": "128PLUS",
-      "subtitle": "Professional Products and Services Provider",
+      "subtitle": "A dedicated provider of Codex / ChatGPT subscriptions",
       "cta": "Browse Products",
       "badge": "Next Gen Digital Store"
     },
@@ -164,7 +164,6 @@
     },
       "plans": {
         "title": "Choose a subscription",
-        "description": "Billed monthly, cancel anytime. All four plans share the same delivery and support.",
         "perMonth": "/mo",
         "cta": "Subscribe",
         "select": "Choose this plan",
@@ -196,7 +195,6 @@
       },
       "evidence": {
         "title": "Why 128PLUS",
-        "partnersLabel": "Teams we serve",
         "delivery": { "title": "Delivery", "description": "Shipped automatically after payment; receipts are available immediately." },
         "warranty": { "title": "Cover", "description": "If the subscription stops working, open a request from the order page; the receipt stays with the order." },
         "receipt": { "title": "Receipts", "description": "Every order has a downloadable delivery receipt." }

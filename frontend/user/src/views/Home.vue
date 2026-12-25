@@ -128,7 +128,7 @@
 
     <!-- 套餐：四档共用同一套交付与售后，订阅落到商品页 -->
     <section id="home-plans" class="container mx-auto px-4 pt-16 md:pt-20">
-      <SectionHeading :title="t('home.plans.title')" :description="t('home.plans.description')" />
+      <SectionHeading :title="t('home.plans.title')" />
       <div class="mt-8 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <PlanCard
           v-for="plan in plans"
@@ -157,7 +157,7 @@
 
     <!-- 为什么选择：交付 / 保障 / 凭证 -->
     <section id="home-evidence" class="container mx-auto px-4 py-16 md:py-20">
-      <SectionHeading :title="t('home.evidence.title')" :description="t('home.evidence.partnersLabel')" />
+      <SectionHeading :title="t('home.evidence.title')" />
       <div class="mt-8 grid gap-4 md:grid-cols-3">
         <div v-for="item in evidence" :key="item.title" class="rounded-[6px] border border-hairline p-6">
           <component :is="item.icon" class="h-5 w-5 text-muted-foreground" aria-hidden="true" />
