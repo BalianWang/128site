@@ -173,6 +173,17 @@ type Result struct {
 	RetryAttempt      int
 }
 
+// QueryExpectation 是一次批量查询的请求侧事实：只有本批实际请求过的
+// (UUID, 任务, 乐观版本, 代次, 商户) 才允许被查询结果推进（缺陷 21）。
+// 响应不得自行决定"这条结果属于哪张单"。
+type QueryExpectation struct {
+	UUID       string
+	TaskID     uint
+	Version    uint64
+	AttemptNo  int
+	MerchantID uint
+}
+
 // IsDeliverable 仅 success 且支付确认可交付；pending_verification 及一切中间 / 失败态绝不交付。
 func (r Result) IsDeliverable() bool {
 	return r.Status == MerchantStatusSuccess && r.PaymentConfirmed

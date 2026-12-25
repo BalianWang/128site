@@ -125,8 +125,6 @@ type Store interface {
 	// 明文不落库、不进日志。密钥缺失或密文损坏返回错误。
 	DecryptContactCiphertext(ciphertext string) (string, error)
 
-	// GetTaskByUpstreamUUID 按上游 UUID 反查任务；不存在返回 (nil, nil)。
-	GetTaskByUpstreamUUID(uuid string) (*domain.Task, error)
 	// ListDueQueued 列出到期可提交的排队任务（next_action_at 为空或已到期），按主键升序、afterID 之后分页。
 	ListDueQueued(now time.Time, afterID uint, limit int) ([]*domain.Task, error)
 	// ListDueInProgress 列出到期待查询的在途任务（processing / verification，已绑定 UUID），按主键升序、afterID 之后分页。

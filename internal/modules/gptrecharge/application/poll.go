@@ -115,39 +115,75 @@ func (s *PollService) Poll(ctx context.Context, taskID uint, attempt uint64) err
 		return err
 	}
 
-	result := matchResultByUUID(results, strings.TrimSpace(*task.UpstreamUUID))
-	if result == nil {
+	uuid := strings.TrimSpace(*task.UpstreamUUID)
+	matched := make([]gptcontract.Result, 0, len(results))
+	for i := range results {
+		if strings.TrimSpace(results[i].UpstreamUUID) == uuid {
+			matched = append(matched, results[i])
+		}
+	}
+	if len(matched) == 0 {
 		// 漏项：上游未回该单，保持在途，等待下一轮查询。
 		return nil
 	}
-	return s.dispatch(task, *result, now)
+	// 同 UUID 多条结论不一致：不按到达顺序择一核销，转人工核对（缺陷 21）。
+	result, conflict := pickConsistentResult(matched)
+	if conflict {
+		return s.markReview(task, "result_conflict", uuid, now)
+	}
+	return s.dispatch(task, result, now)
 }
 
-// ApplyResults 批量查询结果逐 UUID 匹配分流；缺项保持在途，重复项只取首条，不串单。
-// 供周期补偿合并查询后复用 T10 分流 / 落账逻辑；结果未覆盖的任务不被改写。
-func (s *PollService) ApplyResults(_ context.Context, results []gptcontract.Result) error {
+// ApplyResults 按**请求侧白名单**分流批量查询结果（缺陷 21）。
+//
+// 响应只能推进本批实际请求过的任务：expected 是请求方按 (UUID, 任务 ID, 乐观版本,
+// 代次, 商户) 给出的期望，响应里的 UUID 不在其中即视为串单 / 迟到回包，只告警不推进，
+// 绝不做全局 UUID 反查。同一 UUID 出现多条且结论不一致时整条转人工，不按到达顺序取
+// 首条——否则"成败"取决于上游结果顺序。漏项保持原状，由下一轮继续查询。
+func (s *PollService) ApplyResults(_ context.Context, expected []gptcontract.QueryExpectation, results []gptcontract.Result) error {
 	now := s.now().UTC()
-	seen := make(map[string]struct{})
-	for i := range results {
-		result := results[i]
-		uuid := strings.TrimSpace(result.UpstreamUUID)
+	allow := make(map[string]gptcontract.QueryExpectation, len(expected))
+	for _, exp := range expected {
+		uuid := strings.TrimSpace(exp.UUID)
 		if uuid == "" {
 			continue
 		}
-		if _, dup := seen[uuid]; dup {
+		allow[uuid] = exp
+	}
+
+	grouped := make(map[string][]gptcontract.Result, len(results))
+	order := make([]string, 0, len(results))
+	for i := range results {
+		uuid := strings.TrimSpace(results[i].UpstreamUUID)
+		if uuid == "" {
+			// 无 UUID 的结果无法归属任何单据，直接丢弃。
 			continue
 		}
-		seen[uuid] = struct{}{}
+		results[i].UpstreamUUID = uuid
+		if _, ok := grouped[uuid]; !ok {
+			order = append(order, uuid)
+		}
+		grouped[uuid] = append(grouped[uuid], results[i])
+	}
 
-		task, err := s.store.GetTaskByUpstreamUUID(uuid)
+	for _, uuid := range order {
+		exp, requested := allow[uuid]
+		if !requested {
+			s.alert("result_unrequested", nil, uuid)
+			continue
+		}
+		result, conflict := pickConsistentResult(grouped[uuid])
+		if conflict {
+			s.conflictToReview(exp, "result_conflict", now)
+			continue
+		}
+		task, err := s.store.GetTaskByID(exp.TaskID)
 		if err != nil {
 			s.alert("apply_lookup_failed", nil, err.Error())
 			continue
 		}
-		if task == nil || task.FrozenReason != "" {
-			continue
-		}
-		if task.Status != gptdomain.StatusProcessing && task.Status != gptdomain.StatusVerification {
+		if !batchResultAppliesToTask(task, exp, uuid) {
+			s.alert("result_stale_batch", task, uuid)
 			continue
 		}
 		if err := s.dispatch(task, result, now); err != nil {
@@ -155,6 +191,66 @@ func (s *PollService) ApplyResults(_ context.Context, results []gptcontract.Resu
 		}
 	}
 	return nil
+}
+
+// batchResultAppliesToTask 复核响应命中的任务是否就是本批请求的同一张单：
+// UUID 未被改写、代次未推进、商户一致、状态仍在途、未冻结。任一不符即不得推进。
+func batchResultAppliesToTask(task *gptdomain.Task, exp gptcontract.QueryExpectation, uuid string) bool {
+	if task == nil || task.ID != exp.TaskID || task.FrozenReason != "" {
+		return false
+	}
+	if task.UpstreamUUID == nil || strings.TrimSpace(*task.UpstreamUUID) != uuid {
+		return false
+	}
+	if task.AttemptNo != exp.AttemptNo {
+		return false
+	}
+	merchantID := uint(0)
+	if task.MerchantID != nil {
+		merchantID = *task.MerchantID
+	}
+	if merchantID != exp.MerchantID {
+		return false
+	}
+	return task.Status == gptdomain.StatusProcessing || task.Status == gptdomain.StatusVerification
+}
+
+// conflictToReview 把结论冲突的一批结果转人工：按请求侧版本 / 代次做 CAS，
+// 不落账、不换卡、不重发；CAS 未命中说明任务已被并发推进，交由那一轮负责。
+func (s *PollService) conflictToReview(exp gptcontract.QueryExpectation, reason string, now time.Time) {
+	ok, err := s.store.MarkReviewAfterQuery(exp.TaskID, exp.Version, exp.AttemptNo, reason, gptcontract.EvidenceMerchantQuery, now)
+	if err != nil || !ok {
+		s.alert("apply_review_failed", nil, reason)
+	}
+}
+
+// pickConsistentResult 归并同一 UUID 的多条结果：结论完全一致时取首条，
+// 任一字段结论不一致即判定冲突（conflict=true），调用方不得按顺序择一核销。
+func pickConsistentResult(results []gptcontract.Result) (gptcontract.Result, bool) {
+	if len(results) == 0 {
+		return gptcontract.Result{}, true
+	}
+	first := results[0]
+	for _, other := range results[1:] {
+		if resultSignature(other) != resultSignature(first) {
+			return gptcontract.Result{}, true
+		}
+	}
+	return first, false
+}
+
+// resultSignature 是判断"同 UUID 两条结果是否同一结论"的归一化指纹。
+func resultSignature(r gptcontract.Result) string {
+	return strings.Join([]string{
+		strings.ToLower(strings.TrimSpace(r.Status)),
+		fmt.Sprintf("%t", r.PaymentConfirmed),
+		strings.TrimSpace(r.VerificationState),
+		strings.TrimSpace(r.FailureReason),
+		strings.TrimSpace(r.OrderType),
+		strings.TrimSpace(r.PlanType),
+		strings.TrimSpace(r.CardKey),
+		strings.TrimSpace(r.Email),
+	}, "|")
 }
 
 // Settle 复核本地受理事实后把上游成功结果原子落账；重复回包幂等，不二次核销 / 交付。
@@ -351,20 +447,15 @@ func pollEgress(task *gptdomain.Task) string {
 	return "merchant-default"
 }
 
-// matchResultByUUID 按上游 UUID 匹配结果；重复项只取首条，未知 / 缺项返回 nil，绝不串单。
-func matchResultByUUID(results []gptcontract.Result, uuid string) *gptcontract.Result {
-	for i := range results {
-		item := results[i]
-		if strings.TrimSpace(item.UpstreamUUID) == uuid {
-			return &item
-		}
-	}
-	return nil
-}
-
+// alert 上报异常；批级异常（无具体任务，如未请求的 UUID）以 id=0 / attempt=0 上报，
+// 不静默丢弃。
 func (s *PollService) alert(kind string, task *gptdomain.Task, detail string) {
-	if s.alerts == nil || task == nil {
+	if s.alerts == nil {
 		return
 	}
-	s.alerts.AlertRecharge(kind, task.ID, task.AttemptNo, detail)
+	id, attempt := uint(0), 0
+	if task != nil {
+		id, attempt = task.ID, task.AttemptNo
+	}
+	s.alerts.AlertRecharge(kind, id, attempt, detail)
 }

@@ -86,6 +86,16 @@ func (f *fakePollAlerts) AlertRecharge(kind string, _ uint, _ int, _ string) {
 	f.kinds = append(f.kinds, kind)
 }
 
+// has 判断是否上报过指定类型；批级异常（无任务归属）也走同一告警通道。
+func (f *fakePollAlerts) has(kind string) bool {
+	for _, k := range f.kinds {
+		if k == kind {
+			return true
+		}
+	}
+	return false
+}
+
 func seedPollTask(t *testing.T, db *gorm.DB, status gptdomain.Status, upstreamUUID string) *gptdomain.Task {
 	t.Helper()
 	task := &gptdomain.Task{
@@ -371,6 +381,47 @@ func TestRechargePollDispatch(t *testing.T) {
 		}
 		if got := reloadPollTask(t, db, task.ID); got.Status != gptdomain.StatusManualReview {
 			t.Fatalf("status = %q, want manual_review", got.Status)
+		}
+	})
+}
+
+// TestReviewSinglePollConflictingDuplicates 单笔查询同样不得按到达顺序择一核销（缺陷 21）：
+// 同 UUID 结论冲突转人工，完全一致时正常分流一次。
+func TestReviewSinglePollConflictingDuplicates(t *testing.T) {
+	t.Run("conflict_goes_to_review", func(t *testing.T) {
+		db := setupPollDB(t)
+		task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
+		merchant := &fakePollMerchant{results: []gptcontract.Result{
+			{UpstreamUUID: "UP-A", Status: gptcontract.MerchantStatusFailed, FailureReason: "provider rejected"},
+			{UpstreamUUID: "UP-A", Status: gptcontract.MerchantStatusPendingVerification},
+		}}
+		svc := newPollService(db, merchant, &fakePollCards{})
+
+		if err := svc.Poll(context.Background(), task.ID, 0); err != nil {
+			t.Fatalf("poll returned error: %v", err)
+		}
+		got := reloadPollTask(t, db, task.ID)
+		if got.Status != gptdomain.StatusManualReview || got.FrozenReason != "result_conflict" {
+			t.Fatalf("conflicting duplicates must go to review, got status=%q frozen=%q", got.Status, got.FrozenReason)
+		}
+		if len(merchant.queried) != 1 || merchant.queried[0] != "UP-A" {
+			t.Fatalf("queried uuids = %v", merchant.queried)
+		}
+	})
+
+	t.Run("identical_duplicates_dispatch_once", func(t *testing.T) {
+		db := setupPollDB(t)
+		task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
+		dup := gptcontract.Result{UpstreamUUID: "UP-A", Status: gptcontract.MerchantStatusFailed, FailureReason: "provider rejected"}
+		merchant := &fakePollMerchant{results: []gptcontract.Result{dup, dup}}
+		svc := newPollService(db, merchant, &fakePollCards{})
+
+		if err := svc.Poll(context.Background(), task.ID, 0); err != nil {
+			t.Fatalf("poll returned error: %v", err)
+		}
+		got := reloadPollTask(t, db, task.ID)
+		if got.Status != gptdomain.StatusManualReview || got.FrozenReason != "failed:provider rejected" {
+			t.Fatalf("identical duplicates must dispatch normally, got status=%q frozen=%q", got.Status, got.FrozenReason)
 		}
 	})
 }

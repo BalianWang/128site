@@ -1,31 +1,10 @@
 package gormstore
 
 import (
-	"errors"
-	"strings"
 	"time"
 
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
-
-	"gorm.io/gorm"
 )
-
-// GetTaskByUpstreamUUID 按上游 UUID 反查任务；不存在返回 (nil, nil)。
-func (s *Store) GetTaskByUpstreamUUID(uuid string) (*gptdomain.Task, error) {
-	uuid = strings.TrimSpace(uuid)
-	if uuid == "" {
-		return nil, nil
-	}
-	var task gptdomain.Task
-	err := s.db.Where("deleted_at IS NULL AND upstream_uuid = ?", uuid).First(&task).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &task, nil
-}
 
 // ListDueQueued 列出到期可提交的排队任务（next_action_at 为空或已到期），按主键升序、afterID 之后分页。
 // 授权已过期或已冻结的任务不参与排队，减少无效扫描。

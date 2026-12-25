@@ -50,7 +50,7 @@ type ReconcileSubmitter interface {
 // ReconcilePoller 查询 / 落账编排窄端口；实现为 PollService。
 type ReconcilePoller interface {
 	Poll(ctx context.Context, taskID uint, attempt uint64) error
-	ApplyResults(ctx context.Context, results []gptcontract.Result) error
+	ApplyResults(ctx context.Context, expected []gptcontract.QueryExpectation, results []gptcontract.Result) error
 }
 
 // OrphanReceiptRecovery 孤儿收款行回收窄端口；实现为支付充值服务。回收"支付已成功
@@ -324,11 +324,33 @@ func (s *ReconcileService) queryChunk(ctx context.Context, chunk []*gptdomain.Ta
 		return
 	}
 
+	// 请求侧白名单：本批实际发出的 UUID 与其任务 / 版本 / 代次 / 商户一一对应，
+	// 响应只能在这张名单内被认领（缺陷 21）。
+	expected := make([]gptcontract.QueryExpectation, 0, len(chunk))
 	ids := make([]string, 0, len(chunk))
 	for _, task := range chunk {
-		if task.UpstreamUUID != nil {
-			ids = append(ids, strings.TrimSpace(*task.UpstreamUUID))
+		if task.UpstreamUUID == nil {
+			continue
 		}
+		uuid := strings.TrimSpace(*task.UpstreamUUID)
+		if uuid == "" {
+			continue
+		}
+		merchantID := uint(0)
+		if task.MerchantID != nil {
+			merchantID = *task.MerchantID
+		}
+		ids = append(ids, uuid)
+		expected = append(expected, gptcontract.QueryExpectation{
+			UUID:       uuid,
+			TaskID:     task.ID,
+			Version:    task.Version,
+			AttemptNo:  task.AttemptNo,
+			MerchantID: merchantID,
+		})
+	}
+	if len(ids) == 0 {
+		return
 	}
 	results, err := s.merchant.Query(ctx, ids)
 	retryAfter := retryAfterDelay(err)
@@ -339,7 +361,7 @@ func (s *ReconcileService) queryChunk(ctx context.Context, chunk []*gptdomain.Ta
 		}
 		return
 	}
-	_ = s.poller.ApplyResults(ctx, results)
+	_ = s.poller.ApplyResults(ctx, expected, results)
 	for _, task := range chunk {
 		s.scheduleNext(task, now, retryAfter)
 	}

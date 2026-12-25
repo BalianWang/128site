@@ -180,7 +180,7 @@ type fakeRechargePoller struct {
 
 func (f *fakeRechargePoller) Poll(_ context.Context, _ uint, _ uint64) error { return nil }
 
-func (f *fakeRechargePoller) ApplyResults(_ context.Context, results []gptcontract.Result) error {
+func (f *fakeRechargePoller) ApplyResults(_ context.Context, _ []gptcontract.QueryExpectation, results []gptcontract.Result) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.applied = append(f.applied, results)
