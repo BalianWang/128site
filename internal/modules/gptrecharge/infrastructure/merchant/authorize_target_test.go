@@ -45,7 +45,8 @@ func TestReviewPreviewGrantIgnoresContactChannel(t *testing.T) {
 		if err != nil {
 			t.Fatalf("contact %q: start authorization failed: %v", contact, err)
 		}
-		masked, err := svc.PreviewGrant(context.Background(), *task.ParentOrderID, actor, "ref-ok")
+		echoChallenge(merch, challenge.ID, "ref-ok")
+		masked, err := svc.PreviewGrant(context.Background(), *task.ParentOrderID, actor, challenge.ID, "ref-ok")
 		if err != nil {
 			t.Fatalf("contact %q: preview failed: %v", contact, err)
 		}
@@ -104,10 +105,12 @@ func TestReviewPreviewGrantRejectsUnusableTarget(t *testing.T) {
 		}}
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
 		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
-		if _, err := svc.StartAuthorization(context.Background(), *task.ParentOrderID, actor); err != nil {
+		challenge, err := svc.StartAuthorization(context.Background(), *task.ParentOrderID, actor)
+		if err != nil {
 			t.Fatalf("%s: start failed: %v", tc.name, err)
 		}
-		if _, err := svc.PreviewGrant(context.Background(), *task.ParentOrderID, actor, "ref-bad"); !errors.Is(err, gptcontract.ErrGrantUncomparable) {
+		echoChallenge(merch, challenge.ID, "ref-bad")
+		if _, err := svc.PreviewGrant(context.Background(), *task.ParentOrderID, actor, challenge.ID, "ref-bad"); !errors.Is(err, gptcontract.ErrGrantUncomparable) {
 			t.Fatalf("%s: err=%v, want ErrGrantUncomparable", tc.name, err)
 		}
 		after := loadAuthorizeTask(t, db, task.ID)

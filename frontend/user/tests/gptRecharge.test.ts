@@ -261,7 +261,7 @@ test('API：查单 / 找回码 / 授权链的方法与路径；空体与 {ref}/{
   const { api, calls } = makeFakeHttp()
   await api.recheck('R2026001')
   await api.issueRecoveryCode('R2026001')
-  await api.previewGrant('R2026001', { ref: 'auth-ref-1' })
+  await api.previewGrant('R2026001', { ref: 'auth-ref-1', challenge_id: 'ch-1' })
   await api.confirmGrant('R2026001', { challenge_id: 'ch-1' })
   await api.changeAccount('R2026001')
   const business = calls.filter((c) => c.path !== '/gpt-recharge/browser')
@@ -276,7 +276,10 @@ test('API：查单 / 找回码 / 授权链的方法与路径；空体与 {ref}/{
   const byPath = Object.fromEntries(business.map((c) => [c.path, c]))
   assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/recheck'].body, {})
   assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/recovery-code'].body, {})
-  assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/preview-grant'].body, { ref: 'auth-ref-1' })
+  assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/preview-grant'].body, {
+    ref: 'auth-ref-1',
+    challenge_id: 'ch-1',
+  })
   assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/confirm-grant'].body, { challenge_id: 'ch-1' })
   assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/change-account'].body, {})
 })
@@ -633,7 +636,7 @@ test('缺陷10：所有受保护写端点都带令牌（下单/支付/查单/找
   await api.issueRecoveryCode('R1')
   await api.recover({ contact: 'a@b.com', code: 'rc' })
   await api.challenge('R1')
-  await api.previewGrant('R1', { ref: 'ref-1' })
+  await api.previewGrant('R1', { ref: 'ref-1', challenge_id: 'ch-1' })
   await api.confirmGrant('R1', { challenge_id: 'ch-1' })
   await api.changeAccount('R1')
   const writes = calls.filter((c) => c.path !== '/gpt-recharge/browser')

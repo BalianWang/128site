@@ -14,7 +14,9 @@ import (
 var ErrChallengeRaceLost = errors.New("recharge challenge race lost")
 
 // IssueChallenge 在事务内签发一次性挑战；条件复核版本、状态、冻结，
-// 覆盖旧挑战摘要与到期时间；受影响行数必须恰好为 1。
+// 覆盖旧挑战摘要与到期时间并**推进版本**：重签即让旧挑战（及其迟到的预览、确认）
+// 整体失效，不能只覆盖摘要——否则旧挑战的迟到预览会写进新挑战的上下文（缺陷 20）。
+// 受影响行数必须恰好为 1。
 func (s *Store) IssueChallenge(id uint, expectedVersion uint64, challengeDigest string, expiresAt time.Time, now time.Time) error {
 	if id == 0 || challengeDigest == "" {
 		return errors.New("recharge challenge issue missing input")
@@ -23,6 +25,8 @@ func (s *Store) IssueChallenge(id uint, expectedVersion uint64, challengeDigest 
 		Where("id = ? AND version = ? AND status = ? AND frozen_reason = ? AND deleted_at IS NULL",
 			id, expectedVersion, string(gptdomain.StatusAwaitingAuth), "").
 		Updates(map[string]any{
+			// 重签推进乐观版本：旧版本上的迟到写入（预览/确认）一律命中 0 行。
+			"version":                 expectedVersion + 1,
 			"challenge_digest":        challengeDigest,
 			"challenge_expires_at":    expiresAt,
 			"target_digest":           nil,
@@ -43,14 +47,16 @@ func (s *Store) IssueChallenge(id uint, expectedVersion uint64, challengeDigest 
 
 // BindGrantPreview 事务内绑定已预览授权引用密文、目标摘要、目标账号 ID 与授权期限；
 // 条件复核版本、状态、冻结、在途挑战与挑战有效期；受影响行数必须恰好为 1。
-func (s *Store) BindGrantPreview(id uint, expectedVersion uint64, grantCiphertext, targetDigest, targetAccountID, targetEmailCiphertext string, grantExpiresAt, now time.Time) error {
-	if id == 0 || grantCiphertext == "" || targetDigest == "" || targetAccountID == "" || targetEmailCiphertext == "" {
+func (s *Store) BindGrantPreview(id uint, expectedVersion uint64, challengeDigest, grantCiphertext, targetDigest, targetAccountID, targetEmailCiphertext string, grantExpiresAt, now time.Time) error {
+	if id == 0 || challengeDigest == "" || grantCiphertext == "" || targetDigest == "" || targetAccountID == "" || targetEmailCiphertext == "" {
 		return errors.New("recharge grant preview missing input")
 	}
+	// 挑战摘要参与 CAS：预览只能绑定到"发起它的那个挑战"，重签后旧挑战的迟到预览
+	// 命中 0 行被拒，不会写进新挑战上下文（缺陷 20）。
 	result := s.db.Model(&gptdomain.Task{}).
-		Where("id = ? AND version = ? AND status = ? AND frozen_reason = ? AND challenge_digest IS NOT NULL "+
+		Where("id = ? AND version = ? AND status = ? AND frozen_reason = ? AND challenge_digest = ? "+
 			"AND challenge_expires_at IS NOT NULL AND challenge_expires_at > ? AND deleted_at IS NULL",
-			id, expectedVersion, string(gptdomain.StatusAwaitingAuth), "", now).
+			id, expectedVersion, string(gptdomain.StatusAwaitingAuth), "", challengeDigest, now).
 		Updates(map[string]any{
 			"grant_ref_ciphertext":    grantCiphertext,
 			"target_digest":           targetDigest,

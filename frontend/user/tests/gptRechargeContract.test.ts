@@ -1,7 +1,7 @@
 /**
  * 契约黄金用例：夹具字段名逐字照抄最终 Ruling（snake_case），不使用自造字段。
  * 覆盖：plans 从 data.data.plans 解包；订单摘要字段解析 / 缺失容错；空 allowed_actions
- * 不渲染任何动作；challenge / recovery-code / change-account 空体；previewGrant={ref}、
+ * 不渲染任何动作；challenge / recovery-code / change-account 空体；previewGrant={ref,challenge_id}、
  * confirmGrant={challenge_id}；失败注入可见错误、可重试。无 sleep、无顺序依赖。
  */
 import test from 'node:test'
@@ -131,7 +131,7 @@ test('API: recovery-code / challenge / change-account 均为空体，preview/con
   await api.issueRecoveryCode('RGP-1')
   await api.challenge('RGP-1')
   await api.changeAccount('RGP-1')
-  await api.previewGrant('RGP-1', { ref: 'auth-ref-abc' })
+  await api.previewGrant('RGP-1', { ref: 'auth-ref-abc', challenge_id: 'ch-9f2c01' })
   await api.confirmGrant('RGP-1', { challenge_id: 'ch-9f2c01' })
 
   const byPath = Object.fromEntries(
@@ -140,7 +140,10 @@ test('API: recovery-code / challenge / change-account 均为空体，preview/con
   assert.deepEqual(byPath['/gpt-recharge/orders/RGP-1/recovery-code'].body, {})
   assert.deepEqual(byPath['/gpt-recharge/orders/RGP-1/challenge'].body, {})
   assert.deepEqual(byPath['/gpt-recharge/orders/RGP-1/change-account'].body, {})
-  assert.deepEqual(byPath['/gpt-recharge/orders/RGP-1/preview-grant'].body, { ref: 'auth-ref-abc' })
+  assert.deepEqual(byPath['/gpt-recharge/orders/RGP-1/preview-grant'].body, {
+    ref: 'auth-ref-abc',
+    challenge_id: 'ch-9f2c01',
+  })
   assert.deepEqual(byPath['/gpt-recharge/orders/RGP-1/confirm-grant'].body, {
     challenge_id: 'ch-9f2c01',
   })
@@ -190,8 +193,12 @@ const makeOrderStore = (opts: {
       calls.push({ method: 'POST', path, body, headers: {} })
       if (path === '/gpt-recharge/browser') return { data: { data: { csrf_token: 'csrf-order' } } }
       if (opts.postError && path.includes(opts.postError.onPath)) throw opts.postError.error
+      // 允许传函数：需要按调用次序返回不同响应（如重签后换挑战 ID）；
+      // 函数返回 Error 实例时按请求失败抛出（模拟 400 挑战失效）。
       const data = opts.postDataByPath?.[path.split('/').pop() || '']
-      return { data: { data: data ?? {} } }
+      const resolved = typeof data === 'function' ? (data as () => unknown)() : data
+      if (resolved instanceof Error) throw resolved
+      return { data: { data: resolved ?? {} } }
     },
   }
   const timers = {
@@ -272,12 +279,12 @@ test('授权链: 进入待授权态先 challenge 空体取 challenge_id，预览
   assert.deepEqual(challengeCall.body, {})
   assert.equal(store.challengeId.value, 'ch-9f2c01')
 
-  // 预览：必须携带授权引用 ref
+  // 预览：必须携带授权引用 ref 与本次 challenge_id（缺陷 20：预览与挑战严格绑定）
   store.grantRef.value = 'auth-ref-abc'
   await store.handlePreviewGrant()
   const previewCall = calls.find((c) => c.path.endsWith('/preview-grant'))
   assert.ok(previewCall)
-  assert.deepEqual(previewCall.body, { ref: 'auth-ref-abc' })
+  assert.deepEqual(previewCall.body, { ref: 'auth-ref-abc', challenge_id: 'ch-9f2c01' })
   assert.equal(store.grantTarget.value, 'acc***-masked')
 
   // 确认：必须携带本次 challenge_id
@@ -285,6 +292,69 @@ test('授权链: 进入待授权态先 challenge 空体取 challenge_id，预览
   const confirmCall = calls.find((c) => c.path.endsWith('/confirm-grant'))
   assert.ok(confirmCall)
   assert.deepEqual(confirmCall.body, { challenge_id: 'ch-9f2c01' })
+})
+
+test('缺陷20: 重签后预览必须携带新挑战 ID，不得复用旧挑战', async () => {
+  let challengeCalls = 0
+  const { store, calls } = makeOrderStore({
+    orderData: ORDER_FIXTURE,
+    postDataByPath: {
+      // 首次挑战 ch-9f2c01；重签挑战换成 ch-late-02（新代次）。
+      challenge: () => {
+        challengeCalls += 1
+        return challengeCalls === 1
+          ? CHALLENGE_FIXTURE
+          : { ...CHALLENGE_FIXTURE, challenge_id: 'ch-late-02', attempt_no: 2 }
+      },
+      'preview-grant': PREVIEW_FIXTURE,
+    },
+  })
+  store.init()
+  await tick()
+  assert.equal(store.challengeId.value, 'ch-9f2c01')
+
+  // 挑战失效（过期/撤销）：前端清空本地挑战，下一次预览必须重新签挑战。
+  store.challengeId.value = ''
+  store.grantRef.value = 'auth-ref-abc'
+  await store.handlePreviewGrant()
+  assert.equal(challengeCalls, 2, '缺少挑战时必须重新签发')
+  assert.equal(store.challengeId.value, 'ch-late-02')
+
+  const previews = calls.filter((c) => c.path.endsWith('/preview-grant'))
+  assert.equal(previews.length, 1)
+  assert.equal(
+    (previews[0].body as { challenge_id: string }).challenge_id,
+    'ch-late-02',
+    '预览必须携带重签后的挑战 ID，不得复用旧挑战',
+  )
+})
+
+test('缺陷20: 预览失败必须丢弃本地挑战，下次重新签发而不是复用失效 ID', async () => {
+  let previewCalls = 0
+  const { store } = makeOrderStore({
+    orderData: ORDER_FIXTURE,
+    postDataByPath: {
+      challenge: CHALLENGE_FIXTURE,
+      'preview-grant': () => {
+        previewCalls += 1
+        return previewCalls === 1 ? new Error('challenge invalid') : PREVIEW_FIXTURE
+      },
+    },
+  })
+  store.init()
+  await tick()
+  const firstChallenge = store.challengeId.value
+  assert.equal(firstChallenge, 'ch-9f2c01')
+
+  store.grantRef.value = 'auth-ref-abc'
+  await store.handlePreviewGrant()
+  assert.equal(store.grantError.value.length > 0, true, '失败必须可见')
+  assert.equal(store.challengeId.value, '', '失效挑战必须被丢弃')
+
+  // 重试：必须重新签发挑战后成功。
+  await store.handlePreviewGrant()
+  assert.equal(store.challengeId.value, 'ch-9f2c01')
+  assert.equal(store.grantTarget.value, 'acc***-masked')
 })
 
 test('授权链: 授权引用为空时不发预览请求，错误可见', async () => {

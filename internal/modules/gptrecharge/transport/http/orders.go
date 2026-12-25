@@ -35,7 +35,7 @@ type RechargePaymentService interface {
 // AuthorizeService 授权编排用例窄端口。
 type AuthorizeService interface {
 	StartAuthorization(ctx context.Context, orderID uint, actor gptcontract.Actor) (gptcontract.Challenge, error)
-	PreviewGrant(ctx context.Context, orderID uint, actor gptcontract.Actor, ref string) (gptcontract.MaskedTarget, error)
+	PreviewGrant(ctx context.Context, orderID uint, actor gptcontract.Actor, challengeID, ref string) (gptcontract.MaskedTarget, error)
 	ConfirmGrant(ctx context.Context, orderID uint, actor gptcontract.Actor, challengeID string) error
 }
 
@@ -296,12 +296,16 @@ func (h *StorefrontHandler) PreviewGrant(c *gin.Context) {
 	if !ok {
 		return
 	}
+	// 预览必须携带最近一次 challenge 签发的 challenge_id：预览与确认绑定同一个挑战，
+	// 重签后旧挑战的迟到预览不得写进新挑战上下文（缺陷 20）。
 	var req struct {
-		Ref string `json:"ref"`
+		Ref         string `json:"ref"`
+		ChallengeID string `json:"challenge_id"`
 	}
 	_ = c.ShouldBindJSON(&req)
 	actor := ActorFromCookie(c, defaultSiteID)
-	target, err := h.authorize.PreviewGrant(c.Request.Context(), order.ID, actor, strings.TrimSpace(req.Ref))
+	target, err := h.authorize.PreviewGrant(c.Request.Context(), order.ID, actor,
+		strings.TrimSpace(req.ChallengeID), strings.TrimSpace(req.Ref))
 	if err != nil {
 		h.mapAuthorizeError(c, err)
 		return

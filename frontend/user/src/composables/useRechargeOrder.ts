@@ -306,10 +306,16 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     acting.value = true
     try {
       if (!(await ensureChallenge())) return
-      const response = await api.previewGrant(order.value.order_no, { ref })
+      const response = await api.previewGrant(order.value.order_no, {
+        ref,
+        challenge_id: challengeId.value,
+      })
       const data = (response.data?.data ?? {}) as RechargeGrantPreview
       grantTarget.value = data.account_masked || data.email_masked || ''
     } catch (err: any) {
+      // 挑战可能已过期 / 被重签：丢弃本地挑战，下一次预览重新签发，
+      // 否则会一直复用失效 ID 反复失败（缺陷 20）。
+      challengeId.value = ''
       grantError.value = resolveErrorMessage(err)
     } finally {
       acting.value = false

@@ -57,6 +57,19 @@ func setupMerchantDB(t *testing.T) *gorm.DB {
 }
 
 // seedMerchantTask 落库一条已归属实收、待授权的充值任务。
+// echoChallenge 让假上游把指定引用标记为"针对本次挑战签发"：预览必须绑定同一个
+// 挑战，上游不回显即拒绝（缺陷 20）。
+func echoChallenge(merch *fakeMerchant, challengeID string, refs ...string) {
+	for _, ref := range refs {
+		grant, ok := merch.grants[ref]
+		if !ok {
+			continue
+		}
+		grant.ChallengeID = challengeID
+		merch.grants[ref] = grant
+	}
+}
+
 // loadAuthorizeTask 从库里重读任务，供目标绑定断言。
 func loadAuthorizeTask(t *testing.T, db *gorm.DB, id uint) *gptdomain.Task {
 	t.Helper()
@@ -400,15 +413,17 @@ func TestMerchantEvidence(t *testing.T) {
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
 		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
 
-		if _, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor); err != nil {
+		challenge, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor)
+		if err != nil {
 			t.Fatalf("start authorization failed: %v", err)
 		}
-		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-ok"); err != nil {
+		echoChallenge(merch, challenge.ID, "ref-ok", "ref-wrong")
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, challenge.ID, "ref-ok"); err != nil {
 			t.Fatalf("first preview failed: %v", err)
 		}
 		bound := loadAuthorizeTask(t, db, task.ID)
 
-		_, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-wrong")
+		_, err = svc.PreviewGrant(ctx, *task.ParentOrderID, actor, challenge.ID, "ref-wrong")
 		if !errors.Is(err, gptcontract.ErrGrantTargetMismatch) {
 			t.Fatalf("target mismatch must be rejected, got %v", err)
 		}
@@ -438,7 +453,12 @@ func TestMerchantEvidence(t *testing.T) {
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
 		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
 
-		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-expired"); !errors.Is(err, gptcontract.ErrGrantExpired) {
+		challenge, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor)
+		if err != nil {
+			t.Fatalf("start authorization failed: %v", err)
+		}
+		echoChallenge(merch, challenge.ID, "ref-expired")
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, challenge.ID, "ref-expired"); !errors.Is(err, gptcontract.ErrGrantExpired) {
 			t.Fatalf("expired grant must be rejected, got %v", err)
 		}
 		var reloaded gptdomain.Task
@@ -471,7 +491,8 @@ func TestMerchantEvidence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("start authorization failed: %v", err)
 		}
-		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actorA, "ref-ok"); err != nil {
+		echoChallenge(merch, challenge.ID, "ref-ok")
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actorA, challenge.ID, "ref-ok"); err != nil {
 			t.Fatalf("preview grant failed: %v", err)
 		}
 
@@ -525,7 +546,8 @@ func TestMerchantEvidence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("start authorization failed: %v", err)
 		}
-		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-ok"); err != nil {
+		echoChallenge(merch, challenge.ID, "ref-ok")
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, challenge.ID, "ref-ok"); err != nil {
 			t.Fatalf("preview grant failed: %v", err)
 		}
 		clock = clock.Add(11 * time.Minute)
@@ -556,7 +578,8 @@ func TestMerchantEvidence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("start authorization failed: %v", err)
 		}
-		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-ok"); err != nil {
+		echoChallenge(merch, challenge.ID, "ref-ok")
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, challenge.ID, "ref-ok"); err != nil {
 			t.Fatalf("preview grant failed: %v", err)
 		}
 		if err := svc.ConfirmGrant(ctx, *task.ParentOrderID, actor, challenge.ID); err != nil {
@@ -599,7 +622,8 @@ func TestMerchantEvidence(t *testing.T) {
 		if challenge.OrderID != *task.ParentOrderID || challenge.AccessVersion != 0 || challenge.AttemptNo != 0 {
 			t.Fatalf("challenge must bind order/version/attempt: %+v", challenge)
 		}
-		masked, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-ok")
+		echoChallenge(merch, challenge.ID, "ref-ok")
+		masked, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, challenge.ID, "ref-ok")
 		if err != nil {
 			t.Fatalf("preview grant failed: %v", err)
 		}
@@ -735,7 +759,12 @@ func TestMerchantEvidence(t *testing.T) {
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
 		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
 
-		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-no-account"); !errors.Is(err, gptcontract.ErrGrantUncomparable) {
+		challenge, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor)
+		if err != nil {
+			t.Fatalf("start authorization failed: %v", err)
+		}
+		echoChallenge(merch, challenge.ID, "ref-no-account")
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, challenge.ID, "ref-no-account"); !errors.Is(err, gptcontract.ErrGrantUncomparable) {
 			t.Fatalf("missing account id must be ErrGrantUncomparable, got %v", err)
 		}
 		var reloaded gptdomain.Task
@@ -765,14 +794,16 @@ func TestMerchantEvidence(t *testing.T) {
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
 		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
 
-		if _, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor); err != nil {
+		challenge, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor)
+		if err != nil {
 			t.Fatalf("start authorization failed: %v", err)
 		}
-		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-A"); err != nil {
+		echoChallenge(merch, challenge.ID, "ref-A", "ref-B")
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, challenge.ID, "ref-A"); err != nil {
 			t.Fatalf("preview A failed: %v", err)
 		}
 		// 同邮箱不同账号：第二次预览必须拒绝，且不得替换已绑定账号。
-		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-B"); !errors.Is(err, gptcontract.ErrGrantTargetMismatch) {
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, challenge.ID, "ref-B"); !errors.Is(err, gptcontract.ErrGrantTargetMismatch) {
 			t.Fatalf("different account must be rejected, got %v", err)
 		}
 		var reloaded gptdomain.Task
@@ -806,7 +837,8 @@ func TestMerchantEvidence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("start authorization failed: %v", err)
 		}
-		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-ok"); err != nil {
+		echoChallenge(merch, challenge.ID, "ref-ok")
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, challenge.ID, "ref-ok"); err != nil {
 			t.Fatalf("preview grant failed: %v", err)
 		}
 

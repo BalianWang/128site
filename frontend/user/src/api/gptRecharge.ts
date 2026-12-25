@@ -187,8 +187,8 @@ export function createGptRechargeAPI(http: RechargeHttp) {
         challenge: (orderNo: string) =>
             write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/challenge`),
 
-        /** 授权目标账号脱敏预览。body = { ref }（上游授权引用，必填非空）。 */
-        previewGrant: (orderNo: string, body: { ref: string }) =>
+        /** 授权目标账号脱敏预览。body = { ref, challenge_id }（两者均必填：预览必须绑定最近一次签发的挑战）。 */
+        previewGrant: (orderNo: string, body: { ref: string; challenge_id: string }) =>
             write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/preview-grant`, body),
 
         /** 确认授权并入队。body = { challenge_id }（必须为最近一次 challenge 签发的挑战 ID）。 */

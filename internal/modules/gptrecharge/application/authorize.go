@@ -109,13 +109,28 @@ func (s *AuthorizeService) StartAuthorization(_ context.Context, orderID uint, a
 }
 
 // PreviewGrant 事务外核验受限授权引用，只返回脱敏目标；目标不符拒绝，不绑定引用。
-func (s *AuthorizeService) PreviewGrant(ctx context.Context, orderID uint, actor gptcontract.Actor, ref string) (gptcontract.MaskedTarget, error) {
+//
+// 预览必须绑定到"发起它的那个挑战"（缺陷 20）：
+//   - 调用方必须提交 challenge_id，其摘要须与任务当前在途挑战逐字一致且未过期；
+//   - 上游授权必须回显同一个 challenge_id（契约未确认前缺字段即拒绝，fail-closed）；
+//   - 绑定写入以该挑战摘要参与 CAS，重签后旧挑战的迟到预览命中 0 行被拒。
+func (s *AuthorizeService) PreviewGrant(ctx context.Context, orderID uint, actor gptcontract.Actor, challengeID, ref string) (gptcontract.MaskedTarget, error) {
 	task, err := s.ownedPaidTask(orderID, actor)
 	if err != nil {
 		return gptcontract.MaskedTarget{}, err
 	}
 	ref = strings.TrimSpace(ref)
-	if ref == "" {
+	challengeID = strings.TrimSpace(challengeID)
+	if ref == "" || challengeID == "" {
+		return gptcontract.MaskedTarget{}, ErrChallengeInvalid
+	}
+	now := s.now()
+	// 挑战必须先在本端在途且未过期：否则预览会写进一个不存在的/已废弃的上下文。
+	if task.ChallengeDigest == nil || task.ChallengeExpiresAt == nil || !task.ChallengeExpiresAt.After(now) {
+		return gptcontract.MaskedTarget{}, ErrChallengeInvalid
+	}
+	challengeDigest := s.challengeDigest(task.ID, task.AccessVersion, task.AttemptNo, challengeID)
+	if challengeDigest != *task.ChallengeDigest {
 		return gptcontract.MaskedTarget{}, ErrChallengeInvalid
 	}
 
@@ -135,11 +150,16 @@ func (s *AuthorizeService) PreviewGrant(ctx context.Context, orderID uint, actor
 	if accountID == "" || !isRechargeTargetEmail(targetEmail) {
 		return gptcontract.MaskedTarget{}, gptcontract.ErrGrantUncomparable
 	}
+	// 上游必须回显同一个挑战：不回显或回显别的挑战，都无法证明这份授权是针对本次
+	// 挑战签发的，一律视为不可比对（供应商契约确认后可按契约收窄）。
+	if grant.ChallengeID == "" || strings.TrimSpace(grant.ChallengeID) != challengeID {
+		return gptcontract.MaskedTarget{}, gptcontract.ErrGrantUncomparable
+	}
 	// 目标摘要只由授权目标计算；上游不掌握本地 HMAC 索引密钥，返回值里的摘要
 	// 不能直接当本地摘要用，这里归一成本地摘要后再复核引用与有效期。
 	digest := s.targetDigest(targetEmail, accountID)
 	grant.Target.Digest = digest
-	if err := grant.Valid(s.now(), digest); err != nil {
+	if err := grant.Valid(now, digest); err != nil {
 		return gptcontract.MaskedTarget{}, err
 	}
 	// 已绑定目标后不得替换账号或目标摘要；同邮箱不同账号、同账号换邮箱同样拒绝。
@@ -159,7 +179,7 @@ func (s *AuthorizeService) PreviewGrant(ctx context.Context, orderID uint, actor
 	if err != nil {
 		return gptcontract.MaskedTarget{}, ErrAccessDenied
 	}
-	if err := s.store.BindGrantPreview(task.ID, task.Version, ciphertext, digest, accountID, targetEmailCiphertext, grant.ExpiresAt, s.now()); err != nil {
+	if err := s.store.BindGrantPreview(task.ID, task.Version, challengeDigest, ciphertext, digest, accountID, targetEmailCiphertext, grant.ExpiresAt, now); err != nil {
 		return gptcontract.MaskedTarget{}, ErrAccessDenied
 	}
 	// 返回真正脱敏的预览：上游给的原文与摘要一律不外泄。
