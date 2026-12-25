@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/modules/gptrecharge/domain"
+	"github.com/dujiao-next/internal/shared/money"
 )
 
 // Store 是充值领域在持久化端口上的窄接口。绑定同一事务的实现由
@@ -61,6 +62,10 @@ type Store interface {
 	ConfirmReceiptRefund(receipt *domain.Receipt, channelRefundNo *string, now time.Time) error
 	// MarkReceiptReversed 登记渠道外部冲正：处置置 reversed，保留原实收事实与证据引用。
 	MarkReceiptReversed(receipt *domain.Receipt, channelRefundNo, evidenceRef string, now time.Time) error
+	// MarkReceiptPartiallyReversed 登记渠道外部部分冲正（少收）：处置置 partial_reversed，
+	// 原实收金额与交付事实不变，扣回金额与证据引用写入审计原因，可选记录渠道退款号。
+	// 仅在 attributed / exception 且本地无在途退款时可写；否则返回 ErrRefundNotEligible。
+	MarkReceiptPartiallyReversed(receipt *domain.Receipt, clawback money.Amount, channelRefundNo, evidenceRef string, now time.Time) error
 	// ResolveUnpaidReceiptRefund 未决退款核实终止且确证未退后解冻：清除在途标记，记录审计原因。
 	ResolveUnpaidReceiptRefund(receipt *domain.Receipt, restoreTo domain.Status, now time.Time) error
 	// ListReceiptsByOrderID 按父单检索全部收款行（含异常款），供退款额度与对账复核。
@@ -177,8 +182,10 @@ type RechargeTx interface {
 const (
 	// FreezeReasonReceiptConflict 同一渠道流水号的实收事实互相矛盾（金额 / 币种 / 归属）。
 	FreezeReasonReceiptConflict = "receipt_conflict"
-	// FreezeReasonChannelReversal 渠道外部冲正（已扣回资金）。
+	// FreezeReasonChannelReversal 渠道外部全额冲正（已扣回全部资金）。
 	FreezeReasonChannelReversal = "channel_reversal"
+	// FreezeReasonPartialReversal 渠道外部部分冲正（少收），需人工核对后再决定处置。
+	FreezeReasonPartialReversal = "partial_reversal"
 )
 
 var ErrSettleConflict = errors.New("recharge settle conflict")

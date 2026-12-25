@@ -378,8 +378,14 @@ func (s *RechargeRefundService) RecordReversal(receiptID, adminID uint, proof gp
 			// 可冲正源处置：尚未退款 / 冲正的实收行。
 		case gptcontract.ReceiptDispositionReversed:
 			// 按渠道退款流水去重：同一冲正重复通知只复核，不重复冻结。
-			if proof.ChannelRefundNo != nil && receipt.ChannelRefundNo != nil &&
-				*proof.ChannelRefundNo == *receipt.ChannelRefundNo {
+			if sameChannelRefundNo(receipt, proof) {
+				return nil
+			}
+			return gptcontract.ErrRefundNotEligible
+		case gptcontract.ReceiptDispositionPartialReversed:
+			// 部分冲正同样按渠道退款流水去重；换流水号的另一次扣回不再自动改写账本，
+			// 交人工按对账结果处置。
+			if sameChannelRefundNo(receipt, proof) {
 				return nil
 			}
 			return gptcontract.ErrRefundNotEligible
@@ -387,7 +393,14 @@ func (s *RechargeRefundService) RecordReversal(receiptID, adminID uint, proof gp
 			// 已正常退款 / 已解冻等处置不得再被冲正凭证改写，避免与账本事实冲突。
 			return gptcontract.ErrRefundNotEligible
 		}
-		if err := proof.ValidateReversal(receipt); err != nil {
+		// 全额冲正与部分冲正共用事实核验，只按金额区分：全额走 reversed 冲正账本，
+		// 部分只登记扣回并冻结待核，不把部分扣回记成全退，也不触发任何本地再打款。
+		partial := !proof.Amount.Decimal.Equal(receipt.Amount.Decimal)
+		if partial {
+			if err := proof.ValidatePartialReversal(receipt); err != nil {
+				return err
+			}
+		} else if err := proof.ValidateReversal(receipt); err != nil {
 			return err
 		}
 		if proof.OperatorID != adminID {
@@ -404,8 +417,12 @@ func (s *RechargeRefundService) RecordReversal(receiptID, adminID uint, proof gp
 		if err != nil {
 			return err
 		}
+		freezeReason := gptcontract.FreezeReasonChannelReversal
+		if partial {
+			freezeReason = gptcontract.FreezeReasonPartialReversal
+		}
 		if task != nil {
-			frozen, err := rs.FreezeTask(task, gptcontract.FreezeReasonChannelReversal, proof.EvidenceRef, now)
+			frozen, err := rs.FreezeTask(task, freezeReason, proof.EvidenceRef, now)
 			if err != nil {
 				return err
 			}
@@ -417,6 +434,20 @@ func (s *RechargeRefundService) RecordReversal(receiptID, adminID uint, proof gp
 		if proof.ChannelRefundNo != nil {
 			refundNo := strings.TrimSpace(*proof.ChannelRefundNo)
 			channelRefundNo = &refundNo
+		}
+		if partial {
+			if err := rs.MarkReceiptPartiallyReversed(receipt, proof.Amount,
+				strValue(channelRefundNo), proof.EvidenceRef, now); err != nil {
+				return err
+			}
+			logger.Warnw("gpt_recharge_partial_reversal_recorded",
+				"order_no", orderNoOrFallback(order),
+				"task_id", taskIDOrZero(task),
+				"receipt_id", receipt.ID,
+				"trade_no", receipt.ChannelTradeNo,
+				"clawback", proof.Amount.Decimal.String(),
+			)
+			return nil
 		}
 		if err := rs.MarkReceiptReversed(receipt, strValue(channelRefundNo), proof.EvidenceRef, now); err != nil {
 			return err
@@ -599,10 +630,14 @@ var settledRefundDispositions = map[string]bool{
 	gptcontract.ReceiptDispositionRefunded:        true,
 	gptcontract.ReceiptDispositionReversed:        true,
 	gptcontract.ReceiptDispositionRefundCancelled: true,
+	// 部分冲正已冻结待核、本身不可再认领退款：既不是在途，也不得继续按全额在途口径
+	// 占用同父单的退款额度（否则会误挡其他合法退款）。
+	gptcontract.ReceiptDispositionPartialReversed: true,
 }
 
 // inFlightRefundGross 汇总同父单其他在途退款收款行的实收；排除当前收款行自身，
-// 也排除已落账（refunded）/已冲正（reversed）/已解冻（refund_cancelled）的行。
+// 也排除已落账（refunded）/已冲正（reversed）/已解冻（refund_cancelled）/已部分冲正
+// （partial_reversed）的行。
 func (s *RechargeRefundService) inFlightRefundGross(rs gptcontract.Store, orderID uint, currentReceiptID uint) (decimal.Decimal, error) {
 	if orderID == 0 {
 		return decimal.Zero, nil
@@ -686,4 +721,12 @@ func strValue(p *string) string {
 		return ""
 	}
 	return *p
+}
+
+// sameChannelRefundNo 渠道退款流水去重：冲正 / 部分冲正重复通知只复核，不重复冻结与记账。
+func sameChannelRefundNo(receipt *gptdomain.Receipt, proof gptcontract.RefundProof) bool {
+	if receipt == nil || proof.ChannelRefundNo == nil || receipt.ChannelRefundNo == nil {
+		return false
+	}
+	return strings.TrimSpace(*proof.ChannelRefundNo) == strings.TrimSpace(*receipt.ChannelRefundNo)
 }

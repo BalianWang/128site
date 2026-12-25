@@ -2,11 +2,13 @@ package gormstore
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+	"github.com/dujiao-next/internal/shared/money"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -109,6 +111,35 @@ func (s *Store) MarkReceiptReversed(receipt *gptdomain.Receipt, channelRefundNo,
 	}
 	if result.RowsAffected != 1 {
 		return errors.New("recharge receipt reversal rejected")
+	}
+	return nil
+}
+
+// MarkReceiptPartiallyReversed 登记渠道外部部分冲正（少收）：处置置 partial_reversed，
+// 原实收金额、归属与交付事实一律不变；本次扣回金额与证据引用写入审计原因，可选记录
+// 渠道退款号。partial_reversed 不在可认领退款处置白名单内，因此天然挡住本地再退款。
+func (s *Store) MarkReceiptPartiallyReversed(receipt *gptdomain.Receipt, clawback money.Amount,
+	channelRefundNo, evidenceRef string, now time.Time) error {
+	if receipt == nil {
+		return errors.New("recharge receipt is nil")
+	}
+	updates := map[string]any{
+		"disposition":  gptcontract.ReceiptDispositionPartialReversed,
+		"audit_reason": auditReasonFor(fmt.Sprintf("partial_reversal:%s|%s", clawback.Decimal.String(), strings.TrimSpace(evidenceRef))),
+		"updated_at":   now,
+	}
+	if strings.TrimSpace(channelRefundNo) != "" {
+		updates["channel_refund_no"] = strings.TrimSpace(channelRefundNo)
+	}
+	result := s.db.Model(&gptdomain.Receipt{}).
+		Where("id = ? AND deleted_at IS NULL AND disposition IN ? AND refund_request_no IS NULL",
+			receipt.ID, refundClaimableDispositions).
+		Updates(updates)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return gptcontract.ErrRefundNotEligible
 	}
 	return nil
 }

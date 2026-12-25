@@ -14,10 +14,14 @@ import (
 //   - refunded：财务已按渠道凭证核实原路退款到账，账本已落。
 //   - reversed：渠道外部退款 / 冲正已登记，任务冻结待核，不改动历史成功交付。
 //   - refund_cancelled：未决退款经核实渠道已终止且确证未退，本地解冻，在途标记清除。
+//   - partial_reversed：渠道外部**部分**扣回（少收）已按凭证登记；原实收金额与交付事实
+//     不变，任务冻结待核。登记内容只是"渠道扣了多少"的审计事实，不是本地全退账本，
+//     因此不得参与本地退款额度，也不得把收款行当成已全额退回。
 const (
 	ReceiptDispositionRefunded        = "refunded"
 	ReceiptDispositionReversed        = "reversed"
 	ReceiptDispositionRefundCancelled = "refund_cancelled"
+	ReceiptDispositionPartialReversed = "partial_reversed"
 )
 
 // 退款链路错误。经办人备注、自查结论本身不构成可放行证据。
@@ -101,9 +105,33 @@ func (p RefundProof) ValidateUnpaidResolution(receipt *domain.Receipt) error {
 	return nil
 }
 
-// ValidateReversal 渠道外部冲正凭证复核：冲正可能先于本地认领，故不要求本地退款请求号；
-// 原交易号、金额、币种与脱敏回执引用仍为必填且必须与收款行快照一致。
+// ValidateReversal 渠道外部**全额**冲正凭证复核：冲正可能先于本地认领，故不要求本地
+// 退款请求号；原交易号、金额、币种与脱敏回执引用仍为必填且必须与收款行快照一致。
 func (p RefundProof) ValidateReversal(receipt *domain.Receipt) error {
+	if err := p.validateReversalFacts(receipt); err != nil {
+		return err
+	}
+	if !p.Amount.Decimal.Equal(receipt.Amount.Decimal) {
+		return ErrRefundPartialUnsupported
+	}
+	return nil
+}
+
+// ValidatePartialReversal 渠道外部**部分**冲正（少收）凭证复核：事实项与全额冲正同规格，
+// 但要求扣回金额大于零且严格小于原实收。部分冲正只用于冻结待核，不构成全退。
+func (p RefundProof) ValidatePartialReversal(receipt *domain.Receipt) error {
+	if err := p.validateReversalFacts(receipt); err != nil {
+		return err
+	}
+	if p.Amount.Decimal.Sign() <= 0 || !p.Amount.Decimal.LessThan(receipt.Amount.Decimal) {
+		return ErrRefundPartialUnsupported
+	}
+	return nil
+}
+
+// validateReversalFacts 全额 / 部分冲正共用的必填事实核验：原交易号、币种与脱敏回执
+// 引用必须与收款行快照一致，经办人与核验时间不得为空。
+func (p RefundProof) validateReversalFacts(receipt *domain.Receipt) error {
 	if receipt == nil {
 		return ErrRefundProofInvalid
 	}
@@ -118,9 +146,6 @@ func (p RefundProof) ValidateReversal(receipt *domain.Receipt) error {
 	}
 	if !strings.EqualFold(strings.TrimSpace(p.Currency), receipt.Currency) {
 		return ErrRefundCurrencyMismatch
-	}
-	if !p.Amount.Decimal.Equal(receipt.Amount.Decimal) {
-		return ErrRefundPartialUnsupported
 	}
 	return nil
 }
