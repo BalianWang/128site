@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -239,17 +240,32 @@ func pickConsistentResult(results []gptcontract.Result) (gptcontract.Result, boo
 	return first, false
 }
 
-// resultSignature 是判断"同 UUID 两条结果是否同一结论"的归一化指纹。
+// resultSignature 是判断"同 UUID 两条结果是否同一结论"的事实指纹。
+//
+// 状态按上游**原值**（连首尾空白也不吞）参与比较，与 dispatch / IsDeliverable 的严格比较
+// 保持同一套语义：旧实现这里做 ToLower 归一，于是 "success" 与 "SUCCESS" 被当成同一
+// 结论、直接取首条去派发，而派发按原值严格比较——同 UUID 两条回包倒序后一条会交付、
+// 一条转人工（缺陷 N16）。大小写不一致本身就是上游事实冲突，必须待核而非择一。
+//
+// 重试链字段（批次号 / 尝试序号）同样是结果事实：同一 UUID 落在两个重试批次上说明上游
+// 对同一单给出了互相矛盾的重试记录，一并纳入指纹，不一致即冲突。
+//
+// 所有字段都按**原值**入指纹（连首尾空白也不吞）：只要判重比派发宽一点，就又会回到
+// "先到哪条决定结论"。例如判重喂 TrimSpace、派发用逐字比较时，"success" 与 "success "
+// 会被判成同一结论后取首条——正序交付、倒序转人工。判重只允许与派发严格同等或更严；
+// 空白 / 大小写这类上游脏值一律按冲突转人工待核，不择一。
 func resultSignature(r gptcontract.Result) string {
 	return strings.Join([]string{
-		strings.ToLower(strings.TrimSpace(r.Status)),
+		r.Status,
 		fmt.Sprintf("%t", r.PaymentConfirmed),
-		strings.TrimSpace(r.VerificationState),
-		strings.TrimSpace(r.FailureReason),
-		strings.TrimSpace(r.OrderType),
-		strings.TrimSpace(r.PlanType),
-		strings.TrimSpace(r.CardKey),
-		strings.TrimSpace(r.Email),
+		r.VerificationState,
+		r.FailureReason,
+		r.OrderType,
+		r.PlanType,
+		r.CardKey,
+		r.Email,
+		r.RetryBatchNo,
+		strconv.Itoa(r.RetryAttempt),
 	}, "|")
 }
 

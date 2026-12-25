@@ -225,3 +225,110 @@ func TestBuildAttributionDerivesPlanFromTrustedCardBody(t *testing.T) {
 		t.Fatalf("gap=%q, want plan mismatch against derived plan", gap)
 	}
 }
+
+// TestReAuditRetryChainIsAResultFact 缺陷 N16 补强：重试链字段（批次号 / 尝试序号）同样是
+// 结果事实。同一 UUID 落在两个重试批次（或两种尝试序号）上，说明上游对同一单给出了互相
+// 矛盾的重试记录，必须判冲突待核，不能因为其余字段相同就取首条去交付。
+func TestReAuditRetryChainIsAResultFact(t *testing.T) {
+	base := gptcontract.Result{
+		UpstreamUUID:     "same",
+		Status:           gptcontract.MerchantStatusSuccess,
+		PaymentConfirmed: true,
+		CardKey:          "PRO5-AAA-1",
+		Email:            "buyer@example.test",
+		RetryBatchNo:     "batch-1",
+		RetryAttempt:     1,
+	}
+	otherBatch := base
+	otherBatch.RetryBatchNo = "batch-2"
+	otherAttempt := base
+	otherAttempt.RetryAttempt = 2
+
+	for name, other := range map[string]gptcontract.Result{
+		"batch_no_differs":      otherBatch,
+		"retry_attempt_differs": otherAttempt,
+	} {
+		t.Run(name, func(t *testing.T) {
+			x, forward := pickConsistentResult([]gptcontract.Result{base, other})
+			y, backward := pickConsistentResult([]gptcontract.Result{other, base})
+			if !forward || !backward {
+				t.Fatalf("retry chain mismatch must be a conflict (forward=%v backward=%v)", forward, backward)
+			}
+			if x != (gptcontract.Result{}) || y != (gptcontract.Result{}) {
+				t.Fatalf("conflict must not pick a winner: %+v %+v", x, y)
+			}
+		})
+	}
+
+	// 完全相同的重试链仍算同一结论，且两种顺序结论一致。
+	same := base
+	forward, fConflict := pickConsistentResult([]gptcontract.Result{base, same})
+	backward, bConflict := pickConsistentResult([]gptcontract.Result{same, base})
+	if fConflict || bConflict {
+		t.Fatalf("identical retry chain must not conflict (forward=%v backward=%v)", fConflict, bConflict)
+	}
+	if forward.IsDeliverable() != backward.IsDeliverable() {
+		t.Fatalf("delivery depends on order: %v vs %v", forward.IsDeliverable(), backward.IsDeliverable())
+	}
+}
+
+// TestReAuditResultOrderIsPermutationInvariant 缺陷 N16 验收：同 UUID 多结果的结论必须与
+// 到达顺序无关——三条含关键事实差异的回包在**全部排列**下都要判冲突待核，而完全相同的
+// 多条在任一顺序下都必须得到同一结论。
+func TestReAuditResultOrderIsPermutationInvariant(t *testing.T) {
+	successLower := gptcontract.Result{UpstreamUUID: "same", Status: "success", PaymentConfirmed: true}
+	successUpper := successLower
+	successUpper.Status = "SUCCESS"
+	unconfirmed := successLower
+	unconfirmed.PaymentConfirmed = false
+
+	group := []gptcontract.Result{successLower, successUpper, unconfirmed}
+	perms := [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}
+	for _, order := range perms {
+		input := []gptcontract.Result{group[order[0]], group[order[1]], group[order[2]]}
+		if _, conflict := pickConsistentResult(input); !conflict {
+			t.Fatalf("permutation %v must be a conflict", order)
+		}
+	}
+
+	// 空白差异同样不能靠"判重归一 + 派发严格"混过去：两者只要值域不同，结论就又
+	// 取决于顺序（正序取到 "success" 会交付，倒序取到 "success " 会转人工）。
+	padded := successLower
+	padded.Status = "success "
+	for _, order := range [][2]int{{0, 1}, {1, 0}} {
+		pair := []gptcontract.Result{successLower, padded}
+		if _, conflict := pickConsistentResult([]gptcontract.Result{pair[order[0]], pair[order[1]]}); !conflict {
+			t.Fatalf("whitespace-padded status in order %v must be a conflict", order)
+		}
+	}
+
+	identical := []gptcontract.Result{successLower, successLower, successLower}
+	for _, order := range perms {
+		input := []gptcontract.Result{identical[order[0]], identical[order[1]], identical[order[2]]}
+		got, conflict := pickConsistentResult(input)
+		if conflict {
+			t.Fatalf("identical results in order %v must not conflict", order)
+		}
+		if got.Status != "success" || !got.IsDeliverable() {
+			t.Fatalf("identical results in order %v lost conclusion: %+v", order, got)
+		}
+	}
+}
+
+// TestReAuditStatusCaseIsNotNormalized 缺陷 N16：判重与派发共用同一套**严格**状态语义。
+// 大小写不符或未约定状态一律不交付、转人工待核，绝不因归一化而按成功落账。
+func TestReAuditStatusCaseIsNotNormalized(t *testing.T) {
+	for _, status := range []string{"SUCCESS", "Success", "succeeded", "", "success "} {
+		result := gptcontract.Result{Status: status, PaymentConfirmed: true}
+		if result.IsDeliverable() {
+			t.Fatalf("status %q must not be deliverable", status)
+		}
+		if !result.NeedsManualReview() {
+			t.Fatalf("status %q must go to manual review", status)
+		}
+	}
+	// 只有逐字一致的 "success" + 支付确认才可交付。
+	if !(gptcontract.Result{Status: gptcontract.MerchantStatusSuccess, PaymentConfirmed: true}).IsDeliverable() {
+		t.Fatal("exact success with confirmed payment must stay deliverable")
+	}
+}
