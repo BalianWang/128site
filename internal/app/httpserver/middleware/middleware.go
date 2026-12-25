@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	"github.com/dujiao-next/internal/shared/csrf"
 
 	"github.com/dujiao-next/internal/modules/identity/jwttoken"
@@ -454,20 +455,19 @@ func isIssuedAfterInvalidBeforeUnix(issuedAt *jwt.NumericDate, invalidBeforeUnix
 	return issuedAt.Time.Unix() >= invalidBeforeUnix
 }
 
-// CsrfTokenCookie 是充值匿名会话的 CSRF 令牌 Cookie；HttpOnly 由前端装配层保证，
-// 令牌值仅在 /browser 签发响应体中回传一次，随请求头 X-CSRF-Token 回带。
-const accessCookieName = "gpt_recharge_access"
-
 // RechargeCsrfMiddleware 校验充值浏览器写入口的 CSRF 令牌。令牌缺失 / 不匹配拒绝；
 // 同源兜底由各处理器的 TrustedOrigin 保留。回调（GET、无 Cookie 语义）由路由层豁免，
 // 不在此中间件作用域内。
-func RechargeCsrfMiddleware(secret string) gin.HandlerFunc {
+//
+// 令牌按"站点 + 浏览器凭据"派生，tenantID 必须与传输层解析访问主体时用的站点一致，
+// 否则合法请求会因摘要不同而被判令牌错误。Cookie 的解析规则只有一份，在契约层。
+func RechargeCsrfMiddleware(secret, tenantID string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead || c.Request.Method == http.MethodOptions {
 			c.Next()
 			return
 		}
-		digest := rechargeAccessDigest(c)
+		digest := rechargeAccessDigest(c, tenantID)
 		if digest == "" {
 			response.ErrorWithHTTPStatus(c, http.StatusForbidden, response.CodeForbidden, i18n.T(i18n.ResolveLocale(c), "error.recharge_csrf_missing"))
 			c.Abort()
@@ -484,17 +484,17 @@ func RechargeCsrfMiddleware(secret string) gin.HandlerFunc {
 	}
 }
 
-// rechargeAccessDigest 从访问凭据 Cookie 解析浏览器摘要；格式非法时返回空值。
-func rechargeAccessDigest(c *gin.Context) string {
-	raw, err := c.Cookie(accessCookieName)
+// rechargeAccessDigest 从访问凭据 Cookie 派生浏览器摘要；缺凭据或格式非法时返回空值。
+func rechargeAccessDigest(c *gin.Context, tenantID string) string {
+	value, err := c.Cookie(gptcontract.AccessCookieName)
 	if err != nil {
 		return ""
 	}
-	parts := strings.SplitN(raw, "|", 2)
-	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" {
+	raw, ok := gptcontract.ParseBrowserCookieValue(value)
+	if !ok {
 		return ""
 	}
-	return strings.TrimSpace(parts[0])
+	return gptcontract.DeriveBrowserDigest(tenantID, raw)
 }
 
 func newHS256JWTParser() *jwt.Parser {

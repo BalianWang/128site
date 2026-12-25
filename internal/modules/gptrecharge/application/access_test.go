@@ -119,7 +119,7 @@ func TestRechargeRecovery(t *testing.T) {
 			childID:  2001,
 		})
 
-		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 		// 付款前可以先保存一次性码：丢浏览器后仍能找回这张未付单去付款（缺陷 24）。
 		code, err := svc.IssueRecoveryCode(pid(task), actor)
 		if err != nil {
@@ -161,7 +161,7 @@ func TestRechargeRecovery(t *testing.T) {
 		})
 
 		// 原设备持有有效访问凭据，付款后生成一次性找回码（仅显示一次）。
-		actorA := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actorA := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 		code, err := svc.IssueRecoveryCode(pid(task), actorA)
 		if err != nil {
 			t.Fatalf("issue recovery code failed: %v", err)
@@ -186,7 +186,6 @@ func TestRechargeRecovery(t *testing.T) {
 		summary, err := svc.ReadOrder(orderID, gptcontract.Actor{
 			TenantID:      task.TenantID,
 			BrowserDigest: "digest-B",
-			AccessVersion: 1,
 		})
 		if err != nil {
 			t.Fatalf("target device read after recover failed: %v", err)
@@ -212,7 +211,7 @@ func TestRechargeRecovery(t *testing.T) {
 			parentID: 1003,
 			childID:  2003,
 		})
-		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 
 		step := func(name string, orderStatus string, status gptdomain.Status, frozenReason string, wantStage, wantPayment string) {
 			t.Helper()
@@ -271,7 +270,7 @@ func TestRechargeRecovery(t *testing.T) {
 		})
 
 		code, err := svc.IssueRecoveryCode(pid(task), gptcontract.Actor{
-			TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0,
+			TenantID: task.TenantID, BrowserDigest: "digest-A",
 		})
 		if err != nil {
 			t.Fatalf("issue recovery code failed: %v", err)
@@ -282,16 +281,110 @@ func TestRechargeRecovery(t *testing.T) {
 			t.Fatalf("recover failed: %v", err)
 		}
 
-		// 旧 Cookie（旧浏览器摘要 / 旧访问版本）一律拒绝。
-		staleActors := []gptcontract.Actor{
-			{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 1},
-			{TenantID: task.TenantID, BrowserDigest: "digest-B", AccessVersion: 0},
-			{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0},
+		// 旧设备一律拒绝：身份只认站点 + 浏览器摘要，转移后旧摘要（A）即失权。
+		if _, err := svc.ReadOrder(pid(task), gptcontract.Actor{
+			TenantID: task.TenantID, BrowserDigest: "digest-A",
+		}); !errors.Is(err, gptapplication.ErrAccessDenied) {
+			t.Fatalf("stale digest must be denied, got %v", err)
 		}
-		for _, actor := range staleActors {
-			if _, err := svc.ReadOrder(pid(task), actor); !errors.Is(err, gptapplication.ErrAccessDenied) {
-				t.Fatalf("stale actor %+v must be denied, got %v", actor, err)
-			}
+		// 新持单人 B 只需自己的 Cookie 即可读取：不依赖任何随响应下发的版本。
+		if _, err := svc.ReadOrder(pid(task), gptcontract.Actor{
+			TenantID: task.TenantID, BrowserDigest: "digest-B",
+		}); err != nil {
+			t.Fatalf("owner digest must read without any version echo: %v", err)
+		}
+	})
+
+	// 空摘要不构成身份："空 == 空" 绝不能被当作归属成立（缺陷 35 的 fail-closed 底线）。
+	t.Run("empty_digest_never_matches", func(t *testing.T) {
+		db := setupAccessDB(t)
+		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{
+			1009: {OrderNo: "RG-1009", SKUCode: "PLUS", Amount: "100.00", Currency: "CNY", Status: "paid", BizType: "gpt_recharge"},
+		}}
+		svc := newAccessService(db, reader)
+		task := seedAccessTask(t, db, seedTaskSpec{
+			contact:  "buyer@example.com",
+			digest:   "digest-A",
+			status:   gptdomain.StatusAwaitingAuth,
+			parentID: 1009,
+			childID:  2009,
+		})
+		anonymous := gptcontract.Actor{TenantID: task.TenantID}
+		if _, err := svc.ReadOrder(pid(task), anonymous); !errors.Is(err, gptapplication.ErrAccessDenied) {
+			t.Fatalf("anonymous actor must be denied, got %v", err)
+		}
+		if _, err := svc.IssueRecoveryCode(pid(task), anonymous); err == nil {
+			t.Fatal("anonymous actor must not mint a recovery code")
+		}
+		// 库里摘要为空（脏数据）+ 请求摘要为空：仍然拒绝。
+		if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+			Update("browser_digest", "").Error; err != nil {
+			t.Fatalf("blank stored digest: %v", err)
+		}
+		if _, err := svc.ReadOrder(pid(task), anonymous); !errors.Is(err, gptapplication.ErrAccessDenied) {
+			t.Fatalf("blank stored digest must not authorize anonymous actor, got %v", err)
+		}
+	})
+
+	// 缺陷 35 核心验收：A/B/C 三台设备互不影响，多笔订单各自的访问版本
+	// 不再因为站点级 Cookie 只有一个而互相挡；找回响应丢失后目标设备仍能读。
+	t.Run("per_order_access_versions_do_not_interfere", func(t *testing.T) {
+		db := setupAccessDB(t)
+		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{
+			1010: {OrderNo: "RG-1010", SKUCode: "PLUS", Amount: "100.00", Currency: "CNY", Status: "paid", BizType: "gpt_recharge"},
+			1011: {OrderNo: "RG-1011", SKUCode: "PRO5", Amount: "50.00", Currency: "CNY", Status: "paid", BizType: "gpt_recharge"},
+		}}
+		svc := newAccessService(db, reader)
+
+		first := seedAccessTask(t, db, seedTaskSpec{
+			contact:  "buyer@example.com",
+			digest:   "digest-A",
+			status:   gptdomain.StatusAwaitingAuth,
+			parentID: 1010,
+			childID:  2010,
+		})
+		second := seedAccessTask(t, db, seedTaskSpec{
+			contact:  "buyer@example.com",
+			digest:   "digest-A",
+			status:   gptdomain.StatusQueued,
+			parentID: 1011,
+			childID:  2011,
+		})
+		actorA := gptcontract.Actor{TenantID: first.TenantID, BrowserDigest: "digest-A"}
+		actorB := gptcontract.Actor{TenantID: first.TenantID, BrowserDigest: "digest-B"}
+
+		// 第一单：A 签发找回码并转移给 B —— 任务版本升到 1。
+		code, err := svc.IssueRecoveryCode(pid(first), actorA)
+		if err != nil {
+			t.Fatalf("issue recovery for first order: %v", err)
+		}
+		if _, err := svc.Recover("buyer@example.com", code, actorB); err != nil {
+			t.Fatalf("transfer first order to B: %v", err)
+		}
+
+		// 第二单仍归 A（版本仍是 0）：A 必须照旧可读，不被第一单的版本变化牵连。
+		if _, err := svc.ReadOrder(pid(second), actorA); err != nil {
+			t.Fatalf("A must still read the untouched second order: %v", err)
+		}
+		if _, err := svc.ReadOrder(pid(second), actorB); !errors.Is(err, gptapplication.ErrAccessDenied) {
+			t.Fatalf("B must not read a task it never owned, got %v", err)
+		}
+		// 第一单已归 B：A 失权、B 可读。
+		if _, err := svc.ReadOrder(pid(first), actorA); !errors.Is(err, gptapplication.ErrAccessDenied) {
+			t.Fatalf("A must lose the transferred order, got %v", err)
+		}
+		if _, err := svc.ReadOrder(pid(first), actorB); err != nil {
+			t.Fatalf("B must read the transferred order: %v", err)
+		}
+
+		// 找回响应丢失等价场景：转移已提交，目标设备什么回执都没收到，
+		// 只凭自己已有的 Cookie（摘要 B）就能读到——这正是版本退出鉴权后的行为。
+		if err := db.Model(&gptdomain.Task{}).Where("id = ?", first.ID).
+			Update("access_version", 7).Error; err != nil {
+			t.Fatalf("bump access version: %v", err)
+		}
+		if _, err := svc.ReadOrder(pid(first), actorB); err != nil {
+			t.Fatalf("B must read even when local task version drifted: %v", err)
 		}
 	})
 
@@ -309,7 +402,7 @@ func TestRechargeRecovery(t *testing.T) {
 		})
 
 		code, err := svc.IssueRecoveryCode(pid(task), gptcontract.Actor{
-			TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0,
+			TenantID: task.TenantID, BrowserDigest: "digest-A",
 		})
 		if err != nil {
 			t.Fatalf("issue recovery code failed: %v", err)
@@ -341,7 +434,7 @@ func TestRechargeRecovery(t *testing.T) {
 			childID:  2005,
 		})
 
-		other := gptcontract.Actor{TenantID: "other.example.test", BrowserDigest: "digest-A", AccessVersion: 0}
+		other := gptcontract.Actor{TenantID: "other.example.test", BrowserDigest: "digest-A"}
 		if _, err := svc.ReadOrder(pid(task), other); !errors.Is(err, gptapplication.ErrAccessDenied) {
 			t.Fatalf("cross-tenant read must be denied, got %v", err)
 		}
@@ -363,7 +456,7 @@ func TestRechargeRecovery(t *testing.T) {
 			childID:  2006,
 		})
 		code, err := svc.IssueRecoveryCode(pid(task), gptcontract.Actor{
-			TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0,
+			TenantID: task.TenantID, BrowserDigest: "digest-A",
 		})
 		if err != nil {
 			t.Fatalf("issue recovery code failed: %v", err)
@@ -423,7 +516,7 @@ func TestRechargeRecovery(t *testing.T) {
 		})
 
 		code, err := svc.IssueRecoveryCode(pid(first), gptcontract.Actor{
-			TenantID: first.TenantID, BrowserDigest: "digest-A", AccessVersion: 0,
+			TenantID: first.TenantID, BrowserDigest: "digest-A",
 		})
 		if err != nil {
 			t.Fatalf("issue recovery code failed: %v", err)
@@ -435,7 +528,7 @@ func TestRechargeRecovery(t *testing.T) {
 		}
 
 		// 同设备的另一单仍由原浏览器持有，不受首单转移影响。
-		actorA := gptcontract.Actor{TenantID: second.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actorA := gptcontract.Actor{TenantID: second.TenantID, BrowserDigest: "digest-A"}
 		summary, err := svc.ReadOrder(pid(second), actorA)
 		if err != nil {
 			t.Fatalf("other order on same device must stay valid: %v", err)
@@ -496,7 +589,7 @@ func TestRechargeRecovery(t *testing.T) {
 		}
 
 		code, err := svc.IssueRecoveryCode(pid(task), gptcontract.Actor{
-			TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0,
+			TenantID: task.TenantID, BrowserDigest: "digest-A",
 		})
 		if err != nil {
 			t.Fatalf("issue recovery code failed: %v", err)
@@ -542,7 +635,7 @@ func TestRechargeRecovery(t *testing.T) {
 			parentID: 1011,
 			childID:  2011,
 		})
-		owner := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		owner := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 
 		stale, err := svc.IssueRecoveryCode(pid(task), owner)
 		if err != nil {
@@ -645,7 +738,7 @@ func TestRechargeRecovery(t *testing.T) {
 			childID:  2012,
 		})
 		code, err := svc.IssueRecoveryCode(pid(task), gptcontract.Actor{
-			TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0,
+			TenantID: task.TenantID, BrowserDigest: "digest-A",
 		})
 		if err != nil {
 			t.Fatalf("issue recovery code failed: %v", err)
@@ -672,7 +765,7 @@ func TestRechargeRecovery(t *testing.T) {
 			childID:  2013,
 		})
 		code, err := svc.IssueRecoveryCode(pid(task), gptcontract.Actor{
-			TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0,
+			TenantID: task.TenantID, BrowserDigest: "digest-A",
 		})
 		if err != nil {
 			t.Fatalf("issue recovery code failed: %v", err)
@@ -684,7 +777,7 @@ func TestRechargeRecovery(t *testing.T) {
 		}
 
 		// 旧持单人持旧版本 Cookie 试图重发找回码：条件更新复核版本，拒绝且不改写行。
-		staleActor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		staleActor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 		if _, err := svc.IssueRecoveryCode(pid(task), staleActor); !errors.Is(err, gptapplication.ErrAccessDenied) {
 			t.Fatalf("stale reissue must be denied, got %v", err)
 		}
@@ -720,7 +813,7 @@ func TestRechargeRecovery(t *testing.T) {
 		})
 
 		code, err := svc.IssueRecoveryCode(pid(first), gptcontract.Actor{
-			TenantID: first.TenantID, BrowserDigest: "digest-A", AccessVersion: 0,
+			TenantID: first.TenantID, BrowserDigest: "digest-A",
 		})
 		if err != nil {
 			t.Fatalf("issue recovery code failed: %v", err)

@@ -86,24 +86,87 @@ func TestTrustedOriginAndCookieActor(t *testing.T) {
 	})
 
 	t.Run("cookie_actor_parsed_and_malformed_rejected", func(t *testing.T) {
+		const tenant = "main.example.test"
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest("GET", "/recharge/1", nil)
-		c.Request.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-abc|2"})
+		c.Request.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
 
-		actor := ActorFromCookie(c, "main.example.test")
-		want := contract.Actor{TenantID: "main.example.test", BrowserDigest: "digest-abc", AccessVersion: 2}
+		// 缺陷 35：Cookie 只放原值，摘要在服务端派生；Cookie 不再携带访问版本。
+		actor := ActorFromCookie(c, tenant)
+		want := contract.Actor{TenantID: tenant, BrowserDigest: contract.DeriveBrowserDigest(tenant, testBrowserRawA)}
 		if actor != want {
 			t.Fatalf("actor = %+v, want %+v", actor, want)
 		}
+		if actor.BrowserDigest == testBrowserRawA {
+			t.Fatal("digest must be derived server-side, not echoed from cookie")
+		}
 
-		bad, _ := gin.CreateTestContext(httptest.NewRecorder())
-		bad.Request = httptest.NewRequest("GET", "/recharge/1", nil)
-		bad.Request.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "not-a-cookie"})
-		if (ActorFromCookie(bad, "main.example.test") != contract.Actor{}) {
-			t.Fatal("malformed cookie must yield zero actor")
+		for _, value := range []string{
+			"not-a-cookie",
+			"digest-abc|2",                  // 旧格式：摘要|版本，fail-closed
+			testBrowserRawA,                 // 无前缀原值：无法与原值/摘要区分
+			"b1.",                           // 空原值
+			"b1." + strings.Repeat("a", 63), // 长度不足
+			"b1." + strings.Repeat("A", 64), // 大写十六进制
+			"b1." + strings.Repeat("z", 64), // 非十六进制
+		} {
+			bad, _ := gin.CreateTestContext(httptest.NewRecorder())
+			bad.Request = httptest.NewRequest("GET", "/recharge/1", nil)
+			bad.Request.AddCookie(&http.Cookie{Name: AccessCookieName, Value: value})
+			if (ActorFromCookie(bad, tenant) != contract.Actor{}) {
+				t.Fatalf("malformed cookie %q must yield zero actor", value)
+			}
+		}
+
+		// 写入即原值、读出即同一摘要：Cookie 里绝不能是落库摘要，否则解析时会被
+		// 当成原值二次派生，合法浏览器静默失权（缺陷 35 的原始症状）。
+		rec := httptest.NewRecorder()
+		rc, _ := gin.CreateTestContext(rec)
+		rc.Request = httptest.NewRequest("GET", "/recharge/1", nil)
+		SetAccessCookie(rc, testBrowserRawA, true)
+		var written *http.Cookie
+		for _, ck := range rec.Result().Cookies() {
+			if ck.Name == AccessCookieName {
+				written = ck
+			}
+		}
+		if written == nil {
+			t.Fatal("SetAccessCookie must write the access cookie")
+		}
+		if want := contract.BrowserCookiePrefix + testBrowserRawA; written.Value != want {
+			t.Fatalf("cookie value=%q, want raw %q", written.Value, want)
+		}
+		if strings.Contains(written.Value, testDigest(tenant, testBrowserRawA)) {
+			t.Fatalf("cookie must never carry the stored digest, got %q", written.Value)
+		}
+		if !written.HttpOnly || !written.Secure || written.SameSite != http.SameSiteLaxMode || written.Path != "/" {
+			t.Fatalf("cookie flags=%+v, want HttpOnly+Secure+Lax+path /", written)
+		}
+		echoed, _ := gin.CreateTestContext(httptest.NewRecorder())
+		echoed.Request = httptest.NewRequest("GET", "/recharge/1", nil)
+		echoed.Request.AddCookie(&http.Cookie{Name: AccessCookieName, Value: written.Value})
+		if got := ActorFromCookie(echoed, tenant); got.BrowserDigest != testDigest(tenant, testBrowserRawA) {
+			t.Fatalf("roundtrip digest=%q, want %q", got.BrowserDigest, testDigest(tenant, testBrowserRawA))
+		}
+
+		// 换站点必须换摘要：同一原值在不同站点得到不同落库摘要。
+		other := ActorFromCookie(c, "other.example.test")
+		if other.BrowserDigest == actor.BrowserDigest {
+			t.Fatal("digest must be tenant-bound")
 		}
 	})
 }
+
+// 浏览器凭据测试夹具：Cookie 只放 64 位十六进制原值（前缀 b1.），
+// 落库摘要一律由站点 + 原值在服务端派生（缺陷 35）。
+const (
+	testBrowserRawA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	testBrowserRawB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
+func testCookieValue(raw string) string { return "b1." + raw }
+
+func testDigest(tenant, raw string) string { return contract.DeriveBrowserDigest(tenant, raw) }
 
 type fakeAccessService struct {
 	boundResult  contract.RecoveryResult
@@ -135,7 +198,9 @@ func (f *fakeAccessService) ReadOrder(orderID uint, actor contract.Actor) (contr
 	return f.readSummary, f.readErr
 }
 
-func TestRecoverHandlerRefreshesCookie(t *testing.T) {
+// 找回成功后身份不变：目标设备本来就持有自己的 Cookie（找回前置条件），
+// 传输层不再改写 Cookie，也不再把访问版本写进 Cookie（缺陷 35）。
+func TestRecoverHandlerKeepsIdentityCookie(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const parentOrderNo = "DJ-RECOVER-1002"
 	svc := &fakeAccessService{boundResult: contract.RecoveryResult{OrderID: 1002, AccessVersion: 1}}
@@ -145,27 +210,23 @@ func TestRecoverHandlerRefreshesCookie(t *testing.T) {
 	r.POST("/recharge/recover", func(c *gin.Context) { h.Recover(c, "main.example.test") })
 	r.GET("/recharge/:order_id", func(c *gin.Context) { h.GetRechargeOrder(c, "main.example.test") })
 
-	// 目标设备持旧版本 Cookie（digest-B|0），找回成功后响应应刷新为 digest-B|1。
+	// 目标设备已持有自己的 Cookie：找回成功后不应再写访问 Cookie。
 	recoverReq := httptest.NewRequest("POST", "/recharge/recover", strings.NewReader(`{"contact":"buyer@example.com","code":"abc"}`))
 	recoverReq.Header.Set("Content-Type", "application/json")
-	recoverReq.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-B|0"})
+	recoverReq.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawB)})
 	recoverRec := httptest.NewRecorder()
 	r.ServeHTTP(recoverRec, recoverReq)
 
 	if recoverRec.Code != http.StatusOK {
 		t.Fatalf("recover http status=%d body=%s", recoverRec.Code, recoverRec.Body.String())
 	}
-	var refreshed *http.Cookie
 	for _, ck := range recoverRec.Result().Cookies() {
 		if ck.Name == AccessCookieName {
-			refreshed = ck
+			t.Fatalf("recover must not rewrite access cookie, got %s", ck.Value)
 		}
 	}
-	if refreshed == nil {
-		t.Fatal("recover must refresh access cookie")
-	}
-	if refreshed.Value != "digest-B|1" {
-		t.Fatalf("refreshed cookie=%s, want digest-B|1", refreshed.Value)
+	if svc.readSeen.BrowserDigest != testDigest("main.example.test", testBrowserRawB) {
+		t.Fatalf("service must receive server-derived digest, got %q", svc.readSeen.BrowserDigest)
 	}
 
 	// 响应只回公开订单号：内部父单 ID 不是前端可用的查单标识（缺陷 24）。
@@ -182,36 +243,28 @@ func TestRecoverHandlerRefreshesCookie(t *testing.T) {
 		t.Fatalf("recover response must not expose internal order_id, body=%s", recoverRec.Body.String())
 	}
 
-	// 旧版本 Cookie 读详情被拒（业务码 403）；新 Cookie 读详情成功。
-	svc.readErr = application.ErrAccessDenied
-	oldReq := httptest.NewRequest("GET", "/recharge/"+parentOrderNo, nil)
-	oldReq.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-B|0"})
-	oldRec := httptest.NewRecorder()
-	r.ServeHTTP(oldRec, oldReq)
-	if oldRec.Code != http.StatusOK {
-		t.Fatalf("old cookie read http status=%d", oldRec.Code)
+	// 持自己 Cookie 的设备可读详情；没有凭据的请求一律 403，且不触达服务。
+	svc.readSummary = contract.SafeSummary{OrderNo: "RG-1002"}
+	okReq := httptest.NewRequest("GET", "/recharge/"+parentOrderNo, nil)
+	okReq.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawB)})
+	okRec := httptest.NewRecorder()
+	r.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("owner cookie read http status=%d body=%s", okRec.Code, okRec.Body.String())
 	}
-	var oldBody struct {
-		StatusCode int `json:"status_code"`
-	}
-	if err := json.Unmarshal(oldRec.Body.Bytes(), &oldBody); err != nil {
-		t.Fatalf("decode old read body: %v", err)
-	}
-	if oldBody.StatusCode != 403 {
-		t.Fatalf("old cookie read status_code=%d, want 403", oldBody.StatusCode)
+	if svc.readSeen.BrowserDigest != testDigest("main.example.test", testBrowserRawB) {
+		t.Fatalf("read actor digest=%q, want derived digest", svc.readSeen.BrowserDigest)
 	}
 
-	svc.readErr = nil
-	svc.readSummary = contract.SafeSummary{OrderNo: "RG-1002"}
-	newReq := httptest.NewRequest("GET", "/recharge/"+parentOrderNo, nil)
-	newReq.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-B|1"})
-	newRec := httptest.NewRecorder()
-	r.ServeHTTP(newRec, newReq)
-	if newRec.Code != http.StatusOK {
-		t.Fatalf("new cookie read http status=%d body=%s", newRec.Code, newRec.Body.String())
+	svc.readOrderID = 0
+	noCookieReq := httptest.NewRequest("GET", "/recharge/"+parentOrderNo, nil)
+	noCookieRec := httptest.NewRecorder()
+	r.ServeHTTP(noCookieRec, noCookieReq)
+	if got := decodeStatus(t, noCookieRec); got != http.StatusForbidden {
+		t.Fatalf("missing cookie status_code=%d body=%s, want 403", got, noCookieRec.Body.String())
 	}
-	if svc.readSeen.AccessVersion != 1 {
-		t.Fatalf("read actor version=%d, want 1", svc.readSeen.AccessVersion)
+	if svc.readOrderID != 0 {
+		t.Fatalf("missing cookie must not reach service, readOrderID=%d", svc.readOrderID)
 	}
 }
 
@@ -227,7 +280,7 @@ func TestRecoverHandlerNeverLeaksInternalOrderID(t *testing.T) {
 
 	req := httptest.NewRequest("POST", "/recharge/recover", strings.NewReader(`{"contact":"buyer@example.com","code":"abc"}`))
 	req.Header.Set("Content-Type", "application/json")
-	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-B|0"})
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawB)})
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 
@@ -258,7 +311,7 @@ func TestGetRechargeOrderResolvesRealOrderNo(t *testing.T) {
 	r.GET("/orders/:order_id", func(c *gin.Context) { h.GetRechargeOrder(c, "main.example.test") })
 
 	req := httptest.NewRequest(http.MethodGet, "/orders/"+orderNo, nil)
-	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-A|0"})
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -267,7 +320,7 @@ func TestGetRechargeOrderResolvesRealOrderNo(t *testing.T) {
 	if svc.readOrderID != 1002 {
 		t.Fatalf("service got orderID=%d, want 1002 (resolved from orderNo)", svc.readOrderID)
 	}
-	if svc.readSeen.BrowserDigest != "digest-A" || svc.readSeen.AccessVersion != 0 {
+	if svc.readSeen.BrowserDigest != testDigest("main.example.test", testBrowserRawA) {
 		t.Fatalf("actor=%+v", svc.readSeen)
 	}
 	// 缺陷 25：线协议必须显式给出买家阶段与支付态，且不再出现父单原始 status 字段。
@@ -312,7 +365,7 @@ func TestIssueRecoveryAcceptsEmptyBodyByPathOrderNo(t *testing.T) {
 	r.POST("/orders/:order_id/recovery-code", func(c *gin.Context) { h.IssueRecovery(c, "main.example.test") })
 
 	req := httptest.NewRequest(http.MethodPost, "/orders/"+orderNo+"/recovery-code", nil)
-	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-A|0"})
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -343,7 +396,7 @@ func TestIssueRecoveryAccessDeniedIs403(t *testing.T) {
 	r.POST("/orders/:order_id/recovery-code", func(c *gin.Context) { h.IssueRecovery(c, "main.example.test") })
 
 	req := httptest.NewRequest(http.MethodPost, "/orders/"+orderNo+"/recovery-code", nil)
-	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-A|0"})
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 	if got := decodeStatus(t, rec); got != http.StatusForbidden {

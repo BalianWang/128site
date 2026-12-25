@@ -69,7 +69,7 @@ func decodeContractBody(t *testing.T, rec *httptest.ResponseRecorder) map[string
 func newCreateRequest(body string, idempotencyKey string) *http.Request {
 	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-A|1"})
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
 	if idempotencyKey != "" {
 		req.Header.Set("Idempotency-Key", idempotencyKey)
 	}
@@ -212,7 +212,7 @@ func TestCreateOrderRequestKeyHeaderPreferredAndBodyFallback(t *testing.T) {
 // payStartStub 以固定 PaymentStart 应答，用于校验发起支付的线上 JSON 契约。
 type payStartStub struct{ start paymentcontract.PaymentStart }
 
-func (f *payStartStub) StartRechargePayment(context.Context, uint, []byte, uint64) (paymentcontract.PaymentStart, error) {
+func (f *payStartStub) StartRechargePayment(context.Context, uint, []byte) (paymentcontract.PaymentStart, error) {
 	return f.start, nil
 }
 
@@ -222,7 +222,7 @@ func (f *payStartStub) RecheckRechargePaymentByOrder(context.Context, uint) erro
 
 func newPayRequest(orderNo string) *http.Request {
 	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/"+orderNo+"/pay", nil)
-	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-A|1"})
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
 	return req
 }
 

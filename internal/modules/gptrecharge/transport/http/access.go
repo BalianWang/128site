@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 
 	"github.com/dujiao-next/internal/modules/gptrecharge/application"
@@ -18,7 +17,8 @@ import (
 
 // AccessCookieName 是充值匿名访问凭据 Cookie；仅当前主机、HttpOnly、
 // Secure、SameSite=Lax，不写 Domain，不进 URL 与浏览器持久脚本存储。
-const AccessCookieName = "gpt_recharge_access"
+// 名字与解析规则统一由契约层定义，CSRF 中间件读同一份定义（缺陷 35）。
+const AccessCookieName = gptcontract.AccessCookieName
 
 // AccessService 是充值访问与找回用例的窄端口。
 type AccessService interface {
@@ -60,11 +60,18 @@ func (h *Handler) resolve(c *gin.Context, orderNo string) (*orderdomain.Order, b
 }
 
 // SetAccessCookie 写入访问凭据 Cookie：主机限定、HttpOnly、Secure、SameSite=Lax。
-func SetAccessCookie(c *gin.Context, digest string, version uint64, secure bool) {
-	value := digest + "|" + strconv.FormatUint(version, 10)
+//
+// Cookie 里只放浏览器随机原值（缺陷 35）：服务端每次按站点重新派生落库摘要，
+// 因此库里的摘要不能直接当凭据使用；Cookie 也不再携带访问版本——版本是单笔任务
+// 的状态，一个站点级 Cookie 装不下多笔订单各自的版本。
+func SetAccessCookie(c *gin.Context, browserRaw string, secure bool) {
+	raw := strings.TrimSpace(browserRaw)
+	if raw == "" {
+		return
+	}
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     AccessCookieName,
-		Value:    value,
+		Value:    gptcontract.BrowserCookiePrefix + raw,
 		Path:     "/",
 		HttpOnly: true,
 		Secure:   secure,
@@ -73,21 +80,30 @@ func SetAccessCookie(c *gin.Context, digest string, version uint64, secure bool)
 }
 
 // ActorFromCookie 从访问凭据 Cookie 解析访问主体；缺 Cookie 或格式非法时返回零值。
-// tenantID 由服务端按站点上下文解析，不接受浏览器自报。
+// tenantID 由服务端按站点上下文解析，不接受浏览器自报；摘要在服务端派生，
+// 浏览器与数据库里都没有可当凭据直接复用的摘要（缺陷 35）。
 func ActorFromCookie(c *gin.Context, tenantID string) gptcontract.Actor {
-	raw, err := c.Cookie(AccessCookieName)
+	value, err := c.Cookie(gptcontract.AccessCookieName)
 	if err != nil {
 		return gptcontract.Actor{}
 	}
-	parts := strings.SplitN(raw, "|", 2)
-	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" {
+	raw, ok := gptcontract.ParseBrowserCookieValue(value)
+	if !ok {
 		return gptcontract.Actor{}
 	}
-	version, err := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 64)
-	if err != nil {
-		return gptcontract.Actor{}
+	return gptcontract.Actor{TenantID: tenantID, BrowserDigest: gptcontract.DeriveBrowserDigest(tenantID, raw)}
+}
+
+// requireActor 解析访问主体；缺少合法浏览器凭据时按未授权直接拒绝。
+// 传输层在此 fail-closed：零值摘要不得被送进应用层参与归属比对，否则任何
+// "库里摘要恰好为空" 的脏数据都会被匿名请求读到（缺陷 35 的兜底约束）。
+func requireActor(c *gin.Context, tenantID string) (gptcontract.Actor, bool) {
+	actor := ActorFromCookie(c, tenantID)
+	if actor.BrowserDigest == "" {
+		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)
+		return gptcontract.Actor{}, false
 	}
-	return gptcontract.Actor{TenantID: tenantID, BrowserDigest: strings.TrimSpace(parts[0]), AccessVersion: version}
+	return actor, true
 }
 
 // TrustedOrigin 校验写操作是否同源。
@@ -139,7 +155,11 @@ func (h *Handler) GetRechargeOrder(c *gin.Context, tenantID string) {
 	if !ok {
 		return
 	}
-	summary, err := h.svc.ReadOrder(order.ID, ActorFromCookie(c, tenantID))
+	actor, ok := requireActor(c, tenantID)
+	if !ok {
+		return
+	}
+	summary, err := h.svc.ReadOrder(order.ID, actor)
 	if err != nil {
 		if errors.Is(err, application.ErrAccessDenied) {
 			ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)
@@ -162,7 +182,11 @@ func (h *Handler) IssueRecovery(c *gin.Context, tenantID string) {
 	if !ok {
 		return
 	}
-	code, err := h.svc.IssueRecoveryCode(order.ID, ActorFromCookie(c, tenantID))
+	actor, ok := requireActor(c, tenantID)
+	if !ok {
+		return
+	}
+	code, err := h.svc.IssueRecoveryCode(order.ID, actor)
 	if err != nil {
 		if errors.Is(err, application.ErrAccessDenied) {
 			ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)
@@ -181,7 +205,8 @@ type recoverRequest struct {
 }
 
 // Recover 把订单访问权转移到目标浏览器；目标浏览器须已保存不同的 Cookie。
-// 成功后用新摘要 + 新版本刷新访问 Cookie，避免目标设备持旧版本被后续读取拒绝。
+// 成功后身份不变：目标设备已持有自己的 Cookie，访问权已按新摘要转移，
+// 因此不再改写 Cookie（缺陷 35：站点级 Cookie 装不下多笔订单各自的版本）。
 func (h *Handler) Recover(c *gin.Context, tenantID string) {
 	if !TrustedOrigin(c, h.trustedOrigins) {
 		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_csrf_origin", nil)
@@ -203,8 +228,8 @@ func (h *Handler) Recover(c *gin.Context, tenantID string) {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_recover_failed", err)
 		return
 	}
-	// 访问权已转移：先刷新目标设备 Cookie（不因随后的订单号解析失败而让设备失权）。
-	SetAccessCookie(c, actor.BrowserDigest, result.AccessVersion, secureCookie(c))
+	// 访问权已转移：目标设备本来就持有自己的 Cookie（找回前置条件），身份未变，
+	// 因此不需要再写 Cookie；转移结果中的版本只用于回执与审计（缺陷 35）。
 	orderNo, err := h.orderNoByID(result.OrderID)
 	if err != nil {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_recover_failed", err)

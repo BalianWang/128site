@@ -513,7 +513,7 @@ func TestMerchantEvidence(t *testing.T) {
 			},
 		}}
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
-		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 
 		challenge, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor)
 		if err != nil {
@@ -553,7 +553,7 @@ func TestMerchantEvidence(t *testing.T) {
 			"ref-expired": {Ref: "ref-expired", Target: gptcontract.MaskedTarget{Email: "buyer@a.com", AccountID: "account-A", Digest: "digest-A"}, ExpiresAt: time.Now().Add(-time.Hour)},
 		}}
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
-		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 
 		challenge, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor)
 		if err != nil {
@@ -587,7 +587,7 @@ func TestMerchantEvidence(t *testing.T) {
 			"ref-ok": {Ref: "ref-ok", Target: gptcontract.MaskedTarget{Email: "buyer@a.com", AccountID: "account-A", Digest: "digest-A"}, ExpiresAt: time.Now().Add(time.Hour)},
 		}}
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
-		actorA := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actorA := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 
 		challenge, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actorA)
 		if err != nil {
@@ -613,7 +613,7 @@ func TestMerchantEvidence(t *testing.T) {
 		}
 
 		// 新设备 B 持旧挑战 ID 尝试确认：挑战已撤销，拒绝且不排队。
-		actorB := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-B", AccessVersion: 1}
+		actorB := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-B"}
 		if err := svc.ConfirmGrant(ctx, *task.ParentOrderID, actorB, challenge.ID); !errors.Is(err, gptapplication.ErrChallengeInvalid) {
 			t.Fatalf("old challenge after recovery must be ErrChallengeInvalid, got %v", err)
 		}
@@ -642,7 +642,7 @@ func TestMerchantEvidence(t *testing.T) {
 			"ref-ok": {Ref: "ref-ok", Target: gptcontract.MaskedTarget{Email: "buyer@a.com", AccountID: "account-A", Digest: "digest-A"}, ExpiresAt: clock.Add(time.Hour)},
 		}}
 		svc := newAuthorizeService(db, merch, func() time.Time { return clock })
-		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 
 		challenge, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor)
 		if err != nil {
@@ -674,7 +674,7 @@ func TestMerchantEvidence(t *testing.T) {
 			"ref-ok": {Ref: "ref-ok", Target: gptcontract.MaskedTarget{Email: "buyer@a.com", AccountID: "account-A", Digest: "digest-A"}, ExpiresAt: time.Now().Add(time.Hour)},
 		}}
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
-		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 
 		challenge, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor)
 		if err != nil {
@@ -715,7 +715,7 @@ func TestMerchantEvidence(t *testing.T) {
 			"ref-ok": {Ref: "ref-ok", Target: gptcontract.MaskedTarget{Email: "buyer@a.com", AccountID: "account-A", Digest: "digest-A"}, ExpiresAt: time.Now().Add(time.Hour)},
 		}}
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
-		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 
 		challenge, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor)
 		if err != nil {
@@ -859,7 +859,7 @@ func TestMerchantEvidence(t *testing.T) {
 			"ref-no-account": {Ref: "ref-no-account", Target: gptcontract.MaskedTarget{Email: "buyer@a.com", AccountID: ""}, ExpiresAt: time.Now().Add(time.Hour)},
 		}}
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
-		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 
 		challenge, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor)
 		if err != nil {
@@ -894,7 +894,7 @@ func TestMerchantEvidence(t *testing.T) {
 			"ref-B": {Ref: "ref-B", Target: gptcontract.MaskedTarget{Email: "buyer@a.com", AccountID: "account-B"}, ExpiresAt: time.Now().Add(time.Hour)},
 		}}
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
-		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 
 		challenge, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor)
 		if err != nil {
@@ -933,7 +933,7 @@ func TestMerchantEvidence(t *testing.T) {
 		}}
 		flaky := &flakyStore{Store: gptgormstore.New(db, testMerchantSecret), failFirst: 1}
 		svc := newAuthorizeServiceWithStore(flaky, merch, time.Now().UTC)
-		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 
 		challenge, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor)
 		if err != nil {

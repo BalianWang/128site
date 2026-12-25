@@ -269,7 +269,8 @@ func (s *AuthorizeService) loadOwned(orderID uint, actor gptcontract.Actor) (*gp
 	if err != nil || task == nil {
 		return nil, ErrAccessDenied
 	}
-	if task.TenantID != actor.TenantID || task.BrowserDigest != actor.BrowserDigest || task.AccessVersion != actor.AccessVersion {
+	// 身份只认站点 + 浏览器摘要；版本以单笔任务为准，不参与鉴权（缺陷 35）。
+	if task.TenantID != actor.TenantID || task.BrowserDigest != actor.BrowserDigest {
 		return nil, ErrAccessDenied
 	}
 	return task, nil

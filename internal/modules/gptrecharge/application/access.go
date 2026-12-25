@@ -72,15 +72,14 @@ func NewService(opts Options) *Service {
 }
 
 // NewBrowserCredential 生成 256 位服务端浏览器随机量；raw 仅写入安全 Cookie，
-// digest 为落库摘要，明文随机量不落库、不进日志。
+// digest 为落库摘要，明文随机量不落库、不进日志、不进响应体（缺陷 35）。
 func NewBrowserCredential(tenantID string) (raw string, digest string, err error) {
 	buf := make([]byte, 32) // 256 位
 	if _, err = rand.Read(buf); err != nil {
 		return "", "", err
 	}
 	raw = hex.EncodeToString(buf)
-	sum := sha256.Sum256([]byte(strings.TrimSpace(tenantID) + "|" + raw))
-	return raw, hex.EncodeToString(sum[:]), nil
+	return raw, gptcontract.DeriveBrowserDigest(tenantID, raw), nil
 }
 
 // ContactNormalize 归一化联系方式，用于索引与比对。
@@ -123,7 +122,8 @@ func (s *Service) Recover(contact, code string, target gptcontract.Actor) (uint,
 	return result.OrderID, err
 }
 
-// RecoverBound 同 Recover，额外返回提升后的访问版本，供传输层刷新目标设备 Cookie。
+// RecoverBound 同 Recover，额外返回提升后的访问版本；版本只用于回执与审计，
+// 传输层不再据此改写 Cookie（缺陷 35）。
 func (s *Service) RecoverBound(contact, code string, target gptcontract.Actor) (gptcontract.RecoveryResult, error) {
 	failed := gptcontract.RecoveryResult{}
 	contact = ContactNormalize(contact)
@@ -350,11 +350,23 @@ func maskedLabel(accountID *string) string {
 	return maskEmail(*accountID)
 }
 
-// sameAccess 复核租户、浏览器摘要与访问版本三者一致。
+// sameAccess 只比对站点与浏览器摘要：访问版本是单笔任务的内部状态（转移时递增，
+// 用于找回码签发 / 转移的 CAS），不是浏览器身份的一部分。缺陷 35：全站只有一个
+// Cookie，若把版本也拿来鉴权，找回一笔订单后其它订单（版本仍为 0）会被合法设备
+// 自己挡住；浏览器可任意回带版本，版本比对也从来不是安全边界。
 func sameAccess(task *gptdomain.Task, actor gptcontract.Actor) bool {
-	return task.TenantID == actor.TenantID &&
-		task.BrowserDigest == actor.BrowserDigest &&
-		task.AccessVersion == actor.AccessVersion
+	// 只比站点 + 浏览器摘要：摘要由服务端按站点从 Cookie 原值派生，浏览器无法自报；
+	// 访问版本是单笔任务内部的 CAS 状态，一个站点级 Cookie 装不下多笔订单各自的版本，
+	// 把它当请求侧身份会让"找回 A 单就把 B 单挡在门外"（缺陷 35）。
+	//
+	// 两侧都必须非空：任一为空都视为无法确认归属，直接拒绝而不是"空 == 空"。
+	if task.TenantID == "" || actor.TenantID == "" {
+		return false
+	}
+	if task.BrowserDigest == "" || actor.BrowserDigest == "" {
+		return false
+	}
+	return task.TenantID == actor.TenantID && task.BrowserDigest == actor.BrowserDigest
 }
 
 // transferable 已付且未履约终态的订单才允许转移访问权。

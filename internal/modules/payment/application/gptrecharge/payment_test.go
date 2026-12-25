@@ -200,6 +200,8 @@ func seedRechargeOrder(t *testing.T, db *gorm.DB, opts rechargeOrderOpts) uint {
 		RequestKey:    "req-key-" + orderNo,
 		Status:        gptdomain.StatusPendingPayment,
 		PendingSlot:   &slot,
+		// 浏览器摘要必须落库：支付归属只认摘要（缺陷 35），夹具不能只靠版本号过关。
+		BrowserDigest: digest,
 		Version:       opts.Version,
 		CreatedAt:     now,
 		UpdatedAt:     now,
@@ -297,7 +299,7 @@ func TestEpayRechargeStart(t *testing.T) {
 		creator := &fakeCreator{payURL: "https://epay.example.com/pay/RGP-1"}
 		svc := newTestService(db, defaultConfig(channelID), creator, nil)
 
-		first, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		first, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if err != nil {
 			t.Fatalf("first start failed: %v", err)
 		}
@@ -311,7 +313,7 @@ func TestEpayRechargeStart(t *testing.T) {
 			t.Fatalf("creator clientIP=%q, want order client IP", creator.lastClientIP)
 		}
 
-		second, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		second, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if err != nil {
 			t.Fatalf("second start failed: %v", err)
 		}
@@ -339,14 +341,14 @@ func TestEpayRechargeStart(t *testing.T) {
 		creator := &fakeCreator{payURL: "https://epay.example.com/pay/RGP-DUP-1"}
 		svc := newTestService(db, defaultConfig(channelID), creator, nil)
 
-		if _, err := svc.StartRechargePayment(context.Background(), firstOrder, []byte(testRechargeDigest), 0); err != nil {
+		if _, err := svc.StartRechargePayment(context.Background(), firstOrder, []byte(testRechargeDigest)); err != nil {
 			t.Fatalf("first order start failed: %v", err)
 		}
 		if creator.calls != 1 {
 			t.Fatalf("first order outbound calls=%d, want 1", creator.calls)
 		}
 
-		_, err := svc.StartRechargePayment(context.Background(), secondOrder, []byte("browser-digest-def"), 0)
+		_, err := svc.StartRechargePayment(context.Background(), secondOrder, []byte("browser-digest-def"))
 		if !errors.Is(err, ErrRechargeAttemptConflict) {
 			t.Fatalf("err=%v, want ErrRechargeAttemptConflict", err)
 		}
@@ -374,7 +376,7 @@ func TestEpayRechargeStart(t *testing.T) {
 			}}
 			svc := newTestService(db, defaultConfig(channelID), creator, verifier)
 
-			start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+			start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 			if err != nil {
 				t.Fatalf("start failed: %v", err)
 			}
@@ -406,7 +408,7 @@ func TestEpayRechargeStart(t *testing.T) {
 			}}
 			svc := newTestService(db, defaultConfig(channelID), creator, verifier)
 
-			start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+			start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 			if err != nil {
 				t.Fatalf("start failed: %v", err)
 			}
@@ -429,7 +431,7 @@ func TestEpayRechargeStart(t *testing.T) {
 			}}
 			svc := newTestService(db, defaultConfig(channelID), creator, verifier)
 
-			start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+			start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 			if err != nil {
 				t.Fatalf("start failed: %v", err)
 			}
@@ -446,7 +448,7 @@ func TestEpayRechargeStart(t *testing.T) {
 			verifier := &fakeVerifier{err: paymentcontract.ErrGatewayResponseInvalid}
 			svc := newTestService(db, defaultConfig(channelID), creator, verifier)
 
-			first, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+			first, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 			if err != nil {
 				t.Fatalf("start failed: %v", err)
 			}
@@ -457,7 +459,7 @@ func TestEpayRechargeStart(t *testing.T) {
 				t.Fatal("processing attempt must not carry a second link")
 			}
 
-			second, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+			second, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 			if err != nil {
 				t.Fatalf("second start failed: %v", err)
 			}
@@ -503,7 +505,7 @@ func TestEpayRechargeStart(t *testing.T) {
 		creator := &fakeCreator{}
 		svc := newTestService(db, defaultConfig(channelID), creator, nil)
 
-		start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if err != nil {
 			t.Fatalf("start failed: %v", err)
 		}
@@ -524,7 +526,7 @@ func TestEpayRechargeStart(t *testing.T) {
 		cfg.Enabled = false
 		svc := newTestService(db, cfg, &fakeCreator{}, nil)
 
-		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if !errors.Is(err, ErrRechargeDisabled) {
 			t.Fatalf("err=%v, want ErrRechargeDisabled", err)
 		}
@@ -556,7 +558,7 @@ func TestEpayRechargeStart(t *testing.T) {
 			creator := &fakeCreator{}
 			svc := newTestService(db, defaultConfig(channelID), creator, nil)
 
-			_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+			_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 			if err == nil {
 				t.Fatal("expected channel rejection")
 			}
@@ -572,7 +574,7 @@ func TestEpayRechargeStart(t *testing.T) {
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 
 		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
-		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if !errors.Is(err, ErrRechargeChannel) {
 			t.Fatalf("err=%v, want ErrRechargeChannel", err)
 		}
@@ -584,7 +586,7 @@ func TestEpayRechargeStart(t *testing.T) {
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 
 		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
-		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if !errors.Is(err, ErrRechargeChannel) {
 			t.Fatalf("err=%v, want ErrRechargeChannel", err)
 		}
@@ -596,7 +598,7 @@ func TestEpayRechargeStart(t *testing.T) {
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 
 		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
-		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if !errors.Is(err, ErrRechargeChannel) {
 			t.Fatalf("err=%v, want ErrRechargeChannel", err)
 		}
@@ -608,7 +610,7 @@ func TestEpayRechargeStart(t *testing.T) {
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 
 		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
-		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if !errors.Is(err, ErrRechargeChannel) {
 			t.Fatalf("err=%v, want ErrRechargeChannel", err)
 		}
@@ -623,7 +625,7 @@ func TestEpayRechargeStart(t *testing.T) {
 		}
 
 		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
-		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if !errors.Is(err, ErrRechargeInvalid) {
 			t.Fatalf("err=%v, want ErrRechargeInvalid", err)
 		}
@@ -635,7 +637,7 @@ func TestEpayRechargeStart(t *testing.T) {
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1, Currency: "USD"})
 
 		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
-		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if !errors.Is(err, ErrRechargeInvalid) {
 			t.Fatalf("err=%v, want ErrRechargeInvalid", err)
 		}
@@ -647,21 +649,42 @@ func TestEpayRechargeStart(t *testing.T) {
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(-time.Hour), ProductID: 1})
 
 		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
-		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if err == nil {
 			t.Fatal("expected expired order rejection")
 		}
 	})
 
-	t.Run("rejects_stale_access_version", func(t *testing.T) {
+	// 归属校验只认浏览器摘要（缺陷 35）：改用不符的摘要必须被拒；同摘要 + 不同
+	// 任务 CAS 版本（Version）必须放行——提交代次不是访问版本，拿它比对会把合法
+	// 持单人挡在门外。
+	t.Run("rejects_foreign_browser_digest", func(t *testing.T) {
 		db := setupRechargePaymentDB(t)
 		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 3, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 
 		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
-		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 1)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte("browser-digest-foreign"))
 		if !errors.Is(err, ErrRechargeAccessVersion) {
 			t.Fatalf("err=%v, want ErrRechargeAccessVersion", err)
+		}
+		if _, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest)); err != nil {
+			t.Fatalf("owner digest must pass regardless of task CAS version: %v", err)
+		}
+		// 资金路径 fail-closed：空摘要不得因为"库里摘要也空"而被放行。
+		for _, digest := range [][]byte{nil, []byte("   ")} {
+			if _, err := svc.StartRechargePayment(context.Background(), orderID, digest); !errors.Is(err, ErrRechargeAccessVersion) {
+				t.Fatalf("empty digest %q must be rejected, got %v", digest, err)
+			}
+		}
+		// 脏数据：库里任务摘要为空时，空摘要请求仍必须被前置 fail-closed 挡住
+		// （否则就退化成"空 == 空"的放行，M5 型回归会从这条路径溜进来）。
+		if err := db.Model(&gptdomain.Task{}).Where("parent_order_id = ?", orderID).
+			Update("browser_digest", "").Error; err != nil {
+			t.Fatalf("blank stored digest: %v", err)
+		}
+		if _, err := svc.StartRechargePayment(context.Background(), orderID, nil); !errors.Is(err, ErrRechargeAccessVersion) {
+			t.Fatalf("blank stored digest + empty digest must be rejected, got %v", err)
 		}
 	})
 
@@ -671,7 +694,7 @@ func TestEpayRechargeStart(t *testing.T) {
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: "", Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 
 		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
-		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if !errors.Is(err, ErrRechargeInvalid) {
 			t.Fatalf("err=%v, want ErrRechargeInvalid", err)
 		}
@@ -704,7 +727,7 @@ func TestEpayRechargeStart(t *testing.T) {
 		}
 
 		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
-		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if !errors.Is(err, ErrRechargeChannel) {
 			t.Fatalf("err=%v, want ErrRechargeChannel (merchant changed)", err)
 		}
@@ -744,7 +767,7 @@ func TestEpayRechargeStartRejectsExpiredOrSupersededReuse(t *testing.T) {
 		creator := &fakeCreator{payURL: "https://epay.example.com/pay/RGP-NEW"}
 		svc := newTestService(db, defaultConfig(channelID), creator, nil)
 
-		start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if err != nil {
 			t.Fatalf("start failed: %v", err)
 		}
@@ -786,7 +809,7 @@ func TestEpayRechargeStartRejectsExpiredOrSupersededReuse(t *testing.T) {
 		creator := &fakeCreator{payURL: "https://epay.example.com/pay/RGP-NEW-2"}
 		svc := newTestService(db, defaultConfig(channelID), creator, nil)
 
-		start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+		start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if err != nil {
 			t.Fatalf("start failed: %v", err)
 		}
@@ -808,7 +831,7 @@ func TestRechargeStartPrecheckCreatorBeforePersisting(t *testing.T) {
 	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 	svc := newTestService(db, defaultConfig(channelID), nil, nil)
 
-	if _, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0); !errors.Is(err, ErrRechargeChannel) {
+	if _, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest)); !errors.Is(err, ErrRechargeChannel) {
 		t.Fatalf("err=%v, want ErrRechargeChannel", err)
 	}
 
@@ -844,7 +867,7 @@ func TestRechargeStartRejectsFeeChannel(t *testing.T) {
 			creator := &fakeCreator{payURL: "https://epay.example.com/pay/RGP"}
 			svc := newTestService(db, defaultConfig(channelID), creator, nil)
 
-			if _, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0); !errors.Is(err, ErrRechargeChannel) {
+			if _, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest)); !errors.Is(err, ErrRechargeChannel) {
 				t.Fatalf("err=%v, want ErrRechargeChannel", err)
 			}
 			if creator.calls != 0 {
@@ -870,7 +893,7 @@ func TestRechargeStartBindsOriginalAttemptToCreator(t *testing.T) {
 	creator := &fakeCreator{payURL: "https://epay.example.com/pay/RGP"}
 	svc := newTestService(db, defaultConfig(channelID), creator, nil)
 
-	start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0)
+	start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 	if err != nil {
 		t.Fatalf("start payment failed: %v", err)
 	}
@@ -892,7 +915,7 @@ func TestRechargeStartBindsOriginalAttemptToCreator(t *testing.T) {
 	}
 
 	// 双击：复用同一尝试，不再外呼。
-	if _, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0); err != nil {
+	if _, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest)); err != nil {
 		t.Fatalf("second start failed: %v", err)
 	}
 	if creator.calls != 1 {

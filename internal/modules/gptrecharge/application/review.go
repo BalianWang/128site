@@ -73,9 +73,9 @@ func (s *SubmitService) RequestAccountChange(_ context.Context, parentOrderID ui
 	return nil
 }
 
-// loadOwnedTask 复核访问主体是否持有该父单任务：租户、浏览器摘要、访问版本三者一致，
-// 与 AuthorizeService 的归属校验口径相同。只读操作，不产生任何副作用；
-// 任一不匹配、主体为空或任务不存在一律返回 ErrAccessDenied。
+// loadOwnedTask 复核访问主体是否持有该父单任务：只比站点与浏览器摘要（缺陷 35：
+// 访问版本是单笔任务的内部 CAS 状态，不参与鉴权），与 AuthorizeService 的归属口径相同。
+// 只读操作，不产生任何副作用；任一不匹配、主体为空或任务不存在一律返回 ErrAccessDenied。
 func (s *SubmitService) loadOwnedTask(parentOrderID uint, actor gptcontract.Actor) (*gptdomain.Task, error) {
 	if parentOrderID == 0 || actor.BrowserDigest == "" || actor.TenantID == "" {
 		return nil, ErrAccessDenied
@@ -84,9 +84,9 @@ func (s *SubmitService) loadOwnedTask(parentOrderID uint, actor gptcontract.Acto
 	if err != nil || task == nil {
 		return nil, ErrAccessDenied
 	}
+	// 身份只认站点 + 浏览器摘要；版本以单笔任务为准，不参与鉴权（缺陷 35）。
 	if task.TenantID != actor.TenantID ||
-		task.BrowserDigest != actor.BrowserDigest ||
-		task.AccessVersion != actor.AccessVersion {
+		task.BrowserDigest != actor.BrowserDigest {
 		return nil, ErrAccessDenied
 	}
 	return task, nil

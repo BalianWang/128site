@@ -690,7 +690,7 @@ func TestEpayRechargeReceipt(t *testing.T) {
 		svc := newTestService(db, cfg, &fakeCreator{}, verifier)
 
 		// 新收款仍被拒绝。
-		if _, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0); !errors.Is(err, ErrRechargeDisabled) {
+		if _, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest)); !errors.Is(err, ErrRechargeDisabled) {
 			t.Fatalf("start err=%v, want ErrRechargeDisabled", err)
 		}
 		// 存量核对与回调入账照常。

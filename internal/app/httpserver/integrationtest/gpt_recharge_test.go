@@ -25,6 +25,7 @@ import (
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	complianceapp "github.com/dujiao-next/internal/modules/compliance/application"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gptmerchant "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/merchant"
 	gpthttp "github.com/dujiao-next/internal/modules/gptrecharge/transport/http"
@@ -327,12 +328,14 @@ func TestRechargeCSRFGuard(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	secret := "csrf-secret-with-32-bytes-long-key-value"
 	router := gin.New()
-	router.Use(middleware.RechargeCsrfMiddleware(secret))
+	router.Use(middleware.RechargeCsrfMiddleware(secret, gptcontract.DefaultTenantID))
 	router.POST("/orders", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
 	router.GET("/plans", func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"ok": true}) })
 
-	digest := "browser-digest-abc123"
-	cookie := digest + "|v1"
+	// Cookie 只放浏览器随机原值，令牌按服务端派生摘要签发（缺陷 35）。
+	raw := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	cookie := gptcontract.BrowserCookiePrefix + raw
+	digest := gptcontract.DeriveBrowserDigest(gptcontract.DefaultTenantID, raw)
 	validToken := csrf.Issue(secret, digest)
 
 	// 无 Cookie：403。
@@ -352,6 +355,23 @@ func TestRechargeCSRFGuard(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "/orders", nil)
 	req.AddCookie(&http.Cookie{Name: "gpt_recharge_access", Value: cookie})
 	req.Header.Set(csrf.TokenHeader, "wrong-token")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
+	// 按别的原值派生出的令牌（不是本 Cookie 的摘要）：403。
+	otherToken := csrf.Issue(secret, gptcontract.DeriveBrowserDigest(gptcontract.DefaultTenantID, strings.Repeat("f", 64)))
+	req = httptest.NewRequest(http.MethodPost, "/orders", nil)
+	req.AddCookie(&http.Cookie{Name: "gpt_recharge_access", Value: cookie})
+	req.Header.Set(csrf.TokenHeader, otherToken)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
+	// 旧格式 Cookie（摘要|版本，无 b1. 前缀）：403，不得被当成原值派生。
+	req = httptest.NewRequest(http.MethodPost, "/orders", nil)
+	req.AddCookie(&http.Cookie{Name: "gpt_recharge_access", Value: digest + "|0"})
+	req.Header.Set(csrf.TokenHeader, csrf.Issue(secret, digest))
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusForbidden, rec.Code)

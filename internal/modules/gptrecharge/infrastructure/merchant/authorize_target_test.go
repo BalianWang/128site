@@ -39,7 +39,7 @@ func TestReviewPreviewGrantIgnoresContactChannel(t *testing.T) {
 			},
 		}}
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
-		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 
 		challenge, err := svc.StartAuthorization(context.Background(), *task.ParentOrderID, actor)
 		if err != nil {
@@ -104,7 +104,7 @@ func TestReviewPreviewGrantRejectsUnusableTarget(t *testing.T) {
 			"ref-bad": {Ref: "ref-bad", Target: tc.target, ExpiresAt: time.Now().Add(time.Hour)},
 		}}
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
-		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 		challenge, err := svc.StartAuthorization(context.Background(), *task.ParentOrderID, actor)
 		if err != nil {
 			t.Fatalf("%s: start failed: %v", tc.name, err)

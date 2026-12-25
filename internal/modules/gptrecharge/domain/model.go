@@ -32,7 +32,9 @@ type Task struct {
 	RecoveryDigest *string `gorm:"type:varchar(128)" json:"recovery_digest,omitempty"`
 	// RecoveryExpiresAt 找回码有效期截止；NULL 表示无在途找回码。
 	RecoveryExpiresAt *time.Time `gorm:"index" json:"recovery_expires_at,omitempty"`
-	// AccessVersion 访问版本：权限转移时递增；在途提交代次（AttemptNo）不受其影响。
+	// AccessVersion 访问版本：权限转移时递增，仅作本任务内部 CAS 状态（找回码签发 /
+	// 转移 / 挑战重签的版本条件）与回执审计；**不参与鉴权**——鉴权只认 TenantID +
+	// BrowserDigest（缺陷 35）。在途提交代次（AttemptNo）不受其影响。
 	AccessVersion uint64 `gorm:"not null;default:0" json:"access_version"`
 	// ContactCiphertext 联系方式 AES-256-GCM 密文；ContactIndex 为带密钥检索索引。
 	// Contact 为事务内临时明文，仅用于落库加密，本身不持久化。

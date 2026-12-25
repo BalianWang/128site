@@ -35,7 +35,7 @@ func TestReviewPreviewGrantRequiresChallengeEcho(t *testing.T) {
 		"ref-other":  {Ref: "ref-other", Target: gptcontract.MaskedTarget{Email: "plus@buyer.example", AccountID: "acct-plus"}, ExpiresAt: time.Now().Add(time.Hour), ChallengeID: "ch-from-elsewhere"},
 	}}
 	svc := newAuthorizeService(db, merch, time.Now().UTC)
-	actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+	actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 	challenge, err := svc.StartAuthorization(context.Background(), *task.ParentOrderID, actor)
 	if err != nil {
 		t.Fatalf("start authorization failed: %v", err)
@@ -69,7 +69,7 @@ func TestReviewStaleChallengePreviewAndConfirmRejected(t *testing.T) {
 		"ref-ok": {Ref: "ref-ok", Target: gptcontract.MaskedTarget{Email: "plus@buyer.example", AccountID: "acct-plus"}, ExpiresAt: time.Now().Add(time.Hour)},
 	}}
 	svc := newAuthorizeService(db, merch, time.Now().UTC)
-	actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+	actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 
 	before := loadAuthorizeTask(t, db, task.ID)
 	stale, err := svc.StartAuthorization(context.Background(), *task.ParentOrderID, actor)
@@ -146,8 +146,8 @@ func TestReviewChallengeDigestIsOrderBound(t *testing.T) {
 		"ref-ok": {Ref: "ref-ok", Target: gptcontract.MaskedTarget{Email: "plus@buyer.example", AccountID: "acct-plus"}, ExpiresAt: time.Now().Add(time.Hour)},
 	}}
 	svc := newAuthorizeService(db, merch, time.Now().UTC)
-	actorMine := gptcontract.Actor{TenantID: mine.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
-	actorOther := gptcontract.Actor{TenantID: other.TenantID, BrowserDigest: "digest-B", AccessVersion: 0}
+	actorMine := gptcontract.Actor{TenantID: mine.TenantID, BrowserDigest: "digest-A"}
+	actorOther := gptcontract.Actor{TenantID: other.TenantID, BrowserDigest: "digest-B"}
 
 	foreign, err := svc.StartAuthorization(context.Background(), *other.ParentOrderID, actorOther)
 	if err != nil {

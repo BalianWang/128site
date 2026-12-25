@@ -29,7 +29,7 @@ const testSubmitSecret = "test-recharge-submit-secret-with-32-bytes-0123456789"
 const defaultSubmitTargetEmail = "buyer@example.com"
 
 // testOwnerActor 与 seedSubmitTask 落库的租户 / 摘要 / 版本一致，用于归属校验放行路径。
-var testOwnerActor = gptcontract.Actor{TenantID: "main.example.test", BrowserDigest: "digest-A", AccessVersion: 0}
+var testOwnerActor = gptcontract.Actor{TenantID: "main.example.test", BrowserDigest: "digest-A"}
 
 func setupSubmitDB(t *testing.T) *gorm.DB {
 	t.Helper()
@@ -761,10 +761,10 @@ func TestRechargeSubmit(t *testing.T) {
 		}{status: gptdomain.StatusAwaitingAuth, attemptNo: 1, parentID: 1016, childID: 2016, grant: true, target: true})
 
 		before := reloadSubmitTask(t, db, task.ID)
+		// 身份只认租户 + 浏览器摘要（缺陷 35：版本以单笔任务为准，不参与鉴权）。
 		denied := []gptcontract.Actor{
-			{TenantID: "main.example.test", BrowserDigest: "digest-B", AccessVersion: 0},  // 摘要不符
-			{TenantID: "main.example.test", BrowserDigest: "digest-A", AccessVersion: 1},  // 版本过期
-			{TenantID: "other.example.test", BrowserDigest: "digest-A", AccessVersion: 0}, // 租户不符
+			{TenantID: "main.example.test", BrowserDigest: "digest-B"},  // 摘要不符
+			{TenantID: "other.example.test", BrowserDigest: "digest-A"}, // 租户不符
 		}
 		for _, actor := range denied {
 			err := svc.RequestAccountChange(ctx, *task.ParentOrderID, actor)

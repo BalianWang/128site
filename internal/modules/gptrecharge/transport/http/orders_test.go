@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 
@@ -29,11 +30,13 @@ type fakeRechargePayments struct {
 	orderID   uint
 	called    bool
 	recheckID uint
+	digest    string
 }
 
-func (f *fakeRechargePayments) StartRechargePayment(_ context.Context, orderID uint, _ []byte, _ uint64) (paymentcontract.PaymentStart, error) {
+func (f *fakeRechargePayments) StartRechargePayment(_ context.Context, orderID uint, browserDigest []byte) (paymentcontract.PaymentStart, error) {
 	f.called = true
 	f.orderID = orderID
+	f.digest = string(browserDigest)
 	return paymentcontract.PaymentStart{}, nil
 }
 
@@ -107,6 +110,7 @@ func TestStorefrontPayPassesGateAndResolvesOrder(t *testing.T) {
 
 	router := newStorefrontRouter(payments, resolver, gate)
 	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/ORD-5001/pay", nil)
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 
@@ -115,6 +119,28 @@ func TestStorefrontPayPassesGateAndResolvesOrder(t *testing.T) {
 	}
 	if !payments.called || payments.orderID != 5001 {
 		t.Fatalf("payment orderID=%d called=%v", payments.orderID, payments.called)
+	}
+	// 支付归属校验用的是服务端派生摘要，不是 Cookie 原值、也不是任务版本（缺陷 35）。
+	if want := gptcontract.DeriveBrowserDigest(defaultSiteID, testBrowserRawA); payments.digest != want {
+		t.Fatalf("payment digest=%q, want derived %q", payments.digest, want)
+	}
+}
+
+// 缺凭据的支付请求在传输层就被拒绝：零值摘要不得进入资金路径。
+func TestStorefrontPayWithoutCookieIsForbidden(t *testing.T) {
+	payments := &fakeRechargePayments{}
+	resolver := &fakeOrderResolver{order: &orderdomain.Order{ID: 5001, OrderNo: "ORD-5001"}}
+
+	router := newStorefrontRouter(payments, resolver, fakeSaleGate{})
+	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/ORD-5001/pay", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if got := decodeOrderStatus(t, rec); got != http.StatusForbidden {
+		t.Fatalf("pay without cookie status=%d body=%s, want 403", got, rec.Body.String())
+	}
+	if payments.called {
+		t.Fatal("pay without cookie must not reach payment service")
 	}
 }
 

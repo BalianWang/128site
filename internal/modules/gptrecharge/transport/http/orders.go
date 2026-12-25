@@ -18,7 +18,7 @@ import (
 )
 
 // 默认站点标识；主站部署使用稳定非空租户，不接受浏览器自报。
-const defaultSiteID = "1"
+const defaultSiteID = gptcontract.DefaultTenantID
 
 // CheckoutOrderService 下单用例窄端口。
 type CheckoutOrderService interface {
@@ -27,7 +27,7 @@ type CheckoutOrderService interface {
 
 // RechargePaymentService 发起支付 / 主动查单用例窄端口。
 type RechargePaymentService interface {
-	StartRechargePayment(ctx context.Context, orderID uint, browserDigest []byte, accessVersion uint64) (paymentcontract.PaymentStart, error)
+	StartRechargePayment(ctx context.Context, orderID uint, browserDigest []byte) (paymentcontract.PaymentStart, error)
 	RecheckRechargePayment(ctx context.Context, paymentID uint) error
 	RecheckRechargePaymentByOrder(ctx context.Context, orderID uint) error
 }
@@ -138,10 +138,10 @@ func (h *StorefrontHandler) Browser(c *gin.Context) {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_browser_failed", err)
 		return
 	}
-	SetAccessCookie(c, digest, 0, secureCookie(c))
+	// 原值只进安全 Cookie，不进响应体：客户端无需持有浏览器凭据明文（缺陷 35）。
+	SetAccessCookie(c, raw, secureCookie(c))
 	response.Success(c, gin.H{
 		"csrf_token": csrf.Issue(h.secret, digest),
-		"browser":    raw,
 	})
 }
 
@@ -192,9 +192,8 @@ func (h *StorefrontHandler) CreateOrder(c *gin.Context) {
 		ginutil.RespondBindError(c, err)
 		return
 	}
-	actor := ActorFromCookie(c, defaultSiteID)
-	if actor.BrowserDigest == "" {
-		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)
+	actor, ok := requireActor(c, defaultSiteID)
+	if !ok {
 		return
 	}
 
@@ -243,8 +242,11 @@ func (h *StorefrontHandler) Pay(c *gin.Context) {
 	if !ok {
 		return
 	}
-	actor := ActorFromCookie(c, defaultSiteID)
-	start, err := h.payments.StartRechargePayment(c.Request.Context(), order.ID, []byte(actor.BrowserDigest), actor.AccessVersion)
+	actor, ok := requireActor(c, defaultSiteID)
+	if !ok {
+		return
+	}
+	start, err := h.payments.StartRechargePayment(c.Request.Context(), order.ID, []byte(actor.BrowserDigest))
 	if err != nil {
 		h.mapPaymentError(c, err)
 		return
@@ -280,7 +282,10 @@ func (h *StorefrontHandler) Challenge(c *gin.Context) {
 	if !ok {
 		return
 	}
-	actor := ActorFromCookie(c, defaultSiteID)
+	actor, ok := requireActor(c, defaultSiteID)
+	if !ok {
+		return
+	}
 	challenge, err := h.authorize.StartAuthorization(c.Request.Context(), order.ID, actor)
 	if err != nil {
 		h.mapAuthorizeError(c, err)
@@ -306,7 +311,10 @@ func (h *StorefrontHandler) PreviewGrant(c *gin.Context) {
 		ChallengeID string `json:"challenge_id"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	actor := ActorFromCookie(c, defaultSiteID)
+	actor, ok := requireActor(c, defaultSiteID)
+	if !ok {
+		return
+	}
 	target, err := h.authorize.PreviewGrant(c.Request.Context(), order.ID, actor,
 		strings.TrimSpace(req.ChallengeID), strings.TrimSpace(req.Ref))
 	if err != nil {
@@ -330,7 +338,10 @@ func (h *StorefrontHandler) ConfirmGrant(c *gin.Context) {
 		ChallengeID string `json:"challenge_id"`
 	}
 	_ = c.ShouldBindJSON(&req)
-	actor := ActorFromCookie(c, defaultSiteID)
+	actor, ok := requireActor(c, defaultSiteID)
+	if !ok {
+		return
+	}
 	if err := h.authorize.ConfirmGrant(c.Request.Context(), order.ID, actor, strings.TrimSpace(req.ChallengeID)); err != nil {
 		h.mapAuthorizeError(c, err)
 		return
@@ -349,7 +360,10 @@ func (h *StorefrontHandler) ChangeAccount(c *gin.Context) {
 	if !ok {
 		return
 	}
-	actor := ActorFromCookie(c, defaultSiteID)
+	actor, ok := requireActor(c, defaultSiteID)
+	if !ok {
+		return
+	}
 	if err := h.changes.RequestAccountChange(c.Request.Context(), order.ID, actor); err != nil {
 		h.mapAuthorizeError(c, err)
 		return

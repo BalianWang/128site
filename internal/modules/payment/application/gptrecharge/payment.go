@@ -23,9 +23,12 @@ import (
 )
 
 var (
-	ErrRechargeDisabled         = errors.New("gpt recharge payment disabled")
-	ErrRechargeInvalid          = errors.New("gpt recharge order invalid")
-	ErrRechargeChannel          = errors.New("gpt recharge channel not allowed")
+	ErrRechargeDisabled = errors.New("gpt recharge payment disabled")
+	ErrRechargeInvalid  = errors.New("gpt recharge order invalid")
+	ErrRechargeChannel  = errors.New("gpt recharge channel not allowed")
+	// ErrRechargeAccessVersion 表示"发起支付的浏览器不是该单的持有人"。
+	// 名字沿用历史（旧实现比的是访问版本），判定已改为站点 + 浏览器摘要（缺陷 35）：
+	// 版本只随任务转移自增，不参与任何鉴权。
 	ErrRechargeAccessVersion    = errors.New("gpt recharge access version mismatch")
 	ErrRechargeTxAdapterMissing = errors.New("gpt recharge transaction adapter missing")
 	ErrRechargeAttemptConflict  = errors.New("gpt recharge attempt conflict")
@@ -87,7 +90,11 @@ func (s *Service) PaymentCreatorReady() bool {
 var newRechargeGatewayOrderNo = func() string { return serial.Generate("RGP") }
 
 // StartRechargePayment 为指定充值父单发起（或复用）一笔支付尝试。
-func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browserDigest []byte, accessVersion uint64) (paymentcontract.PaymentStart, error) {
+//
+// 归属校验只认浏览器摘要（由服务端按站点派生后传入）：缺陷 35 指出这里曾拿
+// 任务 CAS 版本（task.Version，提交代次）当访问版本比对，既拦不住越权，也会把
+// 合法持单人挡在门外。
+func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browserDigest []byte) (paymentcontract.PaymentStart, error) {
 	if !s.cfg.Enabled {
 		return paymentcontract.PaymentStart{}, ErrRechargeDisabled
 	}
@@ -162,7 +169,10 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 		default:
 			return ErrRechargeInvalid
 		}
-		if task.Version != accessVersion {
+		// 资金路径 fail-closed：没有摘要（传输层漏拦截）或摘要不符一律拒绝，
+		// 绝不让零值摘要撞上库里摘要为空的脏数据而放行。
+		actorDigest := strings.TrimSpace(string(browserDigest))
+		if actorDigest == "" || task.BrowserDigest != actorDigest {
 			return ErrRechargeAccessVersion
 		}
 
@@ -171,7 +181,7 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 			return ErrRechargeInvalid
 		}
 		skuCode, _ := items[0].SKUSnapshotJSON["sku_code"].(string)
-		slot := gptcontract.PendingSlotDigest(task.TenantID, string(browserDigest), strings.ToUpper(strings.TrimSpace(skuCode)))
+		slot := gptcontract.PendingSlotDigest(task.TenantID, actorDigest, strings.ToUpper(strings.TrimSpace(skuCode)))
 		if task.PendingSlot == nil || *task.PendingSlot != slot {
 			return ErrRechargeInvalid
 		}

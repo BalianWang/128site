@@ -15,6 +15,7 @@ import (
 	producthttp "github.com/dujiao-next/internal/modules/catalog/product/transport/http"
 	contenttransport "github.com/dujiao-next/internal/modules/content/transport/http"
 	giftcardtransport "github.com/dujiao-next/internal/modules/giftcard/transport/http"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gpthttp "github.com/dujiao-next/internal/modules/gptrecharge/transport/http"
 	userauthtransport "github.com/dujiao-next/internal/modules/identity/userauth/transport/http"
 	memberleveltransport "github.com/dujiao-next/internal/modules/memberlevel/transport/http"
@@ -179,7 +180,7 @@ func registerStorefrontRoutes(
 	// 关闭总开关仍会装配：存量订单仍要能查看与核对，新收款由开售闸门拒绝。
 	gptRecharge := gptrechargebootstrap.New(c)
 	if gptRecharge.Storefront != nil && gptRecharge.Access != nil {
-		csrf := middleware.RechargeCsrfMiddleware(cfg.GptRecharge.CSRFTokenSecret(cfg.App.SecretKey))
+		csrf := middleware.RechargeCsrfMiddleware(cfg.GptRecharge.CSRFTokenSecret(cfg.App.SecretKey), gptcontract.DefaultTenantID)
 		rechargeLimiter := middleware.RateLimitMiddleware(redisClient, guestWriteRule, middleware.KeyByIP)
 		gpthttp.RegisterStorefrontRoutes(storefront, gptRecharge.Storefront, gptRecharge.Access, csrf, rechargeLimiter)
 	}

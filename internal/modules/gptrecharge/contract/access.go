@@ -1,13 +1,64 @@
 package contract
 
-import "time"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+	"time"
+)
 
-// Actor 是本次请求的访问主体，由服务端从安全 Cookie / 访问凭据解析。
+// 匿名浏览器访问凭据的共享定义。传输层（读写 Cookie）与 CSRF 中间件（按凭据
+// 派生令牌）必须用同一套规则解析 Cookie，否则两边对"这个请求是谁"的判断会分叉
+// （缺陷 35 顺带收口：此前中间件自己按 `摘要|版本` 拆分，与传输层各写一套）。
+const (
+	// AccessCookieName 是匿名浏览器访问凭据 Cookie 名。
+	AccessCookieName = "gpt_recharge_access"
+	// BrowserCookiePrefix 标识 Cookie 里放的是浏览器随机原值而不是落库摘要：
+	// 两者都是 64 位十六进制，靠前缀区分，避免把摘要当原值二次派生后静默失权。
+	BrowserCookiePrefix = "b1."
+	// DefaultTenantID 是单站点部署下的站点标识。Cookie 摘要与订单归属都按它绑定，
+	// 因此传输层与 CSRF 中间件必须取同一个值。
+	DefaultTenantID = "1"
+)
+
+// DeriveBrowserDigest 由站点与浏览器随机原值派生落库摘要。请求侧只持有原值：
+// 服务端每次按本站点重新派生，库中的摘要因此不能直接当凭据使用（缺陷 35）。
+func DeriveBrowserDigest(tenantID, raw string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(tenantID) + "|" + strings.TrimSpace(raw)))
+	return hex.EncodeToString(sum[:])
+}
+
+// ParseBrowserCookieValue 解析访问凭据 Cookie 值，返回浏览器随机原值。
+// 只接受 `b1.` + 64 位小写十六进制；旧格式（摘要|版本）、无前缀原值与任意自造值
+// 一律拒绝：无法区分原值与摘要时 fail-closed。
+func ParseBrowserCookieValue(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	if !strings.HasPrefix(value, BrowserCookiePrefix) {
+		return "", false
+	}
+	raw := strings.TrimSpace(strings.TrimPrefix(value, BrowserCookiePrefix))
+	if len(raw) != 64 {
+		return "", false
+	}
+	for _, r := range raw {
+		switch {
+		case r >= '0' && r <= '9', r >= 'a' && r <= 'f':
+		default:
+			return "", false
+		}
+	}
+	return raw, true
+}
+
+// Actor 是本次请求的访问主体，由服务端从安全 Cookie 解析。
 // 订单号、联系方式、支付跳转参数与浏览器自报值都不构成访问权依据。
+//
+// 身份 = 站点 + 浏览器摘要。访问版本不在这里：版本是单笔任务内部的状态
+// （权限转移 / 挑战重签的 CAS 条件），一个站点级 Cookie 装不下多笔订单各自的
+// 版本，把它当请求侧身份会让"找回一单就把别的单挡在门外"（缺陷 35）。
 type Actor struct {
 	TenantID      string
 	BrowserDigest string
-	AccessVersion uint64
 }
 
 // SafeSummary 是充值单对外只暴露的安全摘要；未验证访问权时不返回详情。
@@ -30,8 +81,9 @@ type SafeSummary struct {
 	TargetMasked   string     `json:"target_masked,omitempty"`
 }
 
-// RecoveryResult 是找回成功后的会话结果：父订单 ID 与提升后的访问版本，
-// 传输层据此刷新目标设备访问 Cookie。
+// RecoveryResult 是找回成功后的回执：父订单 ID 与提升后的访问版本。
+// 版本只用于回执与审计——身份已由目标浏览器自带的 Cookie 摘要接管，
+// 传输层不再改写 Cookie，也不按版本放行或拒绝（缺陷 35）。
 type RecoveryResult struct {
 	OrderID       uint   `json:"order_id"`
 	AccessVersion uint64 `json:"access_version"`

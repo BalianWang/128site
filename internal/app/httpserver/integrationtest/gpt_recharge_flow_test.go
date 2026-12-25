@@ -893,7 +893,7 @@ func TestRechargeEndToEnd(t *testing.T) {
 			RecoverySecret: flowRechargeSecret,
 		})
 
-		actorA := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+		actorA := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
 		code, err := accessSvc.IssueRecoveryCode(*task.ParentOrderID, actorA)
 		require.NoError(t, err)
 		require.GreaterOrEqual(t, len(code), 32)
@@ -936,23 +936,26 @@ func TestRechargeEndToEnd(t *testing.T) {
 		winnerDigest := reloaded.BrowserDigest
 		require.Equal(t, uint64(1), reloaded.AccessVersion, "access version advances exactly once")
 
-		// 旧设备 Cookie 与未赢设备都不能再读取该单。
+		// 未赢设备的摘要没有写进任务：它读不到，旧设备 A 也失权。
+		// 缺陷 35：鉴权只认站点 + 浏览器摘要，版本不再参与判定，因此 A 携带任何版本都被拒。
+		loserDigest := "digest-B"
+		if winnerDigest == "digest-B" {
+			loserDigest = "digest-C"
+		}
 		for _, denied := range []gptcontract.Actor{
-			{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0},
-			{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 1},
-			{TenantID: task.TenantID, BrowserDigest: "digest-B", AccessVersion: 0},
-			{TenantID: task.TenantID, BrowserDigest: "digest-C", AccessVersion: 0},
+			{TenantID: task.TenantID, BrowserDigest: "digest-A"},
+			{TenantID: task.TenantID, BrowserDigest: "digest-A"},
+			{TenantID: task.TenantID, BrowserDigest: loserDigest},
 		} {
 			_, err := accessSvc.ReadOrder(*task.ParentOrderID, denied)
 			require.ErrorIs(t, err, gptapplication.ErrAccessDenied, "stale/non-winner cookie must be denied: %+v", denied)
 		}
-		// 唯一赢家持有新版本可读取。
+		// 唯一赢家可读取：请求侧不携带任何版本，身份只由站点 + 摘要决定（缺陷 35）。
 		_, err = accessSvc.ReadOrder(*task.ParentOrderID, gptcontract.Actor{
 			TenantID:      task.TenantID,
 			BrowserDigest: winnerDigest,
-			AccessVersion: 1,
 		})
-		require.NoError(t, err)
+		require.NoError(t, err, "winner must read with digest only")
 	})
 
 	// 故障注入 ①：上游已收包但 UUID 丢失 → 任务转人工复核，零交付、零退款、卡仍预留。
