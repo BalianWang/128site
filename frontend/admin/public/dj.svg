@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
-  <mask id="plus-cut">
-    <rect width="512" height="512" fill="#ffffff"/>
-    <path d="M178 248 H334 M256 170 V326" fill="none" stroke="#000000" stroke-width="30" stroke-linecap="round"/>
-  </mask>
-  <g fill="#000000" mask="url(#plus-cut)">
-    <path d="M256 68 L120 110 Q100 117 100 148 L104 250 C106 300 116 344 142 378 C178 412 238 432 256 446 C274 432 334 412 370 378 C396 344 406 300 408 250 L412 148 Q412 117 392 110 Z" stroke="#000000" stroke-width="30" stroke-linejoin="round" stroke-linecap="round"/>
-  </g>
-</svg>
