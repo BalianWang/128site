@@ -183,10 +183,9 @@ func (s *Service) RecoverOrphanReceipts(ctx context.Context) error {
 			if s.verifier == nil {
 				continue
 			}
-			raw := jsonmap.JSON{
-				"merchant_id":  payment.ProviderPayload["merchant_id"],
-				"epay_version": payment.ProviderPayload["epay_version"],
-				"gateway_url":  s.cfg.MerchantBaseURL,
+			raw, err := s.channelQueryConfig(payment)
+			if err != nil {
+				continue
 			}
 			evidence, err := s.verifier.QueryRecharge(ctx, raw, payment.GatewayOrderNo)
 			if err != nil {
@@ -227,24 +226,11 @@ func (s *Service) RecheckRechargePayment(ctx context.Context, paymentID uint) er
 		attempt.ChannelType != constants.PaymentChannelTypeAlipay {
 		return ErrRechargeChannelMismatch
 	}
-	if s.channelStore != nil {
-		channel, err := s.channelStore.GetByID(attempt.ChannelID)
-		if err != nil {
-			return ErrRechargeChannel
-		}
-		// 渠道停用只代表不能再下新单；已发生的支付尝试仍必须能按原渠道身份核对，
-		// 否则停用渠道等于把在途款挡在门外（缺陷 14）。类型不符仍是硬拒绝。
-		if channel == nil ||
-			channel.ProviderType != constants.PaymentProviderEpay ||
-			channel.ChannelType != constants.PaymentChannelTypeAlipay {
-			return ErrRechargeChannelMismatch
-		}
-	}
-
-	raw := jsonmap.JSON{
-		"merchant_id":  snapshotString(attempt, "merchant_id"),
-		"epay_version": snapshotString(attempt, "epay_version"),
-		"gateway_url":  s.cfg.MerchantBaseURL,
+	// 渠道停用只代表不能再下新单；已发生的支付尝试仍必须能按原渠道身份核对，
+	// 否则停用渠道等于把在途款挡在门外（缺陷 14）。类型不符仍是硬拒绝。
+	raw, err := s.channelQueryConfig(attempt)
+	if err != nil {
+		return err
 	}
 	evidence, err := s.verifier.QueryRecharge(ctx, raw, attempt.GatewayOrderNo)
 	if err != nil {
@@ -276,6 +262,62 @@ func (s *Service) RecheckRechargePaymentByOrder(ctx context.Context, orderID uin
 		return ErrRechargeAttemptNotFound
 	}
 	return s.RecheckRechargePayment(ctx, targetID)
+}
+
+// channelQueryConfig 按原尝试绑定的渠道载入完整易支付网关配置，供主动查单复用。
+//
+// 查单与建单必须是同一份渠道身份：商户号、接口版本、商户密钥 / 平台公钥、网关地址
+// 与回调地址都参与签名校验。只拼商户号与版本会让真实适配器在发请求前就因缺 key
+// 校验失败，漏通知、超时恢复、过期前复核与孤儿补偿全部退化为静默跳过（缺陷 04）。
+// 返回渠道配置的副本，密钥只交给支付网关适配器，不进入充值商户请求与日志。
+func (s *Service) channelQueryConfig(attempt *paymentdomain.Payment) (jsonmap.JSON, error) {
+	if s.channelStore == nil || attempt == nil {
+		return nil, ErrRechargeChannel
+	}
+	channel, err := s.channelStore.GetByID(attempt.ChannelID)
+	if err != nil {
+		return nil, ErrRechargeChannel
+	}
+	if channel == nil {
+		return nil, ErrRechargeChannel
+	}
+	// 尝试被记在这个渠道上，却拿不到同类型渠道：宁可拒查，也不要用别的网关身份去问。
+	if !strings.EqualFold(channel.ProviderType, constants.PaymentProviderEpay) ||
+		!strings.EqualFold(channel.ChannelType, constants.PaymentChannelTypeAlipay) ||
+		channel.ProviderType != attempt.ProviderType ||
+		channel.ChannelType != attempt.ChannelType {
+		return nil, ErrRechargeChannelMismatch
+	}
+	// 签名密钥属于具体商户与版本：快照与当前渠道不一致说明尝试不是这份配置签发的，
+	// 用当前密钥去查会验签失败或问到别的商户，一律拒查。
+	merchantID := channelConfigString(channel.ConfigJSON, "merchant_id")
+	channelVersion := channelConfigString(channel.ConfigJSON, "epay_version")
+	if merchantID == "" || channelVersion != strings.TrimSpace(s.cfg.EpayVersion) {
+		return nil, ErrRechargeChannel
+	}
+	if snapshot := snapshotString(attempt, "merchant_id"); snapshot != "" && snapshot != merchantID {
+		return nil, ErrRechargeChannelMismatch
+	}
+	if snapshot := snapshotString(attempt, "epay_version"); snapshot != "" && snapshot != channelVersion {
+		return nil, ErrRechargeChannelMismatch
+	}
+	if channelConfigString(channel.ConfigJSON, "gateway_url") == "" {
+		// 网关地址缺失时不能回退到充值商户地址：那是上游供货地址，不是支付网关。
+		return nil, ErrRechargeChannel
+	}
+	raw := make(jsonmap.JSON, len(channel.ConfigJSON))
+	for key, value := range channel.ConfigJSON {
+		raw[key] = value
+	}
+	return raw, nil
+}
+
+func channelConfigString(config jsonmap.JSON, key string) string {
+	if config == nil {
+		return ""
+	}
+	value, _ := config[key].(string)
+	return strings.TrimSpace(value)
 }
 
 // validateRechargeReceiptFacts 校验证据除交易号以外的硬事实：商户 / 网关单号 / 支付类型 /

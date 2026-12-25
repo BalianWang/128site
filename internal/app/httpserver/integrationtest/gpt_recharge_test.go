@@ -33,8 +33,11 @@ import (
 	"github.com/dujiao-next/internal/modules/identity/jwttoken"
 	orderapp "github.com/dujiao-next/internal/modules/order/application"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
+	gptrechargeapp "github.com/dujiao-next/internal/modules/payment/application/gptrecharge"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
+	"github.com/dujiao-next/internal/modules/payment/infrastructure/gateway/epay"
+	"github.com/dujiao-next/internal/modules/payment/infrastructure/rechargecreator"
 	"github.com/dujiao-next/internal/platform/database/gormdb"
 	"github.com/dujiao-next/internal/shared/csrf"
 	"github.com/dujiao-next/internal/shared/jsonmap"
@@ -1008,4 +1011,243 @@ func TestRechargePayThroughRealContainerUsesSingleAttempt(t *testing.T) {
 	require.Len(t, attempts, 1, "双击不得产生第二条支付尝试")
 	require.Equal(t, gatewayNo, attempts[0].GatewayOrderNo)
 	require.NotEmpty(t, attempts[0].PayURL, "链接必须回写到这条尝试")
+}
+
+// configStrictEpayGateway 是"按真实适配器口径校验配置"的本地假网关（缺陷 04）：
+// 查单前用真实易支付适配器的 ParseConfig + ValidateConfig 校验收到的配置，
+// 配置不完整（缺商户密钥 / 回调地址 / 网关地址）就直接失败，等价于真实适配器
+// 发请求前的行为。
+type configStrictEpayGateway struct {
+	mu      sync.Mutex
+	queries int
+	raw     jsonmap.JSON
+}
+
+func (g *configStrictEpayGateway) Type() string                              { return constants.PaymentProviderEpay }
+func (g *configStrictEpayGateway) ValidateConfig(jsonmap.JSON, string) error { return nil }
+
+func (g *configStrictEpayGateway) VerifyRecharge(jsonmap.JSON, map[string][]string) (paymentcontract.EpayEvidence, error) {
+	return paymentcontract.EpayEvidence{}, nil
+}
+
+func (g *configStrictEpayGateway) QueryRecharge(_ context.Context, raw jsonmap.JSON, gatewayNo string) (paymentcontract.EpayEvidence, error) {
+	cfg, err := epay.ParseConfig(raw)
+	if err != nil {
+		return paymentcontract.EpayEvidence{}, err
+	}
+	if err := epay.ValidateConfig(cfg); err != nil {
+		return paymentcontract.EpayEvidence{}, err
+	}
+	g.mu.Lock()
+	g.queries++
+	g.raw = raw
+	g.mu.Unlock()
+	return paymentcontract.EpayEvidence{
+		MerchantID:     strings.TrimSpace(cfg.MerchantID),
+		GatewayOrderNo: gatewayNo,
+		TradeNo:        "T-Q-CONFIG",
+		PaymentType:    constants.PaymentChannelTypeAlipay,
+		AmountRaw:      "100.00",
+		Currency:       "CNY",
+		Source:         paymentcontract.EpayEvidenceSourceQuery,
+		ProofKind:      paymentcontract.EpayProofQueryKeyAuthenticated,
+		Status:         constants.EpayTradeStatusSuccess,
+	}, nil
+}
+
+func (g *configStrictEpayGateway) CreatePayment(_ context.Context, _ jsonmap.JSON, input paymentcontract.GatewayCreateInput) (*paymentcontract.GatewayCreateResult, error) {
+	// 与真实易支付一致：建单即返回渠道交易号，后续查单必须回报同一个交易号。
+	return &paymentcontract.GatewayCreateResult{
+		RedirectURL: "https://epay.example.com/pay/" + input.OrderNo,
+		ProviderRef: "T-Q-CONFIG",
+	}, nil
+}
+
+func (g *configStrictEpayGateway) snapshot() (int, jsonmap.JSON) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.queries, g.raw
+}
+
+// TestRechargeRecheckUsesChannelGatewayConfig 守住缺陷 04：真实容器里的主动查单必须
+// 带着原渠道的完整网关配置（含签名密钥与回调地址）出去，真实适配器口径校验通过并完成归属。
+func TestRechargeRecheckUsesChannelGatewayConfig(t *testing.T) {
+	originalDB, originalLog := gormdb.DB, logger.L
+	t.Cleanup(func() { gormdb.DB, logger.L = originalDB, originalLog })
+	logger.L = zap.NewNop()
+	require.NoError(t, gormdb.InitDB("sqlite", ":memory:", gormdb.DBPoolConfig{MaxOpenConns: 1, MaxIdleConns: 1}, "release"))
+	sqlDB, err := gormdb.DB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	require.NoError(t, migrations.AutoMigrate())
+
+	product := productdomain.Product{
+		ID:              1002,
+		Slug:            "gpt-recharge-plus-query",
+		TitleJSON:       jsonmap.JSON{"zh": "PLUS"},
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		IsActive:        true,
+	}
+	require.NoError(t, gormdb.DB.Create(&product).Error)
+	sku := productdomain.ProductSKU{
+		ProductID:        1002,
+		SKUCode:          "PLUS",
+		PriceAmount:      money.FromDecimal(decimal.NewFromInt(100)),
+		CostPriceAmount:  money.FromDecimal(decimal.NewFromInt(50)),
+		IsActive:         true,
+		ManualStockTotal: constants.ManualStockUnlimited,
+	}
+	require.NoError(t, gormdb.DB.Create(&sku).Error)
+	fp, keyVer := "query-fp-plus", "v1"
+	card := cardsecretdomain.Secret{
+		ProductID:   1002,
+		SKUID:       sku.ID,
+		Secret:      "query-sealed-plus-1",
+		Status:      cardsecretdomain.StatusAvailable,
+		Purpose:     cardsecretdomain.PurposeRecharge,
+		Fingerprint: &fp,
+		KeyVersion:  &keyVer,
+		CreatedAt:   time.Now(),
+		UpdatedAt:   time.Now(),
+	}
+	require.NoError(t, gormdb.DB.Create(&card).Error)
+
+	channel := paymentdomain.PaymentChannel{
+		Name:            "易支付支付宝",
+		ProviderType:    constants.PaymentProviderEpay,
+		ChannelType:     constants.PaymentChannelTypeAlipay,
+		InteractionMode: constants.PaymentInteractionRedirect,
+		ConfigJSON: jsonmap.JSON{
+			"merchant_id":  "merchant-001",
+			"epay_version": "v1",
+			"merchant_key": "channel-merchant-key-001",
+			"gateway_url":  "https://gw.epay.example.net",
+			"notify_url":   "https://shop.example.com/api/v1/payments/epay/notify?channel=9",
+			"return_url":   "https://shop.example.com/recharge/return",
+		},
+		IsActive:  true,
+		CreatedAt: time.Now(),
+		UpdatedAt: time.Now(),
+	}
+	require.NoError(t, gormdb.DB.Create(&channel).Error)
+
+	cfg := &config.Config{}
+	cfg.App.SecretKey = "integration-test-secret-key-with-32-bytes-long"
+	cfg.JWT.SecretKey = "integration-test-jwt-secret-key-with-32-bytes-long"
+	cfg.GptRecharge.Enabled = true
+	cfg.GptRecharge.ProductID = "1002"
+	cfg.GptRecharge.MerchantBaseURL = "https://pay.example.com"
+	cfg.GptRecharge.MerchantAPIKey = "test-merchant-key"
+	cfg.GptRecharge.EpayVersion = "v1"
+	cfg.GptRecharge.EpayChannelID = channel.ID
+	cfg.GptRecharge.AESSecret = "integration-aes-secret-0123456789abcdef01234567"
+	cfg.GptRecharge.ContactIndexSecret = "integration-index-secret-0123456789abcdef01"
+	cfg.GptRecharge.RecoveryCodeSecret = "integration-recovery-secret-0123456789abcdef"
+
+	c, err := container.NewContainer(cfg)
+	require.NoError(t, err)
+	gateway := &configStrictEpayGateway{}
+	c.PaymentProviderRegistry.Register(constants.PaymentProviderEpay, "", gateway)
+	require.NoError(t, gptrechargebootstrap.Assemble(c))
+
+	c.OrderService = orderapp.NewOrderService(orderapp.OrderServiceOptions{
+		OrderStore:         c.OrderStore,
+		ProductStore:       c.ProductRepo,
+		ProductSKUStore:    c.ProductSKURepo,
+		Queue:              &enabledOfflineQueue{},
+		SettingService:     c.SettingService,
+		RiskControlService: c.OrderRiskControlService,
+		RechargeProductID:  1002,
+	})
+	c.GptRechargeReconcile = gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+		Store:          c.GptRechargeStore,
+		Coordinator:    &freshSaleCoordinator{alive: time.Now().UTC()},
+		Alerts:         noopAlert{},
+		AuthCapability: readyAuthContract{},
+	})
+
+	engine := httpserver.SetupRouter(c.Config, c)
+
+	browserRec := httptest.NewRecorder()
+	engine.ServeHTTP(browserRec, httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/browser", nil))
+	require.Equal(t, http.StatusOK, browserRec.Code, "browser body=%s", browserRec.Body.String())
+	var browserBody struct {
+		Data struct {
+			CSRFToken string `json:"csrf_token"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(browserRec.Body.Bytes(), &browserBody))
+	var cookie string
+	for _, ck := range browserRec.Result().Cookies() {
+		if ck.Name == gpthttp.AccessCookieName {
+			cookie = ck.Value
+		}
+	}
+	require.NotEmpty(t, cookie)
+
+	orderReq := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/orders", strings.NewReader(`{"sku":"PLUS","contact":"buyer@example.com"}`))
+	orderReq.Header.Set("Content-Type", "application/json")
+	orderReq.AddCookie(&http.Cookie{Name: gpthttp.AccessCookieName, Value: cookie})
+	orderReq.Header.Set(csrf.TokenHeader, browserBody.Data.CSRFToken)
+	orderReq.Header.Set("Idempotency-Key", "rk-query-1")
+	orderRec := httptest.NewRecorder()
+	engine.ServeHTTP(orderRec, orderReq)
+	require.Equal(t, http.StatusOK, orderRec.Code, "order body=%s", orderRec.Body.String())
+	var orderBody struct {
+		Data struct {
+			OrderID uint   `json:"order_id"`
+			OrderNo string `json:"order_no"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(orderRec.Body.Bytes(), &orderBody))
+	require.NotZero(t, orderBody.Data.OrderID)
+
+	payReq := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/gpt-recharge/orders/%s/pay", orderBody.Data.OrderNo), nil)
+	payReq.AddCookie(&http.Cookie{Name: gpthttp.AccessCookieName, Value: cookie})
+	payReq.Header.Set(csrf.TokenHeader, browserBody.Data.CSRFToken)
+	payRec := httptest.NewRecorder()
+	engine.ServeHTTP(payRec, payReq)
+	require.Equal(t, http.StatusOK, payRec.Code, "pay body=%s", payRec.Body.String())
+
+	var attempts []paymentdomain.Payment
+	require.NoError(t, gormdb.DB.Where("order_id = ?", orderBody.Data.OrderID).Find(&attempts).Error)
+	require.Len(t, attempts, 1)
+
+	// 容器构造时验款器取自注册表里的真实适配器；这里换成"按真实适配器口径校验配置"
+	// 的本地假网关，等价于真实适配器发请求前的配置校验，且离线可跑。
+	creator, err := rechargecreator.New(rechargecreator.Options{
+		Payments: c.PaymentStore,
+		Channels: c.PaymentChannelStore,
+		Orders:   c.OrderStore,
+		Registry: c.PaymentProviderRegistry,
+	})
+	require.NoError(t, err)
+	c.GptRechargeService = gptrechargeapp.NewService(gptrechargeapp.Options{
+		Config: gptrechargeapp.Config{
+			Enabled:         true,
+			ProductID:       "1002",
+			EpayChannelID:   channel.ID,
+			EpayVersion:     "v1",
+			MerchantBaseURL: cfg.GptRecharge.MerchantBaseURL,
+		},
+		PaymentStore: c.PaymentStore,
+		ChannelStore: c.PaymentChannelStore,
+		Creator:      creator,
+		Verifier:     gateway,
+	})
+
+	require.NoError(t, c.GptRechargeService.RecheckRechargePayment(context.Background(), attempts[0].ID))
+	queries, raw := gateway.snapshot()
+	require.Equal(t, 1, queries, "主动查单必须真的外呼一次")
+	require.Equal(t, "https://gw.epay.example.net", raw["gateway_url"], "查单必须用渠道网关地址，而不是充值商户地址")
+	require.Equal(t, "channel-merchant-key-001", raw["merchant_key"], "查单必须带渠道商户密钥")
+	require.Equal(t, "https://shop.example.com/api/v1/payments/epay/notify?channel=9", raw["notify_url"])
+
+	var reloaded paymentdomain.Payment
+	require.NoError(t, gormdb.DB.First(&reloaded, attempts[0].ID).Error)
+	require.Equal(t, constants.PaymentStatusSuccess, reloaded.Status, "查单命中后必须完成归属")
+	for _, key := range []string{"merchant_key", "private_key", "platform_public_key"} {
+		_, has := reloaded.ProviderPayload[key]
+		require.False(t, has, "支付尝试快照不得保存 %s", key)
+	}
 }

@@ -386,10 +386,10 @@ func (s *Service) recoverAmbiguous(ctx context.Context, attempt *paymentdomain.P
 	if s.verifier == nil {
 		return toPaymentStart(attempt, true), nil
 	}
-	raw := jsonmap.JSON{
-		"merchant_id":  attempt.ProviderPayload["merchant_id"],
-		"epay_version": attempt.ProviderPayload["epay_version"],
-		"gateway_url":  s.cfg.MerchantBaseURL,
+	raw, err := s.channelQueryConfig(attempt)
+	if err != nil {
+		// 拿不到原渠道的完整网关配置就无法在服务端确认这笔款，保持处理中并等回调。
+		return toPaymentStart(attempt, true), nil
 	}
 	evidence, err := s.verifier.QueryRecharge(ctx, raw, attempt.GatewayOrderNo)
 	if err != nil {
