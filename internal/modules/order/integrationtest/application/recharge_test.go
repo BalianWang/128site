@@ -20,6 +20,8 @@ import (
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 	promotioncontract "github.com/dujiao-next/internal/modules/promotion/contract"
 	promotiondomain "github.com/dujiao-next/internal/modules/promotion/domain"
+	settingsapp "github.com/dujiao-next/internal/modules/settings/application"
+	"github.com/dujiao-next/internal/testkit/memorysettings"
 
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	productgormstore "github.com/dujiao-next/internal/modules/catalog/product/store/gormstore"
@@ -71,6 +73,14 @@ type rechargeFixture struct {
 
 func newRechargeFixture(t *testing.T, expireMinutes int, risk orderriskcontract.Controller, store ordercontract.Store) rechargeFixture {
 	t.Helper()
+	return newRechargeFixtureWithSettings(t, expireMinutes, risk, store, nil)
+}
+
+// newRechargeFixtureWithSettings 与 newRechargeFixture 相同，但可注入站点设置服务，
+// 用于验证"官网币种被改成非 CNY 时整条收款链路停卖"（缺陷 N20）。
+func newRechargeFixtureWithSettings(t *testing.T, expireMinutes int, risk orderriskcontract.Controller,
+	store ordercontract.Store, settings *settingsapp.Service) rechargeFixture {
+	t.Helper()
 	db := setupRechargeCheckoutDB(t)
 
 	product := productdomain.Product{
@@ -119,7 +129,11 @@ func newRechargeFixture(t *testing.T, expireMinutes int, risk orderriskcontract.
 		ExpireMinutes:      expireMinutes,
 		RechargeProductID:  product.ID,
 		RiskControlService: risk,
+		SettingService:     settings,
 	})
+	// 下单现在要求收款资格成立（缺陷 N20）：夹具注入放行替身，接线是否真的接上
+	// 由 bootstrap 与 httpserver 的装配测试盯住。
+	svc.SetRechargeCollectability(allowRechargeCollectability{})
 	return rechargeFixture{
 		db:       db,
 		svc:      svc,
@@ -854,6 +868,7 @@ func TestRechargeCheckout(t *testing.T) {
 			Queue:             base.queue,
 			RechargeProductID: base.product.ID,
 		})
+		svc.SetRechargeCollectability(allowRechargeCollectability{})
 		base.addInternalCard(t, "PLUS", "fp-plus-1")
 
 		_, err := svc.CreateRechargeOrder(base.checkoutInput("PLUS", "req-noadapter-1", "buyer@example.com"))
@@ -1081,4 +1096,68 @@ func (noopPromotionRepo) Update(p *promotiondomain.Promotion) error { return nil
 func (noopPromotionRepo) Delete(id uint) error                      { return nil }
 func (noopPromotionRepo) List(filter promotioncontract.ListFilter) ([]promotiondomain.Promotion, int64, error) {
 	return nil, 0, nil
+}
+
+// allowRechargeCollectability 收款资格替身：默认放行，用例可按需换实现验证拒绝分支。
+type allowRechargeCollectability struct{}
+
+// RechargeCollectable 永远报告可收款。
+func (allowRechargeCollectability) RechargeCollectable(decimal.Decimal) error { return nil }
+
+// rejectRechargeCollectability 模拟支付渠道停用 / 配置不全。
+type rejectRechargeCollectability struct{}
+
+// RechargeCollectable 永远报告收不到钱。
+func (rejectRechargeCollectability) RechargeCollectable(decimal.Decimal) error {
+	return errors.New("channel disabled")
+}
+
+// TestRechargeCheckoutStopsWhenNotCollectable 缺陷 N20：收款资格不成立时必须在下单前
+// 停卖——不能先占卡落单，再让买家在付款时才发现收不到钱。
+func TestRechargeCheckoutStopsWhenNotCollectable(t *testing.T) {
+	t.Run("channel_not_collectable", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-n20-channel")
+		f.svc.SetRechargeCollectability(rejectRechargeCollectability{})
+		_, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-n20-channel", "buyer@example.com"))
+		if !errors.Is(err, ErrRechargeUnavailable) {
+			t.Fatalf("err=%v, want ErrRechargeUnavailable", err)
+		}
+		if n := f.countOrders(t); n != 0 {
+			t.Fatalf("uncollectable checkout must not create orders, got %d", n)
+		}
+		if cards := f.reservedCards(t); len(cards) != 0 {
+			t.Fatalf("uncollectable checkout must not reserve cards, got %d", len(cards))
+		}
+	})
+
+	t.Run("missing_collectability_port", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-n20-port")
+		f.svc.SetRechargeCollectability(nil)
+		_, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-n20-port", "buyer@example.com"))
+		if !errors.Is(err, ErrRechargeUnavailable) {
+			t.Fatalf("err=%v, want ErrRechargeUnavailable (port missing must fail closed)", err)
+		}
+		if n := f.countOrders(t); n != 0 {
+			t.Fatalf("uncollectable checkout must not create orders, got %d", n)
+		}
+	})
+
+	t.Run("site_currency_not_cny", func(t *testing.T) {
+		repo := memorysettings.New()
+		repo.Values[constants.SettingKeySiteConfig] = jsonmap.JSON{"currency": "USD"}
+		f := newRechargeFixtureWithSettings(t, 15, nil, nil, settingsapp.NewService(repo))
+		f.addInternalCard(t, "PLUS", "fp-n20-currency")
+		_, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-n20-currency", "buyer@example.com"))
+		if !errors.Is(err, ErrRechargeUnavailable) {
+			t.Fatalf("err=%v, want ErrRechargeUnavailable (site currency USD)", err)
+		}
+		if n := f.countOrders(t); n != 0 {
+			t.Fatalf("non-CNY checkout must not create orders, got %d", n)
+		}
+		if cards := f.reservedCards(t); len(cards) != 0 {
+			t.Fatalf("non-CNY checkout must not reserve cards, got %d", len(cards))
+		}
+	})
 }

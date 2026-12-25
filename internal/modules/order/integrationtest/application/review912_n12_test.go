@@ -28,7 +28,7 @@ import (
 // 模拟"下架重启（0）"与"后台换成另一个商品（≠ 原 ID）"两种当前可售配置。
 func rechargeServiceWithProduct(t *testing.T, f rechargeFixture, productID uint) *OrderService {
 	t.Helper()
-	return NewOrderService(OrderServiceOptions{
+	svc := NewOrderService(OrderServiceOptions{
 		OrderStore:        ordergormstore.New(f.db, "test-guest-credential-secret-with-32-bytes"),
 		ProductStore:      productgormstore.NewProductStore(f.db),
 		ProductSKUStore:   productgormstore.NewSKUStore(f.db),
@@ -37,6 +37,8 @@ func rechargeServiceWithProduct(t *testing.T, f rechargeFixture, productID uint)
 		ExpireMinutes:     15,
 		RechargeProductID: productID,
 	})
+	svc.SetRechargeCollectability(allowRechargeCollectability{})
+	return svc
 }
 
 // expireOrder 把父单与子单的到期时间推到过去，等价于排队消息送达时的超时关单。
@@ -230,6 +232,7 @@ func TestReAuditCheckoutRequiresSKULockPort(t *testing.T) {
 		ExpireMinutes:     15,
 		RechargeProductID: f.product.ID,
 	})
+	svc.SetRechargeCollectability(allowRechargeCollectability{})
 	if _, err := svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-n13-nolock", "buyer@example.com")); !errors.Is(err, ErrRechargeTxAdapterMissing) {
 		t.Fatalf("missing SKU lock port must fail closed, got %v", err)
 	}
@@ -290,6 +293,7 @@ func TestReAuditCheckoutRejectsRecodedPlan(t *testing.T) {
 				ExpireMinutes:     15,
 				RechargeProductID: f.product.ID,
 			})
+			svc.SetRechargeCollectability(allowRechargeCollectability{})
 			if _, err := svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-n13-recoded-"+tc.name, "buyer@example.com")); !errors.Is(err, ErrProductSKUInvalid) {
 				t.Fatalf("locked re-read must reject the recoded plan, got %v", err)
 			}
@@ -328,6 +332,7 @@ func TestReAuditCheckoutUsesLockedPrice(t *testing.T) {
 		ExpireMinutes:     15,
 		RechargeProductID: f.product.ID,
 	})
+	svc.SetRechargeCollectability(allowRechargeCollectability{})
 	input := f.checkoutInput("", "req-n13-price", "buyer@example.com")
 	input.SKUID = strconv.FormatUint(uint64(f.skus["PLUS"].ID), 10)
 	order, err := svc.CreateRechargeOrder(input)

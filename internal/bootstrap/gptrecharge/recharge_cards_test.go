@@ -513,6 +513,8 @@ func newTestPlanCatalog(t *testing.T, product *productdomain.Product, skus []pro
 		stock:     &fakeInventoryStock{counts: counts},
 		currency:  func() string { return *currency },
 		productID: 7,
+		// 默认收款资格成立；资格相关场景在专门用例里覆盖（缺陷 N20）。
+		collectable: func(decimal.Decimal) error { return nil },
 	}
 }
 
@@ -714,4 +716,60 @@ func TestRechargeCardsQuarantinedReservationIsNotMissing(t *testing.T) {
 	if err != nil || card.CardID != 0 {
 		t.Fatalf("missing reservation must stay empty, got %+v err=%v", card, err)
 	}
+}
+
+// 缺陷 N20：目录可售必须与下单、发起支付同口径——站点币种不是 CNY、或支付渠道按当前
+// 配置收不到钱（停用/带费率/要换算/超限/未装配）时，一律不能标可售。
+func TestRechargePlanCatalogRequiresCollectableChannelAndCurrency(t *testing.T) {
+	currency := "CNY"
+	plansOf := func(t *testing.T, catalog *rechargePlanCatalog) []gpthttp.PlanItem {
+		t.Helper()
+		items, err := catalog.Plans(context.Background())
+		if err != nil {
+			t.Fatalf("plans failed: %v", err)
+		}
+		return items
+	}
+	newCatalog := func(collectable func(decimal.Decimal) error) *rechargePlanCatalog {
+		catalog := newTestPlanCatalog(t, rechargeProduct(true),
+			[]productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true)},
+			[]cardsecretcontract.RechargeStockCount{availableCount(11, 3)}, &currency)
+		catalog.collectable = collectable
+		return catalog
+	}
+
+	t.Run("collectable_channel_keeps_plan_saleable", func(t *testing.T) {
+		items := plansOf(t, newCatalog(func(decimal.Decimal) error { return nil }))
+		if len(items) != 1 || !items[0].Saleable {
+			t.Fatalf("want one saleable plan, got %+v", items)
+		}
+	})
+
+	t.Run("channel_not_collectable_blocks_sale", func(t *testing.T) {
+		items := plansOf(t, newCatalog(func(decimal.Decimal) error { return errors.New("channel disabled") }))
+		if len(items) != 1 || items[0].Saleable {
+			t.Fatalf("uncollectable channel must not be saleable, got %+v", items)
+		}
+	})
+
+	t.Run("missing_collectable_port_blocks_sale", func(t *testing.T) {
+		items := plansOf(t, newCatalog(nil))
+		if len(items) != 1 || items[0].Saleable {
+			t.Fatalf("missing eligibility port must not be saleable, got %+v", items)
+		}
+	})
+
+	t.Run("foreign_site_currency_blocks_sale", func(t *testing.T) {
+		usd := "USD"
+		catalog := newTestPlanCatalog(t, rechargeProduct(true),
+			[]productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true)},
+			[]cardsecretcontract.RechargeStockCount{availableCount(11, 3)}, &usd)
+		items := plansOf(t, catalog)
+		if len(items) != 1 || items[0].Saleable {
+			t.Fatalf("non-CNY site must not be saleable, got %+v", items)
+		}
+		if items[0].Currency != "USD" {
+			t.Fatalf("plan must report the live site currency, got %+v", items[0])
+		}
+	})
 }

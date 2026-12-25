@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
-	"github.com/dujiao-next/internal/logger"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
@@ -138,7 +137,9 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 		if clientIP == "" {
 			return ErrRechargeInvalid
 		}
-		if locked.Currency != constants.SiteCurrencyDefault {
+		// 币种口径与目录/下单一致（缺陷 N20 复审 O3）：统一 trim + 大小写不敏感，
+		// 避免同一个 "CNY" 在三处因空白/大小写被判成不同结果。
+		if !strings.EqualFold(strings.TrimSpace(locked.Currency), constants.SiteCurrencyDefault) {
 			return ErrRechargeInvalid
 		}
 
@@ -178,6 +179,18 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 
 		items, err := tx.Orders().ListItemsByOrderID(lockedChild.ID)
 		if err != nil || len(items) != 1 {
+			return ErrRechargeInvalid
+		}
+		// 上架状态在发起支付时重查：商品下架或 SKU 停用后不得再收新钱（缺陷 N20）。
+		// 只读校验，不改写既有尝试；已付款的回调 / 查单 / 退款路径不经过这里，
+		// 下架不会影响历史单的验款与交付。
+		product, err := tx.Products().GetByID(strconv.FormatUint(uint64(items[0].ProductID), 10))
+		if err != nil || product == nil || !product.IsActive ||
+			strings.TrimSpace(product.FulfillmentType) != constants.FulfillmentTypeGPTRecharge {
+			return ErrRechargeInvalid
+		}
+		onSaleSKU, err := tx.ProductSKUs().GetByID(items[0].SKUID)
+		if err != nil || onSaleSKU == nil || !onSaleSKU.IsActive || onSaleSKU.ProductID != product.ID {
 			return ErrRechargeInvalid
 		}
 		skuCode, _ := items[0].SKUSnapshotJSON["sku_code"].(string)
@@ -388,57 +401,18 @@ func validateBoundChannel(p *paymentdomain.Payment, channel *paymentdomain.Payme
 	return nil
 }
 
-// resolveChannel 在事务内读取并校验固定易支付支付宝渠道：启用、版本与配置一致、
-// 商户号非空、禁币种换算、CNY 正额且在渠道限额内。
+// resolveChannel 在事务内读取并校验固定易支付支付宝渠道；渠道条件与前台资格判定
+// 共用 validateRechargeChannelForPayment（缺陷 N20），这里只额外补金额限额。
 func (s *Service) resolveChannel(tx paymentcontract.Transaction, onlineAmount decimal.Decimal) (*paymentdomain.PaymentChannel, error) {
 	if s.cfg.EpayChannelID == 0 {
 		return nil, ErrRechargeChannel
 	}
 	channel, err := tx.PaymentChannels().GetByID(s.cfg.EpayChannelID)
-	if err != nil || channel == nil || !channel.IsActive {
+	if err != nil || channel == nil {
 		return nil, ErrRechargeChannel
 	}
-	if strings.EqualFold(channel.ProviderType, constants.PaymentProviderWallet) {
-		return nil, ErrRechargeChannel
-	}
-	if !strings.EqualFold(channel.ProviderType, constants.PaymentProviderEpay) {
-		return nil, ErrRechargeChannel
-	}
-	if !strings.EqualFold(channel.ChannelType, constants.PaymentChannelTypeAlipay) {
-		return nil, ErrRechargeChannel
-	}
-
-	channelVersion, _ := channel.ConfigJSON["epay_version"].(string)
-	if strings.TrimSpace(channelVersion) != strings.TrimSpace(s.cfg.EpayVersion) {
-		logger.Warnw("gpt_recharge channel version mismatch",
-			"channel_id", channel.ID, "channel_version", channelVersion, "configured", s.cfg.EpayVersion)
-		return nil, ErrRechargeChannel
-	}
-	merchantID, _ := channel.ConfigJSON["merchant_id"].(string)
-	if strings.TrimSpace(merchantID) == "" {
-		return nil, ErrRechargeChannel
-	}
-	// 网关地址缺失时建单必然发不出去；在这里提前失败，而不是等 create 适配器报错
-	// （缺陷 N19 复审 O6）。
-	if gatewayURL, _ := channel.ConfigJSON["gateway_url"].(string); strings.TrimSpace(gatewayURL) == "" {
-		return nil, ErrRechargeChannel
-	}
-	// 充值尝试固定 FeePolicyNone（金额即上游应付），带手续费的渠道会让"收款额 ≠ 应付额"，
-	// 在上游记账与退款口径上都对不上，因此明确拒绝而不是静默忽略（缺陷 03）。
-	// 任何非零费率/固定费都拒绝：负值同样是配置错误，不能当"免费"放行。
-	if !channel.FeeRate.Decimal.IsZero() || !channel.FixedFee.Decimal.IsZero() {
-		logger.Warnw("gpt_recharge channel carries fee",
-			"channel_id", channel.ID, "fee_rate", channel.FeeRate.String(), "fixed_fee", channel.FixedFee.String())
-		return nil, ErrRechargeChannel
-	}
-	targetCurrency, _ := channel.ConfigJSON["target_currency"].(string)
-	exchangeRate, _ := channel.ConfigJSON["exchange_rate"].(string)
-	if strings.TrimSpace(targetCurrency) != "" || strings.TrimSpace(exchangeRate) != "" {
-		logger.Warnw("gpt_recharge channel requires currency conversion", "channel_id", channel.ID)
-		return nil, ErrRechargeChannel
-	}
-	if err := paymentapp.ValidatePaymentCurrencyForChannel(constants.SiteCurrencyDefault, channel); err != nil {
-		return nil, ErrRechargeChannel
+	if err := validateRechargeChannelForPayment(s.cfg, channel); err != nil {
+		return nil, err
 	}
 	if err := paymentapp.ValidatePaymentAmountForChannel(onlineAmount.Round(2), channel); err != nil {
 		return nil, ErrRechargeChannel

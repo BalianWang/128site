@@ -590,6 +590,24 @@ func (a *recordingAlert) AlertRecharge(kind string, _ uint, _ int, detail string
 	a.details = append(a.details, detail)
 }
 
+// seedRechargeEpayChannel 建一条启用的易支付支付宝渠道并返回 ID：目录可售、下单与
+// 发起支付都按它判定收款资格（缺陷 N20），真实装配链路的用例必须像生产一样先配好。
+func seedRechargeEpayChannel(t *testing.T, gatewayURL string) uint {
+	t.Helper()
+	channel := paymentdomain.PaymentChannel{
+		ProviderType: constants.PaymentProviderEpay,
+		ChannelType:  constants.PaymentChannelTypeAlipay,
+		IsActive:     true,
+		ConfigJSON: jsonmap.JSON{
+			"merchant_id":  "M-E2E",
+			"epay_version": "v1",
+			"gateway_url":  gatewayURL,
+		},
+	}
+	require.NoError(t, gormdb.DB.Create(&channel).Error)
+	return channel.ID
+}
+
 // TestRechargeCheckoutThroughRealContainer 是 C1 闭合的端到端证据：经真实 container.NewContainer
 // 与 gptrechargebootstrap.Assemble 装配，走真实 SetupRouter 发一次下单请求；队列与心跳为离线
 // 替身（OrderService / ReconcileService 本身仍是生产实现，未被 mock）。断言父子单落库且
@@ -646,6 +664,8 @@ func TestRechargeCheckoutThroughRealContainer(t *testing.T) {
 	cfg.GptRecharge.MerchantBaseURL = "https://pay.example.com"
 	cfg.GptRecharge.MerchantAPIKey = "test-merchant-key"
 	cfg.GptRecharge.EpayVersion = "v1"
+	// 收款资格（缺陷 N20）：真实装配链路要求一条启用的易支付渠道。
+	cfg.GptRecharge.EpayChannelID = seedRechargeEpayChannel(t, "https://pay.example.com")
 	cfg.GptRecharge.AESSecret = "integration-aes-secret-0123456789abcdef01234567"
 	cfg.GptRecharge.ContactIndexSecret = "integration-index-secret-0123456789abcdef01"
 	cfg.GptRecharge.RecoveryCodeSecret = "integration-recovery-secret-0123456789abcdef"
@@ -668,6 +688,7 @@ func TestRechargeCheckoutThroughRealContainer(t *testing.T) {
 		RiskControlService: c.OrderRiskControlService,
 		RechargeProductID:  1001,
 	})
+	c.OrderService.SetRechargeCollectability(c.GptRechargeService)
 	// 开售闸门用真实补偿服务 + 新鲜心跳协调器替身。
 	coord := &freshSaleCoordinator{alive: time.Now().UTC()}
 	c.GptRechargeReconcile = gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
@@ -805,6 +826,8 @@ func TestRechargeExpiredOrderSweptByReconcile(t *testing.T) {
 	cfg.GptRecharge.MerchantBaseURL = "https://pay.example.com"
 	cfg.GptRecharge.MerchantAPIKey = "test-merchant-key"
 	cfg.GptRecharge.EpayVersion = "v1"
+	// 收款资格（缺陷 N20）：真实装配链路要求一条启用的易支付渠道。
+	cfg.GptRecharge.EpayChannelID = seedRechargeEpayChannel(t, "https://pay.example.com")
 	cfg.GptRecharge.AESSecret = "integration-aes-secret-0123456789abcdef01234567"
 	cfg.GptRecharge.ContactIndexSecret = "integration-index-secret-0123456789abcdef01"
 	cfg.GptRecharge.RecoveryCodeSecret = "integration-recovery-secret-0123456789abcdef"
@@ -827,6 +850,7 @@ func TestRechargeExpiredOrderSweptByReconcile(t *testing.T) {
 		RiskControlService: c.OrderRiskControlService,
 		RechargeProductID:  1001,
 	})
+	c.OrderService.SetRechargeCollectability(c.GptRechargeService)
 	c.OrderService.SetRechargeExpiryChecker(c.PaymentService)
 	coord := &freshSaleCoordinator{alive: time.Now().UTC()}
 	// 扫描服务用真实装配的补偿实现，只是把协调器换成离线替身；ExpiredOrders 沿用
@@ -1165,6 +1189,7 @@ func TestRechargePayThroughRealContainerUsesSingleAttempt(t *testing.T) {
 		RiskControlService: c.OrderRiskControlService,
 		RechargeProductID:  1001,
 	})
+	c.OrderService.SetRechargeCollectability(c.GptRechargeService)
 	coord := &freshSaleCoordinator{alive: time.Now().UTC()}
 	c.GptRechargeReconcile = gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
 		Store:          c.GptRechargeStore,
@@ -1394,6 +1419,7 @@ func TestRechargeRecheckUsesChannelGatewayConfig(t *testing.T) {
 		RiskControlService: c.OrderRiskControlService,
 		RechargeProductID:  1002,
 	})
+	c.OrderService.SetRechargeCollectability(c.GptRechargeService)
 	c.GptRechargeReconcile = gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
 		Store:          c.GptRechargeStore,
 		Coordinator:    &freshSaleCoordinator{alive: time.Now().UTC()},

@@ -417,6 +417,9 @@ func rechargeCheckoutRejection(err error) (key string, ok bool) {
 		// 归 4xx；只有真正的持久化/装配故障才算服务端错误。
 		errors.Is(err, orderapplication.ErrProductSKUInvalid),
 		errors.Is(err, orderapplication.ErrProductNotAvailable),
+		// 收款资格不满足（站点币种非 CNY、渠道停用/配置不全）：买家换个时间再来即可，
+		// 与"商品不可售"同类归 4xx（缺陷 N20）。
+		errors.Is(err, orderapplication.ErrRechargeUnavailable),
 		errors.Is(err, orderapplication.ErrCardSecretInsufficient):
 		return "error.recharge_checkout_invalid", true
 	}

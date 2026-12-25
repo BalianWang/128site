@@ -316,6 +316,8 @@ func New(c *container.Container) Handlers {
 			productID: c.OrderService.RechargeProductID(),
 			// 每次取目录都现读站点币种：装配期缓存会让后台改币种对前台完全不生效。
 			currency: func() string { return catalogCurrency(c.SettingService) },
+			// 目录可售与下单、发起支付共用支付服务的收款资格判定（缺陷 N20）。
+			collectable: c.GptRechargeService.RechargeCollectable,
 		}
 		storefront = gpthttp.NewStorefrontHandler(
 			accessHandler,
@@ -479,6 +481,9 @@ type rechargePlanCatalog struct {
 	stock     cardsecretcontract.RechargeStockReader
 	currency  func() string
 	productID uint
+	// collectable 判定"这个金额按当前支付渠道现在收得到钱"，与下单、发起支付共用
+	// 支付服务的同一实现（缺陷 N20）。缺失时按不可售处理，不猜。
+	collectable func(amount decimal.Decimal) error
 }
 
 func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, error) {
@@ -517,15 +522,21 @@ func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, erro
 	if r.currency != nil {
 		currency = r.currency()
 	}
+	currencyMatched := strings.EqualFold(strings.TrimSpace(currency), constants.SiteCurrencyDefault)
 	items := make([]gpthttp.PlanItem, 0, len(list))
 	for _, sku := range list {
 		code, ok := gptcontract.NormalizeSKUCode(sku.SKUCode)
 		if !ok {
 			continue
 		}
-		saleable := sku.IsActive &&
-			sku.PriceAmount.Decimal.GreaterThan(decimal.Zero) &&
-			available[sku.ID] > 0
+		// 收款资格与下单、支付同口径：站点币种必须是 CNY（收款渠道固定 CNY，改币种后
+		// 展示价与实收价不一致），且按当前支付渠道配置确实收得到这笔钱（缺陷 N20）。
+		price := sku.PriceAmount.Decimal.Round(2)
+		saleable := currencyMatched &&
+			sku.IsActive &&
+			price.GreaterThan(decimal.Zero) &&
+			available[sku.ID] > 0 &&
+			r.collectableOK(price)
 		items = append(items, gpthttp.PlanItem{
 			SKUID:    sku.ID,
 			SKUCode:  code,
@@ -536,6 +547,14 @@ func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, erro
 		})
 	}
 	return items, nil
+}
+
+// collectableOK 用支付侧同一实现判定收款资格；端口缺失（未装配收款链路）一律不可售。
+func (r *rechargePlanCatalog) collectableOK(amount decimal.Decimal) bool {
+	if r == nil || r.collectable == nil {
+		return false
+	}
+	return r.collectable(amount) == nil
 }
 
 // catalogCurrency 读取站点币种；设置服务缺失或读取失败时回落到默认币种。

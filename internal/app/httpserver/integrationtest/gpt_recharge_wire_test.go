@@ -106,6 +106,8 @@ func wireSetup(t *testing.T) *wireFixture {
 	cfg.GptRecharge.MerchantBaseURL = "https://pay.example.com"
 	cfg.GptRecharge.MerchantAPIKey = "test-merchant-key"
 	cfg.GptRecharge.EpayVersion = "v1"
+	// 收款资格（缺陷 N20）：真实装配链路要求一条启用的易支付渠道。
+	cfg.GptRecharge.EpayChannelID = seedRechargeEpayChannel(t, "https://pay.example.com")
 	cfg.GptRecharge.AESSecret = "integration-aes-secret-0123456789abcdef01234567"
 	cfg.GptRecharge.ContactIndexSecret = "integration-index-secret-0123456789abcdef01"
 	cfg.GptRecharge.RecoveryCodeSecret = "integration-recovery-secret-0123456789abcdef"
@@ -127,6 +129,7 @@ func wireSetup(t *testing.T) *wireFixture {
 		RiskControlService: c.OrderRiskControlService,
 		RechargeProductID:  1001,
 	})
+	c.OrderService.SetRechargeCollectability(c.GptRechargeService)
 	coord := &freshSaleCoordinator{alive: time.Now().UTC()}
 	c.GptRechargeReconcile = gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
 		Store:          c.GptRechargeStore,

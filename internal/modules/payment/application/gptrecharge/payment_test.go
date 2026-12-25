@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
@@ -40,6 +41,8 @@ func setupRechargePaymentDB(t *testing.T) *gorm.DB {
 		t.Fatalf("open sqlite failed: %v", err)
 	}
 	if err := db.AutoMigrate(
+		&productdomain.Product{},
+		&productdomain.ProductSKU{},
 		&orderdomain.Order{},
 		&orderdomain.OrderItem{},
 		&paymentdomain.PaymentChannel{},
@@ -183,10 +186,18 @@ func seedRechargeOrder(t *testing.T, db *gorm.DB, opts rechargeOrderOpts) uint {
 	if err := db.Create(child).Error; err != nil {
 		t.Fatalf("create child order failed: %v", err)
 	}
+	// 发起支付时会重查商品与 SKU 的上架状态（缺陷 N20）：夹具必须与真实下单链路一样
+	// 先建出已上架商品与启用 SKU，否则"支付成功"用例会被上架重查拦下。
+	productID := opts.ProductID
+	if productID == 0 {
+		productID = 1
+	}
+	skuID := productID + 100
+	seedRechargeProduct(t, db, productID, skuID, now)
 	item := &orderdomain.OrderItem{
 		OrderID:         child.ID,
-		ProductID:       opts.ProductID,
-		SKUID:           opts.ProductID + 100,
+		ProductID:       productID,
+		SKUID:           skuID,
 		SKUSnapshotJSON: jsonmap.JSON{"sku_code": testRechargeSKU},
 		TitleJSON:       jsonmap.JSON{"zh-CN": "充值套餐"},
 		Quantity:        1,
@@ -646,6 +657,24 @@ func TestEpayRechargeStart(t *testing.T) {
 		_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
 		if !errors.Is(err, ErrRechargeInvalid) {
 			t.Fatalf("err=%v, want ErrRechargeInvalid", err)
+		}
+	})
+
+	// 缺陷 N20 复审 O3：币种比较与目录/下单一同归一化——历史脏数据里的空白与
+	// 大小写不应让合法 CNY 订单付不了款。
+	t.Run("accepts_cny_with_noise", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1, Currency: " cny "})
+
+		creator := &fakeCreator{payURL: "https://epay.example.com/pay/CNY-NOISE"}
+		svc := newTestService(db, defaultConfig(channelID), creator, nil)
+		start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
+		if err != nil {
+			t.Fatalf("err=%v, want nil (currency noise must be normalized)", err)
+		}
+		if start.PayURL == "" {
+			t.Fatalf("pay url missing: %+v", start)
 		}
 	})
 
@@ -1171,4 +1200,177 @@ func TestRechargeStartReuseRejectsGatewayDrift(t *testing.T) {
 	if creator.calls != 0 {
 		t.Fatalf("creator calls=%d, want 0 (reuse must not go outbound)", creator.calls)
 	}
+}
+
+// seedRechargeProduct 建出已上架的充值商品与启用 SKU（幂等）：发起支付的上架重查
+// （缺陷 N20）与目录可售判定都以它们为准。
+func seedRechargeProduct(t *testing.T, db *gorm.DB, productID, skuID uint, now time.Time) {
+	t.Helper()
+	product := &productdomain.Product{}
+	if err := db.Where("id = ?", productID).First(product).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			t.Fatalf("load product failed: %v", err)
+		}
+		product = &productdomain.Product{
+			ID:              productID,
+			Slug:            fmt.Sprintf("recharge-%d", productID),
+			TitleJSON:       jsonmap.JSON{"zh-CN": "充值套餐"},
+			PriceAmount:     money.FromDecimal(decimal.NewFromInt(100)),
+			FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+			IsActive:        true,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+		if err := db.Create(product).Error; err != nil {
+			t.Fatalf("create product failed: %v", err)
+		}
+	}
+	sku := &productdomain.ProductSKU{}
+	if err := db.Where("id = ?", skuID).First(sku).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			t.Fatalf("load sku failed: %v", err)
+		}
+		sku = &productdomain.ProductSKU{
+			ID:          skuID,
+			ProductID:   productID,
+			SKUCode:     testRechargeSKU,
+			PriceAmount: money.FromDecimal(decimal.NewFromInt(100)),
+			IsActive:    true,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		if err := db.Create(sku).Error; err != nil {
+			t.Fatalf("create sku failed: %v", err)
+		}
+	}
+}
+
+// TestRechargePaymentRequiresOnSaleProduct 缺陷 N20：商品下架或 SKU 停用后，发起支付
+// 必须当场拒绝且不外呼——不能先建出可支付链接，再让下架变成"照收不误"。
+func TestRechargePaymentRequiresOnSaleProduct(t *testing.T) {
+	cases := []struct {
+		name   string
+		drift  func(t *testing.T, db *gorm.DB)
+		reason string
+	}{
+		{
+			name: "product_inactive",
+			drift: func(t *testing.T, db *gorm.DB) {
+				if err := db.Model(&productdomain.Product{}).Where("id = ?", 1).
+					Update("is_active", false).Error; err != nil {
+					t.Fatalf("disable product failed: %v", err)
+				}
+			},
+			reason: "商品下架",
+		},
+		{
+			name: "product_no_longer_recharge",
+			drift: func(t *testing.T, db *gorm.DB) {
+				if err := db.Model(&productdomain.Product{}).Where("id = ?", 1).
+					Update("fulfillment_type", constants.FulfillmentTypeAuto).Error; err != nil {
+					t.Fatalf("switch fulfillment failed: %v", err)
+				}
+			},
+			reason: "商品不再是充值用途",
+		},
+		{
+			name: "sku_inactive",
+			drift: func(t *testing.T, db *gorm.DB) {
+				if err := db.Model(&productdomain.ProductSKU{}).Where("id = ?", 101).
+					Update("is_active", false).Error; err != nil {
+					t.Fatalf("disable sku failed: %v", err)
+				}
+			},
+			reason: "SKU 停用",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupRechargePaymentDB(t)
+			channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+			orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+			tc.drift(t, db)
+
+			creator := &fakeCreator{payURL: "https://epay.example.com/pay/NEW"}
+			svc := newTestService(db, defaultConfig(channelID), creator, nil)
+			_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
+			if !errors.Is(err, ErrRechargeInvalid) {
+				t.Fatalf("%s: err=%v, want ErrRechargeInvalid", tc.reason, err)
+			}
+			if creator.calls != 0 {
+				t.Fatalf("%s: creator calls=%d, want 0 (off-sale must not go outbound)", tc.reason, creator.calls)
+			}
+			var attempts int64
+			if err := db.Model(&paymentdomain.Payment{}).Where("order_id = ?", orderID).Count(&attempts).Error; err != nil {
+				t.Fatalf("count attempts failed: %v", err)
+			}
+			if attempts != 0 {
+				t.Fatalf("%s: attempts=%d, want 0 (rejected before acceptance)", tc.reason, attempts)
+			}
+		})
+	}
+}
+
+// TestRechargeCollectableFollowsChannelConfig 缺陷 N20：目录 / 下单 / 支付共用的收款
+// 资格判定必须与渠道真实配置一致——停用、带费率、要换算、超限都要判"收不到钱"。
+func TestRechargeCollectableFollowsChannelConfig(t *testing.T) {
+	t.Run("enabled_channel_is_collectable", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		if err := svc.RechargeCollectable(decimal.NewFromInt(100)); err != nil {
+			t.Fatalf("enabled channel must be collectable, got %v", err)
+		}
+		// 零金额表示"只判静态资格"：下单侧在解析出套餐价格之前就要停卖。
+		if err := svc.RechargeCollectable(decimal.Zero); err != nil {
+			t.Fatalf("static check with zero amount must pass, got %v", err)
+		}
+	})
+
+	t.Run("disabled_channel_blocks_sale", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: false})
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		if err := svc.RechargeCollectable(decimal.NewFromInt(100)); !errors.Is(err, ErrRechargeChannel) {
+			t.Fatalf("err=%v, want ErrRechargeChannel", err)
+		}
+	})
+
+	t.Run("fee_channel_blocks_sale", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true, FeeRate: decimal.NewFromFloat(0.02)})
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		if err := svc.RechargeCollectable(decimal.NewFromInt(100)); !errors.Is(err, ErrRechargeChannel) {
+			t.Fatalf("err=%v, want ErrRechargeChannel (fee channel)", err)
+		}
+	})
+
+	t.Run("conversion_channel_blocks_sale", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true, TargetCurrency: "USD", ExchangeRate: "0.14"})
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		if err := svc.RechargeCollectable(decimal.NewFromInt(100)); !errors.Is(err, ErrRechargeChannel) {
+			t.Fatalf("err=%v, want ErrRechargeChannel (currency conversion)", err)
+		}
+	})
+
+	t.Run("amount_over_channel_limit_blocks_sale", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true, MaxAmount: decimal.NewFromInt(50)})
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		if err := svc.RechargeCollectable(decimal.NewFromInt(100)); !errors.Is(err, ErrRechargeChannel) {
+			t.Fatalf("err=%v, want ErrRechargeChannel (over limit)", err)
+		}
+	})
+
+	t.Run("disabled_service_blocks_sale", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		cfg := defaultConfig(channelID)
+		cfg.Enabled = false
+		svc := newTestService(db, cfg, &fakeCreator{}, nil)
+		if err := svc.RechargeCollectable(decimal.NewFromInt(100)); !errors.Is(err, ErrRechargeChannel) {
+			t.Fatalf("err=%v, want ErrRechargeChannel (service disabled)", err)
+		}
+	})
 }

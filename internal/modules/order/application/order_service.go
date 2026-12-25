@@ -60,6 +60,7 @@ type OrderService struct {
 	rechargeProductID       uint
 	expireMinutes           int
 	rechargeExpiryChecker   RechargeExpiryChecker
+	rechargeCollectability  RechargeCollectability
 }
 
 type OrderMemberLevelService interface {
@@ -97,6 +98,13 @@ type RechargeExpiryChecker interface {
 	RecheckRechargeOrderPending(ctx context.Context, orderID uint) (bool, error)
 }
 
+// RechargeCollectability 是"按当前配置这笔金额现在能不能收到钱"的窄端口，
+// 由支付侧实现（渠道启用、版本/商户/网关齐备、无费率与换算、CNY、限额）。
+// 目录与下单必须与发起支付同口径，否则会"标可售、能下单、付款才拒"（缺陷 N20）。
+type RechargeCollectability interface {
+	RechargeCollectable(amount decimal.Decimal) error
+}
+
 // OrderServiceOptions 订单服务构造参数
 type OrderServiceOptions struct {
 	OrderStore              ordercontract.Store
@@ -127,6 +135,14 @@ func (s *OrderService) SetProductMappingService(svc upstreamStockEnsurer) {
 		return
 	}
 	s.productMappingService = svc
+}
+
+// SetRechargeCollectability 注入充值收款资格判定；与发起支付共用同一实现。
+func (s *OrderService) SetRechargeCollectability(gate RechargeCollectability) {
+	if s == nil {
+		return
+	}
+	s.rechargeCollectability = gate
 }
 
 // SetRechargeExpiryChecker 注入充值单关单前的网关查证端口。
@@ -346,6 +362,22 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 	expiresAt := now.Add(time.Duration(expireMinutes) * time.Minute)
 	// 站点币种属于全局设置，必须在事务外解析，事务内不访问全局连接。
 	currency := resolveSiteCurrency(s.settingService)
+	// 收款资格与目录、发起支付同口径（缺陷 N20）：站点币种必须是 CNY（收款路径固定
+	// CNY，改币种后展示价与实收价不一致），且按当前支付渠道配置确实收得到钱。
+	// 资格判定读的是支付渠道与全局设置，必须在事务外完成（事务只持有唯一连接，
+	// 事务内跨连接读会锁等待）；它是开售前的软闸门，最终价与库存仍由事务内锁重查裁决。
+	if !strings.EqualFold(strings.TrimSpace(currency), constants.SiteCurrencyDefault) {
+		logger.Warnw("recharge_order_currency_unsupported", "currency", currency)
+		return nil, ErrRechargeUnavailable
+	}
+	if s.rechargeCollectability == nil {
+		// 收款链路未装配：宁可停卖，也不留下"占卡成功、付款必败"的订单。
+		return nil, ErrRechargeUnavailable
+	}
+	if err := s.rechargeCollectability.RechargeCollectable(decimal.Zero); err != nil {
+		logger.Warnw("recharge_order_not_collectable", "error", err)
+		return nil, ErrRechargeUnavailable
+	}
 
 	var parent *orderdomain.Order
 	replay := false
@@ -441,7 +473,8 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 		if err != nil {
 			return err
 		}
-		if product == nil || !product.IsActive || product.FulfillmentType != constants.FulfillmentTypeGPTRecharge {
+		if product == nil || !product.IsActive ||
+			strings.TrimSpace(product.FulfillmentType) != constants.FulfillmentTypeGPTRecharge {
 			return ErrProductNotAvailable
 		}
 

@@ -49,5 +49,8 @@ var (
 	ErrRechargeTxAdapterMissing     = errors.New("recharge transaction adapter missing")
 	ErrRechargeTaskMissing          = errors.New("recharge task missing")
 	ErrRechargeFrozen               = errors.New("recharge order frozen: purpose inconsistent")
-	ErrOrderBizTypeImmutable        = ordercontract.ErrOrderBizTypeImmutable
+	// ErrRechargeUnavailable 站点币种不是 CNY，或按当前配置收不到钱（渠道停用/配置不全/
+	// 金额超限/收款链路未装配）。目录、下单与发起支付必须同口径停卖（缺陷 N20）。
+	ErrRechargeUnavailable   = errors.New("recharge not collectable")
+	ErrOrderBizTypeImmutable = ordercontract.ErrOrderBizTypeImmutable
 )
