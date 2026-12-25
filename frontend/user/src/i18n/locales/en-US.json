@@ -193,15 +193,17 @@
           "benefits": ["Blazing-fast response speed", "Our most capable frontier Pro model", "Dots that handle more tasks", "The highest weekly usage", "Maximum memory and 100 GB of storage", "Early access to new tools and models", "No ads"]
         }
       },
-      "testimonials": {
-        "title": "What customers say",
-        "ariaLabel": "Customer testimonials"
-      },
       "evidence": {
         "title": "Why 128PLUS",
         "delivery": { "title": "Delivery", "description": "Shipped automatically after payment; receipts are available immediately." },
         "warranty": { "title": "Cover", "description": "If the subscription stops working, open a request from the order page; the receipt stays with the order." },
         "receipt": { "title": "Receipts", "description": "Every order has a downloadable delivery receipt." }
+      },
+      "testimonials": {
+        "title": "What customers say",
+        "ariaLabel": "Customer testimonials",
+        "pause": "Pause scrolling",
+        "play": "Resume scrolling"
       },
       "faq": {
         "title": "Frequently asked",

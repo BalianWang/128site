@@ -951,6 +951,6 @@ html:lang(zh) body:not(.vault-tokens):not(.atelier-tokens) :is(
 }
 
 /* 汉字避头尾：标点不落行首。hanging-punctuation 兼容性太差，不做。 */
-html:lang(zh) body:not(.vault-tokens):not(.atelier-tokens) :is(p, li) {
+html:lang(zh) body:not(.vault-tokens):not(.atelier-tokens) :is(p, li, blockquote) {
   line-break: strict;
 }

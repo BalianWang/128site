@@ -193,15 +193,17 @@
           "benefits": ["超快响应速度", "我们最强大的前沿 Pro 模型", "能承担更多任务的 Dots", "每周最高用量", "最高记忆容量和 100 GB 存储空间", "抢先体验新工具和模型", "无广告"]
         }
       },
-      "testimonials": {
-        "title": "客户怎么说",
-        "ariaLabel": "客户评价"
-      },
       "evidence": {
         "title": "为什么选择 128PLUS",
         "delivery": { "title": "交付", "description": "付款后自动发货，凭证即时可查。" },
         "warranty": { "title": "保障", "description": "订阅期内若失效，可在订单页提交售后，凭证随单保留。" },
         "receipt": { "title": "凭证", "description": "每笔订单都可下载交付凭证。" }
+      },
+      "testimonials": {
+        "title": "客户怎么说",
+        "ariaLabel": "客户评价",
+        "pause": "暂停滚动",
+        "play": "继续滚动"
       },
       "faq": {
         "title": "常见问题",

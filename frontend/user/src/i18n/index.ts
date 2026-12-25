@@ -1,8 +1,10 @@
 import { createI18n } from 'vue-i18n'
 // 默认语言（兜底语言）静态打包，其余语言按需动态加载
 import zhCN from './locales/zh-CN.json'
+import { SUPPORTED_LOCALES } from '../constants/locales.ts'
 
-const supportedLocales = ['zh-CN', 'zh-TW', 'en-US']
+// 语言清单的单一来源在 constants/locales.ts：新增语言只改那里
+const supportedLocales: readonly string[] = SUPPORTED_LOCALES
 
 // 非默认语言的懒加载器：切换语言时才下载对应语言包 chunk
 const localeLoaders: Record<string, () => Promise<{ default: Record<string, unknown> }>> = {

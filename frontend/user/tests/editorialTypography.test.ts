@@ -35,7 +35,8 @@ test('chinese body leading only widens prose roles, not captions', () => {
 })
 
 test('chinese line breaking avoids orphaned punctuation', () => {
-  assert.match(css, /:lang\(zh\)[^{]*:is\(p,\s*li\)[^{]*\{[^}]*line-break:\s*strict/)
+  // blockquote 也在作用域内：证言墙是全站唯一的长文引用
+  assert.match(css, /:lang\(zh\)[^{]*:is\(p,\s*li,\s*blockquote\)[^{]*\{[^}]*line-break:\s*strict/)
   assert.match(css, /\.t-display\s*\{[^}]*text-wrap:\s*balance/)
   assert.match(css, /\.t-heading-l\s*\{[^}]*text-wrap:\s*balance/)
 })
