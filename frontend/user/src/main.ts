@@ -1,6 +1,7 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import { createHead } from '@unhead/vue/client'
+import '@fontsource-variable/inter/wght.css'
 import './style.css'
 import App from './App.vue'
 import router, { warmupCommonRoutes } from './router'
