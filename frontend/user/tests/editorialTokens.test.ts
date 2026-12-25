@@ -91,3 +91,41 @@ test('text pairs meet WCAG AA on both themes', () => {
   assert.ok(contrast('#3b82f6', '#ffffff') >= 3)
   assert.ok(contrast('#60a5fa', '#0a0a0b') >= 3)
 })
+test('classic geometry is 6px cards, 28px dialogs', () => {
+  const light = block('light')
+  assert.match(light, /--ui-radius-sm:\s*6px;/)
+  assert.match(light, /--ui-radius-md:\s*6px;/)
+  assert.match(light, /--ui-radius-lg:\s*6px;/)
+  assert.match(light, /--ui-radius-xl:\s*28px;/)
+  assert.match(light, /--ui-section-gap:\s*5rem;/)
+  assert.match(light, /--ui-shadow-1:\s*0 1px 2px rgba\(0, 0, 0, 0\.04\);/)
+  // 弹窗/抽屉在 unlayered 段里 28px 重建，必须仍在亮色块之后覆盖
+  const dialog = css.search(/:is\(\[role='dialog'\],\s*\[role='alertdialog'\]\)\s*\{[^}]*--ui-radius-xl:\s*28px;/)
+  assert.ok(dialog > css.indexOf('/* === editorial:light:end ==='), 'dialog radius override lost')
+})
+
+test('root shadows stay untouched', () => {
+  const root = css.slice(css.indexOf(':root {'), css.indexOf('\n.dark {'))
+  assert.match(root, /--ui-shadow-1:\s*0 10px 24px -18px rgba\(0, 0, 0, 0\.26\);/)
+})
+
+test('focus ring is one solid outline, no soft glow chain', () => {
+  const light = block('light')
+  assert.match(light, /--ui-focus-ring:\s*#3b82f6;/)
+  // 全局 outline 特异性已覆盖 wordmark，原蓝色光晕规则直接删掉
+  assert.doesNotMatch(css, /\.theme-wordmark:focus-visible/)
+  assert.match(css, /body:not\(\.vault-tokens\):not\(\.atelier-tokens\) :focus-visible\s*\{[^}]*outline:\s*2px solid var\(--ui-focus-ring\)/)
+  assert.doesNotMatch(css, /--ui-focus-ring-soft/)
+  assert.doesNotMatch(css, /ring-indigo-500/)
+})
+
+test('dead editorial leftovers are removed', () => {
+  assert.doesNotMatch(css, /@keyframes theme-bounce-in/)
+  assert.doesNotMatch(css, /\.theme-bounce-in\s*\{/)
+  assert.doesNotMatch(css, /\.theme-price-(lg|sm)\s*\{[^}]*ui-monospace/)
+  assert.doesNotMatch(css, /\.reseller-console\s*[,{]/)
+})
+
+test('html background follows the classic theme', () => {
+  assert.match(css, /html:has\(body:not\(\.vault-tokens\):not\(\.atelier-tokens\)\)\s*\{[^}]*background-color:\s*#ffffff;/)
+})

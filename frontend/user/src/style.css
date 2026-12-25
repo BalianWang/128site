@@ -339,6 +339,16 @@ body {
   color: var(--ui-text-primary);
 }
 
+/* 现有 `html, body` 是 unlayered 规则，layer 内写法压不住；:has() 特异性
+   html:has(body:not().not()) = (0,3,1)，html.dark:has(...) = (0,4,1)，
+   均高于 `html, body` 的 (0,0,1)，且只匹配 classic，vault / atelier 不受影响。 */
+html:has(body:not(.vault-tokens):not(.atelier-tokens)) {
+  background-color: #ffffff;
+}
+html.dark:has(body:not(.vault-tokens):not(.atelier-tokens)) {
+  background-color: #0a0a0b;
+}
+
 html[data-telegram-mini-app="true"],
 html[data-telegram-mini-app="true"] body {
   min-height: var(--tg-viewport-stable-height);
@@ -419,11 +429,6 @@ html[data-telegram-mini-app="true"] body {
     background-color: color-mix(in oklab, var(--ui-accent-soft) 72%, var(--ui-bg-elevated));
   }
 
-  .theme-wordmark:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 3px var(--ui-focus-ring);
-  }
-
   .theme-wordmark-text {
     @apply block;
     min-width: 0;
@@ -471,7 +476,7 @@ html[data-telegram-mini-app="true"] body {
     padding: 0.9rem 1rem;
   }
 
-  /* Price typography */
+  /* Price typography（字体随全站 Inter；数字等宽由 .t-num 的 tabular-nums 负责） */
   .theme-price-lg {
     font-size: 2.75rem;
     font-weight: 800;
@@ -479,7 +484,6 @@ html[data-telegram-mini-app="true"] body {
     letter-spacing: -0.02em;
     line-height: 1.1;
     color: var(--ui-price-primary);
-    font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
   }
 
   .theme-price-sm {
@@ -489,7 +493,6 @@ html[data-telegram-mini-app="true"] body {
     letter-spacing: -0.01em;
     line-height: 1.2;
     color: var(--ui-price-primary);
-    font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
   }
 
   .theme-price-promotion {
@@ -524,13 +527,13 @@ html[data-telegram-mini-app="true"] body {
   }
 
   /* Animation classes */
-  /* 无边框浮起的表面：亮色靠柔和阴影，暗色靠一圈细描边 */
+  /* 无边框浮起的表面：亮色靠发丝线收边（阴影已压平），暗色再抬一档描边 */
   .theme-float {
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 10px 28px -14px rgba(0, 0, 0, 0.14);
+    border: 1px solid var(--ui-border);
   }
 
-  .dark .theme-float {
-    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06);
+  .dark body:not(.vault-tokens):not(.atelier-tokens) .theme-float {
+    border-color: var(--ui-border-strong);
   }
 
   /* 次级跳转（查看全部、博客…）：灰底胶囊，悬停反转成墨色 */
@@ -540,10 +543,6 @@ html[data-telegram-mini-app="true"] body {
 
   .theme-slide-up {
     animation: theme-slide-up var(--ui-duration-normal) var(--ui-ease-out) both;
-  }
-
-  .theme-bounce-in {
-    animation: theme-bounce-in var(--ui-duration-slow) var(--ui-ease-spring) both;
   }
 
   /* Auth page background */
@@ -568,13 +567,26 @@ html[data-telegram-mini-app="true"] body {
   to { opacity: 1; transform: translateY(0); }
 }
 
-@keyframes theme-bounce-in {
-  0% { transform: scale(1); }
-  50% { transform: scale(1.25); }
-  100% { transform: scale(1); }
-}
-
 @layer utilities {
+  /* === Editorial 排版角色类 ===
+     写字面值而不是 var(--ui-leading-*)：那三个令牌服务于既有的 h1–h4 / .theme-*
+     选择器，两套互不覆盖；强行共用会让 .t-body 与 .theme-prose 的行高互相牵制。 */
+  .t-display { font-size: clamp(40px, 5.2vw, 56px); font-weight: 500; line-height: 1.08; letter-spacing: -0.03em; text-wrap: balance; }
+  .t-heading-l { font-size: 30px; font-weight: 600; line-height: 1.2; letter-spacing: 0.01em; text-wrap: balance; }
+  .t-heading-m { font-size: 22px; font-weight: 500; line-height: 1.26; letter-spacing: -0.01em; }
+  .t-heading-s { font-size: 18px; font-weight: 500; line-height: 1.32; letter-spacing: -0.008em; }
+  .t-body-lg { font-size: 17px; font-weight: 400; line-height: 1.65; letter-spacing: -0.006em; }
+  .t-body { font-size: 16px; font-weight: 400; line-height: 1.55; letter-spacing: -0.005em; }
+  .t-label { font-size: 14px; font-weight: 500; line-height: 1.35; letter-spacing: 0; }
+  .t-caption { font-size: 13px; font-weight: 500; line-height: 1.2; letter-spacing: 0; }
+  .t-num { font-variant-numeric: tabular-nums; }
+
+  /* 中文正文行高按汉字方块补足；只作用于正文角色，caption/label 不吃这个值 */
+  :lang(zh) .t-body-lg,
+  :lang(zh) .t-body {
+    line-height: 1.72;
+  }
+
   .rounded-lg {
     border-radius: var(--ui-radius-sm) !important;
   }
@@ -738,10 +750,6 @@ html[data-telegram-mini-app="true"] body {
     border-color: var(--ui-accent) !important;
   }
 
-  .focus\:ring-indigo-500\/20:focus {
-    --tw-ring-color: var(--ui-focus-ring) !important;
-  }
-
   .dark .dark\:bg-gray-900 {
     background-color: var(--ui-bg-page) !important;
   }
@@ -824,6 +832,17 @@ html[data-telegram-mini-app="true"] body {
   .dark .dark\:hover\:border-white\/30:hover {
     border-color: var(--ui-border-strong) !important;
   }
+
+  /* classic：按钮统一胶囊（内容卡片不受影响，卡片圆角走令牌） */
+  body:not(.vault-tokens):not(.atelier-tokens) [data-slot='button'] {
+    border-radius: 9999px !important;
+  }
+
+  /* 焦点环只有这一种实现：实色描边落在页面底色上 */
+  body:not(.vault-tokens):not(.atelier-tokens) :focus-visible {
+    outline: 2px solid var(--ui-focus-ring);
+    outline-offset: 2px;
+  }
 }
 
 /* Unlayered: override Tailwind Typography prose img margins for consecutive images */
@@ -842,7 +861,6 @@ html[data-telegram-mini-app="true"] body {
 /* Unlayered: 默认模板的个人中心面板和挂到 body 的弹窗（确认框 / 公告 / 邀请码 / 快速购买）与 vault / atelier 共用组件，
    这里把主色改指向墨色，弹窗再换成浮起卡片的外形；vault / atelier 生效时 body 带 .vault-tokens / .atelier-tokens，不受影响 */
 .pc-panels,
-.reseller-console,
 body:not(.vault-tokens):not(.atelier-tokens) :is([role='dialog'], [role='alertdialog']) {
   /* @theme inline 下工具类直接引用 --ui-*，所以覆盖的是这一层 */
   --ui-accent: var(--ui-text-primary);
@@ -916,4 +934,23 @@ body:not(.vault-tokens):not(.atelier-tokens) [data-slot='button'].bg-primary {
   --ui-radius-sm: 9999px;
   --ui-radius-md: 9999px;
   border-radius: 9999px;
+}
+
+/* 中文不做负字距。两层原因决定写法：
+   1) 必须 unlayered —— 负字距来自 base 层的 h1–h4、components 层的 .theme-*、
+      utilities 层的 .tracking-*，只有不 layered 的规则能一次压住全部；
+   2) 必须带 body:not(.vault-tokens):not(.atelier-tokens) —— 默认语言就是 zh-CN
+      （detectLocale() 兜底），少了作用域会把 vault / atelier 的中文标题字距也清零。
+   特异性 (0,4,2) 远高于 .tracking-tight / .theme-* 的 (0,1,0)，无需 !important。只改字距，不动字号行高。 */
+html:lang(zh) body:not(.vault-tokens):not(.atelier-tokens) :is(
+  h1, h2, h3, h4,
+  .t-display, .t-heading-l, .t-heading-m, .t-heading-s, .t-body-lg, .t-body,
+  .theme-wordmark-text, .theme-price-lg, .theme-price-sm, .font-black
+) {
+  letter-spacing: 0;
+}
+
+/* 汉字避头尾：标点不落行首。hanging-punctuation 兼容性太差，不做。 */
+html:lang(zh) body:not(.vault-tokens):not(.atelier-tokens) :is(p, li) {
+  line-break: strict;
 }
