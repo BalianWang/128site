@@ -49,6 +49,9 @@ type Task struct {
 	TargetDigest *string `gorm:"type:varchar(128)" json:"-"`
 	// TargetAccountID 已预览授权的目标账号 ID；账号级比对凭据，不落完整凭据。
 	TargetAccountID *string `gorm:"type:varchar(128)" json:"-"`
+	// TargetEmailCiphertext 已核验授权目标的账号邮箱 AES-256-GCM 密文；空表示未绑定目标。
+	// 充值目标只来自授权，不来自买家联系方式——联系信息仅用于找回与售后（缺陷 19）。
+	TargetEmailCiphertext string `gorm:"type:text;not null;default:''" json:"-"`
 	// GrantRefCiphertext 受限授权引用 AES-256-GCM 密文；空表示未绑定授权。
 	GrantRefCiphertext string `gorm:"type:text;not null;default:''" json:"-"`
 	// GrantExpiresAt 上游授权有效期截止；NULL 表示无在途授权。

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	gptcrypto "github.com/dujiao-next/internal/crypto"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
@@ -225,6 +226,14 @@ func (c *flowCoordinator) RateLimiterAvailable(_ context.Context) (bool, error) 
 
 // ---- 夹具 ----
 
+// flowEncryptTargetEmail 用与仓储相同的派生密钥加密授权目标邮箱。
+func flowEncryptTargetEmail(t *testing.T, email string) string {
+	t.Helper()
+	ciphertext, err := gptcrypto.Encrypt(gptcrypto.DeriveKey(flowRechargeSecret), email)
+	require.NoError(t, err)
+	return ciphertext
+}
+
 func flowEncryptedContact(t *testing.T, db *gorm.DB, task *gptdomain.Task) {
 	t.Helper()
 	store := gptgormstore.New(db, flowRechargeSecret)
@@ -315,10 +324,12 @@ func seedFlowOrder(t *testing.T, db *gorm.DB, seq uint, orderStatus string, task
 		GrantExpiresAt:     &grantExpires,
 		TargetAccountID:    ptrString("acct-flow"),
 		TargetDigest:       ptrString("target-digest"),
-		ChallengeDigest:    ptrString("challenge-digest"),
-		ChallengeExpiresAt: &grantExpires,
-		CreatedAt:          now,
-		UpdatedAt:          now,
+		// 授权目标邮箱密文：提交以授权目标为上游 email，联系方式不参与（缺陷 19）。
+		TargetEmailCiphertext: flowEncryptTargetEmail(t, "buyer@example.com"),
+		ChallengeDigest:       ptrString("challenge-digest"),
+		ChallengeExpiresAt:    &grantExpires,
+		CreatedAt:             now,
+		UpdatedAt:             now,
 	}
 	flowEncryptedContact(t, db, task)
 

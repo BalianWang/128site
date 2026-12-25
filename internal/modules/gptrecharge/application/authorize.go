@@ -128,36 +128,60 @@ func (s *AuthorizeService) PreviewGrant(ctx context.Context, orderID uint, actor
 		return gptcontract.MaskedTarget{}, ErrAuthorizationUnavailable
 	}
 
-	contact, err := s.decryptContact(task)
-	if err != nil {
-		return gptcontract.MaskedTarget{}, ErrAccessDenied
-	}
-	// 账号字段缺失或不可比对时冻结待人工，不放行。
+	// 充值目标只能来自已核验的授权：目标邮箱与账号 ID 都必须由上游授权给出且可比对。
+	// 买家联系方式只用于找回与售后，绝不作为充值目标（缺陷 19）。
 	accountID := strings.TrimSpace(grant.Target.AccountID)
-	if accountID == "" {
+	targetEmail := ContactNormalize(grant.Target.Email)
+	if accountID == "" || !isRechargeTargetEmail(targetEmail) {
 		return gptcontract.MaskedTarget{}, gptcontract.ErrGrantUncomparable
 	}
-	// 已绑定目标后不得替换账号或目标摘要；同邮箱不同账号同样拒绝。
+	// 目标摘要只由授权目标计算；上游不掌握本地 HMAC 索引密钥，返回值里的摘要
+	// 不能直接当本地摘要用，这里归一成本地摘要后再复核引用与有效期。
+	digest := s.targetDigest(targetEmail, accountID)
+	grant.Target.Digest = digest
+	if err := grant.Valid(s.now(), digest); err != nil {
+		return gptcontract.MaskedTarget{}, err
+	}
+	// 已绑定目标后不得替换账号或目标摘要；同邮箱不同账号、同账号换邮箱同样拒绝。
 	if task.TargetAccountID != nil && *task.TargetAccountID != accountID {
 		return gptcontract.MaskedTarget{}, gptcontract.ErrGrantTargetMismatch
 	}
-	grant.Target.Digest = s.targetDigest(grant.Target.Email, accountID)
-	if task.TargetDigest != nil && *task.TargetDigest != grant.Target.Digest {
+	if task.TargetDigest != nil && *task.TargetDigest != digest {
 		return gptcontract.MaskedTarget{}, gptcontract.ErrGrantTargetMismatch
-	}
-	grant.Target.AccountID = accountID
-	if err := grant.Valid(s.now(), s.targetDigest(contact, accountID)); err != nil {
-		return gptcontract.MaskedTarget{}, err
 	}
 
 	ciphertext, err := crypto.Encrypt(s.aesKey, ref)
 	if err != nil {
 		return gptcontract.MaskedTarget{}, ErrAccessDenied
 	}
-	if err := s.store.BindGrantPreview(task.ID, task.Version, ciphertext, grant.Target.Digest, grant.Target.AccountID, grant.ExpiresAt, s.now()); err != nil {
+	// 目标邮箱只以密文留痕：提交时用它作为上游充值目标，联系方式不参与。
+	targetEmailCiphertext, err := crypto.Encrypt(s.aesKey, targetEmail)
+	if err != nil {
 		return gptcontract.MaskedTarget{}, ErrAccessDenied
 	}
-	return grant.Target, nil
+	if err := s.store.BindGrantPreview(task.ID, task.Version, ciphertext, digest, accountID, targetEmailCiphertext, grant.ExpiresAt, s.now()); err != nil {
+		return gptcontract.MaskedTarget{}, ErrAccessDenied
+	}
+	// 返回真正脱敏的预览：上游给的原文与摘要一律不外泄。
+	return gptcontract.MaskedTarget{
+		Email:     maskEmail(targetEmail),
+		AccountID: maskedLabel(&accountID),
+	}, nil
+}
+
+// isRechargeTargetEmail 判定授权目标是否是可用于充值的邮箱形态；形态不符即不可比对，
+// 由调用方冻结待人工，不得退回用联系方式顶替。
+func isRechargeTargetEmail(email string) bool {
+	if email == "" || strings.ContainsAny(email, " \t\r\n") {
+		return false
+	}
+	at := strings.Index(email, "@")
+	if at <= 0 || at != strings.LastIndex(email, "@") {
+		return false
+	}
+	local, domain := email[:at], email[at+1:]
+	return local != "" && domain != "" && strings.Contains(domain, ".") &&
+		!strings.HasPrefix(domain, ".") && !strings.HasSuffix(domain, ".")
 }
 
 // ConfirmGrant 锁内重验挑战、访问权、目标、实收与版本，同事务消费挑战并入队。
@@ -186,12 +210,14 @@ func (s *AuthorizeService) ConfirmGrant(_ context.Context, orderID uint, actor g
 		return ErrChallengeInvalid
 	}
 
-	contact, err := s.decryptContact(task)
+	// 目标摘要必须由已核验的授权目标邮箱重算：联系方式与充值目标无关，
+	// 用联系方式算摘要会让"手机号 / 异邮箱"买家无法确认（缺陷 19）。
+	targetEmail, err := s.decryptTargetEmail(task)
 	if err != nil {
 		return ErrChallengeInvalid
 	}
 	digest := s.challengeDigest(task.ID, task.AccessVersion, task.AttemptNo, challengeID)
-	targetDigest := s.targetDigest(contact, *task.TargetAccountID)
+	targetDigest := s.targetDigest(targetEmail, *task.TargetAccountID)
 	// 消费挑战与状态领取在同一事务内完成；领取失败整体回滚，挑战保留可重试。
 	ok, err := s.store.ConsumeChallengeAndQueue(task.ID, task.Version, digest, targetDigest, now)
 	if err != nil || !ok {
@@ -241,6 +267,17 @@ func (s *AuthorizeService) requireAttributed(orderID uint) error {
 		}
 	}
 	return nil
+}
+
+func (s *AuthorizeService) decryptTargetEmail(task *gptdomain.Task) (string, error) {
+	if task == nil || task.TargetEmailCiphertext == "" {
+		return "", ErrAccessDenied
+	}
+	email, err := crypto.Decrypt(s.aesKey, task.TargetEmailCiphertext)
+	if err != nil {
+		return "", err
+	}
+	return ContactNormalize(email), nil
 }
 
 func (s *AuthorizeService) decryptContact(task *gptdomain.Task) (string, error) {

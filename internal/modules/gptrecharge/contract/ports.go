@@ -47,7 +47,7 @@ type Store interface {
 	IssueChallenge(id uint, expectedVersion uint64, challengeDigest string, expiresAt time.Time, now time.Time) error
 	// BindGrantPreview 事务内绑定已预览授权引用密文、目标摘要、目标账号 ID 与授权期限；
 	// 条件含版本、状态、冻结与在途挑战；不匹配时影响行数为 0。
-	BindGrantPreview(id uint, expectedVersion uint64, grantCiphertext, targetDigest, targetAccountID string, grantExpiresAt, now time.Time) error
+	BindGrantPreview(id uint, expectedVersion uint64, grantCiphertext, targetDigest, targetAccountID, targetEmailCiphertext string, grantExpiresAt, now time.Time) error
 	// ConsumeChallengeAndQueue 在同一事务内复核并消费挑战、把任务从 awaiting_auth
 	// 领取到 queued 并追加事件；任一步失败整体回滚，挑战不被擦除。命中一行返回 true。
 	ConsumeChallengeAndQueue(id uint, expectedVersion uint64, challengeDigest, targetDigest string, now time.Time) (bool, error)

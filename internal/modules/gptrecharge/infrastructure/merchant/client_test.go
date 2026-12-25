@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -56,6 +57,16 @@ func setupMerchantDB(t *testing.T) *gorm.DB {
 }
 
 // seedMerchantTask 落库一条已归属实收、待授权的充值任务。
+// loadAuthorizeTask 从库里重读任务，供目标绑定断言。
+func loadAuthorizeTask(t *testing.T, db *gorm.DB, id uint) *gptdomain.Task {
+	t.Helper()
+	var task gptdomain.Task
+	if err := db.First(&task, id).Error; err != nil {
+		t.Fatalf("reload task failed: %v", err)
+	}
+	return &task
+}
+
 func seedMerchantTask(t *testing.T, db *gorm.DB, spec struct {
 	contact   string
 	digest    string
@@ -374,25 +385,39 @@ func TestMerchantEvidence(t *testing.T) {
 		}{contact: "buyer@a.com", digest: "digest-A", status: gptdomain.StatusAwaitingAuth, parentID: 3001, childID: 4001})
 
 		merch := &fakeMerchant{grants: map[string]gptcontract.Grant{
+			"ref-ok": {
+				Ref:       "ref-ok",
+				Target:    gptcontract.MaskedTarget{Email: "buyer@a.com", AccountID: "account-A"},
+				ExpiresAt: time.Now().Add(time.Hour),
+			},
+			// 同账号换邮箱：授权目标摘要与已绑定目标不符，必须拒绝（缺陷 19）。
 			"ref-wrong": {
 				Ref:       "ref-wrong",
-				Target:    gptcontract.MaskedTarget{Email: "buyer@b.com", AccountID: "account-B", Digest: "digest-B"},
+				Target:    gptcontract.MaskedTarget{Email: "buyer@b.com", AccountID: "account-A"},
 				ExpiresAt: time.Now().Add(time.Hour),
 			},
 		}}
 		svc := newAuthorizeService(db, merch, time.Now().UTC)
 		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
 
+		if _, err := svc.StartAuthorization(ctx, *task.ParentOrderID, actor); err != nil {
+			t.Fatalf("start authorization failed: %v", err)
+		}
+		if _, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-ok"); err != nil {
+			t.Fatalf("first preview failed: %v", err)
+		}
+		bound := loadAuthorizeTask(t, db, task.ID)
+
 		_, err := svc.PreviewGrant(ctx, *task.ParentOrderID, actor, "ref-wrong")
 		if !errors.Is(err, gptcontract.ErrGrantTargetMismatch) {
 			t.Fatalf("target mismatch must be rejected, got %v", err)
 		}
-		var reloaded gptdomain.Task
-		if err := db.First(&reloaded, task.ID).Error; err != nil {
-			t.Fatalf("reload: %v", err)
+		reloaded := loadAuthorizeTask(t, db, task.ID)
+		if reloaded.TargetAccountID == nil || *reloaded.TargetAccountID != "account-A" {
+			t.Fatalf("rejected preview must not replace bound target, got %+v", reloaded.TargetAccountID)
 		}
-		if reloaded.GrantRefCiphertext != "" || reloaded.TargetDigest != nil {
-			t.Fatal("rejected preview must not bind grant reference or target digest")
+		if reloaded.TargetDigest == nil || bound.TargetDigest == nil || *reloaded.TargetDigest != *bound.TargetDigest {
+			t.Fatal("rejected preview must not replace bound target digest")
 		}
 	})
 
@@ -578,8 +603,15 @@ func TestMerchantEvidence(t *testing.T) {
 		if err != nil {
 			t.Fatalf("preview grant failed: %v", err)
 		}
-		if masked.Email != "buyer@a.com" || masked.AccountID != "account-A" {
+		// 预览必须真正脱敏：原文与本地摘要都不得外泄（缺陷 19）。
+		if masked.Email != "b***@a.com" || masked.AccountID != "a***" {
 			t.Fatalf("unexpected masked target: %+v", masked)
+		}
+		if masked.Digest != "" {
+			t.Fatalf("target digest must never leave the server: %q", masked.Digest)
+		}
+		if strings.Contains(masked.Email, "buyer") || strings.Contains(masked.AccountID, "account") {
+			t.Fatalf("masked target leaks raw values: %+v", masked)
 		}
 		if err := svc.ConfirmGrant(ctx, *task.ParentOrderID, actor, challenge.ID); err != nil {
 			t.Fatalf("confirm grant failed: %v", err)

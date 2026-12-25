@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	gptcrypto "github.com/dujiao-next/internal/crypto"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
@@ -21,6 +23,10 @@ import (
 )
 
 const testSubmitSecret = "test-recharge-submit-secret-with-32-bytes-0123456789"
+
+// defaultSubmitTargetEmail 是种子的授权目标邮箱；与联系方式同值不影响判别力，
+// 专门验证"联系方式可换成手机号 / 异邮箱"的用例会显式改成不同值。
+const defaultSubmitTargetEmail = "buyer@example.com"
 
 // testOwnerActor 与 seedSubmitTask 落库的租户 / 摘要 / 版本一致，用于归属校验放行路径。
 var testOwnerActor = gptcontract.Actor{TenantID: "main.example.test", BrowserDigest: "digest-A", AccessVersion: 0}
@@ -185,6 +191,8 @@ func seedSubmitTask(t *testing.T, db *gorm.DB, spec struct {
 		task.TargetDigest = ptr("target-digest")
 		task.ChallengeDigest = ptr("challenge-digest")
 		task.ChallengeExpiresAt = ptr(now.Add(time.Hour))
+		// 充值目标邮箱密文：提交必须以授权目标为上游 email，不得回退联系方式（缺陷 19）。
+		task.TargetEmailCiphertext = encryptSubmitTargetEmail(t, defaultSubmitTargetEmail)
 	}
 	store := gptgormstore.New(db, testSubmitSecret)
 	if err := store.CreateTask(task); err != nil {
@@ -204,6 +212,16 @@ func seedSubmitTask(t *testing.T, db *gorm.DB, spec struct {
 		t.Fatalf("seed receipt failed: %v", err)
 	}
 	return task
+}
+
+// encryptSubmitTargetEmail 用与仓储相同的派生密钥加密授权目标邮箱。
+func encryptSubmitTargetEmail(t *testing.T, email string) string {
+	t.Helper()
+	ciphertext, err := gptcrypto.Encrypt(gptcrypto.DeriveKey(testSubmitSecret), strings.ToLower(strings.TrimSpace(email)))
+	if err != nil {
+		t.Fatalf("encrypt target email failed: %v", err)
+	}
+	return ciphertext
 }
 
 func newSubmitService(db *gorm.DB, m gptcontract.Merchant, gate gptcontract.SubmitGate, cards gptcontract.RechargeCardSource, alerts gptcontract.AlertSink) *gptapplication.SubmitService {

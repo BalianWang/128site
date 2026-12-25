@@ -104,6 +104,9 @@ func authorizationGap(task *gptdomain.Task, now time.Time) string {
 	switch {
 	case task.TargetAccountID == nil || strings.TrimSpace(*task.TargetAccountID) == "":
 		return "target_missing"
+	case task.TargetEmailCiphertext == "":
+		// 授权目标邮箱缺失：上游充值目标无从确定，绝不用买家联系方式顶替（缺陷 19）。
+		return "target_missing"
 	case task.GrantRefCiphertext == "":
 		return "grant_missing"
 	case task.GrantExpiresAt == nil:
@@ -185,9 +188,10 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		return ErrSubmitConflict
 	}
 
-	email, err := s.decryptContact(task)
+	// 充值目标必须是已核验的授权目标邮箱：联系方式仅用于找回与售后（缺陷 19）。
+	email, err := s.decryptTargetEmail(task)
 	if err != nil {
-		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "contact_decrypt_failed", "", now)
+		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "target_email_decrypt_failed", "", now)
 		return ErrSubmitInvalid
 	}
 	input := gptcontract.CreateInput{
@@ -357,6 +361,18 @@ func buildAttribution(
 		EmailDigest: emailDigest,
 		AttemptNo:   task.AttemptNo,
 	}, ""
+}
+
+// decryptTargetEmail 解密已核验的授权目标邮箱；缺失视为授权链不完整，fail-closed。
+func (s *SubmitService) decryptTargetEmail(task *gptdomain.Task) (string, error) {
+	if task == nil || task.TargetEmailCiphertext == "" {
+		return "", ErrSubmitInvalid
+	}
+	email, err := crypto.Decrypt(s.aesKey, task.TargetEmailCiphertext)
+	if err != nil {
+		return "", err
+	}
+	return ContactNormalize(email), nil
 }
 
 func (s *SubmitService) decryptContact(task *gptdomain.Task) (string, error) {

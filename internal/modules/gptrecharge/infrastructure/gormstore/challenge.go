@@ -23,13 +23,14 @@ func (s *Store) IssueChallenge(id uint, expectedVersion uint64, challengeDigest 
 		Where("id = ? AND version = ? AND status = ? AND frozen_reason = ? AND deleted_at IS NULL",
 			id, expectedVersion, string(gptdomain.StatusAwaitingAuth), "").
 		Updates(map[string]any{
-			"challenge_digest":     challengeDigest,
-			"challenge_expires_at": expiresAt,
-			"target_digest":        nil,
-			"target_account_id":    nil,
-			"grant_ref_ciphertext": "",
-			"grant_expires_at":     nil,
-			"updated_at":           now,
+			"challenge_digest":        challengeDigest,
+			"challenge_expires_at":    expiresAt,
+			"target_digest":           nil,
+			"target_account_id":       nil,
+			"target_email_ciphertext": "",
+			"grant_ref_ciphertext":    "",
+			"grant_expires_at":        nil,
+			"updated_at":              now,
 		})
 	if result.Error != nil {
 		return result.Error
@@ -42,8 +43,8 @@ func (s *Store) IssueChallenge(id uint, expectedVersion uint64, challengeDigest 
 
 // BindGrantPreview 事务内绑定已预览授权引用密文、目标摘要、目标账号 ID 与授权期限；
 // 条件复核版本、状态、冻结、在途挑战与挑战有效期；受影响行数必须恰好为 1。
-func (s *Store) BindGrantPreview(id uint, expectedVersion uint64, grantCiphertext, targetDigest, targetAccountID string, grantExpiresAt, now time.Time) error {
-	if id == 0 || grantCiphertext == "" || targetDigest == "" || targetAccountID == "" {
+func (s *Store) BindGrantPreview(id uint, expectedVersion uint64, grantCiphertext, targetDigest, targetAccountID, targetEmailCiphertext string, grantExpiresAt, now time.Time) error {
+	if id == 0 || grantCiphertext == "" || targetDigest == "" || targetAccountID == "" || targetEmailCiphertext == "" {
 		return errors.New("recharge grant preview missing input")
 	}
 	result := s.db.Model(&gptdomain.Task{}).
@@ -51,11 +52,12 @@ func (s *Store) BindGrantPreview(id uint, expectedVersion uint64, grantCiphertex
 			"AND challenge_expires_at IS NOT NULL AND challenge_expires_at > ? AND deleted_at IS NULL",
 			id, expectedVersion, string(gptdomain.StatusAwaitingAuth), "", now).
 		Updates(map[string]any{
-			"grant_ref_ciphertext": grantCiphertext,
-			"target_digest":        targetDigest,
-			"target_account_id":    targetAccountID,
-			"grant_expires_at":     grantExpiresAt,
-			"updated_at":           now,
+			"grant_ref_ciphertext":    grantCiphertext,
+			"target_digest":           targetDigest,
+			"target_account_id":       targetAccountID,
+			"target_email_ciphertext": targetEmailCiphertext,
+			"grant_expires_at":        grantExpiresAt,
+			"updated_at":              now,
 		})
 	if result.Error != nil {
 		return result.Error
