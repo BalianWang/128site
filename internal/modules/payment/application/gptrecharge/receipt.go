@@ -417,7 +417,7 @@ func (s *Service) applyReceiptInTx(
 		(existing.PaymentID == nil || *existing.PaymentID != lockedPayment.ID ||
 			existing.OrderID == nil || *existing.OrderID != parent.ID) {
 		return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
-			evidence, amount, currency, constants.PaymentExceptionRechargeFrozen, false, existing)
+			evidence, amount, currency, constants.PaymentExceptionRechargeFrozen, false, true, existing)
 	}
 
 	switch {
@@ -442,12 +442,13 @@ func (s *Service) applyReceiptInTx(
 			}
 			// 同网关单号第二笔不同交易号，原单已归属：重复款登记异常。
 			return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
-				evidence, amount, currency, constants.PaymentExceptionRechargeDuplicate, true, nil)
+				evidence, amount, currency, constants.PaymentExceptionRechargeDuplicate, true, false, nil)
 		}
 		if !existing.Amount.Decimal.Equal(amount) || !strings.EqualFold(existing.Currency, currency) {
-			// 同一笔尝试迟到事实与既有实收不符：冻结差异，不回退、不覆盖。
+			// 同一笔尝试迟到事实与既有实收不符：冻结差异，不回退、不覆盖，并冻结任务——
+			// 否则任务仍可授权 / 领取 / 提交，用对不上账的金额履约。
 			return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
-				evidence, amount, currency, constants.PaymentExceptionRechargeFrozen, false, existing)
+				evidence, amount, currency, constants.PaymentExceptionRechargeFrozen, false, true, existing)
 		}
 		// 幂等回放：证据与既有实收一致，不重复落库。
 		return lockedPayment, nil
@@ -455,19 +456,19 @@ func (s *Service) applyReceiptInTx(
 	case parent.Status == constants.OrderStatusCanceled || task.Status == gptdomain.StatusClosed:
 		// 闭单先赢：迟到实收只登记异常，不重开、不重占卡、不履约。
 		return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
-			evidence, amount, currency, constants.PaymentExceptionClosedOrderSucceeded, true, existing)
+			evidence, amount, currency, constants.PaymentExceptionClosedOrderSucceeded, true, false, existing)
 
 	case lockedPayment.SupersededAt != nil:
 		return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
-			evidence, amount, currency, constants.PaymentExceptionSupersededSucceeded, false, existing)
+			evidence, amount, currency, constants.PaymentExceptionSupersededSucceeded, false, false, existing)
 
 	case parent.Status == constants.OrderStatusPaid || parent.PaidAt != nil:
 		return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
-			evidence, amount, currency, constants.PaymentExceptionRechargeDuplicate, true, existing)
+			evidence, amount, currency, constants.PaymentExceptionRechargeDuplicate, true, false, existing)
 
 	case parent.Status != constants.OrderStatusPendingPayment || task.Status != gptdomain.StatusPendingPayment:
 		return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
-			evidence, amount, currency, constants.PaymentExceptionRechargeFrozen, false, existing)
+			evidence, amount, currency, constants.PaymentExceptionRechargeFrozen, false, false, existing)
 
 	case !amount.Equal(lockedPayment.Amount.Decimal):
 		code := constants.PaymentExceptionRechargeAmountMismatch
@@ -475,7 +476,7 @@ func (s *Service) applyReceiptInTx(
 			code = constants.PaymentExceptionUnderpaidSucceeded
 		}
 		return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
-			evidence, amount, currency, code, false, existing)
+			evidence, amount, currency, code, false, false, existing)
 
 	default:
 		return s.recordAttributed(tx, rechargeStore, lockedPayment, parent, lockedChild, task,
@@ -572,6 +573,7 @@ func (s *Service) recordException(
 	currency string,
 	exceptionCode string,
 	markPaid bool,
+	freezeTask bool,
 	existing *gptdomain.Receipt,
 ) (*paymentdomain.Payment, error) {
 	now := time.Now().UTC()
@@ -592,6 +594,21 @@ func (s *Service) recordException(
 	lockedPayment.ProviderPayload = mergeEvidenceSnapshot(lockedPayment.ProviderPayload, evidence)
 	if err := tx.Payments().Update(lockedPayment); err != nil {
 		return nil, err
+	}
+	if freezeTask {
+		// 同一流水号的实收事实互相矛盾：冻结任务，与本笔异常证据同事务提交，使旧领取 /
+		// 授权 / 提交 / 落账全部失效；冻结失败即整体回滚，不允许"记了异常却仍可履约"。
+		// 已有同交易号实收行时下面会提前返回，冻结必须放在该返回之前。
+		frozen, err := rechargeStore.FreezeTask(task, gptcontract.FreezeReasonReceiptConflict,
+			strings.TrimSpace(evidence.TradeNo), now)
+		if err != nil {
+			return nil, err
+		}
+		if !frozen {
+			// 冻结 CAS 未命中说明任务已被并发推进：此时若只记异常不冻上，就是用对不上
+			// 账的金额继续履约。整体回滚，交给调用方重查后重试。
+			return nil, gptcontract.ErrFreezeNotApplied
+		}
 	}
 
 	// 同一交易号已有实收记录（跨笔/跨单冻结）时不重复落库，仅冻结标记。

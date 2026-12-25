@@ -151,9 +151,10 @@ func (s *Store) ListReceiptsByOrderID(orderID uint) ([]*gptdomain.Receipt, error
 	return receipts, nil
 }
 
-// FreezeReversal 渠道外部冲正冻结任务：状态边允许时推进到 manual_review，否则保留原
-// 状态并置冻结原因；已受理 UUID、授权与历史交付事实一律不擦除、不回池。
-func (s *Store) FreezeReversal(task *gptdomain.Task, reason, evidenceRef string, now time.Time) (bool, error) {
+// FreezeTask 冻结任务（外部冲正、同流水实收冲突共用）：状态边允许时推进到
+// manual_review，否则保留原状态并置冻结原因；已受理 UUID、授权与历史交付事实一律
+// 不擦除、不回池。
+func (s *Store) FreezeTask(task *gptdomain.Task, reason, evidenceRef string, now time.Time) (bool, error) {
 	if task == nil || task.ID == 0 || strings.TrimSpace(reason) == "" {
 		return false, nil
 	}
@@ -185,7 +186,7 @@ func (s *Store) FreezeReversal(task *gptdomain.Task, reason, evidenceRef string,
 		Event:       string(target),
 		FromStatus:  task.Status,
 		ToStatus:    target,
-		Operator:    "reversal",
+		Operator:    operatorForFreeze(reason),
 		EvidenceRef: evidenceRef,
 		At:          now,
 	}
@@ -232,4 +233,12 @@ func (s *Store) ClaimRefundTransition(task *gptdomain.Task, from, to gptdomain.S
 		return false, err
 	}
 	return true, nil
+}
+
+// operatorForFreeze 冻结事件经办人标签：按冻结来源区分，便于审计回溯。
+func operatorForFreeze(reason string) string {
+	if reason == gptcontract.FreezeReasonReceiptConflict {
+		return "payment"
+	}
+	return "reversal"
 }

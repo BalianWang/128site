@@ -26,9 +26,9 @@ func setupRefundFreezeDB(t *testing.T) *gorm.DB {
 	return db
 }
 
-// TestFreezeReversalPreservesExistingFreezeReason 渠道冲正只能冻结、不得改写已有冻结原因：
+// TestFreezeTaskPreservesExistingFreezeReason 渠道冲正只能冻结、不得改写已有冻结原因：
 // 人工复核或其他渠道事实先落库时，首个原因是不可覆盖的审计事实。
-func TestFreezeReversalPreservesExistingFreezeReason(t *testing.T) {
+func TestFreezeTaskPreservesExistingFreezeReason(t *testing.T) {
 	db := setupRefundFreezeDB(t)
 	store := gptgormstore.New(db, "")
 	now := time.Date(2026, 12, 25, 3, 0, 0, 0, time.UTC)
@@ -51,7 +51,7 @@ func TestFreezeReversalPreservesExistingFreezeReason(t *testing.T) {
 
 	t.Run("manual_review_reason_kept", func(t *testing.T) {
 		task := newTask(9001, gptdomain.StatusManualReview, "cdn_hint_manual", "人工复核：上游回包可疑")
-		frozen, err := store.FreezeReversal(task, "channel_reversal", "对账差异证据", now)
+		frozen, err := store.FreezeTask(task, "channel_reversal", "对账差异证据", now)
 		require.NoError(t, err)
 		require.True(t, frozen, "冲正仍应生效（保留已冻结状态并落事件）")
 
@@ -64,7 +64,7 @@ func TestFreezeReversalPreservesExistingFreezeReason(t *testing.T) {
 
 	t.Run("fresh_task_gets_reversal_reason", func(t *testing.T) {
 		task := newTask(9002, gptdomain.StatusProcessing, "", "")
-		frozen, err := store.FreezeReversal(task, "channel_reversal", "对账差异证据", now)
+		frozen, err := store.FreezeTask(task, "channel_reversal", "对账差异证据", now)
 		require.NoError(t, err)
 		require.True(t, frozen)
 

@@ -65,9 +65,10 @@ type Store interface {
 	ResolveUnpaidReceiptRefund(receipt *domain.Receipt, restoreTo domain.Status, now time.Time) error
 	// ListReceiptsByOrderID 按父单检索全部收款行（含异常款），供退款额度与对账复核。
 	ListReceiptsByOrderID(orderID uint) ([]*domain.Receipt, error)
-	// FreezeReversal 渠道外部冲正冻结任务：状态边允许时推进到 manual_review，否则仅置
-	// 冻结原因；保留已受理 UUID 与历史交付事实，不释放预留卡。
-	FreezeReversal(task *domain.Task, reason, evidenceRef string, now time.Time) (bool, error)
+	// FreezeTask 冻结任务：渠道外部冲正或同流水实收冲突都走这里。状态边允许时推进到
+	// manual_review，否则保留原状态仅置冻结原因（只补空，不覆盖首个原因）；保留已受理
+	// UUID 与历史交付事实，不释放预留卡。冻结后旧领取 / 授权 / 提交 / 落账条件均不成立。
+	FreezeTask(task *domain.Task, reason, evidenceRef string, now time.Time) (bool, error)
 	// ClaimRefundTransition 退款链路任务状态 CAS：复核版本 / 原状态后推进到目标状态并
 	// 追加带经办人的事件；状态机不允许的迁移返回 (false, nil)。
 	ClaimRefundTransition(task *domain.Task, from, to domain.Status, operator string, now time.Time) (bool, error)
@@ -172,7 +173,19 @@ type RechargeTx interface {
 
 // ErrSettleConflict 落账事务内任务 CAS 未命中（并发推进 / 旧代次 / 已被冻结）：
 // 已发生的写操作必须随事务回滚，调用方按冲突重查，不得当成"无需处理"。
+// 任务冻结原因：落库为审计事实，按来源区分，后台据此人工复核。
+const (
+	// FreezeReasonReceiptConflict 同一渠道流水号的实收事实互相矛盾（金额 / 币种 / 归属）。
+	FreezeReasonReceiptConflict = "receipt_conflict"
+	// FreezeReasonChannelReversal 渠道外部冲正（已扣回资金）。
+	FreezeReasonChannelReversal = "channel_reversal"
+)
+
 var ErrSettleConflict = errors.New("recharge settle conflict")
+
+// ErrFreezeNotApplied 冻结任务的 CAS 未命中（任务版本 / 状态已被并发推进）：冻结意图
+// 未落地，调用方必须让当前事务回滚后重查重试，不得当作"已冻结"继续。
+var ErrFreezeNotApplied = errors.New("recharge task freeze not applied")
 
 // SubmitGate 提交闸门：新提交开关与共享外呼额度。真实限流实现归 T12、装配归 T13；
 // 端口缺失时调用方一律按关闭处理，拒绝新提交，不得默认放行。

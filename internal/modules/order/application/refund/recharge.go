@@ -405,7 +405,7 @@ func (s *RechargeRefundService) RecordReversal(receiptID, adminID uint, proof gp
 			return err
 		}
 		if task != nil {
-			frozen, err := rs.FreezeReversal(task, "channel_reversal", proof.EvidenceRef, now)
+			frozen, err := rs.FreezeTask(task, gptcontract.FreezeReasonChannelReversal, proof.EvidenceRef, now)
 			if err != nil {
 				return err
 			}
