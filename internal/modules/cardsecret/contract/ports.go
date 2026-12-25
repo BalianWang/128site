@@ -71,6 +71,15 @@ type ProductSKURepository interface {
 	GetByProductAndCode(productID uint, skuCode string) (*productdomain.ProductSKU, error)
 }
 
+// SKUBindingLocker 由事务句柄实现：按 product → SKU 顺序对商品行与其 SKU 行加行锁并
+// 重读绑定，供内部卡首批入库与充值套餐改绑互相排除（缺陷 27）。锁序必须与商品侧
+// write.rechargeBindingLocker / gormstore.SKUStore.LockProductSKUs 完全一致，两侧不得
+// 单独改动；未实现该口的实现（测试替身、无行锁后端）退化为普通读，调用方仍会在
+// 事务内按重读结果校验前缀，保证不把旧 SKU 对象复用进写库。
+type SKUBindingLocker interface {
+	LockProductSKUs(productID uint) (productdomain.Product, []productdomain.ProductSKU, error)
+}
+
 // RechargeRepository 充值专用卡密操作端口。独立于普通 Repository，
 // 既有普通接口与测试替身不扩容；实现绑定调用方事务句柄。
 type RechargeRepository interface {

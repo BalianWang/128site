@@ -11,6 +11,7 @@ import (
 	"github.com/dujiao-next/internal/persistence/gormutil"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // SKUStore 是 Catalog Product SKU 端口的 GORM 实现。
@@ -46,6 +47,29 @@ func (r *SKUStore) ListByProduct(productID uint, onlyActive bool) ([]productdoma
 		return nil, err
 	}
 	return items, nil
+}
+
+// LockProductSKUs 按 product → SKU 顺序对商品行与其 SKU 行加行锁并重读，供充值套餐改绑
+// 与内部卡首批入库互相排除（缺陷 27）。锁序与卡密侧
+// gormstore.Store.LockProductSKUs 完全一致，两侧不得单独改动。
+func (r *SKUStore) LockProductSKUs(productID uint) (productdomain.Product, []productdomain.ProductSKU, error) {
+	var product productdomain.Product
+	if productID == 0 {
+		return product, nil, errors.New("invalid product id")
+	}
+	if err := r.db.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id = ? AND deleted_at IS NULL", productID).
+		Take(&product).Error; err != nil {
+		return product, nil, err
+	}
+	var items []productdomain.ProductSKU
+	if err := r.db.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("deleted_at IS NULL AND product_id = ?", productID).
+		Order("id ASC").
+		Find(&items).Error; err != nil {
+		return product, nil, err
+	}
+	return product, items, nil
 }
 
 // GetByID 根据 ID 获取 SKU

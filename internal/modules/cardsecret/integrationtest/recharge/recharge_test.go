@@ -918,3 +918,192 @@ func TestRechargeInventory(t *testing.T) {
 		}
 	})
 }
+
+// staleSKURepository 返回事务外读到的旧快照，模拟"导入已读完 SKU、改绑随后提交"的交错窗口。
+// 真实仓储在事务内加锁重读，因此旧快照只能出现在事务之外。
+type staleSKURepository struct {
+	productID uint
+	stale     productdomain.ProductSKU
+}
+
+func (r *staleSKURepository) ListByProduct(productID uint, includeInactive bool) ([]productdomain.ProductSKU, error) {
+	return []productdomain.ProductSKU{r.stale}, nil
+}
+
+func (r *staleSKURepository) GetByID(id uint) (*productdomain.ProductSKU, error) {
+	sku := r.stale
+	return &sku, nil
+}
+
+func (r *staleSKURepository) GetByProductAndCode(productID uint, skuCode string) (*productdomain.ProductSKU, error) {
+	sku := r.stale
+	return &sku, nil
+}
+
+// staleProductRepository 返回事务外读到的旧商品快照，模拟"导入已读完商品用途、切换随后提交"。
+type staleProductRepository struct {
+	stale productdomain.Product
+}
+
+func (r *staleProductRepository) GetByID(id string) (*productdomain.Product, error) {
+	product := r.stale
+	return &product, nil
+}
+
+// TestRechargeImportRebindRace 覆盖缺陷 27：首批入库与套餐改绑必须互斥，交错执行必有一方失败。
+func TestRechargeImportRebindRace(t *testing.T) {
+	t.Run("import_after_rebind_is_rejected_by_locked_reread", func(t *testing.T) {
+		db := setupRechargeTestDB(t)
+		product, skus := createRechargeProduct(t, db)
+		// 事务外快照：PRO5 套餐。
+		stale := *skus["PRO5"]
+		// 无库存期间同一 SKU 被改成 PRO50 编码（改绑守卫在有库存时才拦，此时放行）。
+		// 先把同商品下的 PRO50 行彻底删除，避免撞 (product_id, sku_code) 唯一索引。
+		if err := db.Unscoped().Delete(&productdomain.ProductSKU{}, skus["PRO50"].ID).Error; err != nil {
+			t.Fatalf("drop PRO50 sku failed: %v", err)
+		}
+		if err := db.Model(&productdomain.ProductSKU{}).
+			Where("id = ?", skus["PRO5"].ID).
+			Update("sku_code", "PRO50").Error; err != nil {
+			t.Fatalf("rebind sku failed: %v", err)
+		}
+
+		service := cardsecretapp.NewService(cardsecretapp.ServiceOptions{
+			Secrets:        cardsecretgormstore.New(db),
+			Batches:        cardsecretgormstore.NewBatch(db),
+			Transactions:   cardsecretgormstore.New(db),
+			Products:       productgormstore.NewProductStore(db),
+			ProductSKUs:    &staleSKURepository{productID: product.ID, stale: stale},
+			RechargePolicy: newTestPolicy(),
+		})
+
+		_, _, err := service.CreateCardSecretBatch(cardsecretapp.CreateCardSecretBatchInput{
+			ProductID: product.ID,
+			SKUID:     stale.ID,
+			Secrets:   []string{"PRO5-RACE-0001"},
+		})
+		if !errors.Is(err, cardsecretapp.ErrInvalid) {
+			t.Fatalf("stale PRO5 import into rebound PRO50 sku must be rejected as invalid input, got %v", err)
+		}
+		var secrets, batches int64
+		db.Model(&cardsecretdomain.Secret{}).Count(&secrets)
+		db.Model(&cardsecretdomain.Batch{}).Count(&batches)
+		if secrets != 0 || batches != 0 {
+			t.Fatalf("rejected import must write nothing, secrets=%d batches=%d", secrets, batches)
+		}
+		// 编码仍是改绑后的值，证明拒绝发生在写入之前而不是回滚了一半。
+		var rebound productdomain.ProductSKU
+		if err := db.First(&rebound, skus["PRO5"].ID).Error; err != nil {
+			t.Fatalf("reload sku failed: %v", err)
+		}
+		if rebound.SKUCode != "PRO50" {
+			t.Fatalf("sku code must stay rebound to PRO50, got %q", rebound.SKUCode)
+		}
+		// 控制组：同一 SKU 换成改绑后编码对应的码体必须成功，证明拒绝来自前缀与编码不一致，
+		// 而不是链路本身坏了。这里换用真实仓储（事务内外都读库），与生产装配一致。
+		control := cardsecretapp.NewService(cardsecretapp.ServiceOptions{
+			Secrets:        cardsecretgormstore.New(db),
+			Batches:        cardsecretgormstore.NewBatch(db),
+			Transactions:   cardsecretgormstore.New(db),
+			Products:       productgormstore.NewProductStore(db),
+			ProductSKUs:    productgormstore.NewSKUStore(db),
+			RechargePolicy: newTestPolicy(),
+		})
+		if _, created, ok := control.CreateCardSecretBatch(cardsecretapp.CreateCardSecretBatchInput{
+			ProductID: product.ID,
+			SKUID:     stale.ID,
+			Secrets:   []string{"PRO50-RACE-0002"},
+		}); ok != nil || created != 1 {
+			t.Fatalf("control import into rebound sku must succeed, created=%d err=%v", created, ok)
+		}
+	})
+
+	t.Run("import_after_fulfillment_switch_is_rejected", func(t *testing.T) {
+		db := setupRechargeTestDB(t)
+		product, skus := createRechargeProduct(t, db)
+		stale := *skus["PLUS"]
+		if err := db.Model(&productdomain.Product{}).
+			Where("id = ?", product.ID).
+			Update("fulfillment_type", constants.FulfillmentTypeAuto).Error; err != nil {
+			t.Fatalf("switch fulfillment failed: %v", err)
+		}
+
+		service := cardsecretapp.NewService(cardsecretapp.ServiceOptions{
+			Secrets:        cardsecretgormstore.New(db),
+			Batches:        cardsecretgormstore.NewBatch(db),
+			Transactions:   cardsecretgormstore.New(db),
+			Products:       &staleProductRepository{stale: *product},
+			ProductSKUs:    &staleSKURepository{productID: product.ID, stale: stale},
+			RechargePolicy: newTestPolicy(),
+		})
+
+		_, _, err := service.CreateCardSecretBatch(cardsecretapp.CreateCardSecretBatchInput{
+			ProductID: product.ID,
+			SKUID:     stale.ID,
+			Secrets:   []string{"PLUS-RACE-0001"},
+		})
+		if !errors.Is(err, cardsecretapp.ErrProductSKUInvalid) {
+			t.Fatalf("import into product switched away from recharge must be rejected, got %v", err)
+		}
+		var secrets int64
+		db.Model(&cardsecretdomain.Secret{}).Count(&secrets)
+		if secrets != 0 {
+			t.Fatalf("rejected import must write nothing, secrets=%d", secrets)
+		}
+	})
+
+	t.Run("prefix_mismatch_is_reported_as_invalid_input", func(t *testing.T) {
+		db := setupRechargeTestDB(t)
+		product, skus := createRechargeProduct(t, db)
+		service := cardsecretapp.NewService(cardsecretapp.ServiceOptions{
+			Secrets:        cardsecretgormstore.New(db),
+			Batches:        cardsecretgormstore.NewBatch(db),
+			Transactions:   cardsecretgormstore.New(db),
+			Products:       productgormstore.NewProductStore(db),
+			ProductSKUs:    productgormstore.NewSKUStore(db),
+			RechargePolicy: newTestPolicy(),
+		})
+		// 码体前缀与套餐编码不符属于入参问题，必须报 400 口径的 ErrInvalid，
+		// 不能压成 ErrCreateFailed（那样 HTTP 层会落 500）。
+		if _, _, err := service.CreateCardSecretBatch(cardsecretapp.CreateCardSecretBatchInput{
+			ProductID: product.ID,
+			SKUID:     skus["PRO5"].ID,
+			Secrets:   []string{"PLUS-WRONG-0001"},
+		}); !errors.Is(err, cardsecretapp.ErrInvalid) {
+			t.Fatalf("prefix mismatch must be ErrInvalid, got %v", err)
+		}
+	})
+
+	t.Run("locked_reread_uses_fresh_row_not_pre_tx_snapshot", func(t *testing.T) {
+		db := setupRechargeTestDB(t)
+		product, skus := createRechargeProduct(t, db)
+		store := cardsecretgormstore.New(db)
+		lockedProduct, lockedSKUs, err := store.LockProductSKUs(product.ID)
+		if err != nil {
+			t.Fatalf("lock read failed: %v", err)
+		}
+		if lockedProduct.ID != product.ID || strings.TrimSpace(lockedProduct.FulfillmentType) != constants.FulfillmentTypeGPTRecharge {
+			t.Fatalf("locked read must return the recharge product, got id=%d type=%q", lockedProduct.ID, lockedProduct.FulfillmentType)
+		}
+		if len(lockedSKUs) != len(skus) {
+			t.Fatalf("locked read want %d skus, got %d", len(skus), len(lockedSKUs))
+		}
+		if err := db.Unscoped().Delete(&productdomain.ProductSKU{}, skus["PRO50"].ID).Error; err != nil {
+			t.Fatalf("drop PRO50 sku failed: %v", err)
+		}
+		if err := db.Model(&productdomain.ProductSKU{}).
+			Where("id = ?", skus["PRO20"].ID).
+			Update("sku_code", "PRO50").Error; err != nil {
+			t.Fatalf("rebind sku failed: %v", err)
+		}
+		_, lockedAgain, err := store.LockProductSKUs(product.ID)
+		if err != nil {
+			t.Fatalf("second lock read failed: %v", err)
+		}
+		for i := range lockedAgain {
+			if lockedAgain[i].ID == skus["PRO20"].ID && lockedAgain[i].SKUCode != "PRO50" {
+				t.Fatalf("locked read must see committed rebind, got %q", lockedAgain[i].SKUCode)
+			}
+		}
+	})
+}

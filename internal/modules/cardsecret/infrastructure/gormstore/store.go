@@ -7,6 +7,7 @@ import (
 
 	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
+	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -43,6 +44,29 @@ func (r *Store) Transaction(fn func(cardsecretcontract.Repository, cardsecretcon
 	return r.db.Transaction(func(tx *gorm.DB) error {
 		return fn(New(tx), NewBatch(tx))
 	})
+}
+
+// LockProductSKUs 按 product → SKU 顺序对商品行与其 SKU 行加行锁并重读，供内部卡首批
+// 入库与充值套餐改绑互相排除（缺陷 27）。锁序与商品侧
+// gormstore.SKUStore.LockProductSKUs 完全一致，两侧不得单独改动。
+func (r *Store) LockProductSKUs(productID uint) (productdomain.Product, []productdomain.ProductSKU, error) {
+	var product productdomain.Product
+	if productID == 0 {
+		return product, nil, errors.New("invalid product id")
+	}
+	if err := r.db.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("id = ? AND deleted_at IS NULL", productID).
+		Take(&product).Error; err != nil {
+		return product, nil, err
+	}
+	var skus []productdomain.ProductSKU
+	if err := r.db.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("deleted_at IS NULL AND product_id = ?", productID).
+		Order("id ASC").
+		Find(&skus).Error; err != nil {
+		return product, nil, err
+	}
+	return product, skus, nil
 }
 
 // CreateBatch 批量创建卡密。内部卡指纹先做批次内与跨批次（含已用、软删行）查重，

@@ -310,9 +310,23 @@ func (s *WriteService) applyProductSKUsWithStockGuard(
 	if skuRepo == nil || productID == 0 || len(rows) == 0 {
 		return productcontract.ErrProductSKUInvalid
 	}
-	existingRows, err := skuRepo.ListByProduct(productID, false)
-	if err != nil {
-		return err
+	// 充值商品：先按 product → SKU 顺序加锁重读绑定，再统计内部库存与在途订单，与
+	// 内部卡首批入库共用同一锁序（缺陷 27）。零库存窗口内并发首批入库必须先于本次改绑
+	// 落库，改绑才能看到库存并拒绝；反过来本次改绑先落库，入库侧会读到新编码而拒绝。
+	var existingRows []productdomain.ProductSKU
+	if locker, ok := skuRepo.(rechargeBindingLocker); ok &&
+		strings.TrimSpace(fulfillmentType) == constants.FulfillmentTypeGPTRecharge {
+		_, locked, lockErr := locker.LockProductSKUs(productID)
+		if lockErr != nil {
+			return lockErr
+		}
+		existingRows = locked
+	} else {
+		listed, listErr := skuRepo.ListByProduct(productID, false)
+		if listErr != nil {
+			return listErr
+		}
+		existingRows = listed
 	}
 	existingByID := make(map[uint]productdomain.ProductSKU, len(existingRows))
 	existingByCode := make(map[string]productdomain.ProductSKU, len(existingRows))

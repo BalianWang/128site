@@ -407,3 +407,57 @@ func TestSyncSingleProductSKUSingleModeClearsSurvivingAffiliateRate(t *testing.T
 }
 
 func stockPtr(value int) *int { return &value }
+
+// lockingSKURepository 同时具备普通读与加锁重读，lockRows 表示"对方已提交的改绑结果"。
+type lockingSKURepository struct {
+	*memorySKURepository
+	lockRows   []productdomain.ProductSKU
+	lockCalled bool
+}
+
+func (repo *lockingSKURepository) LockProductSKUs(productID uint) (productdomain.Product, []productdomain.ProductSKU, error) {
+	repo.lockCalled = true
+	return productdomain.Product{ID: productID, FulfillmentType: constants.FulfillmentTypeGPTRecharge}, repo.lockRows, nil
+}
+
+// TestApplyProductSKUsUsesLockedReread 覆盖缺陷 27：改绑以加锁重读到的 SKU 条码为准，
+// 不能凭事务外列表放行"把编码改回旧值"的提交。
+func TestApplyProductSKUsUsesLockedReread(t *testing.T) {
+	service := NewWriteService(Options{})
+	productID := uint(2101)
+	base := &memorySKURepository{rows: []productdomain.ProductSKU{{
+		ID:          1,
+		ProductID:   productID,
+		SKUCode:     "PRO5",
+		PriceAmount: money.FromDecimal(decimal.NewFromInt(10)),
+		IsActive:    true,
+	}}, nextID: 1}
+	// 加锁重读看到的是对方刚提交的改绑：同一 SKU 已变成 PRO50。
+	repo := &lockingSKURepository{
+		memorySKURepository: base,
+		lockRows: []productdomain.ProductSKU{{
+			ID:          1,
+			ProductID:   productID,
+			SKUCode:     "PRO50",
+			PriceAmount: money.FromDecimal(decimal.NewFromInt(10)),
+			IsActive:    true,
+		}},
+	}
+	// 仍有内部库存，改绑守卫必须真正生效而不是直接放行。
+	cardSecrets := &memoryCardSecretRepo{recharge: 1}
+
+	rows := []normalizedProductSKU{{
+		ID:               1,
+		SKUCode:          "PRO5",
+		PriceAmount:      money.FromDecimal(decimal.NewFromInt(10)),
+		ManualStockTotal: 0,
+		IsActive:         true,
+	}}
+	err := service.applyProductSKUsWithStockGuard(repo, cardSecrets, nil, productID, constants.FulfillmentTypeGPTRecharge, rows)
+	if !errors.Is(err, productcontract.ErrProductRechargeBindingLocked) {
+		t.Fatalf("expected ErrProductRechargeBindingLocked from locked reread, got %v", err)
+	}
+	if !repo.lockCalled {
+		t.Fatal("guard must prefer the locking reread for recharge products")
+	}
+}
