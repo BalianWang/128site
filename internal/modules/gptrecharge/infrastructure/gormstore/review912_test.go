@@ -111,3 +111,52 @@ func TestReAuditExpiredClaim(t *testing.T) {
 		t.Error("expired queued grant accepted at claim time")
 	}
 }
+
+// TestReAuditLateEvidenceKeepsFreeze 缺陷 N08 存储层验收：冲正 / 收款冲突抢先冻结后，
+// 迟到受理回执只能追加证据、不得把资金冻结原因改写成"迟到的受理回包"；同时回执里的
+// 上游请求标识必须能被后台只读补查按代次找回来。
+func TestReAuditLateEvidenceKeepsFreeze(t *testing.T) {
+	db := setupReleaseDB(t)
+	now := time.Now().UTC()
+	task := seedQueuedTask(t, db, 801, nil, now.Add(10*time.Minute))
+	s := gs.New(db, "test")
+	claimed, err := s.ClaimSubmit(task.ID, task.Version, task.AttemptNo, "claim-late", now.Add(time.Minute), now)
+	if err != nil || !claimed {
+		t.Fatalf("claim failed: ok=%v err=%v", claimed, err)
+	}
+	var submitting gptdomain.Task
+	if err := db.First(&submitting, task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FreezeTask(&submitting, "channel_reversal", "clawback", now); err != nil {
+		t.Fatalf("freeze before late evidence: %v", err)
+	}
+	frozen, err := s.FreezeLateEvidence(task.ID, submitting.AttemptNo, "accepted_stale_generation", "upstream-uuid-late", now)
+	if err != nil {
+		t.Fatalf("late evidence: %v", err)
+	}
+	if !frozen {
+		t.Fatal("late evidence should still freeze/advance the current row")
+	}
+	var after gptdomain.Task
+	if err := db.First(&after, task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if after.FrozenReason != "channel_reversal" {
+		t.Fatalf("frozen reason overwritten by late evidence: %q", after.FrozenReason)
+	}
+	late, err := s.LatestLateAccepted(task.ID, submitting.AttemptNo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if late != "upstream-uuid-late" {
+		t.Fatalf("late accepted uuid = %q, want upstream-uuid-late", late)
+	}
+	if none, err := s.LatestLateAccepted(task.ID, submitting.AttemptNo+1); err != nil || none != "" {
+		t.Fatalf("other attempt must not expose evidence: %q err=%v", none, err)
+	}
+	// 已外发（哪怕 UUID 只在证据里）不得再次建单：冻结后的任务领取必须 0 行。
+	if again, err := s.ClaimSubmit(after.ID, after.Version, after.AttemptNo, "claim-again", now.Add(time.Minute), now); err != nil || again {
+		t.Fatalf("frozen task must not be claimed again: ok=%v err=%v", again, err)
+	}
+}

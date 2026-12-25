@@ -171,8 +171,10 @@ const submitReview = async () => {
   }
 }
 
+// 补查是只读动作（只查原请求、绝不落账），冻结任务恰恰最需要它：冲正或收款冲突抢先
+// 冻结时受理回执只落成迟到证据，这里必须让财务还能查到"上游到底建没建单"（缺陷 N08）。
 const handleQuery = async (order: RechargeTaskItem) => {
-  if (busyAction.value || orderFrozen(order)) return
+  if (busyAction.value) return
   busyAction.value = `query:${order.id}`
   actionError.value = ''
   try {
@@ -585,7 +587,7 @@ onMounted(() => {
                     v-if="can(permissionKeys.orderQuery)"
                     size="xs"
                     variant="outline"
-                    :disabled="busyAction !== null || orderFrozen(order)"
+                    :disabled="busyAction !== null"
                     @click="handleQuery(order)"
                   >
                     {{ t('admin.gptRecharge.actions.query') }}

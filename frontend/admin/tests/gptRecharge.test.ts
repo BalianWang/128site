@@ -653,7 +653,9 @@ describe('gpt recharge admin page', () => {
     await vi.waitFor(() => expect(root.textContent).toContain('recharge refund already in flight'))
   })
 
-  it('freezes order actions: query and review are disabled and do not post', async () => {
+  // 缺陷 N08：补查（query）是只读动作——只查原请求、绝不落账，冻结任务恰恰最需要它，
+  // 不得被冻结原因禁用；审阅结论仍必须在非冻结态才能登记。
+  it('keeps read-only requery available for frozen orders while review stays blocked', async () => {
     granted.add(permissionKeys.orderQuery)
     granted.add(permissionKeys.orderReview)
     mountPage()
@@ -661,12 +663,10 @@ describe('gpt recharge admin page', () => {
     const frozenRow = rowFor('RGP-103')
     const queryBtn = buttonIn(frozenRow, 'admin.gptRecharge.actions.query')!
     const reviewBtn = buttonIn(frozenRow, 'admin.gptRecharge.actions.review')!
-    expect(queryBtn.disabled).toBe(true)
+    expect(queryBtn.disabled).toBe(false)
     expect(reviewBtn.disabled).toBe(true)
-    queryBtn.click()
     reviewBtn.click()
     await nextTick()
-    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/orders/103/query', expect.anything())
     expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/orders/103/review', expect.anything())
   })
 

@@ -48,9 +48,14 @@ func (s *Store) ClaimSubmit(id uint, expectedVersion uint64, attemptNo int, idem
 			return err
 		}
 
+		// 授权有效性必须与领取在同一条 CAS 里复核（缺陷 N08）：应用层在取额度、读卡、
+		// 等数据库锁之前读过一次授权，从那次判断到这里可能已经跨过授权过期点；过期授权
+		// 仍被领取就会拿它去外发。有效期、授权引用与目标账号缺失一律不许领取。
 		result := tx.Model(&gptdomain.Task{}).
-			Where("id = ? AND version = ? AND attempt_no = ? AND status = ? AND frozen_reason = ? AND upstream_uuid IS NULL AND deleted_at IS NULL",
-				id, expectedVersion, attemptNo, string(gptdomain.StatusQueued), "").
+			Where("id = ? AND version = ? AND attempt_no = ? AND status = ? AND frozen_reason = ? "+
+				"AND upstream_uuid IS NULL AND grant_expires_at IS NOT NULL AND grant_expires_at > ? "+
+				"AND grant_ref_ciphertext <> '' AND target_account_id IS NOT NULL AND deleted_at IS NULL",
+				id, expectedVersion, attemptNo, string(gptdomain.StatusQueued), "", now).
 			Updates(map[string]any{
 				"status":          string(gptdomain.StatusSubmitting),
 				"version":         expectedVersion + 1,
@@ -354,6 +359,28 @@ func (s *Store) RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now tim
 	return advanced, nil
 }
 
+// LatestLateAccepted 取本代次迟到受理证据里保存的上游 UUID；没有返回空串。
+// 冻结先赢（冲正 / 收款冲突 / 人工）时受理回执只落成迟到事件、任务上的 upstream_uuid
+// 永远是空，后台只读补查要靠它把原请求找回来（缺陷 N08）。只返回受理类证据，
+// 其它 late_evidence（例如上游报错）不带可补查的请求标识，仍按不可补查处理。
+func (s *Store) LatestLateAccepted(id uint, attemptNo int) (string, error) {
+	if id == 0 {
+		return "", nil
+	}
+	rows := make([]gptdomain.Event, 0, 1)
+	err := s.db.
+		Where("task_id = ? AND attempt_no = ? AND event = ? AND evidence_ref <> ''",
+			id, attemptNo, "late_evidence").
+		Order("id DESC").Limit(1).Find(&rows).Error
+	if err != nil {
+		return "", err
+	}
+	if len(rows) == 0 {
+		return "", nil
+	}
+	return strings.TrimSpace(rows[0].EvidenceRef), nil
+}
+
 // FreezeLateEvidence 登记旧代次迟到结果的脱敏证据并尽力冻结任务：证据事件按
 // task+attempt 去重，先落库；冻结用重读后的当前版本/状态 CAS，行已被推进导致
 // 未命中不影响证据留痕。不覆盖当前代次、UUID 与状态事实；返回是否冻结成功。
@@ -391,12 +418,14 @@ func (s *Store) FreezeLateEvidence(id uint, attemptNo int, reason, evidenceRef s
 		}
 
 		// 2. 尽力冻结：以重读后的当前版本/状态 CAS；未命中保留事件，不覆盖当前事实。
+		// 冻结原因只补空：冲正 / 收款冲突 / 人工复核抢先在冻结的任务，其原因是资金事实的
+		// 第一现场，迟到回执不得把它改写成"迟到的受理回包"（缺陷 N08）。
 		result := tx.Model(&gptdomain.Task{}).
 			Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL",
 				id, task.Version, string(task.Status)).
 			Updates(map[string]any{
-				"frozen_reason": reason,
-				"reason":        reason,
+				"frozen_reason": gorm.Expr("CASE WHEN frozen_reason = '' THEN ? ELSE frozen_reason END", reason),
+				"reason":        gorm.Expr("CASE WHEN reason = '' THEN ? ELSE reason END", reason),
 				"version":       task.Version + 1,
 				"updated_at":    now,
 			})

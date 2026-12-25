@@ -111,6 +111,9 @@ type Store interface {
 	// task+attempt 去重，无论冻结 CAS 是否命中都落库；冻结用重读后的当前版本/状态 CAS。
 	// 不覆盖当前代次、UUID 与状态事实；返回是否冻结成功。
 	FreezeLateEvidence(id uint, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error)
+	// LatestLateAccepted 取本代次迟到受理证据里保存的上游 UUID（没有返回空串）：冻结先赢时
+	// 受理回执只落成证据事件、任务 upstream_uuid 恒为空，后台只读补查靠它找回原请求。
+	LatestLateAccepted(id uint, attemptNo int) (string, error)
 
 	// Settle 在上游确认成功后同一事务内完成落账：复核实收归属、状态 / 代次 / UUID / 持卡
 	// 与唯一交付，核销一张预留内部卡，写唯一安全交付，同步父子单并把任务推进到 succeeded。

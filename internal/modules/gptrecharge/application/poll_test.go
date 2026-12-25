@@ -713,3 +713,54 @@ func TestReviewReconcileReleasesExpiredQueued(t *testing.T) {
 		t.Fatalf("released task must not be enqueued for submit, got %v", coordinator.submitted)
 	}
 }
+
+// TestReAuditRequeryUsesLateAcceptedEvidence 缺陷 N08：冲正 / 收款冲突抢先冻结时，受理
+// 回执只落成迟到证据、任务 upstream_uuid 恒为空；补查必须能按本代次找回原请求做只读
+// 核查，且绝不落账、绝不推进状态。
+func TestReAuditRequeryUsesLateAcceptedEvidence(t *testing.T) {
+	db := setupPollDB(t)
+	task := &gptdomain.Task{
+		TenantID:      "test",
+		RequestKey:    "RK-REQUERY-LATE",
+		ChildOrderID:  9201,
+		Status:        gptdomain.StatusManualReview,
+		FrozenReason:  "channel_reversal",
+		Version:       2,
+		BrowserDigest: "digest-1",
+	}
+	if err := db.Create(task).Error; err != nil {
+		t.Fatalf("seed task failed: %v", err)
+	}
+	if err := db.Create(&gptdomain.Event{
+		TaskID:      task.ID,
+		AttemptNo:   task.AttemptNo,
+		Event:       "late_evidence",
+		EvidenceRef: "UP-LATE-1",
+		Operator:    "worker",
+		At:          time.Now().UTC(),
+	}).Error; err != nil {
+		t.Fatalf("seed late evidence failed: %v", err)
+	}
+	merchant := &fakePollMerchant{results: []gptcontract.Result{{
+		UpstreamUUID: "UP-LATE-1",
+		Status:       gptcontract.MerchantStatusSuccess,
+	}}}
+	svc := newPollService(db, merchant, &fakePollCards{})
+
+	if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
+		t.Fatalf("requery over late evidence returned error: %v", err)
+	}
+	if len(merchant.queried) != 1 || merchant.queried[0] != "UP-LATE-1" {
+		t.Fatalf("requery must query the late accepted request, got %v", merchant.queried)
+	}
+	after := reloadPollTask(t, db, task.ID)
+	if after.Status != gptdomain.StatusManualReview || after.FrozenReason != "channel_reversal" {
+		t.Fatalf("requery must not advance frozen task: %s / %s", after.Status, after.FrozenReason)
+	}
+	if after.UpstreamUUID != nil || after.AttributedAttemptNo != 0 {
+		t.Fatalf("requery must not adopt late uuid or attribution: %+v", after)
+	}
+	if after.AttemptNo != task.AttemptNo {
+		t.Fatalf("attempt_no changed by requery: %d", after.AttemptNo)
+	}
+}

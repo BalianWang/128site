@@ -423,14 +423,27 @@ func (s *PollService) Requery(ctx context.Context, taskID uint, attempt uint64) 
 	if uint64(task.AttemptNo) != attempt {
 		return ErrStaleAttempt
 	}
-	if task.UpstreamUUID == nil || strings.TrimSpace(*task.UpstreamUUID) == "" {
-		return ErrRequeryNotAllowed
+	uuid := ""
+	if task.UpstreamUUID != nil {
+		uuid = strings.TrimSpace(*task.UpstreamUUID)
+	}
+	if uuid == "" {
+		// 冻结先赢（冲正 / 收款冲突 / 人工复核抢在受理回包之前）时，受理回执只能落成迟到
+		// 证据，任务上的 upstream_uuid 永远是空；这类任务此前直接判"无原请求"、彻底没有
+		// 只读核查入口（缺陷 N08）。按本代次找回证据里的原请求标识再补查，仍不落账。
+		late, err := s.store.LatestLateAccepted(task.ID, task.AttemptNo)
+		if err != nil {
+			return ErrPollNotReady
+		}
+		if late == "" {
+			return ErrRequeryNotAllowed
+		}
+		uuid = late
 	}
 	if task.Status != gptdomain.StatusProcessing && task.Status != gptdomain.StatusVerification &&
 		task.Status != gptdomain.StatusManualReview {
 		return ErrPollNotReady
 	}
-	uuid := strings.TrimSpace(*task.UpstreamUUID)
 	// 额度闸门与单笔查询同口径：缺失 / 不足一律不外呼。
 	if s.gate == nil {
 		return ErrPollNotReady

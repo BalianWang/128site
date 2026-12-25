@@ -36,18 +36,25 @@ func seedAttemptTask(t *testing.T, db *gorm.DB, spec struct {
 }) gptdomain.Task {
 	t.Helper()
 	now := time.Now().UTC()
+	// queued 任务必然带一条在途授权（引用 + 目标账号 + 有效期）：领取要原子复核这些
+	// 字段（缺陷 N08），夹具不设就只能领到一个真实环境里不存在的空授权任务。
+	grantExpires := now.Add(10 * time.Minute)
+	targetAccount := "acct-1"
 	task := gptdomain.Task{
-		TenantID:      "main.example.test",
-		ParentOrderID: ptr(uint(3001)),
-		ChildOrderID:  3101,
-		RequestKey:    "req-attempt-001",
-		Status:        spec.status,
-		AttemptNo:     spec.attemptNo,
-		Version:       spec.version,
-		BrowserDigest: "digest-A",
-		Contact:       "buyer@example.com",
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		TenantID:           "main.example.test",
+		ParentOrderID:      ptr(uint(3001)),
+		ChildOrderID:       3101,
+		RequestKey:         "req-attempt-001",
+		Status:             spec.status,
+		AttemptNo:          spec.attemptNo,
+		Version:            spec.version,
+		BrowserDigest:      "digest-A",
+		Contact:            "buyer@example.com",
+		GrantRefCiphertext: "grant-ref",
+		GrantExpiresAt:     &grantExpires,
+		TargetAccountID:    &targetAccount,
+		CreatedAt:          now,
+		UpdatedAt:          now,
 	}
 	if spec.frozen {
 		task.FrozenReason = "manual_review"
