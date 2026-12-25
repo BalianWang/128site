@@ -129,12 +129,14 @@
     <!-- 套餐：三档共用同一套交付与售后，价格统一指向商品页 -->
     <section id="home-plans" class="container mx-auto px-4 pt-16 md:pt-20">
       <SectionHeading :title="t('home.plans.title')" :description="t('home.plans.description')" />
-      <div class="mt-8 grid gap-4 lg:grid-cols-3">
+      <div class="mt-8 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <PlanCard
           v-for="plan in plans"
           :key="plan.key"
           :name="plan.name"
+          :title="plan.title"
           :tagline="plan.tagline"
+          :price="plan.price"
           :benefits="plan.benefits"
           :popular="plan.popular"
           :selected="plan.key === selectedPlan"
@@ -207,7 +209,30 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { Bell, ChevronRight, Minus, Newspaper, Plus, ReceiptText, ShieldCheck, Zap } from 'lucide-vue-next'
+import {
+  Ban,
+  Bell,
+  Bot,
+  Brain,
+  Check,
+  ChevronRight,
+  Code2,
+  FolderOpen,
+  Gauge,
+  HardDrive,
+  Image as ImageIcon,
+  Layers,
+  Minus,
+  Newspaper,
+  Plus,
+  ReceiptText,
+  Rocket,
+  ShieldCheck,
+  Sparkles,
+  Wallet,
+  Zap,
+} from 'lucide-vue-next'
+import type { Component } from 'vue'
 import { postAPI } from '../api'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
@@ -240,14 +265,44 @@ const benefitsOf = (key: string): string[] => {
   return Array.isArray(list) ? list.map((_, index) => t(`${key}.${index}`)) : []
 }
 
-/** 订阅方案单选：默认落在「最受欢迎」那一档，点哪张卡就切到哪一档 */
-const selectedPlan = ref('pro20')
+/** 订阅方案四档：Plus 与 Pro 的三个周额度档位 */
+const planKeys = ['plus', 'pro100', 'pro200', 'pro500'] as const
 
-const plans = computed(() => [
-  { key: 'plus', name: t('home.plans.plus.name'), tagline: t('home.plans.plus.tagline'), benefits: benefitsOf('home.plans.plus.benefits'), popular: false },
-  { key: 'pro20', name: t('home.plans.pro20.name'), tagline: t('home.plans.pro20.tagline'), benefits: benefitsOf('home.plans.pro20.benefits'), popular: true },
-  { key: 'pro50', name: t('home.plans.pro50.name'), tagline: t('home.plans.pro50.tagline'), benefits: benefitsOf('home.plans.pro50.benefits'), popular: false },
-])
+/** 每档的月费（CNY）：Plus 128；Pro 三档暂定 598，等定价落地改这里一处 */
+const planPrices: Record<(typeof planKeys)[number], number> = { plus: 128, pro100: 598, pro200: 598, pro500: 598 }
+
+/**
+ * 逐条权益的图标，顺序与 i18n 里 benefits 数组一一对应；
+ * 数量对不上时多出来的条目退化成勾，不会渲染成空图标。
+ */
+const planBenefitIcons: Record<(typeof planKeys)[number], Component[]> = {
+  plus: [Brain, Bot, ImageIcon, Layers, Code2, HardDrive, FolderOpen, Wallet, Ban],
+  pro100: [Sparkles, Bot, Gauge, HardDrive, Rocket, Ban],
+  pro200: [Zap, Sparkles, Bot, Gauge, HardDrive, Rocket, Ban],
+  pro500: [Zap, Sparkles, Bot, Gauge, HardDrive, Rocket, Ban],
+}
+
+/** 人民币符号在任何语言下都写作 ¥：en-US 的 Intl 会给 CNY 加 CN 前缀，这里固定用中文格式 */
+const formatPlanPrice = (amount: number): string =>
+  new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'CNY', maximumFractionDigits: 0 }).format(amount)
+
+/** 订阅方案单选：默认落在「最受欢迎」那一档，点哪张卡就切到哪一档 */
+const selectedPlan = ref<(typeof planKeys)[number]>('pro100')
+
+const plans = computed(() =>
+  planKeys.map((key) => {
+    const icons = planBenefitIcons[key]
+    return {
+      key,
+      name: t(`home.plans.${key}.name`),
+      title: t(`home.plans.${key}.title`),
+      tagline: t(`home.plans.${key}.tagline`),
+      price: formatPlanPrice(planPrices[key]),
+      benefits: benefitsOf(`home.plans.${key}.benefits`).map((text, index) => ({ text, icon: icons[index] ?? Check })),
+      popular: key === 'pro100',
+    }
+  }),
+)
 
 const evidence = computed(() => [
   { title: t('home.evidence.delivery.title'), description: t('home.evidence.delivery.description'), icon: Zap },

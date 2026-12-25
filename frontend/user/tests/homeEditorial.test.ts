@@ -29,10 +29,11 @@ test('home renders hero → plans → catalog → evidence → faq → cta', () 
   assert.deepEqual([...order].sort((a, b) => a - b), order)
 })
 
-test('plan cards never invent a price and use as-child links', () => {
+test('plan cards render the price they are handed, never a literal', () => {
   const card = read(new URL('../src/components/PlanCard.vue', import.meta.url))
-  assert.match(card, /plans\.priceTbd/)
-  assert.doesNotMatch(card, /[$¥]\s?\d/)
+  assert.match(card, /\{\{ price \}\}/)
+  assert.match(card, /plans\.perMonth/)
+  assert.doesNotMatch(card, /[$¥]\s?\d/, 'the card must not hardcode an amount')
   assert.match(card, /as-child/)
 })
 
@@ -56,10 +57,11 @@ test('plan benefits stay non-empty string arrays in every locale', () => {
   // Home 用 tm(取长度) + t(key.index) 渲染；数组结构一旦被改成字符串或对象就会静默渲染空列表
   for (const loc of ['zh-CN', 'zh-TW', 'en-US']) {
     const home = readJson(`../src/i18n/locales/${loc}.json`).home
-    for (const plan of ['plus', 'pro20', 'pro50']) {
+    for (const plan of ['plus', 'pro100', 'pro200', 'pro500']) {
+      assert.ok(typeof home.plans[plan].title === 'string' && home.plans[plan].title.length > 0, `${loc}/${plan} title missing`)
       const benefits = home.plans[plan].benefits
       assert.ok(Array.isArray(benefits), `${loc}/${plan} benefits is not an array`)
-      assert.ok(benefits.length >= 3, `${loc}/${plan} has too few benefits`)
+      assert.ok(benefits.length >= 6, `${loc}/${plan} has too few benefits`)
       assert.ok(benefits.every((b: unknown) => typeof b === 'string' && b.length > 0), `${loc}/${plan} has an empty benefit`)
     }
   }

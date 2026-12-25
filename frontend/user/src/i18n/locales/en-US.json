@@ -169,25 +169,34 @@
     },
       "plans": {
         "title": "Choose a subscription",
-        "description": "Billed monthly, cancel anytime. All three plans share the same delivery and support.",
-        "priceTbd": "Price on product page",
+        "description": "Billed monthly, cancel anytime. All four plans share the same delivery and support.",
+        "perMonth": "/mo",
         "cta": "Subscribe",
         "select": "Choose this plan",
         "popular": "Most popular",
         "plus": {
-          "name": "PLUS",
-          "tagline": "Everyday personal use",
-          "benefits": ["Quota for daily chat and drafting", "Automatic delivery, usually under a minute", "12-hour support on business days"]
+          "name": "Plus",
+          "title": "Advanced features",
+          "tagline": "Personalised AI for life and work.",
+          "benefits": ["Advanced models for complex tasks", "Dots, a proactive assistant that helps you", "Higher-quality image generation", "Agents that act across apps and files", "Coding automation with Codex", "Larger memory and 20 GB of storage", "A bigger project space to keep work organised", "Tools for personal finance and data analysis", "No ads"]
         },
-        "pro20": {
-          "name": "PRO20",
-          "tagline": "Heavy daily use",
-          "benefits": ["About twice the PLUS quota", "Priority queue at peak hours", "Automatic retry on failure", "12-hour support on business days"]
+        "pro100": {
+          "name": "Pro 100",
+          "title": "Frontier intelligence",
+          "tagline": "Our most capable models and agents.",
+          "benefits": ["Our most capable frontier Pro model", "Dots that takes on more tasks", "More weekly usage than Plus", "Maximum memory and 100 GB of storage", "Early access to new tools and models", "No ads"]
         },
-        "pro50": {
-          "name": "PRO50",
-          "tagline": "Teams and small studios",
-          "benefits": ["About five times the PLUS quota", "Concurrent use across devices", "Dedicated support channel", "Order receipts on request; contact support for invoices"]
+        "pro200": {
+          "name": "Pro 200",
+          "title": "Frontier intelligence",
+          "tagline": "Faster responses and more weekly usage.",
+          "benefits": ["Blazing-fast response speed", "Our most capable frontier Pro model", "Dots that takes on more tasks", "More weekly usage", "Maximum memory and 100 GB of storage", "Early access to new tools and models", "No ads"]
+        },
+        "pro500": {
+          "name": "Pro 500",
+          "title": "Frontier intelligence",
+          "tagline": "The highest weekly usage, built for heavy and team use.",
+          "benefits": ["Blazing-fast response speed", "Our most capable frontier Pro model", "Dots that takes on more tasks", "The highest weekly usage", "Maximum memory and 100 GB of storage", "Early access to new tools and models", "No ads"]
         }
       },
       "evidence": {
