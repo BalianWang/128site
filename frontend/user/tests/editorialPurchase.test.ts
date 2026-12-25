@@ -57,3 +57,23 @@ test('price renders carry the currency, so one screen shows one shape', () => {
   assert.doesNotMatch(card, /formatPrice\([^)]*,\s*''\)/)
   assert.match(card, /formatPrice\(price\.amount, siteCurrency\)/)
 })
+
+test('checkout line items share the total money shape', () => {
+  const checkout = view('Checkout.vue')
+  assert.match(checkout, /\{\{ checkoutItemPriceText\(item\) \}\}/)
+  assert.match(checkout, /\{\{ checkoutItemOriginalPriceText\(item\) \}\}/)
+  // 旧的「裸数字 + 币种代码」双形态必须在本页消失
+  assert.doesNotMatch(checkout, /checkoutItemPriceParts\(item\)\.integer/)
+  assert.doesNotMatch(checkout, /checkoutItemCurrency/)
+})
+
+test('vault and atelier keep the price parts contract they render themselves', () => {
+  const composable = read(new URL('../src/composables/useCheckout.ts', import.meta.url))
+  assert.match(composable, /const checkoutItemPriceParts = /)
+  assert.match(composable, /checkoutItemPriceText,/)
+  for (const tpl of ['../src/templates/vault/Checkout.vue', '../src/templates/atelier/Checkout.vue']) {
+    const src = read(new URL(tpl, import.meta.url))
+    assert.match(src, /checkoutItemPriceParts\(item\)\.integer/, `${tpl} lost its split renderer`)
+    assert.doesNotMatch(src, /checkoutItemPriceText/, `${tpl} must keep its own layout`)
+  }
+})

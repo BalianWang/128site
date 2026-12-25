@@ -1030,6 +1030,12 @@ export function useCheckout() {
 
   const checkoutItemOriginalPriceParts = (item: CartItem) => pricePartsFromCents(checkoutItemOriginalCents(item))
 
+  // classic 的行金额与合计必须同一形态（¥1,299.00）；vault/atelier 仍用上面的 *Parts 自行排版
+  const itemTextFromCents = (cents: number | null) =>
+    cents === null ? '-' : formatPrice(centsToAmount(Math.max(0, cents)), checkoutItemCurrency.value)
+  const checkoutItemPriceText = (item: CartItem) => itemTextFromCents(checkoutItemPayableCents(item))
+  const checkoutItemOriginalPriceText = (item: CartItem) => itemTextFromCents(checkoutItemOriginalCents(item))
+
   const checkoutItemHasPriceDiscount = (item: CartItem) => {
     const originalCents = checkoutItemOriginalCents(item)
     const payableCents = checkoutItemPayableCents(item)
@@ -1136,6 +1142,8 @@ export function useCheckout() {
     checkoutItemCurrency,
     checkoutItemPriceParts,
     checkoutItemOriginalPriceParts,
+    checkoutItemPriceText,
+    checkoutItemOriginalPriceText,
     checkoutItemHasPriceDiscount,
     // manual form
     manualFormProducts,

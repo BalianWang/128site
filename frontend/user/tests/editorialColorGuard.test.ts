@@ -5,7 +5,7 @@ import { classicVue as allClassicVue, readSource as read, srcDir, walkTs } from 
 
 // templates / reseller 仍在使用自己的调色板；views/Recharge* 属于另一分支
 const ALLOW = [/(^|\/)(templates|reseller)(\/|$)/, /\/views\/Recharge/]
-const PALETTE = /(?:text|bg|border|from|to|via|ring|divide|decoration|fill|stroke|outline)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-\d{2,3}\b/
+const PALETTE = /(?:text|bg|border(?:-[trblxyse])?|from|to|via|ring|divide(?:-[xy])?|decoration|fill|stroke|outline)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-\d{2,3}\b/
 
 const classicVue = () => allClassicVue().filter((f) => !ALLOW.some((re) => re.test(f)))
 

@@ -106,3 +106,12 @@ test('the money sweep really covers composables, utils and the order panels', ()
     assert.ok(present, `${rel} missing from the money sweep`)
   }
 })
+test('GiftCardPanel formats through the shared helper too', () => {
+  // 这个面板没有本地 wrapper，两处 computed 直接调 formatMoneyOrDash，容易漏出网
+  const src = source('views/personal/GiftCardPanel.vue')
+  assert.match(src, /import \{ formatMoneyOrDash \} from '\.\.\/\.\.\/utils\/money'/)
+  const calls = src.match(/formatMoneyOrDash\(/g) || []
+  assert.ok(calls.length >= 2, 'GiftCardPanel lost one of its formatted amounts')
+  assert.doesNotMatch(src, /\$\{rawAmount\} \$\{currency\}/)
+  assert.doesNotMatch(src, /\$\{balance\} \$\{currency\}/)
+})
