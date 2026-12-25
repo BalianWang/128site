@@ -104,6 +104,9 @@ body.vault-tokens {
   --ui-info: var(--teal);
   --ui-info-soft: var(--teal-soft);
   --ui-focus-ring: var(--ring);
+  /* 控件描边（输入框 / outline 按钮）：classic 用的是加粗中性灰，
+     vault 必须钉回自己的控件边框色，否则会被 :root 默认值冲掉 */
+  --ui-border-control: var(--ui-border);
   --ui-radius-sm: var(--r-sm);
   --ui-radius-md: var(--r);
   --ui-radius-lg: var(--r-lg);

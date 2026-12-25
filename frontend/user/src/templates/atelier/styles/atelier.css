@@ -65,6 +65,8 @@ body.atelier-tokens {
 
   --ui-border: var(--at-line);
   --ui-border-strong: var(--at-line-strong);
+  /* 控件描边：classic 用加粗中性灰，atelier 钉回自己的线条色（旧 border-input 同源） */
+  --ui-border-control: var(--ui-border);
 
   --ui-accent: var(--at-brand);
   --ui-accent-hover: var(--at-brand-hover);
@@ -281,4 +283,30 @@ body.atelier-tokens :is([role='dialog'], [role='alertdialog']) > * {
 
 .dark .prism-step-badge {
   color: #a5b4fc;
+}
+
+/* ---------- 键盘焦点可见性 -------------------------------------------------
+   components/ui/* 的 button / input / textarea / checkbox / switch / select 已不再
+   自带 ring：classic 靠全局 outline、vault 靠 .vault-scope 自己的 outline，
+   atelier 必须自持一条与自身令牌一致的焦点环，否则键盘焦点完全不可见。 */
+.atelier-scope :focus-visible {
+  outline: 2px solid var(--at-brand);
+  outline-offset: 2px;
+}
+
+/* ---------- 加购徽标弹跳（atelier 自持） ----------------------------------
+   该动效原先借用 classic 的 .theme-bounce-in / @keyframes（已随皮肤重构删除），
+   AtelierLayout 仍在绑定该 class，故在此自持一份，时长与曲线沿用原全局默认值。 */
+@keyframes atelier-bounce-in {
+  0% { transform: scale(1); }
+  50% { transform: scale(1.25); }
+  100% { transform: scale(1); }
+}
+
+.atelier-scope .theme-bounce-in {
+  animation: atelier-bounce-in var(--ui-duration-slow, 400ms) var(--ui-ease-spring, cubic-bezier(0.34, 1.56, 0.64, 1)) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .atelier-scope .theme-bounce-in { animation: none; }
 }

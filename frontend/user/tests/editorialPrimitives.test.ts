@@ -2,7 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buttonVariants } from '../src/components/ui/button/variants.ts'
 import { cn } from '../src/lib/utils.ts'
-import { readSource } from './helpers/fsWalk.ts'
+import { join } from 'node:path'
+import { readSource, srcDir, walkByExt } from './helpers/fsWalk.ts'
+
+const uiComponents = () => walkByExt(join(srcDir(), 'components/ui'), ['.vue', '.ts'])
 
 test('button gains xl / 2xl without touching existing sizes', () => {
   assert.match(buttonVariants({ size: 'xl' }), /h-12/)
@@ -48,4 +51,28 @@ test('pill shape actually wins over the base field classes', () => {
   assert.doesNotMatch(merged, /\bh-9\b/)
   assert.doesNotMatch(merged, /rounded-md/)
   assert.doesNotMatch(merged, /border-input/)
+})
+
+test('no primitive anywhere paints a second focus ring', () => {
+  // 守卫原来只覆盖 button/input/textarea，checkbox/switch/select 的 ring-ring + ring-[3px]
+  // 就在网外漏成了「全局 outline + 蓝色 ring」双焦点
+  const offenders = uiComponents().filter((f) => /ring-ring|ring-\[3px\]|ring-offset/.test(readSource(f)))
+  assert.deepEqual(offenders, [])
+})
+
+test('ui/ primitives really are in the focus-ring sweep', () => {
+  const scanned = uiComponents()
+  for (const name of ['checkbox/Checkbox.vue', 'switch/Switch.vue', 'select/SelectTrigger.vue']) {
+    assert.ok(scanned.some((f) => f.endsWith(name)), `${name} missing from the focus-ring sweep`)
+  }
+})
+
+test('status badges use the *-soft token, not a fixed translucent tint', () => {
+  // bg-danger/10 在暗色下拿不到令牌的 16% 浅底；必须走 --ui-*-soft
+  const badge = readSource(new URL('../src/components/ui/badge/index.ts', import.meta.url))
+  for (const tone of ['danger', 'success', 'warning', 'info']) {
+    assert.match(badge, new RegExp(`bg-${tone}-soft`), `${tone} badge still hardcodes a tint`)
+  }
+  assert.match(badge, /bg-primary-soft/)
+  assert.doesNotMatch(badge, /bg-(danger|destructive|success|warning|info)\/10/)
 })
