@@ -3,7 +3,8 @@
     证言墙：两行同向（左移）循环滚动的跑马灯。
     每行把内容渲染两遍拼成无缝循环，第二遍对读屏隐藏。
     停止滚动有三条路：标题行的「暂停」按钮（唯一对触屏有效的路径）、鼠标悬停、
-    键盘聚焦任意一行；系统开启「减少动态效果」时改为两行横向滚动，不自动移动。
+    键盘聚焦整条带（一个焦点位）；系统开启「减少动态效果」时停掉动画、隐藏按钮，
+    改成两条带共用一个横向滚动容器，不自动移动。
 
     接缝数学成立的前提（改动卡片尺寸时务必维持）：两遍内容逐字相同、无外边距、
     间距唯一且均匀、轨道 width: max-content。位移是相对轨道宽度的百分比，所以
@@ -12,20 +13,15 @@
     已知边界：副本只挡可访问性树，页内查找与框选仍会命中副本文字。
   -->
   <section id="home-testimonials" class="container mx-auto px-4 py-16 md:py-20">
-    <div class="flex items-end justify-between gap-4">
+    <div class="flex items-center justify-between gap-4">
       <SectionHeading :title="t('home.testimonials.title')" />
-      <button type="button" class="theme-pill-link mb-1" @click="paused = !paused">
+      <button type="button" class="theme-pill-link pause-toggle" @click="paused = !paused">
         {{ paused ? t('home.testimonials.play') : t('home.testimonials.pause') }}
       </button>
     </div>
 
-    <div class="marquee mt-8" role="group" :aria-label="t('home.testimonials.ariaLabel')">
-      <div
-        v-for="row in rows"
-        :key="row.key"
-        class="marquee-row focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-primary"
-        tabindex="0"
-      >
+    <div class="marquee mt-8" role="group" :aria-label="t('home.testimonials.ariaLabel')" tabindex="0">
+      <div v-for="row in rows" :key="row.key" class="marquee-row">
         <div
           class="marquee-track"
           :style="{
@@ -48,9 +44,8 @@
                   aria-hidden="true"
                 >{{ entry.initial }}</span>
                 <span class="t-label min-w-0 flex-1 truncate text-foreground">{{ entry.copy.name }}</span>
-                <span class="t-caption shrink-0 text-muted-foreground">{{ entry.planName }}</span>
               </div>
-              <p class="t-caption mt-2 text-muted-foreground">{{ entry.copy.role }}</p>
+              <p class="t-caption mt-2 text-muted-foreground">{{ entry.copy.role }} · {{ entry.planName }}</p>
             </figcaption>
           </figure>
         </div>
@@ -119,6 +114,12 @@ const rows = computed(() => {
   -webkit-mask-image: linear-gradient(to right, transparent, #000 6%, #000 94%, transparent);
 }
 
+/* 聚焦时撤掉渐隐：mask 会连焦点环和首尾卡片一起淡掉，键盘用户就找不到自己停在哪 */
+.marquee:focus-visible {
+  mask-image: none;
+  -webkit-mask-image: none;
+}
+
 .marquee-track {
   display: flex;
   width: max-content;
@@ -145,14 +146,16 @@ const rows = computed(() => {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  /* 没有动画可暂停，按钮留着就是空转的开关：连读屏和 Tab 序列一起移出 */
+  .pause-toggle {
+    display: none;
+  }
+
   .marquee {
     /* 静态排版下渐隐会裁到首尾卡，横向滚动已经有边缘提示 */
     mask-image: none;
     -webkit-mask-image: none;
-  }
-
-  /* 静态分支改成两条横向滚动带，而不是把 21 张卡折行铺成七八屏 */
-  .marquee-row {
+    /* 两条带共用一个滚动容器：不会出现「只发现第一条」的情况，方向键也能一起滚 */
     overflow-x: auto;
   }
 

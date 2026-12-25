@@ -53,7 +53,7 @@ export const TESTIMONIALS: Testimonial[] = [
       'en-US': {
         name: 'Wang Lei',
         role: 'High-school teacher · Nanjing',
-        quote: 'A single lesson deck used to cost me two late nights. Now I hand over the outline and pick from three drafts in ten minutes. Delivery landed within a minute of paying.',
+        quote: 'A single lesson deck used to cost me two late nights. Now I hand over the outline and pick from three drafts in ten minutes. It was usually live within a minute of paying.',
       },
     },
   },
@@ -153,17 +153,17 @@ export const TESTIMONIALS: Testimonial[] = [
       'zh-CN': {
         name: '江晓雯',
         role: '自媒体作者 · 广州',
-        quote: '一条视频的脚本、标题、封面文案能连着出，改到我满意为止。有问题在订单页留言，回复都有交代。',
+        quote: '一条视频的脚本、标题、封面文案能连着出，改到我满意为止。有问题从订单页提交，处理记录留在那里。',
       },
       'zh-TW': {
         name: '江曉雯',
         role: '自媒體作者 · 廣州',
-        quote: '一支影片的腳本、標題、封面文案能連著出，改到我滿意為止。有問題從訂單頁留言，回覆都有交代。',
+        quote: '一支影片的腳本、標題、封面文案能連著出，改到我滿意為止。有問題從訂單頁提交，處理紀錄留在那裡。',
       },
       'en-US': {
         name: 'Jiang Xiaowen',
         role: 'Independent video creator · Guangzhou',
-        quote: 'Script, title and thumbnail copy for one video come out in one go, and I keep iterating until I like it. Questions I leave from the order page always get a reply.',
+        quote: 'Script, title and thumbnail copy for one video come out in one go, and I keep iterating until I like it. Anything off goes in from the order page and stays there.',
       },
     },
   },
@@ -246,7 +246,7 @@ export const TESTIMONIALS: Testimonial[] = [
       'zh-TW': {
         name: '唐睿',
         role: '演算法工程師 · 上海',
-        quote: '調參數的思路、論文復現、報錯定位，三個視窗同時開著問。用起來回應跟手，基本上不用等。',
+        quote: '調參數的思路、論文復現、報錯定位，三個視窗同時開著問。用起來回應很快，基本上不用等。',
       },
       'en-US': {
         name: 'Tang Rui',
@@ -285,7 +285,7 @@ export const TESTIMONIALS: Testimonial[] = [
       'zh-CN': {
         name: '韩振宇',
         role: '运维工程师 · 天津',
-        quote: '线上报警的时候最需要它，日志贴进去直接给排查顺序。夜里赶工也一样，随时贴上日志就能查。',
+        quote: '线上报警的时候最需要它，日志一贴就能拿到排查顺序。夜里赶工也一样，随时都能查。',
       },
       'zh-TW': {
         name: '韓振宇',
@@ -295,7 +295,7 @@ export const TESTIMONIALS: Testimonial[] = [
       'en-US': {
         name: 'Han Zhenyu',
         role: 'Site reliability engineer · Tianjin',
-        quote: 'When an alert fires it is the first thing I open: paste the logs, get an order to check things in. Late-night firefighting is the same — the logs go in whenever I have them.',
+        quote: 'When an alert fires I paste the logs and get an ordered list of what to check. Late-night firefighting is the same — the logs go in whenever I have them.',
       },
     },
   },
@@ -405,7 +405,7 @@ export const TESTIMONIALS: Testimonial[] = [
       'en-US': {
         name: 'Jian Zhiyuan',
         role: 'Engineering lead · Hangzhou',
-        quote: 'Code by day, proposals by night, a hundred calls a day. No noticeable stalls so far, and peak hours have held up fine.',
+        quote: 'Code by day, proposals by night, a hundred requests a day. No noticeable stalls so far, and peak hours have held up fine.',
       },
     },
   },
@@ -444,7 +444,7 @@ export const TESTIMONIALS: Testimonial[] = [
       'zh-TW': {
         name: '邵川',
         role: '外包專案負責人 · 鄭州',
-        quote: '同時跑五個專案的檔案、排期、驗收清單都在這上面寫。售後從訂單頁提交，處理進度一直查得到。',
+        quote: '同時跑五個專案的檔案、時程、驗收清單都在這上面寫。售後從訂單頁提交，處理進度一直查得到。',
       },
       'en-US': {
         name: 'Shao Chuan',
@@ -466,7 +466,7 @@ export const TESTIMONIALS: Testimonial[] = [
       'zh-TW': {
         name: '盧建華',
         role: 'AI 課程講師 · 南京',
-        quote: '上課演示不能卡也不能斷。這學期幾次演示用下來，臨場還算順穩。',
+        quote: '上課演示不能卡也不能斷。這學期幾次演示用下來，臨場還算穩。',
       },
       'en-US': {
         name: 'Lu Jianhua',

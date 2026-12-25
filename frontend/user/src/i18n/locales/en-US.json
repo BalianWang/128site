@@ -202,8 +202,8 @@
       "testimonials": {
         "title": "What customers say",
         "ariaLabel": "Customer testimonials",
-        "pause": "Pause scrolling",
-        "play": "Resume scrolling"
+        "pause": "Pause",
+        "play": "Resume"
       },
       "faq": {
         "title": "Frequently asked",

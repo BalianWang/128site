@@ -19,14 +19,15 @@ const BANNED_ZH = [
   /最好/, /最强/, /第一/, /顶级/,
   /24\s*小时/, /全天候/,
   /共用账号/, /共享账号/,
-  /自动续/, /半小时/, /专门.*通道/, /当天.*闭环/, /不掉线/, /零故障/, /没断过/,
+  /自动续/, /自动的/, /是自动/, /半小时/, /专门.*通道/, /当天.*闭环/, /不掉线/, /零故障/, /没断过/,
 ]
 
 const BANNED_EN = [
   /\bbest\b/i, /#1/, /top[- ]rated/i,
   /24[- ]?7/i, /all[- ]hours/i,
   /shared account/i,
-  /auto(matic(ally)?)?[- ]renew/i, /within half an hour/i, /dedicated (support )?channel/i,
+  /auto(matic(ally)?)?[- ]renew/i, /renewal is automatic/i, /\bautomatic\b/i,
+  /always get a reply/i, /within half an hour/i, /dedicated (support )?channel/i,
   /same[- ]day/i, /no downtime/i, /never (been )?(dropped|cut off)/i,
 ]
 
@@ -103,10 +104,19 @@ test('the wall animates safely: seamless loop, pause control, static under reduc
   assert.match(wall, /t\('home\.testimonials\.play'\)/)
   // 第二行必须从中途起跑，否则首帧读成一张对齐的两行网格
   assert.match(wall, /delay: '-18s'/)
-  // 静态分支：停掉动画 + 改横向滚动带（不许退回把 21 张卡折行铺满几屏）
+  // 键盘路径：整条带一个焦点位（聚焦即暂停），行容器不再各自可聚焦
+  assert.match(wall, /role="group"[^>]*tabindex="0"/)
+  assert.doesNotMatch(wall, /marquee-row[^>]*tabindex/, 'rows must not be their own tab stops')
+  // 焦点环走全站的默认实现；只额外解决 mask 把焦点环一起淡掉的问题
+  assert.match(wall, /\.marquee:focus-visible/)
+  assert.doesNotMatch(wall, /focus-visible:outline-primary/, 'outline utilities lose to the global focus rule')
+  // 静态分支：停掉动画 + 两条带共用一个横向滚动容器（不许退回折行铺满几屏）
   assert.match(wall, /prefers-reduced-motion: reduce/)
   assert.match(wall, /animation: none/)
   assert.match(wall, /overflow-x: auto/)
+  // 没有动画可暂停时，按钮必须一起消失，而不是留个空转开关
+  assert.match(wall, /\.pause-toggle/)
+  assert.doesNotMatch(wall, /marquee-row \{\s*overflow-x: auto/, 'each row must not scroll on its own')
   // 卡片里不许出现硬编码文案：模板去掉注释后不应残留任何中文
   const template = wall.slice(wall.indexOf('<template>'), wall.indexOf('</template>')).replace(/<!--[\s\S]*?-->/g, '')
   assert.doesNotMatch(template, /[\u4e00-\u9fa5]/, 'template carries hardcoded Chinese copy')
