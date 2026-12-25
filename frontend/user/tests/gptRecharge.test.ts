@@ -140,10 +140,21 @@ interface FakeHttpOptions {
   orderData?: any
   recoverData?: any
   recoverError?: any
+  /** 依次作用于写请求的失败脚本：每项为 undefined（成功）或待抛出的错误。 */
+  writeFailures?: Array<Error | undefined>
+  /** 浏览器会话令牌；缺省按调用序号签发，模拟服务端重签。 */
+  csrfTokens?: string[]
 }
 
 const makeFakeHttp = (opts: FakeHttpOptions = {}) => {
   const calls: RecordedCall[] = []
+  let browserSessions = 0
+  let writeAttempts = 0
+  // browserSessions 已自增，故 scripted 取上一号、缺省令牌用当前会话序号。
+  const issueToken = () => {
+    const scripted = opts.csrfTokens?.[browserSessions - 1]
+    return scripted ?? `csrf-token-${browserSessions}`
+  }
   const http: RechargeHttp = {
     async get(path, options) {
       calls.push({
@@ -163,6 +174,13 @@ const makeFakeHttp = (opts: FakeHttpOptions = {}) => {
         headers: options?.headers || {},
         body,
       })
+      if (path === '/gpt-recharge/browser') {
+        browserSessions += 1
+        return { data: { data: { csrf_token: issueToken() } } }
+      }
+      const failure = opts.writeFailures?.[writeAttempts]
+      writeAttempts += 1
+      if (failure) throw failure
       if (opts.recoverError && path === '/gpt-recharge/recover') throw opts.recoverError
       if (path === '/gpt-recharge/recover') return { data: { data: opts.recoverData ?? {} } }
       if (path.endsWith('/recovery-code')) return { data: { data: { recovery_code: 'RC-128' } } }
@@ -192,8 +210,9 @@ test('API：下单 POST /gpt-recharge/orders，body 为 sku_id+contact，Idempot
     { sku_id: 'PLUS', contact: 'buyer@example.com' },
     'idem-key-001',
   )
-  assert.equal(calls.length, 1)
-  const call = calls[0]
+  const writes = calls.filter((c) => c.path === '/gpt-recharge/orders')
+  assert.equal(writes.length, 1)
+  const call = writes[0]
   assert.equal(call.method, 'POST')
   assert.equal(call.path, '/gpt-recharge/orders')
   assert.deepEqual(call.body, { sku_id: 'PLUS', contact: 'buyer@example.com' })
@@ -204,8 +223,9 @@ test('API：下单 POST /gpt-recharge/orders，body 为 sku_id+contact，Idempot
 test('API：找回 POST /gpt-recharge/recover，body 为联系方式 + 一次性找回码', async () => {
   const { api, calls } = makeFakeHttp()
   await api.recover({ contact: 'buyer@example.com', code: 'recovery-code-128' })
-  assert.equal(calls.length, 1)
-  const call = calls[0]
+  const writes = calls.filter((c) => c.path === '/gpt-recharge/recover')
+  assert.equal(writes.length, 1)
+  const call = writes[0]
   assert.equal(call.method, 'POST')
   assert.equal(call.path, '/gpt-recharge/recover')
   assert.deepEqual(call.body, { contact: 'buyer@example.com', code: 'recovery-code-128' })
@@ -215,8 +235,9 @@ test('API：找回 POST /gpt-recharge/recover，body 为联系方式 + 一次性
 test('API：发起支付 POST /gpt-recharge/orders/:order_no/pay，不接收客户端金额或成功状态', async () => {
   const { api, calls } = makeFakeHttp()
   await api.pay('R2026001')
-  assert.equal(calls.length, 1)
-  const call = calls[0]
+  const writes = calls.filter((c) => c.path === '/gpt-recharge/orders/R2026001/pay')
+  assert.equal(writes.length, 1)
+  const call = writes[0]
   assert.equal(call.method, 'POST')
   assert.equal(call.path, '/gpt-recharge/orders/R2026001/pay')
   assert.deepEqual(call.body, {})
@@ -243,7 +264,8 @@ test('API：查单 / 找回码 / 授权链的方法与路径；空体与 {ref}/{
   await api.previewGrant('R2026001', { ref: 'auth-ref-1' })
   await api.confirmGrant('R2026001', { challenge_id: 'ch-1' })
   await api.changeAccount('R2026001')
-  assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), [
+  const business = calls.filter((c) => c.path !== '/gpt-recharge/browser')
+  assert.deepEqual(business.map((c) => `${c.method} ${c.path}`), [
     'POST /gpt-recharge/orders/R2026001/recheck',
     'POST /gpt-recharge/orders/R2026001/recovery-code',
     'POST /gpt-recharge/orders/R2026001/preview-grant',
@@ -251,7 +273,7 @@ test('API：查单 / 找回码 / 授权链的方法与路径；空体与 {ref}/{
     'POST /gpt-recharge/orders/R2026001/change-account',
   ])
   assert.ok(calls.every((c) => c.credentials === 'same-origin'))
-  const byPath = Object.fromEntries(calls.map((c) => [c.path, c]))
+  const byPath = Object.fromEntries(business.map((c) => [c.path, c]))
   assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/recheck'].body, {})
   assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/recovery-code'].body, {})
   assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/preview-grant'].body, { ref: 'auth-ref-1' })
@@ -353,12 +375,14 @@ test('回跳③：跨设备找回成功，按返回单号再查订单（order_no
   store.recoverForm.value.contact = 'buyer@example.com'
   store.recoverForm.value.code = 'recovery-code-128'
   await store.handleRecover()
-  assert.equal(calls.length, 2)
-  assert.equal(calls[0].method, 'POST')
-  assert.equal(calls[0].path, '/gpt-recharge/recover')
-  assert.deepEqual(calls[0].body, { contact: 'buyer@example.com', code: 'recovery-code-128' })
-  assert.equal(calls[1].method, 'GET')
-  assert.equal(calls[1].path, '/gpt-recharge/orders/R2026002')
+  // 写请求会先补发会话（缺陷 10），业务调用口径只看业务端点。
+  const business = calls.filter((c) => c.path !== '/gpt-recharge/browser')
+  assert.equal(business.length, 2)
+  assert.equal(business[0].method, 'POST')
+  assert.equal(business[0].path, '/gpt-recharge/recover')
+  assert.deepEqual(business[0].body, { contact: 'buyer@example.com', code: 'recovery-code-128' })
+  assert.equal(business[1].method, 'GET')
+  assert.equal(business[1].path, '/gpt-recharge/orders/R2026002')
   assert.equal(store.viewState.value, 'detail')
   assert.equal(store.order.value?.order_no, 'R2026002')
 })
@@ -531,4 +555,96 @@ test('三语：gptRecharge 命名空间在 zh-CN / zh-TW / en-US 中键集合一
   ]) {
     assert.ok(zh.stage?.[stage], `缺少阶段文案 gptRecharge.stage.${stage}`)
   }
+})
+
+// ---------------------------------------------------------------------------
+// 缺陷 10：受保护写请求必须携带 CSRF 令牌，并在身份失效时安全恢复
+// ---------------------------------------------------------------------------
+
+test('缺陷10：首次写请求先安全补发会话，再携带 X-CSRF-Token 提交', async () => {
+  const { api, calls } = makeFakeHttp()
+  await api.pay('R2026001')
+  assert.deepEqual(
+    calls.map((c) => `${c.method} ${c.path}`),
+    ['POST /gpt-recharge/browser', 'POST /gpt-recharge/orders/R2026001/pay'],
+  )
+  assert.equal(calls[1].headers['X-CSRF-Token'], 'csrf-token-1')
+  assert.equal(calls[1].credentials, 'same-origin')
+})
+
+test('缺陷10：令牌建立后复用，不重复补发会话（刷新/多标签不轮换身份）', async () => {
+  const { api, calls } = makeFakeHttp()
+  await api.pay('R2026001')
+  await api.recheck('R2026001')
+  await api.issueRecoveryCode('R2026001')
+  const browserCalls = calls.filter((c) => c.path === '/gpt-recharge/browser')
+  assert.equal(browserCalls.length, 1, '同一会话只补发一次')
+  const writes = calls.filter((c) => c.path !== '/gpt-recharge/browser')
+  assert.equal(writes.length, 3)
+  assert.ok(writes.every((c) => c.headers['X-CSRF-Token'] === 'csrf-token-1'))
+})
+
+test('缺陷10：显式 establishBrowser 同样缓存令牌，后续写请求直接复用', async () => {
+  const { api, calls } = makeFakeHttp()
+  await api.establishBrowser()
+  await api.createOrder({ sku_id: 'PLUS', contact: 'buyer@example.com' }, 'idem-1')
+  const browserCalls = calls.filter((c) => c.path === '/gpt-recharge/browser')
+  assert.equal(browserCalls.length, 1)
+  const order = calls.find((c) => c.path === '/gpt-recharge/orders')
+  assert.ok(order)
+  assert.equal(order.headers['X-CSRF-Token'], 'csrf-token-1')
+  assert.equal(order.headers['Idempotency-Key'], 'idem-1')
+})
+
+test('缺陷10：403 时重建会话并只重试一次，成功后返回业务响应', async () => {
+  const forbidden = Object.assign(new Error('forbidden'), { status: 403 })
+  const { api, calls } = makeFakeHttp({ writeFailures: [forbidden, undefined] })
+  const response = await api.pay('R2026001')
+  assert.ok(response)
+  const pays = calls.filter((c) => c.path === '/gpt-recharge/orders/R2026001/pay')
+  assert.equal(pays.length, 2, '403 后只重试一次')
+  assert.equal(pays[0].headers['X-CSRF-Token'], 'csrf-token-1')
+  assert.equal(pays[1].headers['X-CSRF-Token'], 'csrf-token-2', '重试必须使用重建会话后的新令牌')
+  const browserCalls = calls.filter((c) => c.path === '/gpt-recharge/browser')
+  assert.equal(browserCalls.length, 2)
+})
+
+test('缺陷10：连续 403 不得无限重试，最终抛出错误', async () => {
+  const forbidden = Object.assign(new Error('forbidden'), { status: 403 })
+  const { api, calls } = makeFakeHttp({ writeFailures: [forbidden, forbidden, forbidden] })
+  await assert.rejects(() => api.pay('R2026001'))
+  const pays = calls.filter((c) => c.path === '/gpt-recharge/orders/R2026001/pay')
+  assert.equal(pays.length, 2, '最多两次尝试')
+})
+
+test('缺陷10：非 403 失败直接抛出，不做会话重建', async () => {
+  const failure = Object.assign(new Error('rate limited'), { status: 429 })
+  const { api, calls } = makeFakeHttp({ writeFailures: [failure] })
+  await assert.rejects(() => api.pay('R2026001'))
+  const browserCalls = calls.filter((c) => c.path === '/gpt-recharge/browser')
+  assert.equal(browserCalls.length, 1)
+})
+
+test('缺陷10：所有受保护写端点都带令牌（下单/支付/查单/找回码/授权链/找回/换号）', async () => {
+  const { api, calls } = makeFakeHttp()
+  await api.createOrder({ sku_id: 'PLUS', contact: 'a@b.com' }, 'k1')
+  await api.pay('R1')
+  await api.recheck('R1')
+  await api.issueRecoveryCode('R1')
+  await api.recover({ contact: 'a@b.com', code: 'rc' })
+  await api.challenge('R1')
+  await api.previewGrant('R1', { ref: 'ref-1' })
+  await api.confirmGrant('R1', { challenge_id: 'ch-1' })
+  await api.changeAccount('R1')
+  const writes = calls.filter((c) => c.path !== '/gpt-recharge/browser')
+  assert.equal(writes.length, 9)
+  assert.ok(
+    writes.every((c) => c.headers['X-CSRF-Token'] === 'csrf-token-1'),
+    '每个受保护写请求都必须携带令牌',
+  )
+  // 读请求不得携带令牌头
+  await api.plans()
+  assert.equal(calls[calls.length - 1].headers['X-CSRF-Token'], undefined)
+  await api.getOrder('R1')
+  assert.equal(calls[calls.length - 1].headers['X-CSRF-Token'], undefined)
 })

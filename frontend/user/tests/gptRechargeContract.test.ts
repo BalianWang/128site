@@ -117,6 +117,8 @@ const makeApiHttp = (opts: { postData?: Record<string, unknown>; postError?: any
     },
     async post(path, body, options) {
       calls.push({ method: 'POST', path, body, headers: options?.headers || {} })
+      // 受保护写请求前会先补发会话（缺陷 10）；这里模拟服务端签发绑定令牌。
+      if (path === '/gpt-recharge/browser') return { data: { data: { csrf_token: 'csrf-contract' } } }
       if (opts.postError && path.includes(opts.postError.onPath)) throw opts.postError.error
       return { data: { data: opts.postData ?? {} } }
     },
@@ -132,7 +134,9 @@ test('API: recovery-code / challenge / change-account 均为空体，preview/con
   await api.previewGrant('RGP-1', { ref: 'auth-ref-abc' })
   await api.confirmGrant('RGP-1', { challenge_id: 'ch-9f2c01' })
 
-  const byPath = Object.fromEntries(calls.map((c) => [c.path, c]))
+  const byPath = Object.fromEntries(
+    calls.filter((c) => c.path !== '/gpt-recharge/browser').map((c) => [c.path, c]),
+  )
   assert.deepEqual(byPath['/gpt-recharge/orders/RGP-1/recovery-code'].body, {})
   assert.deepEqual(byPath['/gpt-recharge/orders/RGP-1/challenge'].body, {})
   assert.deepEqual(byPath['/gpt-recharge/orders/RGP-1/change-account'].body, {})
@@ -141,18 +145,27 @@ test('API: recovery-code / challenge / change-account 均为空体，preview/con
     challenge_id: 'ch-9f2c01',
   })
   assert.ok(calls.every((c) => c.method === 'POST'))
+  assert.ok(
+    calls
+      .filter((c) => c.path !== '/gpt-recharge/browser')
+      .every((c) => c.headers['X-CSRF-Token'] === 'csrf-contract'),
+    '受保护写请求必须携带 CSRF 令牌',
+  )
 })
 
 test('API: plans 走 GET /gpt-recharge/plans，下单 Idempotency-Key 透传', async () => {
   const { api, calls } = makeApiHttp()
   await api.plans()
   await api.createOrder({ sku_id: 101, contact: '138****0000' }, 'idem-key-1')
-  assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), [
-    'GET /gpt-recharge/plans',
-    'POST /gpt-recharge/orders',
-  ])
-  assert.equal(calls[1]?.headers['Idempotency-Key'], 'idem-key-1')
-  assert.deepEqual(calls[1]?.body, { sku_id: 101, contact: '138****0000' })
+  const order = calls.find((c) => c.path === '/gpt-recharge/orders')
+  assert.ok(order)
+  assert.equal(order.headers['Idempotency-Key'], 'idem-key-1')
+  assert.equal(order.headers['X-CSRF-Token'], 'csrf-contract')
+  assert.deepEqual(order.body, { sku_id: 101, contact: '138****0000' })
+  assert.deepEqual(
+    calls.filter((c) => c.method === 'GET').map((c) => c.path),
+    ['/gpt-recharge/plans'],
+  )
 })
 
 // ---------------------------------------------------------------------------
@@ -175,6 +188,7 @@ const makeOrderStore = (opts: {
     },
     async post(path, body) {
       calls.push({ method: 'POST', path, body, headers: {} })
+      if (path === '/gpt-recharge/browser') return { data: { data: { csrf_token: 'csrf-order' } } }
       if (opts.postError && path.includes(opts.postError.onPath)) throw opts.postError.error
       const data = opts.postDataByPath?.[path.split('/').pop() || '']
       return { data: { data: data ?? {} } }
@@ -296,6 +310,7 @@ test('授权链: challenge 失败可见错误；刷新后重试成功', async ()
     },
     async post(path, body) {
       calls.push({ method: 'POST', path, body, headers: {} })
+      if (path === '/gpt-recharge/browser') return { data: { data: { csrf_token: 'csrf-order' } } }
       if (path.endsWith('/challenge')) {
         challengeAttempts += 1
         if (challengeAttempts === 1) throw { status: 500, message: 'challenge failed' }

@@ -118,7 +118,18 @@ type browserRequest struct {
 }
 
 // Browser 建立访问凭据并回传 CSRF 令牌；Cookie 仅主机限定、HttpOnly。
+//
+// 已有合法访问凭据时不再轮换：重复进入页面（刷新、多标签、回跳）必须复用同一浏览器
+// 身份，否则旧 Cookie 失效会让已下单的订单失去访问权（缺陷 10）。此时只补发与该摘要
+// 绑定的 CSRF 令牌，浏览器凭据明文不再返回（客户端无需持有）。
 func (h *StorefrontHandler) Browser(c *gin.Context) {
+	if digest := ActorFromCookie(c, defaultSiteID).BrowserDigest; digest != "" {
+		response.Success(c, gin.H{
+			"csrf_token": csrf.Issue(h.secret, digest),
+			"reused":     true,
+		})
+		return
+	}
 	raw, digest, err := application.NewBrowserCredential(defaultSiteID)
 	if err != nil {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_browser_failed", err)

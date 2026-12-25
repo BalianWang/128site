@@ -28,6 +28,14 @@ interface RequestOptions {
     [key: string]: any
 }
 
+/** 把 HTTP 状态与业务码附在错误对象上：调用方（如充值 CSRF 令牌重试）需要区分 403。 */
+function attachStatus<T extends Error>(error: T, status: number, statusCode?: number): T {
+    const tagged = error as T & { status?: number; statusCode?: number }
+    tagged.status = status
+    if (typeof statusCode === 'number') tagged.statusCode = statusCode
+    return tagged
+}
+
 function buildUrl(base: string, path: string, params?: Record<string, any>): string {
     const url = `${base}${path}`
     if (!params) return url
@@ -144,7 +152,7 @@ function createClient(injectAuth: boolean) {
                     }
                 }
                 console.error('HTTP Error:', message)
-                return Promise.reject(new Error(message))
+                return Promise.reject(attachStatus(new Error(message), status))
             }
             console.error('API Error: No response data')
             return Promise.reject(new Error(t('common.api.responseMissing')))
@@ -160,7 +168,7 @@ function createClient(injectAuth: boolean) {
                 window.location.href = '/auth/login'
             }
             console.error('HTTP Error:', message)
-            return Promise.reject(new Error(message))
+            return Promise.reject(attachStatus(new Error(message), status, data?.status_code))
         }
 
         // Business error check
@@ -177,7 +185,11 @@ function createClient(injectAuth: boolean) {
             if (!silentBusinessError) {
                 console.error('API Error:', errorMessage)
             }
-            const businessError = new Error(errorMessage) as Error & { silentBusinessError?: boolean }
+            const businessError = attachStatus(
+                new Error(errorMessage) as Error & { silentBusinessError?: boolean },
+                response.status,
+                data.status_code,
+            )
             businessError.silentBusinessError = silentBusinessError
             return Promise.reject(businessError)
         }

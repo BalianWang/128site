@@ -66,6 +66,38 @@ export interface RechargeHttp {
 
 const SAME_ORIGIN = { credentials: 'same-origin' } as const
 
+/** 服务端 CSRF 令牌请求头（与 internal/shared/csrf.TokenHeader 一致）。 */
+export const RECHARGE_CSRF_HEADER = 'X-CSRF-Token'
+/** 令牌仅绑定当前浏览器访问凭据；同源多标签共享，刷新后仍可用。 */
+const CSRF_STORAGE_KEY = 'gpt_recharge_csrf_token'
+const BROWSER_PATH = '/gpt-recharge/browser'
+
+/** 读取已缓存令牌；无 storage（node 测试）或无值时返回空串。 */
+function readStoredCsrfToken(): string {
+    try {
+        if (typeof localStorage === 'undefined') return ''
+        return localStorage.getItem(CSRF_STORAGE_KEY) || ''
+    } catch {
+        return ''
+    }
+}
+
+function writeStoredCsrfToken(token: string): void {
+    try {
+        if (typeof localStorage === 'undefined') return
+        if (token) localStorage.setItem(CSRF_STORAGE_KEY, token)
+        else localStorage.removeItem(CSRF_STORAGE_KEY)
+    } catch {
+        /* 隐私模式下不可写：令牌仅存内存 */
+    }
+}
+
+/** 403 表示浏览器身份缺失/已失效或令牌不匹配：重建身份后允许重试一次。 */
+function isForbidden(err: any): boolean {
+    const status = err?.status ?? err?.statusCode ?? err?.response?.status
+    return status === 403
+}
+
 const encodeOrderNo = (orderNo: string) => encodeURIComponent(orderNo)
 
 /** 解包套餐目录：data.data.plans 非数组（缺失 / 空 / 结构不符）时归为空数组，不抛错。 */
@@ -75,19 +107,62 @@ export function parsePlanCatalog(raw: unknown): RechargePlanItem[] {
 }
 
 export function createGptRechargeAPI(http: RechargeHttp) {
+    // 令牌按浏览器会话缓存；服务端在已有合法访问凭据时复用同一摘要重签令牌，
+    // 因此刷新、多标签、回跳都不会让已下单的订单失去访问权（缺陷 10）。
+    let csrfToken = readStoredCsrfToken()
+
+    const rememberToken = (issued: string): string => {
+        csrfToken = issued
+        writeStoredCsrfToken(issued)
+        return issued
+    }
+
+    const establishSession = async (): Promise<string> => {
+        const response = await http.post(BROWSER_PATH, {}, SAME_ORIGIN)
+        const issued = (response?.data?.data as { csrf_token?: string } | undefined)?.csrf_token
+        if (!issued) {
+            throw new Error('gpt recharge: browser session response missing csrf_token')
+        }
+        return rememberToken(issued)
+    }
+
+    const ensureToken = async (): Promise<string> => csrfToken || establishSession()
+
+    /** 所有受保护的写请求统一走这里：缺令牌先安全补发，403 时重建身份并重试一次。 */
+    const write = async (
+        path: string,
+        body: any = {},
+        headers: Record<string, string> = {},
+    ): Promise<{ data: any }> => {
+        const send = (token: string) =>
+            http.post(path, body, {
+                ...SAME_ORIGIN,
+                headers: { ...headers, [RECHARGE_CSRF_HEADER]: token },
+            })
+        try {
+            return await send(await ensureToken())
+        } catch (err) {
+            if (!isForbidden(err)) throw err
+            // 令牌可能绑定在已失效的浏览器身份上：丢弃缓存、重新建立后只重试一次。
+            csrfToken = ''
+            writeStoredCsrfToken('')
+            return send(await establishSession())
+        }
+    }
+
     return {
         /** 启用套餐与可售标记；同时建立安全 Cookie。响应 data = { plans: RechargePlanItem[] }。 */
         plans: () => http.get('/gpt-recharge/plans', SAME_ORIGIN),
 
-        /** 显式建立/刷新浏览器安全凭证 Cookie。 */
-        establishBrowser: () => http.post('/gpt-recharge/browser', {}, SAME_ORIGIN),
+        /**
+         * 建立或复用浏览器安全凭证 Cookie，并缓存绑定的 CSRF 令牌。
+         * 服务端在已有合法凭据时复用同一身份，因此重复调用不会让旧单失去访问权。
+         */
+        establishBrowser: () => establishSession(),
 
         /** 下单：body 为 sku_id + contact，Idempotency-Key 透传购买意图请求键。 */
         createOrder: (body: { sku_id: string; contact: string }, requestKey: string) =>
-            http.post('/gpt-recharge/orders', body, {
-                ...SAME_ORIGIN,
-                headers: { 'Idempotency-Key': requestKey },
-            }),
+            write('/gpt-recharge/orders', body, { 'Idempotency-Key': requestKey }),
 
         /** 读取充值单安全摘要；未验访问权由服务端拒绝。 */
         getOrder: (orderNo: string) =>
@@ -95,35 +170,34 @@ export function createGptRechargeAPI(http: RechargeHttp) {
 
         /** 发起指定易支付支付宝收款；不接收客户端金额、商户或支付成功状态。 */
         pay: (orderNo: string) =>
-            http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/pay`, {}, SAME_ORIGIN),
+            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/pay`),
 
         /** 限流查原支付尝试，不新建第二条支付链接。 */
         recheck: (orderNo: string) =>
-            http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/recheck`, {}, SAME_ORIGIN),
+            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/recheck`),
 
         /** 持单人签发一次性找回码（仅显示一次）。空体；响应 data = { recovery_code }。 */
         issueRecoveryCode: (orderNo: string) =>
-            http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/recovery-code`, {}, SAME_ORIGIN),
+            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/recovery-code`),
 
         /** 跨设备凭联系方式 + 找回码恢复单笔订单访问权。 */
-        recover: (body: RechargeRecoverInput) =>
-            http.post('/gpt-recharge/recover', body, SAME_ORIGIN),
+        recover: (body: RechargeRecoverInput) => write('/gpt-recharge/recover', body),
 
         /** 发起一次性授权挑战。空体；响应 data = { challenge_id, order_id, access_version, attempt_no, expires_at }。 */
         challenge: (orderNo: string) =>
-            http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/challenge`, {}, SAME_ORIGIN),
+            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/challenge`),
 
         /** 授权目标账号脱敏预览。body = { ref }（上游授权引用，必填非空）。 */
         previewGrant: (orderNo: string, body: { ref: string }) =>
-            http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/preview-grant`, body, SAME_ORIGIN),
+            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/preview-grant`, body),
 
         /** 确认授权并入队。body = { challenge_id }（必须为最近一次 challenge 签发的挑战 ID）。 */
         confirmGrant: (orderNo: string, body: { challenge_id: string }) =>
-            http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/confirm-grant`, body, SAME_ORIGIN),
+            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/confirm-grant`, body),
 
         /** 安全撤销/换号。空体；响应 data = { submitted: true }。 */
         changeAccount: (orderNo: string) =>
-            http.post(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/change-account`, {}, SAME_ORIGIN),
+            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/change-account`),
     }
 }
 
