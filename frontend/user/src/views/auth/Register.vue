@@ -7,7 +7,7 @@
         </router-link>
       </div>
 
-      <div class="theme-float rounded-[6px] bg-card p-6 sm:rounded-[6px] sm:p-9">
+      <div class="rounded-[6px] border border-hairline bg-card p-6 sm:p-9">
         <div v-if="!registrationEnabled" class="py-8 text-center">
           <p class="text-sm text-muted-foreground">{{ t('auth.register.registrationDisabled') }}</p>
           <router-link to="/auth/login" class="mt-4 inline-block text-primary hover:underline text-sm font-semibold">
@@ -18,8 +18,8 @@
         <template v-else>
         <div class="mb-7">
           <p class="text-[13px] font-semibold text-muted-foreground">{{ brandSiteName }}</p>
-          <h1 class="mt-2 text-[28px] font-bold leading-tight tracking-tight">{{ t('auth.register.title') }}</h1>
-          <p class="mt-2 text-sm text-muted-foreground">{{ t('auth.register.subtitle') }}</p>
+          <h1 class="t-heading-l mt-2">{{ t('auth.register.title') }}</h1>
+          <p class="t-body mt-2 text-muted-foreground">{{ t('auth.register.subtitle') }}</p>
         </div>
 
         <form class="space-y-6" @submit.prevent="handleRegister">
@@ -28,7 +28,7 @@
               <Ticket class="h-3.5 w-3.5 opacity-60" />
               {{ t('auth.invite.codeLabel') }}
             </label>
-            <Input v-model="inviteCode" type="text" required autocomplete="off" class="h-11" :placeholder="t('auth.invite.codePlaceholder')" />
+            <Input v-model="inviteCode" type="text" required autocomplete="off" shape="pill" :placeholder="t('auth.invite.codePlaceholder')" />
             <p class="mt-1.5 text-xs text-muted-foreground">{{ t('auth.invite.registerHint') }}</p>
           </div>
 
@@ -43,7 +43,7 @@
                 type="text"
                 required
                 autocomplete="username"
-                class="h-11"
+                shape="pill"
                 :class="{ 'ring-2 ring-destructive/50': formValidation.hasError('email') }"
                 :placeholder="t('auth.register.emailLocalPlaceholder')"
                 @blur="touchRegistrationEmail"
@@ -64,7 +64,7 @@
               v-model="email"
               type="email"
               required
-              class="h-11"
+              shape="pill"
               :class="{ 'ring-2 ring-destructive/50': formValidation.hasError('email') }"
               :placeholder="t('auth.register.emailPlaceholder')"
               @blur="touchRegistrationEmail"
@@ -92,7 +92,7 @@
                 v-model="password"
                 :type="showPassword ? 'text' : 'password'"
                 required
-                class="h-11 pr-10"
+                shape="pill" class="pr-10"
                 :class="{ 'ring-2 ring-destructive/50': formValidation.hasError('password') }"
                 :placeholder="t('auth.register.passwordPlaceholder')"
                 @blur="formValidation.touchField('password', password)"
@@ -111,11 +111,11 @@
             </p>
             <div v-if="password && !formValidation.hasError('password')" class="mt-2 flex items-center gap-2">
               <div class="flex flex-1 gap-1">
-                <div class="h-1 flex-1 rounded-full transition-colors" :class="passwordStrength === 'weak' ? 'bg-red-400' : passwordStrength === 'medium' ? 'bg-yellow-400' : 'bg-green-400'" />
-                <div class="h-1 flex-1 rounded-full transition-colors" :class="passwordStrength === 'medium' ? 'bg-yellow-400' : passwordStrength === 'strong' ? 'bg-green-400' : 'bg-gray-200 dark:bg-gray-700'" />
-                <div class="h-1 flex-1 rounded-full transition-colors" :class="passwordStrength === 'strong' ? 'bg-green-400' : 'bg-gray-200 dark:bg-gray-700'" />
+                <div class="h-1 flex-1 rounded-full transition-colors" :class="passwordStrength === 'weak' ? 'bg-danger' : passwordStrength === 'medium' ? 'bg-warning' : 'bg-success'" />
+                <div class="h-1 flex-1 rounded-full transition-colors" :class="passwordStrength === 'medium' ? 'bg-warning' : passwordStrength === 'strong' ? 'bg-success' : 'bg-gray-200 dark:bg-gray-700'" />
+                <div class="h-1 flex-1 rounded-full transition-colors" :class="passwordStrength === 'strong' ? 'bg-success' : 'bg-gray-200 dark:bg-gray-700'" />
               </div>
-              <span class="text-[11px] font-medium" :class="passwordStrength === 'weak' ? 'text-red-500' : passwordStrength === 'medium' ? 'text-yellow-500' : 'text-green-500'">
+              <span class="text-[11px] font-medium" :class="passwordStrength === 'weak' ? 'text-danger' : passwordStrength === 'medium' ? 'text-warning' : 'text-success'">
                 {{ t(`formValidation.passwordStrength.${passwordStrength}`) }}
               </span>
             </div>
@@ -166,7 +166,7 @@
             </div>
           </div>
 
-          <label class="flex items-start gap-3 rounded-2xl bg-secondary/60 px-4 py-3 text-sm text-muted-foreground transition-colors">
+          <label class="flex items-start gap-3 rounded-[6px] border border-hairline px-4 py-3 text-sm text-muted-foreground transition-colors">
             <Checkbox v-model="agreed" class="mt-1" />
             <span class="leading-6">
               {{ t('auth.register.agreementPrefix') }}
@@ -187,7 +187,7 @@
           <Button
             type="submit"
             :disabled="userAuthStore.loading || !agreed"
-            class="h-12 w-full rounded-full bg-foreground font-semibold text-background hover:bg-foreground/85"
+            size="xl" class="w-full"
           >
             <UserPlus v-if="!userAuthStore.loading" class="h-4 w-4" />
             {{ userAuthStore.loading ? t('auth.register.creating') : t('auth.register.create') }}

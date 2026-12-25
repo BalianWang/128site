@@ -7,11 +7,11 @@
         </router-link>
       </div>
 
-      <div class="theme-float rounded-[6px] bg-card p-6 sm:rounded-[6px] sm:p-9">
+      <div class="rounded-[6px] border border-hairline bg-card p-6 sm:p-9">
         <div class="mb-7">
           <p class="text-[13px] font-semibold text-muted-foreground">{{ brandSiteName }}</p>
-          <h1 class="mt-2 text-[28px] font-bold leading-tight tracking-tight">{{ t('auth.forgot.title') }}</h1>
-          <p class="mt-2 text-sm text-muted-foreground">{{ t('auth.forgot.subtitle') }}</p>
+          <h1 class="t-heading-l mt-2">{{ t('auth.forgot.title') }}</h1>
+          <p class="t-body mt-2 text-muted-foreground">{{ t('auth.forgot.subtitle') }}</p>
         </div>
 
         <Alert v-if="!emailVerificationEnabled" variant="destructive" class="text-center">
@@ -33,7 +33,7 @@
               v-model="email"
               type="email"
               required
-              class="h-11"
+              shape="pill"
               :placeholder="t('auth.forgot.emailPlaceholder')"
             />
           </div>
@@ -92,7 +92,7 @@
               v-model="newPassword"
               type="password"
               required
-              class="h-11"
+              shape="pill"
               :placeholder="t('auth.forgot.newPasswordPlaceholder')"
             />
           </div>
@@ -101,7 +101,7 @@
             <AlertDescription>{{ error }}</AlertDescription>
           </Alert>
 
-          <Button type="submit" :disabled="userAuthStore.loading" class="h-12 w-full rounded-full bg-foreground font-semibold text-background hover:bg-foreground/85">
+          <Button type="submit" :disabled="userAuthStore.loading" size="xl" class="w-full">
             <RotateCw v-if="!userAuthStore.loading" class="h-4 w-4" />
             {{ userAuthStore.loading ? t('auth.forgot.submitting') : t('auth.forgot.submit') }}
           </Button>

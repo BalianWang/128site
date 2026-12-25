@@ -7,13 +7,13 @@
         </router-link>
       </div>
 
-      <div class="theme-float rounded-[6px] bg-card p-6 sm:rounded-[6px] sm:p-9">
+      <div class="rounded-[6px] border border-hairline bg-card p-6 sm:p-9">
         <div class="mb-7">
           <p class="text-[13px] font-semibold text-muted-foreground">{{ brandSiteName }}</p>
-          <h1 class="mt-2 text-[28px] font-bold leading-tight tracking-tight">
+          <h1 class="t-heading-l mt-2">
             {{ step === 'totp' ? t('auth.login.totp.title') : t('auth.login.title') }}
           </h1>
-          <p class="mt-2 text-sm text-muted-foreground">
+          <p class="t-body mt-2 text-muted-foreground">
             {{ step === 'totp' ? t('auth.login.totp.subtitle') : t('auth.login.subtitle') }}
           </p>
         </div>
@@ -23,7 +23,7 @@
           class="space-y-6"
           @submit.prevent="handleVerify2FA"
         >
-          <div class="rounded-2xl bg-secondary/60 px-4 py-2 text-center text-xs text-muted-foreground">
+          <div class="rounded-[6px] border border-hairline px-4 py-2 text-center text-xs text-muted-foreground">
             {{ t('auth.login.totp.countdown', { seconds: challengeRemainingSeconds }) }}
           </div>
 
@@ -38,7 +38,7 @@
                 inputmode="numeric"
                 autocomplete="one-time-code"
                 maxlength="6"
-                class="h-11 text-center tracking-[0.4em]"
+                shape="pill" class="text-center tracking-[0.4em]"
                 :placeholder="t('auth.login.totp.codePlaceholder')"
               />
             </template>
@@ -53,7 +53,7 @@
                 :id="id"
                 v-model="recoveryCode"
                 autocomplete="off"
-                class="h-11"
+                shape="pill"
                 :placeholder="t('auth.login.totp.recoveryPlaceholder')"
               />
             </template>
@@ -74,7 +74,7 @@
             <AlertDescription>{{ error }}</AlertDescription>
           </Alert>
 
-          <Button type="submit" :disabled="userAuthStore.loading" class="h-12 w-full rounded-full bg-foreground font-semibold text-background hover:bg-foreground/85">
+          <Button type="submit" :disabled="userAuthStore.loading" size="xl" class="w-full">
             {{ userAuthStore.loading ? t('auth.login.totp.verifying') : t('auth.login.totp.submit') }}
           </Button>
 
@@ -108,7 +108,7 @@
                 v-model="email"
                 type="email"
                 required
-                class="h-11"
+                shape="pill"
                 :class="{ 'ring-2 ring-destructive/50': hasError }"
                 :aria-invalid="hasError"
                 :aria-describedby="describedBy"
@@ -132,7 +132,7 @@
                   v-model="password"
                   :type="showPassword ? 'text' : 'password'"
                   required
-                  class="h-11 pr-10"
+                  shape="pill" class="pr-10"
                   :class="{ 'ring-2 ring-destructive/50': hasError }"
                   :aria-invalid="hasError"
                   :aria-describedby="describedBy"
@@ -194,7 +194,7 @@
             <AlertDescription>{{ error }}</AlertDescription>
           </Alert>
 
-          <Button type="submit" :disabled="userAuthStore.loading" class="h-12 w-full rounded-full bg-foreground font-semibold text-background hover:bg-foreground/85">
+          <Button type="submit" :disabled="userAuthStore.loading" size="xl" class="w-full">
             <LogIn v-if="!userAuthStore.loading" class="h-4 w-4" />
             {{ userAuthStore.loading ? t('auth.login.submitting') : t('auth.login.submit') }}
           </Button>

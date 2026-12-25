@@ -4,7 +4,7 @@
       {{ t('auth.googleCallback.processing') }}
     </div>
     <div v-else-if="errMsg" class="space-y-3">
-      <p class="text-sm text-red-500">{{ errMsg }}</p>
+      <p class="t-body text-danger">{{ errMsg }}</p>
       <RouterLink
         :to="retryPath"
         class="text-sm underline text-muted-foreground transition-colors hover:text-foreground"

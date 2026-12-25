@@ -50,7 +50,7 @@
         >
           <!-- Mobile drag handle -->
           <div class="md:hidden flex justify-center pt-2.5 pb-1 shrink-0">
-            <div class="w-8 h-1 rounded-full bg-gray-300 dark:bg-gray-600" />
+            <div class="h-1 w-8 rounded-full bg-muted" />
           </div>
 
           <!-- Desktop header bar -->
@@ -110,7 +110,7 @@
                   <template v-if="selectedSku && hasSelectedSkuWholesalePrice">
                     <span
                       class="text-lg md:text-xl font-bold"
-                      :class="selectedSkuWholesaleFinalIsMember ? 'text-amber-600 dark:text-amber-300' : 'text-emerald-600 dark:text-emerald-400'"
+                      :class="selectedSkuWholesaleFinalIsMember ? 'text-warning' : 'text-success'"
                     >
                       {{ formatPrice(selectedSkuWholesaleFinalPrice!, siteCurrency) }}
                     </span>
@@ -121,7 +121,7 @@
                   <template v-else-if="selectedSku && hasSkuPromotionPrice(selectedSku)">
                     <span
                       class="text-lg md:text-xl font-bold"
-                      :class="selectedSkuPromotionFinalIsMember ? 'text-amber-600 dark:text-amber-300' : 'text-rose-600 dark:text-rose-400'"
+                      :class="selectedSkuPromotionFinalIsMember ? 'text-warning' : 'text-danger'"
                     >
                       {{ formatPrice(selectedSkuPromotionFinalPrice!, siteCurrency) }}
                     </span>
@@ -130,7 +130,7 @@
                     </span>
                   </template>
                   <template v-else-if="selectedSku && hasMemberPrice">
-                    <span class="text-lg md:text-xl font-bold text-amber-600 dark:text-amber-300">
+                    <span class="t-num text-lg font-bold text-warning md:text-xl">
                       {{ formatPrice(selectedSkuMemberPrice!, siteCurrency) }}
                     </span>
                     <span class="ml-1.5 text-xs text-muted-foreground line-through">
@@ -143,7 +143,7 @@
                     </span>
                   </template>
                   <template v-else-if="hasPromotionPrice(product)">
-                    <span class="text-lg md:text-xl font-bold text-rose-600 dark:text-rose-400">
+                    <span class="t-num text-lg font-bold text-danger md:text-xl">
                       {{ formatPrice(getPromotionPriceAmount(product), siteCurrency) }}
                     </span>
                     <span class="ml-1.5 text-xs text-muted-foreground line-through">
@@ -173,8 +173,8 @@
             </p>
 
             <!-- Promotion rules -->
-            <div v-if="selectedSkuWholesaleRules.length" class="mb-4 rounded-lg border border-emerald-200 bg-emerald-50/50 px-3 py-2 dark:border-emerald-800/50 dark:bg-emerald-950/20">
-              <div class="mb-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+            <div v-if="selectedSkuWholesaleRules.length" class="mb-4 rounded-[6px] border border-success/30 bg-success/10 px-3 py-2">
+              <div class="mb-1 text-[11px] font-semibold text-success">
                 {{ t('products.wholesaleRulesTitle') }}
               </div>
               <div class="flex flex-wrap gap-1">
@@ -184,16 +184,16 @@
               </div>
             </div>
 
-            <div v-if="hasPromotionRules(product)" class="mb-4 rounded-lg border border-orange-200 dark:border-orange-800/50 bg-orange-50/50 dark:bg-orange-950/20 px-3 py-2">
+            <div v-if="hasPromotionRules(product)" class="mb-4 rounded-[6px] border border-warning/30 bg-warning/10 px-3 py-2">
               <div class="flex items-center gap-1 mb-1">
-                <Tag class="w-3.5 h-3.5 text-orange-500 dark:text-orange-400 shrink-0" />
-                <span class="text-[11px] font-semibold text-orange-700 dark:text-orange-300">
+                <Tag class="h-3.5 w-3.5 shrink-0 text-warning" />
+                <span class="text-[11px] font-semibold text-warning">
                   {{ t('products.promotionRulesTitle') }}
                 </span>
               </div>
               <ul class="space-y-0.5">
-                <li v-for="rule in getPromotionRules(product)" :key="rule.id" class="text-[11px] text-orange-600 dark:text-orange-300/90 flex items-center gap-1">
-                  <span class="w-1 h-1 rounded-full bg-orange-400 dark:bg-orange-500 shrink-0"></span>
+                <li v-for="rule in getPromotionRules(product)" :key="rule.id" class="flex items-center gap-1 text-[11px] text-warning">
+                  <span class="h-1 w-1 shrink-0 rounded-full bg-warning"></span>
                   <span>{{ formatPromotionRule(rule) }}</span>
                 </li>
               </ul>
@@ -625,18 +625,18 @@ const formatSkuStockDisplay = (display: PublicStockDisplay) => {
 
 const skuStockBadgeClass = (sku: any) => {
   const display = resolveSkuStockDisplay(props.product, sku)
-  if (display.kind === 'unlimited' || display.kind === 'hidden') return 'border-slate-200 text-slate-600 dark:border-slate-700 dark:text-slate-300'
-  if (display.kind === 'out') return 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-700 dark:bg-rose-950/30 dark:text-rose-300'
-  if (display.kind === 'low_stock' || (display.kind === 'range' && display.max <= 5)) return 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-300'
-  return 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300'
+  if (display.kind === 'unlimited' || display.kind === 'hidden') return 'border-hairline text-muted-foreground'
+  if (display.kind === 'out') return 'border-danger/40 bg-danger/10 text-danger'
+  if (display.kind === 'low_stock' || (display.kind === 'range' && display.max <= 5)) return 'border-warning/40 bg-warning/10 text-warning'
+  return 'border-success/40 bg-success/10 text-success'
 }
 
 const skuStockDotClass = (sku: any) => {
   const display = resolveSkuStockDisplay(props.product, sku)
-  if (display.kind === 'unlimited' || display.kind === 'hidden') return 'bg-slate-400 dark:bg-slate-500'
-  if (display.kind === 'out') return 'bg-rose-500 dark:bg-rose-400'
-  if (display.kind === 'low_stock' || (display.kind === 'range' && display.max <= 5)) return 'bg-amber-500 dark:bg-amber-400'
-  return 'bg-emerald-500 dark:bg-emerald-400'
+  if (display.kind === 'unlimited' || display.kind === 'hidden') return 'bg-muted-foreground/50'
+  if (display.kind === 'out') return 'bg-danger'
+  if (display.kind === 'low_stock' || (display.kind === 'range' && display.max <= 5)) return 'bg-warning'
+  return 'bg-success'
 }
 
 const skuDisplayText = (sku: any) => buildSkuDisplayText({

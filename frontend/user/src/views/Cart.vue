@@ -3,7 +3,7 @@
     <div class="container mx-auto px-4">
       <div class="mb-6 flex flex-wrap items-end justify-between gap-x-8 gap-y-4">
         <div>
-          <h1 class="flex items-center gap-3 text-[28px] font-bold tracking-tight">
+          <h1 class="t-display flex items-center gap-3">
             {{ t('cart.title') }}
             <span v-if="totalItems" class="rounded-full bg-secondary px-2.5 py-0.5 text-sm font-semibold tabular-nums text-muted-foreground">{{ totalItems }}</span>
           </h1>
@@ -22,13 +22,13 @@
       />
 
       <div v-else class="grid grid-cols-1 gap-5 lg:grid-cols-12 lg:gap-6">
-        <div class="flex flex-col gap-3 lg:col-span-8">
+        <div class="divide-y divide-hairline overflow-hidden rounded-[6px] border border-hairline bg-card lg:col-span-8">
           <article
             v-for="item in cartItems"
             :key="cartItemKey(item)"
-            class="theme-float flex gap-3 rounded-[6px] bg-card p-3 md:gap-5 md:p-4"
+            class="flex gap-3 p-3 md:gap-5 md:p-4"
           >
-            <router-link :to="`/products/${item.slug}`" class="h-20 w-20 shrink-0 overflow-hidden rounded-2xl bg-secondary md:h-24 md:w-24" tabindex="-1" aria-hidden="true">
+            <router-link :to="`/products/${item.slug}`" class="h-20 w-20 shrink-0 overflow-hidden rounded-[6px] bg-secondary md:h-24 md:w-24" tabindex="-1" aria-hidden="true">
               <SmartImage :src="cartItemImage(item)" alt="" img-class="h-full w-full object-cover" />
             </router-link>
 
@@ -95,7 +95,7 @@
 
                 <div class="text-right">
                   <p class="text-xs tabular-nums text-muted-foreground">{{ formatPrice(item.priceAmount, totalCurrency) }} × {{ item.quantity }}</p>
-                  <p class="text-[19px] font-bold leading-tight tracking-tight tabular-nums">{{ itemSubtotal(item) }}</p>
+                  <p class="t-heading-s t-num">{{ itemSubtotal(item) }}</p>
                 </div>
               </div>
               <p v-if="quantityWarning(item)" class="mt-3 rounded-xl bg-warning/10 px-3 py-2 text-xs font-medium text-warning">
@@ -105,24 +105,24 @@
           </article>
         </div>
 
-        <aside class="theme-float h-fit rounded-[6px] bg-card p-6 md:rounded-[6px] lg:sticky lg:top-24 lg:col-span-4">
-          <h2 class="text-[17px] font-bold">{{ t('cart.summaryTitle') }}</h2>
+        <aside class="h-fit rounded-[6px] border border-hairline bg-card p-6 lg:sticky lg:top-24 lg:col-span-4">
+          <h2 class="t-heading-s">{{ t('cart.summaryTitle') }}</h2>
           <div class="mt-4 flex items-center justify-between text-sm text-muted-foreground">
             <span>{{ t('cart.itemsCount') }}</span>
             <span class="font-semibold tabular-nums text-foreground">{{ totalItems }}</span>
           </div>
           <div class="mt-4 flex items-baseline justify-between border-t pt-4">
             <span class="text-sm text-muted-foreground">{{ t('cart.totalLabel') }}</span>
-            <span class="text-[32px] font-bold leading-none tracking-tight tabular-nums">
+            <span class="t-heading-l t-num">
               {{ formatPrice(totalAmount, '') }}<span class="ml-1.5 text-sm font-medium text-muted-foreground">{{ totalCurrency }}</span>
             </span>
           </div>
 
           <div class="mt-6 space-y-2">
-            <Button as-child class="h-12 w-full rounded-full bg-foreground font-semibold text-background hover:bg-foreground/85">
+            <Button as-child size="xl" class="w-full">
               <router-link to="/checkout">{{ t('cart.checkout') }}</router-link>
             </Button>
-            <Button as-child variant="secondary" class="h-12 w-full rounded-full font-semibold">
+            <Button as-child variant="outline" size="xl" class="w-full">
               <router-link to="/products">{{ t('cart.emptyAction') }}</router-link>
             </Button>
           </div>

@@ -3,8 +3,8 @@
     <div class="container mx-auto px-4">
       <div class="mb-6 flex flex-wrap items-end justify-between gap-x-8 gap-y-4">
         <div>
-          <h1 class="text-[28px] font-bold tracking-tight">{{ t('checkout.title') }}</h1>
-          <p class="mt-1 text-sm text-muted-foreground">{{ t('checkout.subtitle') }}</p>
+          <h1 class="t-display">{{ t('checkout.title') }}</h1>
+          <p class="t-body mt-1 text-muted-foreground">{{ t('checkout.subtitle') }}</p>
         </div>
         <CheckoutSteps
           plain
@@ -30,10 +30,10 @@
               <div
                 v-for="item in cartItems"
                 :key="cartItemKey(item)"
-                class="flex items-center gap-3 rounded-2xl p-2 pr-3 md:pr-4"
+                class="flex items-center gap-3 rounded-[6px] p-2 pr-3 md:pr-4"
                 :class="itemStockExceeded(item) ? 'bg-warning/10' : 'bg-secondary/60'"
               >
-                <div class="h-14 w-14 shrink-0 overflow-hidden rounded-xl bg-secondary md:h-16 md:w-16">
+                <div class="h-14 w-14 shrink-0 overflow-hidden rounded-[6px] bg-secondary md:h-16 md:w-16">
                   <SmartImage :src="checkoutItemImage(item)" alt="" img-class="h-full w-full object-cover" />
                 </div>
                 <div class="min-w-0 flex-1">
@@ -49,8 +49,7 @@
                 </div>
                 <div class="shrink-0 text-right">
                   <p
-                    class="whitespace-nowrap text-[17px] font-bold leading-tight tracking-tight tabular-nums"
-                    :class="checkoutItemHasPriceDiscount(item) && 'text-rose-600 dark:text-rose-300'"
+                    class="t-heading-s t-num whitespace-nowrap"
                   >
                     {{ checkoutItemPriceParts(item).integer }}{{ checkoutItemPriceParts(item).decimal }}<span class="ml-1 text-xs font-medium text-muted-foreground">{{ checkoutItemCurrency }}</span>
                   </p>
@@ -64,7 +63,7 @@
           </section>
 
           <CheckoutManualForm
-            class="theme-float rounded-[6px]! border-0!"
+            class="rounded-[6px]!"
             :manual-form-products="manualFormProducts"
             v-model="manualFormData"
             :submit-attempted="submitAttempted"
@@ -94,8 +93,8 @@
 
             <template v-if="checkoutMode === 'guest'">
               <div class="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
-                <Input v-model="guestEmail" type="email" class="h-11 rounded-xl" :placeholder="t('checkout.guestEmailPlaceholder')" />
-                <Input v-model="guestPassword" type="password" class="h-11 rounded-xl" :placeholder="t('checkout.guestPasswordPlaceholder')" />
+                <Input v-model="guestEmail" type="email" shape="pill" :placeholder="t('checkout.guestEmailPlaceholder')" />
+                <Input v-model="guestPassword" type="password" shape="pill" :placeholder="t('checkout.guestPasswordPlaceholder')" />
               </div>
               <p v-if="guestEmail && !guestEmailValid" class="mt-2 text-xs text-destructive">{{ t('error.email_invalid') }}</p>
 
@@ -116,7 +115,7 @@
               />
               </div>
 
-              <div class="mt-4 rounded-2xl bg-secondary/60 px-4 py-3 text-[13px] text-muted-foreground">
+              <div class="mt-4 rounded-[6px] border border-hairline px-4 py-3 text-[13px] text-muted-foreground">
                 <p class="font-semibold text-foreground">{{ t('checkout.guestInstructions.title') }}</p>
                 <ul class="mt-1.5 list-disc space-y-1 pl-5">
                   <li>{{ t('checkout.guestInstructions.email') }}</li>
@@ -128,11 +127,11 @@
 
           <section v-if="!isResellerTenant" :class="panel">
             <h2 :class="panelTitle">{{ t('checkout.couponTitle') }}</h2>
-            <Input v-model="couponCode" type="text" class="mt-4 h-11 rounded-xl" :placeholder="t('checkout.couponPlaceholder')" />
+            <Input v-model="couponCode" type="text" shape="pill" class="mt-4" :placeholder="t('checkout.couponPlaceholder')" />
           </section>
         </div>
 
-        <aside class="theme-float h-fit rounded-[6px] bg-card p-5 md:rounded-[6px] md:p-6 lg:sticky lg:top-24 lg:col-span-5">
+        <aside class="h-fit rounded-[6px] border border-hairline bg-card p-5 md:p-6 lg:sticky lg:top-24 lg:col-span-5">
           <h2 :class="panelTitle">{{ t('checkout.submitTitle') }}</h2>
 
           <!-- 没有金额的优惠行不占位 -->
@@ -148,25 +147,25 @@
             <template v-if="!isResellerTenant">
               <div v-if="hasPositiveAmount(previewCoupon)" class="flex items-center justify-between">
                 <dt>{{ t('checkout.previewCoupon') }}</dt>
-                <dd class="tabular-nums text-rose-600 dark:text-rose-300">{{ formatDiscountPrice(previewCoupon, previewCurrency) }}</dd>
+                <dd class="t-num text-foreground">{{ formatDiscountPrice(previewCoupon, previewCurrency) }}</dd>
               </div>
               <div v-if="hasPositiveAmount(previewPromotion)" class="flex items-center justify-between">
                 <dt>{{ t('checkout.previewPromotion') }}</dt>
-                <dd class="tabular-nums text-rose-600 dark:text-rose-300">{{ formatDiscountPrice(previewPromotion, previewCurrency) }}</dd>
+                <dd class="t-num text-foreground">{{ formatDiscountPrice(previewPromotion, previewCurrency) }}</dd>
               </div>
               <div v-if="hasPositiveAmount(previewWholesale)" class="flex items-center justify-between">
                 <dt>{{ t('checkout.previewWholesale') }}</dt>
-                <dd class="tabular-nums text-emerald-600 dark:text-emerald-300">{{ formatDiscountPrice(previewWholesale, previewCurrency) }}</dd>
+                <dd class="t-num text-foreground">{{ formatDiscountPrice(previewWholesale, previewCurrency) }}</dd>
               </div>
             </template>
             <div v-if="Number(previewMemberDiscount) > 0" class="flex items-center justify-between">
               <dt>{{ t('checkout.previewMemberDiscount') }}</dt>
-              <dd class="tabular-nums text-amber-600 dark:text-amber-300">-{{ formatPrice(previewMemberDiscount, previewCurrency) }}</dd>
+              <dd class="t-num text-foreground">-{{ formatPrice(previewMemberDiscount, previewCurrency) }}</dd>
             </div>
           </dl>
           <div class="mt-4 flex items-baseline justify-between border-t pt-4">
             <span class="text-sm text-muted-foreground">{{ t('checkout.previewTotal') }}</span>
-            <span class="text-[32px] font-bold leading-none tracking-tight tabular-nums" :class="(previewLoading || couponRefreshing) && 'opacity-40'">
+            <span class="t-heading-l t-num" :class="(previewLoading || couponRefreshing) && 'opacity-40'">
               {{ formatPrice(previewTotal, '') }}<span class="ml-1.5 text-sm font-medium text-muted-foreground">{{ previewCurrency }}</span>
             </span>
           </div>
@@ -185,7 +184,7 @@
             <h3 class="mb-2.5 text-[13px] font-semibold text-muted-foreground">{{ t('checkout.paymentMethod') }}</h3>
 
             <!-- Wallet Balance -->
-            <div v-if="showBalanceOption" class="mb-2 rounded-2xl bg-secondary px-4 py-3">
+            <div v-if="showBalanceOption" class="mb-2 rounded-[6px] border border-hairline bg-surface-soft px-4 py-3">
               <label class="flex cursor-pointer items-center justify-between gap-3">
                 <span>
                   <span class="block text-xs text-muted-foreground">{{ t('payment.walletBalanceLabel') }}</span>
@@ -219,7 +218,7 @@
                   :title="isChannelDisabledForAmount(channel) ? channelAmountLimitHint(channel) : ''"
                   :aria-pressed="selectedChannelId === channel.id"
                   @click="handleSelectChannel(channel)"
-                  class="min-h-[48px] rounded-2xl border-2 px-3 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-50"
+                  class="min-h-[48px] rounded-[6px] border px-3 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-50"
                   :class="selectedChannelId === channel.id && !isChannelDisabledForAmount(channel) ? 'border-foreground bg-card' : 'border-transparent bg-secondary hover:border-foreground/40'">
                   <div class="flex items-center gap-2">
                     <img v-if="channel.icon" :src="getImageUrl(channel.icon)" alt="" loading="lazy" class="h-5 w-5 shrink-0 rounded object-contain" />
@@ -244,7 +243,8 @@
           </div>
 
           <Button
-            class="mt-6 h-12 w-full rounded-full bg-foreground font-semibold text-background hover:bg-foreground/85"
+            size="xl"
+            class="mt-6 w-full"
             :disabled="!canSubmit"
             @click="handleSubmit"
           >
@@ -274,8 +274,8 @@ import { useCheckout } from '../composables/useCheckout'
 
 const { t } = useI18n()
 
-const panel = 'theme-float rounded-[6px] bg-card p-5 md:p-6'
-const panelTitle = 'text-[17px] font-bold'
+const panel = 'rounded-[6px] border border-hairline bg-card p-5 md:p-6'
+const panelTitle = 't-heading-s'
 
 const {
   userAuthStore, getLocalizedText, formatPrice, getImageUrl,
