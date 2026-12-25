@@ -138,15 +138,19 @@ func (s *Store) CreateTask(task *domain.Task) error {
 		return errors.New("recharge task is nil")
 	}
 	if strings.TrimSpace(task.Contact) != "" {
-		if len(s.aesKey) == 0 || len(s.indexKey) == 0 {
+		if len(s.aesKey) == 0 {
 			return errors.New("recharge contact encryption key missing")
 		}
 		ciphertext, err := crypto.Encrypt(s.aesKey, strings.TrimSpace(task.Contact))
 		if err != nil {
 			return err
 		}
+		index, err := s.ContactIndex(task.Contact)
+		if err != nil {
+			return err
+		}
 		task.ContactCiphertext = ciphertext
-		task.ContactIndex = s.contactIndex(task.Contact)
+		task.ContactIndex = index
 	}
 	task.Contact = ""
 	if err := s.db.Create(task).Error; err != nil {
@@ -156,6 +160,15 @@ func (s *Store) CreateTask(task *domain.Task) error {
 		return err
 	}
 	return nil
+}
+
+// ContactIndex 计算联系方式的带密钥 HMAC 检索索引：下单回放只比对索引，不落明文、
+// 不反查。索引密钥缺失时返回错误，由调用方按 fail-closed 拒绝（缺陷 23）。
+func (s *Store) ContactIndex(contact string) (string, error) {
+	if len(s.indexKey) == 0 {
+		return "", errors.New("recharge contact index key missing")
+	}
+	return s.contactIndex(contact), nil
 }
 
 // contactIndex 计算联系方式的带密钥 HMAC 检索索引；不做可逆反查。

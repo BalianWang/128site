@@ -362,13 +362,27 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 		}
 		rechargeSecrets := secretsPort.RechargeSecrets()
 
-		// 1) 幂等：同请求键先复核访问权与内容；终态任务失权，禁止返回原单。
+		// 1) 先统一套餐身份：编码与数值 ID 两条入口都收敛到同一 SKU，且只认白名单编码；
+		// 未付占位摘要按归一化编码计算，与付款侧口径一致（都做 upper+trim），避免身份
+		// 未定时用空编码算槽（缺陷 23）。
+		sku, err := resolveRechargeSKU(tx, s.rechargeProductID, req)
+		if err != nil {
+			return err
+		}
+		skuCode, ok := gptcontract.NormalizeSKUCode(sku.SKUCode)
+		if !ok {
+			return ErrRechargeSKUUnsupported
+		}
+		req.PendingSlot = gptcontract.PendingSlotDigest(req.SiteID, req.BrowserDigest, skuCode)
+
+		// 2) 幂等回放：同请求键独立比对持有人（联系方式索引）与不可变意图（套餐身份、
+		// 数量、用途），不依赖付款后即被清空的占位摘要；终态任务拒绝回放且绝不开新单。
 		taskByKey, err := rechargeStore.GetTaskByRequestKey(req.SiteID, req.RequestKey)
 		if err != nil {
 			return err
 		}
 		if taskByKey != nil {
-			replayOrder, err := s.verifyRechargeReplay(tx, taskByKey, req)
+			replayOrder, err := s.verifyRechargeReplay(tx, rechargeStore, taskByKey, req, sku)
 			if err != nil {
 				return err
 			}
@@ -380,7 +394,7 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			return ErrRechargeCheckoutInvalid
 		}
 
-		// 2) 占位：同站点/浏览器/套餐只允许一张未付单。
+		// 3) 占位：同站点/浏览器/套餐只允许一张未付单。
 		taskBySlot, err := rechargeStore.GetTaskByPendingSlot(req.SiteID, req.PendingSlot)
 		if err != nil {
 			return err
@@ -389,7 +403,7 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			return ErrRechargeSlotConflict
 		}
 
-		// 3) 事务内重读商品与 SKU，做最终判定；锁外读取不用于决策。
+		// 4) 事务内重读商品做最终可售判定；锁外读取不用于决策。
 		product, err := tx.Products().GetByID(strconv.FormatUint(uint64(s.rechargeProductID), 10))
 		if err != nil {
 			return err
@@ -398,35 +412,6 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			return ErrProductNotAvailable
 		}
 
-		// 套餐身份口径以编码为准：编码入参按编码查；数值 ID 入参先按本商品解析出 SKU，
-		// 再取其编码过白名单。跨商品 ID、不存在 ID、非数值 ID 一律拒绝。
-		var sku *productdomain.ProductSKU
-		switch {
-		case req.SKU != "":
-			sku, err = tx.ProductSKUs().GetByProductAndCode(product.ID, req.SKU)
-			if err != nil {
-				return err
-			}
-		case req.SKUID != "":
-			skuID, parseErr := strconv.ParseUint(req.SKUID, 10, 64)
-			if parseErr != nil || skuID == 0 {
-				return ErrRechargeSKUUnsupported
-			}
-			sku, err = tx.ProductSKUs().GetByID(uint(skuID))
-			if err != nil {
-				return err
-			}
-			if sku == nil || sku.ProductID != product.ID {
-				return ErrProductSKUInvalid
-			}
-			if _, ok := gptcontract.NormalizeSKUCode(sku.SKUCode); !ok {
-				return ErrRechargeSKUUnsupported
-			}
-			// 数值 ID 路径下，占位摘要须按解析出的编码重算，保证同一浏览器按套餐分槽。
-			req.PendingSlot = gptcontract.PendingSlotDigest(req.SiteID, req.BrowserDigest, sku.SKUCode)
-		default:
-			return ErrRechargeCheckoutInvalid
-		}
 		if sku == nil || !sku.IsActive || sku.ProductID != product.ID {
 			return ErrProductSKUInvalid
 		}
@@ -435,7 +420,7 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			return ErrProductPriceInvalid
 		}
 
-		// 4) 风控待支付闸门（事务内序列化）。
+		// 5) 风控待支付闸门（事务内序列化）。
 		if s.riskControlSvc != nil {
 			riskParams.Items[0].SKUID = sku.ID
 			if err := s.riskControlSvc.CheckPendingOrderAllowed(buildRiskCheckInput(riskParams, false), riskParams.RiskCheckResult, tx.Orders()); err != nil {
@@ -565,8 +550,11 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 }
 
 // verifyRechargeReplay 复核同键在途任务对应的原单是否仍可返回。
-// 终态、用途不一致或内容不符一律拒绝；锁后通过同一事务仓储重读父子单与订单项。
-func (s *OrderService) verifyRechargeReplay(tx ordercontract.Transaction, task *gptdomain.Task, req gptapplication.CheckoutRequest) (*orderdomain.Order, error) {
+// 身份判定只用不可变事实：站点（调用方已按站点 + 请求键取到任务）、持有人（联系方式
+// 索引 + 下单时的浏览器凭证摘要）与意图（解析后的 SKU、数量、用途）。占位摘要只用于
+// 未付单互斥、付款即被清空，不能当身份证据；终态、用途不一致或内容不符一律拒绝，
+// 且绝不另开新单（缺陷 23）。
+func (s *OrderService) verifyRechargeReplay(tx ordercontract.Transaction, rechargeStore gptcontract.Store, task *gptdomain.Task, req gptapplication.CheckoutRequest, sku *productdomain.ProductSKU) (*orderdomain.Order, error) {
 	if task == nil {
 		return nil, nil
 	}
@@ -576,7 +564,22 @@ func (s *OrderService) verifyRechargeReplay(tx ordercontract.Transaction, task *
 	if task.ParentOrderID == nil || task.ChildOrderID == 0 {
 		return nil, ErrRechargeTaskMissing
 	}
-	if task.TenantID != req.SiteID || task.PendingSlot == nil || *task.PendingSlot != req.PendingSlot {
+	if task.TenantID != req.SiteID {
+		return nil, ErrRechargeCheckoutInvalid
+	}
+	// 浏览器凭证也必须同一：请求键只在原始设备上有意义，换个浏览器不构成"重试"。
+	if task.BrowserDigest == "" || task.BrowserDigest != req.BrowserDigest {
+		return nil, ErrRechargeCheckoutInvalid
+	}
+	// 持有人必须逐字同一：同键换联系方式是另一次购买意图，不能把原单交给另一个联系方式。
+	contactIndex, err := rechargeStore.ContactIndex(req.Contact)
+	if err != nil {
+		return nil, err
+	}
+	if task.ContactIndex == "" || task.ContactIndex != contactIndex {
+		return nil, ErrRechargeCheckoutInvalid
+	}
+	if sku == nil {
 		return nil, ErrRechargeCheckoutInvalid
 	}
 	orderStore := tx.Orders()
@@ -604,13 +607,49 @@ func (s *OrderService) verifyRechargeReplay(tx ordercontract.Transaction, task *
 	if err != nil {
 		return nil, err
 	}
-	if len(items) != 1 || items[0].ProductID != s.rechargeProductID || items[0].SKUID == 0 || items[0].Quantity != 1 {
+	// 意图必须逐项同一：单品、本商户充值商品、解析后的同一 SKU、数量 1、用途一致。
+	if len(items) != 1 || items[0].ProductID != s.rechargeProductID || items[0].SKUID != sku.ID || items[0].Quantity != 1 {
 		return nil, ErrRechargeCheckoutInvalid
 	}
 	if items[0].FulfillmentType != constants.FulfillmentTypeGPTRecharge {
 		return nil, ErrRechargeFrozen
 	}
 	return order, nil
+}
+
+// resolveRechargeSKU 在事务内把套餐身份统一收敛到一个 SKU：编码入参按本商户商品下的
+// 编码查；数值 ID 入参按 ID 查后必须属于本商户充值商品。编码白名单由调用方对解析结果
+// 统一校验一次，确保两条入口走同一判定。回放比对、占位摘要与落单都只认这一个结果，
+// 保证"按编码"与"按 ID"是同一身份（缺陷 23）。
+// 可售性（商品启用、SKU 启用、价格）由调用方在回放之后单独判定：历史单的套餐下架
+// 不能让买家的重试变成"内容不符"。
+func resolveRechargeSKU(tx ordercontract.Transaction, productID uint, req gptapplication.CheckoutRequest) (*productdomain.ProductSKU, error) {
+	switch {
+	case req.SKU != "":
+		sku, err := tx.ProductSKUs().GetByProductAndCode(productID, req.SKU)
+		if err != nil {
+			return nil, err
+		}
+		if sku == nil || sku.ProductID != productID {
+			return nil, ErrProductSKUInvalid
+		}
+		return sku, nil
+	case req.SKUID != "":
+		skuID, err := strconv.ParseUint(req.SKUID, 10, 64)
+		if err != nil || skuID == 0 {
+			return nil, ErrRechargeSKUUnsupported
+		}
+		sku, err := tx.ProductSKUs().GetByID(uint(skuID))
+		if err != nil {
+			return nil, err
+		}
+		if sku == nil || sku.ProductID != productID {
+			return nil, ErrProductSKUInvalid
+		}
+		return sku, nil
+	default:
+		return nil, ErrRechargeCheckoutInvalid
+	}
 }
 
 type orderCreateParams struct {

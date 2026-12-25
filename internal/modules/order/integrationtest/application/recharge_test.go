@@ -160,6 +160,17 @@ func (f rechargeFixture) checkoutInput(skuCode, requestKey, contact string) gptc
 	}
 }
 
+// checkoutInputByID 走前端真实入口：只提交套餐数值 ID，不含编码。
+func (f rechargeFixture) checkoutInputByID(skuID uint, requestKey, contact string) gptcontract.CheckoutInput {
+	return gptcontract.CheckoutInput{
+		SiteID:        "main.example.test",
+		SKUID:         strconv.FormatUint(uint64(skuID), 10),
+		Contact:       contact,
+		BrowserDigest: "browser-digest-001",
+		RequestKey:    requestKey,
+	}
+}
+
 func (f rechargeFixture) countOrders(t *testing.T) int64 {
 	t.Helper()
 	var n int64
@@ -218,6 +229,175 @@ func TestRechargeCheckout(t *testing.T) {
 		}
 		if f.queue.enqueued != 1 {
 			t.Fatalf("expected one timeout cancel enqueue, got %d", f.queue.enqueued)
+		}
+	})
+
+	// 生产链路的真实入口是按套餐数值 ID 下单（前端只提交 sku_id）：同一请求键重试
+	// 必须回放原单、只占一次卡，不得因"身份未定就用空编码算槽"被拒（缺陷 23）。
+	t.Run("sku_id_replay_reuses_one_order", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-plus-id-replay")
+
+		first, err := f.svc.CreateRechargeOrder(f.checkoutInputByID(f.skus["PLUS"].ID, "req-id-replay-1", "buyer@example.com"))
+		if err != nil {
+			t.Fatalf("first sku_id checkout failed: %v", err)
+		}
+		second, err := f.svc.CreateRechargeOrder(f.checkoutInputByID(f.skus["PLUS"].ID, "req-id-replay-1", "buyer@example.com"))
+		if err != nil {
+			t.Fatalf("sku_id replay must succeed, got %v", err)
+		}
+		if first.ID != second.ID {
+			t.Fatalf("sku_id replay must return the same order: %d vs %d", first.ID, second.ID)
+		}
+		if f.countOrders(t) != 2 {
+			t.Fatalf("sku_id replay must not create a second pair, orders=%d", f.countOrders(t))
+		}
+		if f.countTasks(t) != 1 {
+			t.Fatalf("sku_id replay must keep one task, tasks=%d", f.countTasks(t))
+		}
+		if cards := f.reservedCards(t); len(cards) != 1 {
+			t.Fatalf("sku_id replay must reserve one card, got %d", len(cards))
+		}
+		if f.queue.enqueued != 1 {
+			t.Fatalf("sku_id replay must enqueue timeout cancel once, got %d", f.queue.enqueued)
+		}
+	})
+
+	// 同一购买意图的两种入参（先前按 sku_id、重试按编码）必须收敛到同一身份，
+	// 不允许因入口不同重复占卡。
+	t.Run("sku_id_then_code_replay_same_order", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PRO20", "fp-pro20-id-then-code")
+
+		first, err := f.svc.CreateRechargeOrder(f.checkoutInputByID(f.skus["PRO20"].ID, "req-id-code-1", "buyer@example.com"))
+		if err != nil {
+			t.Fatalf("sku_id checkout failed: %v", err)
+		}
+		second, err := f.svc.CreateRechargeOrder(f.checkoutInput("PRO20", "req-id-code-1", "buyer@example.com"))
+		if err != nil {
+			t.Fatalf("code replay of sku_id order must succeed, got %v", err)
+		}
+		if first.ID != second.ID {
+			t.Fatalf("code replay must return the same order: %d vs %d", first.ID, second.ID)
+		}
+		if f.countOrders(t) != 2 || f.countTasks(t) != 1 {
+			t.Fatalf("mixed replay must keep one pair, orders=%d tasks=%d", f.countOrders(t), f.countTasks(t))
+		}
+		if cards := f.reservedCards(t); len(cards) != 1 {
+			t.Fatalf("mixed replay must reserve one card, got %d", len(cards))
+		}
+	})
+
+	// 同键换联系方式是另一次购买意图：既不能把原单交出去，也不能新开一张绑新联系方式的单。
+	t.Run("same_key_contact_mismatch_rejected", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-plus-contact-1")
+
+		first, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-contact-1", "buyer@example.com"))
+		if err != nil {
+			t.Fatalf("first checkout failed: %v", err)
+		}
+		if _, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-contact-1", "other@example.com")); err == nil {
+			t.Fatal("same key with another contact must be rejected")
+		}
+		if f.countOrders(t) != 2 || f.countTasks(t) != 1 {
+			t.Fatalf("contact mismatch must not create a second pair, orders=%d tasks=%d", f.countOrders(t), f.countTasks(t))
+		}
+		// 原单持有人未被改写：原联系方式仍能回放，新联系方式依旧被拒。
+		if replay, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-contact-1", "buyer@example.com")); err != nil || replay.ID != first.ID {
+			t.Fatalf("original contact must still replay, got order=%v err=%v", replay, err)
+		}
+		if _, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-contact-1", "other@example.com")); err == nil {
+			t.Fatal("contact mismatch must stay rejected after a successful replay")
+		}
+	})
+
+	// 付款后占位摘要被清空，身份必须仍由请求键 + 持有人 + 套餐判定：同键重试既不能
+	// 误判成新单、更不能真的建出第二张单（缺陷 23 第三条验收）。
+	t.Run("paid_replay_same_key_never_creates_new_order", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-plus-paid-1")
+
+		order, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-paid-1", "buyer@example.com"))
+		if err != nil {
+			t.Fatalf("checkout failed: %v", err)
+		}
+		// 模拟付款路径的真实结果：父单已付款、任务进入待授权、未付占位摘要已清空。
+		if err := f.db.Model(&orderdomain.Order{}).Where("id = ?", order.ID).
+			Updates(map[string]any{"status": constants.OrderStatusPaid}).Error; err != nil {
+			t.Fatalf("mark parent paid failed: %v", err)
+		}
+		if err := f.db.Model(&gptdomain.Task{}).Where("parent_order_id = ?", order.ID).
+			Updates(map[string]any{"status": string(gptdomain.StatusAwaitingAuth), "pending_slot": nil}).Error; err != nil {
+			t.Fatalf("advance task failed: %v", err)
+		}
+
+		if _, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-paid-1", "buyer@example.com")); err == nil {
+			t.Fatal("paid order must not be replayable as a fresh checkout")
+		}
+		if f.countOrders(t) != 2 || f.countTasks(t) != 1 {
+			t.Fatalf("paid replay must not create a second pair, orders=%d tasks=%d", f.countOrders(t), f.countTasks(t))
+		}
+		if cards := f.reservedCards(t); len(cards) != 1 {
+			t.Fatalf("paid replay must not reserve another card, got %d", len(cards))
+		}
+	})
+
+	// 占位摘要必须按真实套餐分槽：按 sku_id 买第二个套餐是另一张合法未付单，
+	// 不能被"空编码算出的同一个槽"当成冲突挡掉。
+	t.Run("sku_id_distinct_plans_use_distinct_slots", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-slot-plus")
+		f.addInternalCard(t, "PRO20", "fp-slot-pro20")
+
+		if _, err := f.svc.CreateRechargeOrder(f.checkoutInputByID(f.skus["PLUS"].ID, "req-slot-id-1", "buyer@example.com")); err != nil {
+			t.Fatalf("first plan checkout failed: %v", err)
+		}
+		if _, err := f.svc.CreateRechargeOrder(f.checkoutInputByID(f.skus["PRO20"].ID, "req-slot-id-2", "buyer@example.com")); err != nil {
+			t.Fatalf("second plan must not collide on slot, got %v", err)
+		}
+		if f.countTasks(t) != 2 {
+			t.Fatalf("two plans need two tasks, got %d", f.countTasks(t))
+		}
+		if cards := f.reservedCards(t); len(cards) != 2 {
+			t.Fatalf("two plans need two reserved cards, got %d", len(cards))
+		}
+	})
+
+	// 同键换套餐是另一次购买意图：不能把原套餐的单当成这次的结果返回。
+	t.Run("same_key_plan_switch_rejected", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-plan-switch-plus")
+		f.addInternalCard(t, "PRO50", "fp-plan-switch-pro50")
+
+		first, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-plan-switch-1", "buyer@example.com"))
+		if err != nil {
+			t.Fatalf("first checkout failed: %v", err)
+		}
+		replay, err := f.svc.CreateRechargeOrder(f.checkoutInput("PRO50", "req-plan-switch-1", "buyer@example.com"))
+		if err == nil {
+			t.Fatalf("plan switch with same key must be rejected, got order %d (original %d)", replay.ID, first.ID)
+		}
+		if f.countOrders(t) != 2 || f.countTasks(t) != 1 {
+			t.Fatalf("plan switch must not create a second pair, orders=%d tasks=%d", f.countOrders(t), f.countTasks(t))
+		}
+	})
+
+	// 请求键只在原始设备上有意义：换一个浏览器凭证摘要不算"重试"，不得回放别人的未付单。
+	t.Run("same_key_other_browser_rejected", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-plus-browser-2")
+
+		if _, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-browser-1", "buyer@example.com")); err != nil {
+			t.Fatalf("first checkout failed: %v", err)
+		}
+		otherBrowser := f.checkoutInput("PLUS", "req-browser-1", "buyer@example.com")
+		otherBrowser.BrowserDigest = "browser-digest-002"
+		if _, err := f.svc.CreateRechargeOrder(otherBrowser); err == nil {
+			t.Fatal("same key from another browser must not replay the original order")
+		}
+		if f.countOrders(t) != 2 || f.countTasks(t) != 1 {
+			t.Fatalf("cross-browser replay must not create a second pair, orders=%d tasks=%d", f.countOrders(t), f.countTasks(t))
 		}
 	})
 

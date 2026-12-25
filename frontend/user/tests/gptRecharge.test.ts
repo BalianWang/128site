@@ -9,7 +9,8 @@ import {
   resolveRechargeStage,
   isGptRechargeBizType,
   resolveRechargeLookup,
-  reuseOrCreateRequestKey,
+  rechargeIntentFingerprint,
+  resolveCheckoutRequestKey,
   isTerminalRechargeStatus,
   GPT_RECHARGE_BIZ_TYPE,
   WALLET_RECHARGE_BIZ_TYPE,
@@ -113,15 +114,37 @@ test('钱包 recharge 单号不得分流到充值直达', () => {
   assert.equal(lookup.orderNo, '')
 })
 
-test('下单请求键：已存在则复用（双击/重试不换键），缺省才生成', () => {
-  assert.equal(reuseOrCreateRequestKey('existing-key', () => 'new-key'), 'existing-key')
-  let calls = 0
-  const generated = reuseOrCreateRequestKey(null, () => {
-    calls += 1
-    return 'fresh-key'
-  })
-  assert.equal(generated, 'fresh-key')
-  assert.equal(calls, 1)
+test('购买意图指纹：套餐或联系方式变化都必须换一个', () => {
+  const base = rechargeIntentFingerprint('7', 'Buyer@Example.com')
+  assert.equal(base, rechargeIntentFingerprint(7, ' buyer@example.com '))
+  assert.notEqual(base, rechargeIntentFingerprint('8', 'buyer@example.com'))
+  assert.notEqual(base, rechargeIntentFingerprint('7', 'other@example.com'))
+  assert.notEqual(rechargeIntentFingerprint(null, 'buyer@example.com'), base)
+})
+
+test('下单请求键按意图复用：同意图双击沿用，换套餐/换联系各自新键，成功后不再复用', () => {
+  let seq = 0
+  const generate = () => {
+    seq += 1
+    return `key-${seq}`
+  }
+  const plusIntent = rechargeIntentFingerprint('7', 'buyer@example.com')
+
+  const first = resolveCheckoutRequestKey(null, plusIntent, generate)
+  assert.equal(first.requestKey, 'key-1')
+  // 双击 / 网络重试：同一意图必须沿用同一个键，服务端才能回放同一张单、只占一次卡。
+  const retry = resolveCheckoutRequestKey(first, plusIntent, generate)
+  assert.equal(retry.requestKey, 'key-1')
+  // 换联系方式：新意图必须换键，否则服务端按另一笔意图拒绝。
+  const otherContactIntent = rechargeIntentFingerprint('7', 'other@example.com')
+  const switched = resolveCheckoutRequestKey(retry, otherContactIntent, generate)
+  assert.equal(switched.requestKey, 'key-2')
+  // 换套餐同理。
+  const otherPlanIntent = rechargeIntentFingerprint('8', 'other@example.com')
+  assert.equal(resolveCheckoutRequestKey(switched, otherPlanIntent, generate).requestKey, 'key-3')
+  // 下单成功后清空：再买同套餐同联系方式属于新订单，不得回放旧单。
+  const again = resolveCheckoutRequestKey(null, otherPlanIntent, generate)
+  assert.equal(again.requestKey, 'key-4')
 })
 
 // ---------------------------------------------------------------------------

@@ -61,7 +61,11 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { usePageSeo } from '../composables/usePageSeo'
 import { gptRechargeAPI, parsePlanCatalog, type RechargePlanItem } from '../api'
-import { reuseOrCreateRequestKey } from '../utils/rechargeStage'
+import {
+  rechargeIntentFingerprint,
+  resolveCheckoutRequestKey,
+  type RechargeCheckoutKey,
+} from '../utils/rechargeStage'
 
 const { t } = useI18n()
 const router = useRouter()
@@ -77,7 +81,7 @@ const submitting = ref(false)
 const selectedId = ref<string | number | null>(null)
 const contact = ref('')
 const error = ref('')
-const requestKey = ref<string | null>(null)
+const requestKey = ref<RechargeCheckoutKey | null>(null)
 
 const saleClosed = computed(
   () => plans.value.length > 0 && plans.value.every((plan) => !plan.saleable),
@@ -129,15 +133,18 @@ const handleSubmit = async () => {
   }
   submitting.value = true
   try {
-    const key = reuseOrCreateRequestKey(requestKey.value, newRequestKey)
-    requestKey.value = key
+    // 意图（套餐 + 联系方式）未变才复用键：双击 / 网络重试只占一次卡；换了任一项就换新键。
+    const intent = rechargeIntentFingerprint(selectedId.value, contact.value)
+    requestKey.value = resolveCheckoutRequestKey(requestKey.value, intent, newRequestKey)
     const response = await gptRechargeAPI.createOrder(
       { sku_id: selectedId.value, contact: contact.value.trim() },
-      key,
+      requestKey.value.requestKey,
     )
     const data = response.data.data || {}
     const orderNo = data.order_no
     if (orderNo) {
+      // 单已落地：旧键完成使命，再买一单（同套餐同联系方式）必须走新意图而不是回放旧单。
+      requestKey.value = null
       await router.push(`/recharge/orders/${encodeURIComponent(orderNo)}`)
     } else {
       error.value = t('gptRecharge.errors.generic')

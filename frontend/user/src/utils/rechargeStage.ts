@@ -97,12 +97,33 @@ export function resolveRechargeLookup(
   return { kind: 'recover', orderNo: '' }
 }
 
+/** 购买意图指纹：套餐 + 联系方式（去空白、忽略大小写）。任一项变化即视为新意图。 */
+export function rechargeIntentFingerprint(
+  skuId: string | number | null | undefined,
+  contact: string,
+): string {
+  const plan = skuId === null || skuId === undefined ? '' : String(skuId).trim()
+  return `${plan}|${normalize(contact).toLowerCase()}`
+}
+
+/** 一次下单持有的幂等键及其对应意图。 */
+export interface RechargeCheckoutKey {
+  requestKey: string
+  intent: string
+}
+
 /**
- * 下单幂等键复用：同一购买意图（双击/网络重试）沿用已持有键，仅缺省时生成新键。
+ * 解析本次下单应使用的幂等键：意图未变（双击 / 网络重试）沿用已持有键，保证只占一次卡；
+ * 套餐或联系方式变了就换新键——服务端按"请求键 + 持有人 + 套餐"判同一意图，复用旧键
+ * 只会被回放拒绝（缺陷 23）。
  */
-export function reuseOrCreateRequestKey(current: string | null, generate: () => string): string {
-  const existing = normalize(current)
-  return existing || generate()
+export function resolveCheckoutRequestKey(
+  current: RechargeCheckoutKey | null,
+  intent: string,
+  generate: () => string,
+): RechargeCheckoutKey {
+  if (current && current.intent === intent && normalize(current.requestKey)) return current
+  return { requestKey: generate(), intent }
 }
 
 /** 终态阶段：进入后停止轮询，不再向后端发起在途查询。 */

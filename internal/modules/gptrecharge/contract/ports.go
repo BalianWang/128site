@@ -28,6 +28,9 @@ type Store interface {
 	GetTaskByParentOrderID(parentOrderID uint) (*domain.Task, error)
 	// ListTasksByContactIndex 按站点 + 联系方式检索索引查询任务；找回码匹配在应用层完成。
 	ListTasksByContactIndex(tenantID, contactIndex string) ([]*domain.Task, error)
+	// ContactIndex 计算联系方式的带密钥检索索引：下单回放只比对索引，不落明文、不反查。
+	// 索引密钥缺失时返回错误（fail-closed，绝不以空索引放行身份比对）。
+	ContactIndex(contact string) (string, error)
 	// IssueRecoveryDigest 条件写入找回码摘要与有效期；条件含访问版本、可转移状态与冻结判定，
 	// 版本 / 状态 / 冻结不匹配时影响行数为 0。调用方须先校验当前访问持有权。
 	IssueRecoveryDigest(id uint, expectedVersion uint64, digest string, expiresAt time.Time, now time.Time) error
