@@ -83,7 +83,7 @@ test('home hero never disappears when no banner is configured', () => {
   assert.ok(from > 0, 'fallback branch not found')
   const fallback = home.slice(from, from + 1200)
   assert.match(fallback, /bg-\[#111114\]/, 'fallback lost the ink panel')
-  assert.match(fallback, /\/favicon\.svg/, 'fallback lost the Ai brand mark')
+  assert.match(fallback, /\/brand-mark-white\.svg/, 'fallback lost the Ai brand mark')
   assert.match(fallback, /t\('home\.hero\.title'\)/)
   assert.match(fallback, /t\('home\.hero\.subtitle'\)/)
   // 商品入口已下线：兜底区不再摆「浏览商品」，省得点进一个空目录
@@ -91,9 +91,10 @@ test('home hero never disappears when no banner is configured', () => {
   assert.doesNotMatch(fallback, /home\.hero\.cta/)
 })
 
-test('home catalog drops the search and category rail', () => {
+test('home catalog drops the search rail, but keeps it where the page is the shop', () => {
   const home = read(new URL('../src/views/Home.vue', import.meta.url))
-  assert.match(home, /<ProductCatalog[\s\S]{0,200}:show-filters="false"/)
+  // 只有首页（card 模式）收掉筛选栏；list 模式下 Home 兼作 /products 与 /categories/:slug
+  assert.match(home, /:show-filters="isListMode \|\| route\.name !== 'home'"/)
   const catalog = read(new URL('../src/components/ProductCatalog.vue', import.meta.url))
   assert.match(catalog, /<aside v-if="showFilters"/)
   assert.match(catalog, /showFilters: true/)

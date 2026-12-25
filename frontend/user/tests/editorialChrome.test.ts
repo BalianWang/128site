@@ -12,7 +12,8 @@ test('footer keeps the four-column grid and gets a paper background', () => {
   const footer = readSource(new URL('../src/components/Footer.vue', import.meta.url))
   assert.match(footer, /grid-cols-2 md:grid-cols-4/)
   assert.doesNotMatch(footer, /bg-card\/90/)
-  assert.match(footer, /favicon\.svg/)
+  // 页内 logo 与标签页图标解耦：footer 用品牌标，favicon.svg 只给浏览器标签页
+  assert.match(footer, /brand-mark-ink\.svg/)
 })
 
 test('bottom nav uses a hairline and a foreground selected state', () => {

@@ -227,7 +227,7 @@ const langOpen = ref(false)
 
 const menuItems = primaryNavItems
 
-// Mobile drawer only shows items NOT in the bottom nav (Home, Products, Cart, Me are in bottom nav)
+// Mobile drawer only shows items NOT in the bottom nav (Home and Me are the only bottom tabs now)
 const mobileDrawerItems = secondaryNavItems
 
 const languages = [

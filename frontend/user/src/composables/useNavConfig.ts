@@ -135,7 +135,7 @@ export const useNavConfig = () => {
             .filter((item) => item.label && item.path)
     })
 
-    /** 首页 + 商品 + 内置 + 自定义，供顶栏主导航使用 */
+    /** 首页 + 内置 + 自定义，供顶栏主导航使用（商品中心已下线，不再进主导航） */
     const primaryNavItems = computed<NavItem[]>(() => {
         const items: NavItem[] = [
             { key: 'home', path: '/', label: t('nav.home'), icon: Home, type: 'route', target: '_self' },
@@ -144,7 +144,7 @@ export const useNavConfig = () => {
         return items
     })
 
-    /** 内置 + 自定义（不含首页/商品，供移动端抽屉等已在别处露出首页入口的场景使用） */
+    /** 内置 + 自定义（不含首页，供移动端抽屉等已在别处露出首页入口的场景使用） */
     const secondaryNavItems = computed<NavItem[]>(() => [...builtinNavItems.value, ...customNavItems.value])
 
     return {

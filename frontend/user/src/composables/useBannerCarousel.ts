@@ -121,16 +121,18 @@ export function useBannerCarousel() {
   const heroOpenInNewTab = computed(() => Boolean(heroBanner.value?.open_in_new_tab))
 
   const goToHeroLink = () => {
-    if (!heroLink.value) {
+    // 与 hasHeroLink 同一个口径：纯空格的链接不算链接，别把 '   ' push 进路由
+    const link = heroLink.value.trim()
+    if (!link) {
       router.push('/products')
       return
     }
-    const isExternal = /^https?:\/\//i.test(heroLink.value)
+    const isExternal = /^https?:\/\//i.test(link)
     if (isExternal || heroOpenInNewTab.value) {
-      window.open(heroLink.value, heroOpenInNewTab.value ? '_blank' : '_self')
+      window.open(link, heroOpenInNewTab.value ? '_blank' : '_self')
       return
     }
-    router.push(heroLink.value)
+    router.push(link)
   }
 
   const loadBanners = async () => {

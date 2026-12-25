@@ -172,26 +172,26 @@
         "plus": {
           "name": "Plus",
           "title": "Advanced features",
-          "tagline": "Personalised AI for life and work.",
-          "benefits": ["Advanced models that handle complex tasks", "Dots, a proactive assistant that helps you out", "Higher-quality image generation", "Agents that act across apps and files for you", "Coding automation with Codex", "Larger memory and 20 GB of storage", "A bigger project space to keep work organised", "Tools for personal finance and data analysis", "No ads"]
+          "tagline": "Personalized AI for life and work.",
+          "benefits": ["Advanced models that handle complex tasks", "Dots, a proactive assistant that assists you", "Higher-quality image generation", "Agents that act across apps and files for you", "Coding automation with Codex", "Larger memory and 20 GB of storage", "A bigger project space to keep work organized", "Tools for personal finance and data analysis", "No ads"]
         },
         "pro100": {
           "name": "Pro 100",
           "title": "Frontier intelligence",
           "tagline": "Our most capable models and agents.",
-          "benefits": ["Our most capable frontier Pro model", "Dots that handles more tasks", "More weekly usage than Plus", "Maximum memory and 100 GB of storage", "Early access to new tools and models", "No ads"]
+          "benefits": ["Our most capable frontier Pro model", "Dots that handle more tasks", "More weekly usage than Plus", "Maximum memory and 100 GB of storage", "Early access to new tools and models", "No ads"]
         },
         "pro200": {
           "name": "Pro 200",
           "title": "Frontier intelligence",
           "tagline": "Our most capable models and agents.",
-          "benefits": ["Blazing-fast response speed", "Our most capable frontier Pro model", "Dots that handles more tasks", "More weekly usage", "Maximum memory and 100 GB of storage", "Early access to new tools and models", "No ads"]
+          "benefits": ["Blazing-fast response speed", "Our most capable frontier Pro model", "Dots that handle more tasks", "More weekly usage", "Maximum memory and 100 GB of storage", "Early access to new tools and models", "No ads"]
         },
         "pro500": {
           "name": "Pro 500",
           "title": "Frontier intelligence",
           "tagline": "Our most capable models and agents.",
-          "benefits": ["Blazing-fast response speed", "Our most capable frontier Pro model", "Dots that handles more tasks", "The highest weekly usage", "Maximum memory and 100 GB of storage", "Early access to new tools and models", "No ads"]
+          "benefits": ["Blazing-fast response speed", "Our most capable frontier Pro model", "Dots that handle more tasks", "The highest weekly usage", "Maximum memory and 100 GB of storage", "Early access to new tools and models", "No ads"]
         }
       },
       "evidence": {
@@ -360,7 +360,6 @@
   "bottomNav": {
     "home": "Home",
     "products": "Products",
-    "cart": "Cart",
     "me": "Me"
   },
   "personalCenter": {

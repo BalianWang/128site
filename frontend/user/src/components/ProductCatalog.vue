@@ -1,7 +1,9 @@
 <template>
   <div ref="rootRef">
     <div class="container mx-auto px-4" :class="{ 'lg:flex lg:items-start lg:gap-6': showFilters }">
-      <!-- 大屏：左侧分类栏，跟随滚动。小屏：搜索框 + 分类开关，点开才展开列表 -->
+      <!-- 大屏：左侧分类栏，跟随滚动。小屏：搜索框 + 分类开关，点开才展开列表
+           showFilters 关掉只是不渲染这一栏，分类状态与 watch 照旧保留：
+           同一个组件在 /products 复用，切回列表模式时筛选要立刻可用 -->
       <aside v-if="showFilters" class="catalog-aside lg:sticky lg:top-20 lg:w-60 lg:shrink-0 lg:overflow-y-auto lg:rounded-[6px] lg:bg-card lg:p-3">
         <div class="flex gap-2">
           <div class="relative min-w-0 flex-1">
@@ -255,7 +257,7 @@ const {
 
 const groups = useProductListGroups(products, categoryMap)
 
-// 大屏左侧有分类栏，网格比通栏时少一列
+// 列数固定；showFilters 关掉时只收掉左侧筛选栏，网格列数不跟着变
 const isList = computed(() => props.layout === 'list')
 const gridClass = 'grid grid-cols-2 gap-3 md:grid-cols-4 md:gap-4 lg:grid-cols-3 xl:grid-cols-5 2xl:grid-cols-6'
 // 大卡占 2 列 2 行，分类里商品凑不满两行时旁边会留空，所以够多才放大首位
