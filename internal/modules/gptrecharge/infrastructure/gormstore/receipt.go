@@ -38,6 +38,34 @@ func (s *Store) CreateReceipt(receipt *domain.Receipt) error {
 	return nil
 }
 
+// PromotePendingReceipt 把同号的待核证据行原子转正为已归属实收（缺陷 N09）。
+// 只有处置仍为 pending_evidence 的行才能被转正：并发下另一条路径若已把它处置成
+// 异常款/已归属，本次影响行数为 0，调用方按冲突回滚，绝不覆盖既有账务结论。
+// 金额与币种属于原待核事实，转正不改写；渠道交易号即唯一索引键，同样不动。
+func (s *Store) PromotePendingReceipt(pendingID uint, receipt *domain.Receipt) (bool, error) {
+	if pendingID == 0 || receipt == nil || receipt.PaymentID == nil || receipt.OrderID == nil ||
+		receipt.FulfillmentOrderID == nil {
+		return false, nil
+	}
+	result := s.db.Model(&domain.Receipt{}).
+		Where("id = ? AND deleted_at IS NULL AND disposition = ?", pendingID, domain.ReceiptDispositionPendingEvidence).
+		Updates(map[string]any{
+			"disposition":          receipt.Disposition,
+			"payment_id":           *receipt.PaymentID,
+			"order_id":             *receipt.OrderID,
+			"fulfillment_order_id": *receipt.FulfillmentOrderID,
+			"gateway_order_no":     receipt.GatewayOrderNo,
+			"evidence_source":      receipt.EvidenceSource,
+			"proof_kind":           receipt.ProofKind,
+			"audit_reason":         receipt.AuditReason,
+			"updated_at":           receipt.UpdatedAt,
+		})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
 // ListReceiptsFiltered 按过滤条件分页列出实收行，供财务复核；返回当前页收款行与总数。
 func (s *Store) ListReceiptsFiltered(filter gptcontract.ReceiptListFilter) ([]*domain.Receipt, int64, error) {
 	q := s.db.Model(&domain.Receipt{}).Where("deleted_at IS NULL")

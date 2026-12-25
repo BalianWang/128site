@@ -11,6 +11,7 @@ import (
 	ea "github.com/dujiao-next/internal/modules/payment/infrastructure/gateway/adapters/epay"
 	ps "github.com/dujiao-next/internal/modules/payment/infrastructure/gormstore"
 	rc "github.com/dujiao-next/internal/modules/payment/infrastructure/rechargecreator"
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 	"testing"
 	"time"
@@ -96,6 +97,99 @@ func TestReAuditIndependentDuplicate(t *testing.T) {
 		t.Errorf("A frozen by B: %s", f)
 	}
 }
+
+// 待核行只在逐项一致时被原子转正：转正后全表仍只有这一条同号收款行，
+// 不会出现"待核行 + 归属行"两条并存（缺陷 N09）。
+func TestReAuditPendingEvidencePromotedInPlace(t *testing.T) {
+	db, ch, id := localOrder(t)
+	seedRechargeAttempt(t, db, id, ch, "RGP-Q", constants.PaymentStatusPending, nil)
+	s := newTestService(db, defaultConfig(ch), &fakeCreator{}, nil)
+	pending := localReceipt("RGP-Q", "TQ", "100.00")
+	pending.Status = "TRADE_FINISHED"
+	if _, err := s.ApplyRechargeReceipt(context.Background(), pending); err == nil {
+		t.Fatal("unexpected status accepted")
+	}
+	if n := countTestReceipts(t, db, g.ReceiptDispositionPendingEvidence); n != 1 {
+		t.Fatalf("pending rows = %d, want 1", n)
+	}
+	if _, err := s.ApplyRechargeReceipt(context.Background(), localReceipt("RGP-Q", "TQ", "100.00")); err != nil {
+		t.Fatalf("same-trade success must be attributed: %v", err)
+	}
+	if n := countTestReceipts(t, db, ""); n != 1 {
+		t.Fatalf("receipt rows = %d, want 1 promoted in place", n)
+	}
+	if n := countTestReceipts(t, db, g.ReceiptDispositionAttributed); n != 1 {
+		t.Fatalf("attributed rows = %d, want 1", n)
+	}
+	if n := countTestReceipts(t, db, g.ReceiptDispositionPendingEvidence); n != 0 {
+		t.Fatalf("pending rows left = %d, want 0", n)
+	}
+}
+
+// 同一交易号的待核事实与本笔可信证据金额不一致：不得转正、不得改账，
+// 待核行原样保留供人工核对，本笔按待核冲突拒绝（缺陷 N09）。
+func TestReAuditPendingEvidenceAmountConflictStaysPending(t *testing.T) {
+	db, ch, id := localOrder(t)
+	seedRechargeAttempt(t, db, id, ch, "RGP-R", constants.PaymentStatusPending, nil)
+	s := newTestService(db, defaultConfig(ch), &fakeCreator{}, nil)
+	pending := localReceipt("RGP-R", "TR", "99.00")
+	pending.Status = "TRADE_FINISHED"
+	if _, err := s.ApplyRechargeReceipt(context.Background(), pending); err == nil {
+		t.Fatal("unexpected status accepted")
+	}
+	if _, err := s.ApplyRechargeReceipt(context.Background(), localReceipt("RGP-R", "TR", "100.00")); err == nil {
+		t.Fatal("mismatched pending evidence must not be promoted")
+	}
+	if n := countTestReceipts(t, db, g.ReceiptDispositionAttributed); n != 0 {
+		t.Fatalf("attributed rows = %d, want 0", n)
+	}
+	var kept g.Receipt
+	if err := db.Where("channel_trade_no = ?", "TR").First(&kept).Error; err != nil {
+		t.Fatalf("pending row lost: %v", err)
+	}
+	if kept.Disposition != g.ReceiptDispositionPendingEvidence || kept.PaymentID != nil || kept.OrderID != nil {
+		t.Fatalf("pending row mutated: disposition=%s payment=%v order=%v", kept.Disposition, kept.PaymentID, kept.OrderID)
+	}
+	if !kept.Amount.Decimal.Equal(decimal.RequireFromString("99.00")) {
+		t.Fatalf("pending amount rewritten: %s", kept.Amount.String())
+	}
+	var paid p.Payment
+	if err := db.Where("gateway_order_no = ?", "RGP-R").First(&paid).Error; err != nil {
+		t.Fatalf("payment row lost: %v", err)
+	}
+	if paid.Status == constants.PaymentStatusSuccess {
+		t.Fatal("payment marked success by mismatched evidence")
+	}
+}
+
+// 支付已成功但缺实收行的孤儿场景：同号先落过待核证据时，后续可信成功必须在
+// 同一事务里把它转正（走孤儿补归属入口，而不是被"已有待核行"挡住）。
+func TestReAuditPendingPromotedOnOrphanSuccess(t *testing.T) {
+	db, ch, id := localOrder(t)
+	seedRechargeAttempt(t, db, id, ch, "RGP-S", constants.PaymentStatusSuccess, nil)
+	s := newTestService(db, defaultConfig(ch), &fakeCreator{}, nil)
+	pending := localReceipt("RGP-S", "TS", "100.00")
+	pending.Status = "TRADE_FINISHED"
+	if _, err := s.ApplyRechargeReceipt(context.Background(), pending); err == nil {
+		t.Fatal("unexpected status accepted")
+	}
+	if _, err := s.ApplyRechargeReceipt(context.Background(), localReceipt("RGP-S", "TS", "100.00")); err != nil {
+		t.Fatalf("orphan success must promote pending row: %v", err)
+	}
+	if n := countTestReceipts(t, db, g.ReceiptDispositionAttributed); n != 1 {
+		t.Fatalf("attributed rows = %d, want 1", n)
+	}
+	if n := countTestReceipts(t, db, g.ReceiptDispositionPendingEvidence); n != 0 {
+		t.Fatalf("pending rows left = %d, want 0", n)
+	}
+	if n := countTestReceipts(t, db, ""); n != 1 {
+		t.Fatalf("receipt rows = %d, want 1", n)
+	}
+	if state := loadTestTaskByParent(t, db, id).Status; state != g.StatusAwaitingAuth {
+		t.Fatalf("task status = %s, want awaiting_auth", state)
+	}
+}
+
 func TestReAuditOrphanSecondAttempt(t *testing.T) {
 	db, ch, id := localOrder(t)
 	seedRechargeAttempt(t, db, id, ch, "RGP-A", constants.PaymentStatusPending, nil)

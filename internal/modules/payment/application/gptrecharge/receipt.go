@@ -534,9 +534,30 @@ func (s *Service) applyReceiptInTx(
 		return nil, ErrRechargeUpdateFailed
 	}
 
+	// 待核证据行（unexpected_trade_status / unmatched / ambiguous / missing_trade_no）从未
+	// 归属任何支付或父单，把它当成"已归属他单"会让同号后续真实成功被误判跨单冲突：
+	// 冻结本单、返回无错误却始终不归属（缺陷 N09）。这里先把它摘出来单独核对：
+	// 只有金额与币种与本笔可信证据逐项一致才允许后续转正；不一致说明渠道对同一
+	// 交易号给了两种金额，待核行原样保留（可人工核对），本笔按待核冲突拒绝。
+	var pendingReceipt *gptdomain.Receipt
+	if existing != nil && existing.Disposition == gptdomain.ReceiptDispositionPendingEvidence {
+		if !existing.Amount.Decimal.Equal(amount) || !strings.EqualFold(existing.Currency, currency) {
+			logger.Warnw("gpt_recharge_pending_evidence_conflict",
+				"order_no", parent.OrderNo,
+				"task_id", task.ID,
+				"receipt_id", existing.ID,
+				"trade_no", strings.TrimSpace(evidence.TradeNo),
+				"pending_amount", existing.Amount.String(),
+				"evidence_amount", amount.String(),
+			)
+			return nil, fmt.Errorf("%w: %w", paymentcontract.ErrRechargeEvidencePending, ErrRechargeReceiptInvalid)
+		}
+		pendingReceipt = existing
+	}
+
 	// 同一交易号已归属另一笔尝试/另一父单：无论本单当前处于什么状态，
 	// 冻结差异、不改原归属、不重复落库。
-	if existing != nil &&
+	if existing != nil && pendingReceipt == nil &&
 		(existing.PaymentID == nil || *existing.PaymentID != lockedPayment.ID ||
 			existing.OrderID == nil || *existing.OrderID != parent.ID) {
 		return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
@@ -545,7 +566,9 @@ func (s *Service) applyReceiptInTx(
 
 	switch {
 	case lockedPayment.Status == constants.PaymentStatusSuccess:
-		if existing == nil {
+		// 待核证据行不算"本交易号已有实收"：它与本次可信证据逐项一致时按孤儿补归属
+		// 处理，并在落账同一个事务里原子转正（缺陷 N09）。
+		if existing == nil || pendingReceipt != nil {
 			// 无本交易号实收行：先区分孤儿支付（Success 但无任何 attributed 实收行，
 			// 补同一归属事务）与迟到重复款（已有首笔归属，另落异常行）。
 			receipts, err := rechargeStore.ListReceiptsByOrderID(parent.ID)
@@ -596,7 +619,7 @@ func (s *Service) applyReceiptInTx(
 						evidence, amount, currency, constants.PaymentExceptionRechargeFrozen, true, false, nil)
 				}
 				return s.recordAttributed(tx, rechargeStore, lockedPayment, parent, lockedChild, task,
-					evidence, amount, currency)
+					evidence, amount, currency, pendingReceipt)
 			}
 			// 同网关单号第二笔不同交易号，原单已归属：重复款登记异常。
 			return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
@@ -638,7 +661,7 @@ func (s *Service) applyReceiptInTx(
 
 	default:
 		return s.recordAttributed(tx, rechargeStore, lockedPayment, parent, lockedChild, task,
-			evidence, amount, currency)
+			evidence, amount, currency, pendingReceipt)
 	}
 }
 
@@ -672,6 +695,7 @@ func (s *Service) recordAttributed(
 	evidence paymentcontract.EpayEvidence,
 	amount decimal.Decimal,
 	currency string,
+	pendingReceipt *gptdomain.Receipt,
 ) (*paymentdomain.Payment, error) {
 	now := time.Now().UTC()
 
@@ -741,7 +765,20 @@ func (s *Service) recordAttributed(
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
-	if err := rechargeStore.CreateReceipt(receipt); err != nil {
+	// 同号待核行在逐项一致前提下原子转正，而不是另建一行：唯一索引键是
+	// (provider, merchant, channel_trade_no)，转正既保留原始待核事实的创建时间与
+	// 指纹，也避免"待核行 + 实收行"两条同号记录并存（缺陷 N09）。
+	if pendingReceipt != nil {
+		promoted, err := rechargeStore.PromotePendingReceipt(pendingReceipt.ID, receipt)
+		if err != nil {
+			return nil, err
+		}
+		if !promoted {
+			// 并发路径已把这行处置成别的结论：不覆盖，整体回滚交给调用方重查。
+			return nil, ErrRechargeAttemptConflict
+		}
+		receipt.ID = pendingReceipt.ID
+	} else if err := rechargeStore.CreateReceipt(receipt); err != nil {
 		return nil, err
 	}
 	logger.Infow("gpt_recharge_receipt_attributed",

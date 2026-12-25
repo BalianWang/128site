@@ -44,6 +44,10 @@ type Store interface {
 	CreateReceipt(receipt *domain.Receipt) error
 	// GetReceiptByTrade 按收款渠道、商户号与渠道交易号查询实收记录；不存在返回 (nil, nil)。
 	GetReceiptByTrade(provider, merchantAccount, channelTradeNo string) (*domain.Receipt, error)
+	// PromotePendingReceipt 把同号的待核证据行原子转正为已归属实收（缺陷 N09）：
+	// 只在原行处置仍为 pending_evidence 时更新归属与处置，命中一行返回 true。
+	// 待核行从未归属任何支付或父单，不是"已归属他单"，不能被跨单冲突判据误撞。
+	PromotePendingReceipt(pendingID uint, receipt *domain.Receipt) (bool, error)
 
 	// IssueChallenge 在事务内签发一次性挑战；条件含版本、状态、冻结与在途状态，
 	// 覆盖旧挑战摘要与到期时间；不匹配时影响行数为 0。

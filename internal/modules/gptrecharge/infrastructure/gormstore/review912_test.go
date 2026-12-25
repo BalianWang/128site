@@ -4,6 +4,8 @@ import (
 	"fmt"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gs "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
+	"github.com/dujiao-next/internal/shared/money"
+	"github.com/shopspring/decimal"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"strings"
@@ -158,5 +160,52 @@ func TestReAuditLateEvidenceKeepsFreeze(t *testing.T) {
 	// 已外发（哪怕 UUID 只在证据里）不得再次建单：冻结后的任务领取必须 0 行。
 	if again, err := s.ClaimSubmit(after.ID, after.Version, after.AttemptNo, "claim-again", now.Add(time.Minute), now); err != nil || again {
 		t.Fatalf("frozen task must not be claimed again: ok=%v err=%v", again, err)
+	}
+}
+
+// 转正只对"仍是待核证据"的行生效：该行一旦被其它路径处置（例如登记为异常款），
+// 转正必须 0 行、绝不覆盖既有账务结论（缺陷 N09 观察 O1）。
+func TestReAuditPromotePendingReceiptRefusesResettledRow(t *testing.T) {
+	db := setupRechargeSchemaDB(t)
+	s := gs.New(db, "test")
+	now := time.Now().UTC()
+	rec := &gptdomain.Receipt{
+		Provider:        "epay",
+		MerchantAccount: "M1",
+		ChannelTradeNo:  "T-CAS",
+		Amount:          money.FromDecimal(decimal.RequireFromString("100.00")),
+		Currency:        "CNY",
+		Disposition:     gptdomain.ReceiptDispositionPendingEvidence,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if err := s.CreateReceipt(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&gptdomain.Receipt{}).Where("id = ?", rec.ID).
+		Update("disposition", gptdomain.ReceiptDispositionException).Error; err != nil {
+		t.Fatal(err)
+	}
+	paymentID, orderID := uint(7), uint(9)
+	target := &gptdomain.Receipt{
+		Disposition:        gptdomain.ReceiptDispositionAttributed,
+		PaymentID:          &paymentID,
+		OrderID:            &orderID,
+		FulfillmentOrderID: &orderID,
+		UpdatedAt:          now,
+	}
+	ok, err := s.PromotePendingReceipt(rec.ID, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Fatal("promoted a row that already left pending_evidence")
+	}
+	var kept gptdomain.Receipt
+	if err := db.First(&kept, rec.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if kept.Disposition != gptdomain.ReceiptDispositionException || kept.PaymentID != nil {
+		t.Fatalf("settled row overwritten: disposition=%s payment=%v", kept.Disposition, kept.PaymentID)
 	}
 }
