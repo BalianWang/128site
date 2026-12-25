@@ -52,8 +52,11 @@ type SaleGate interface {
 }
 
 // PlanItem 套餐目录条目（与前端 RechargePlanItem 契约对齐）。
+//
+// sku_id 在线上统一用 JSON 字符串：目录把 ID 发给页面，页面原样回传下单，
+// 若目录给数字、下单要字符串，前端直传就会被 Go 的绑定拒绝（缺陷 11/R3）。
 type PlanItem struct {
-	SKUID    uint   `json:"sku_id"`
+	SKUID    uint   `json:"sku_id,string"`
 	SKUCode  string `json:"sku_code"`
 	Name     string `json:"name"`
 	Price    string `json:"price"`

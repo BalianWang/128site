@@ -9,7 +9,8 @@
  */
 
 export interface RechargePlanItem {
-    sku_id: string | number
+    /** 线上契约固定为 JSON 字符串：目录给什么就原样回传下单。 */
+    sku_id: string
     sku_code: string
     name: string
     price: string
@@ -82,7 +83,7 @@ export function createGptRechargeAPI(http: RechargeHttp) {
         establishBrowser: () => http.post('/gpt-recharge/browser', {}, SAME_ORIGIN),
 
         /** 下单：body 为 sku_id + contact，Idempotency-Key 透传购买意图请求键。 */
-        createOrder: (body: { sku_id: string | number; contact: string }, requestKey: string) =>
+        createOrder: (body: { sku_id: string; contact: string }, requestKey: string) =>
             http.post('/gpt-recharge/orders', body, {
                 ...SAME_ORIGIN,
                 headers: { 'Idempotency-Key': requestKey },
