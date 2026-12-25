@@ -40,16 +40,23 @@ func (s *Store) GetReceiptByIDForUpdate(id uint) (*gptdomain.Receipt, error) {
 
 // ClaimReceiptRefund 条件认领收款行退款：仅在原处置为 attributed/exception 且尚无
 // 请求号时写入稳定唯一的退款请求号；命中一行返回 true。经办人快照随任务事件留痕。
-func (s *Store) ClaimReceiptRefund(receipt *gptdomain.Receipt, requestNo, operator string, now time.Time) (bool, error) {
-	if receipt == nil || strings.TrimSpace(requestNo) == "" {
+func (s *Store) ClaimReceiptRefund(receipt *gptdomain.Receipt, requestNo, operator string, operatorID uint, now time.Time) (bool, error) {
+	if receipt == nil || strings.TrimSpace(requestNo) == "" || operatorID == 0 {
 		return false, nil
 	}
+	claimedAt := now.UTC()
 	result := s.db.Model(&gptdomain.Receipt{}).
 		Where("id = ? AND deleted_at IS NULL AND refund_request_no IS NULL AND disposition IN ?",
 			receipt.ID, refundClaimableDispositions).
 		Updates(map[string]any{
-			"refund_request_no": requestNo,
-			"updated_at":        now,
+			"refund_request_no":         requestNo,
+			"refund_operator_id":        operatorID,
+			"refund_claimed_at":         claimedAt,
+			"refund_evidence_ref":       "",
+			"refund_verified_at":        nil,
+			"refund_channel_terminated": false,
+			"refund_termination_ref":    "",
+			"updated_at":                now,
 		})
 	if result.Error != nil {
 		return false, result.Error
@@ -62,16 +69,20 @@ func (s *Store) ClaimReceiptRefund(receipt *gptdomain.Receipt, requestNo, operat
 // CAS 守卫：只允许从已认领在途退款的 attributed/exception 行进入 refunded；
 // 已 reversed / refunded / refund_cancelled 的行不得被无条件翻转，避免退款事实与
 // 冲正账本互相覆盖。
-func (s *Store) ConfirmReceiptRefund(receipt *gptdomain.Receipt, channelRefundNo *string, now time.Time) error {
+func (s *Store) ConfirmReceiptRefund(receipt *gptdomain.Receipt, proof gptcontract.RefundProof, now time.Time) error {
 	if receipt == nil {
 		return errors.New("recharge receipt is nil")
 	}
 	updates := map[string]any{
 		"disposition": gptcontract.ReceiptDispositionRefunded,
 		"updated_at":  now,
+		// 核验留痕：核验时间、脱敏证据引用与经办人随账本一并持久化（缺陷 16）。
+		"refund_verified_at":  proof.VerifiedAt.UTC(),
+		"refund_evidence_ref": strings.TrimSpace(proof.EvidenceRef),
+		"refund_verified_by":  proof.OperatorID,
 	}
-	if channelRefundNo != nil {
-		updates["channel_refund_no"] = strings.TrimSpace(*channelRefundNo)
+	if proof.ChannelRefundNo != nil {
+		updates["channel_refund_no"] = strings.TrimSpace(*proof.ChannelRefundNo)
 	}
 	result := s.db.Model(&gptdomain.Receipt{}).
 		Where("id = ? AND deleted_at IS NULL AND disposition IN ? AND refund_request_no IS NOT NULL",
@@ -147,17 +158,24 @@ func (s *Store) MarkReceiptPartiallyReversed(receipt *gptdomain.Receipt, clawbac
 // ResolveUnpaidReceiptRefund 未决退款核实渠道已终止且确证未退后解冻：只清除在途请求号，
 // **保留原处置**（attributed / exception）作为归属事实，记录审计原因；不恢复旧授权或
 // queued 代次。把处置改成 refund_cancelled 会让任务回到可履约状态却查不到 attributed。
-func (s *Store) ResolveUnpaidReceiptRefund(receipt *gptdomain.Receipt, now time.Time) error {
+func (s *Store) ResolveUnpaidReceiptRefund(receipt *gptdomain.Receipt, proof gptcontract.RefundProof, now time.Time) error {
 	if receipt == nil {
 		return errors.New("recharge receipt is nil")
 	}
+	// 解冻同样留痕：核验时间、经办人、脱敏回执引用与终止依据，避免"只清标记、
+	// 查不到谁凭什么解冻"（缺陷 16）。
 	result := s.db.Model(&gptdomain.Receipt{}).
 		Where("id = ? AND deleted_at IS NULL AND disposition IN ? AND refund_request_no IS NOT NULL",
 			receipt.ID, refundClaimableDispositions).
 		Updates(map[string]any{
-			"refund_request_no": nil,
-			"audit_reason":      auditReasonFor("unpaid_refund_resolved:" + receipt.Disposition),
-			"updated_at":        now,
+			"refund_request_no":         nil,
+			"refund_verified_at":        proof.VerifiedAt.UTC(),
+			"refund_verified_by":        proof.OperatorID,
+			"refund_evidence_ref":       strings.TrimSpace(proof.EvidenceRef),
+			"refund_channel_terminated": proof.ChannelTerminated,
+			"refund_termination_ref":    strings.TrimSpace(proof.TerminationRef),
+			"audit_reason":              auditReasonFor("unpaid_refund_resolved:" + receipt.Disposition),
+			"updated_at":                now,
 		})
 	if result.Error != nil {
 		return result.Error

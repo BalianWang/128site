@@ -57,9 +57,9 @@ type Store interface {
 	GetReceiptByIDForUpdate(id uint) (*domain.Receipt, error)
 	// ClaimReceiptRefund 条件认领收款行退款：仅在原处置为 attributed/exception 且尚无
 	// 请求号时写入退款请求号与经办人快照；命中一行返回 true。
-	ClaimReceiptRefund(receipt *domain.Receipt, requestNo, operator string, now time.Time) (bool, error)
+	ClaimReceiptRefund(receipt *domain.Receipt, requestNo, operator string, operatorID uint, now time.Time) (bool, error)
 	// ConfirmReceiptRefund 渠道退款核实到账后落账：处置置 refunded，持久化可选渠道退款号。
-	ConfirmReceiptRefund(receipt *domain.Receipt, channelRefundNo *string, now time.Time) error
+	ConfirmReceiptRefund(receipt *domain.Receipt, proof RefundProof, now time.Time) error
 	// MarkReceiptReversed 登记渠道外部冲正：处置置 reversed，保留原实收事实与证据引用。
 	MarkReceiptReversed(receipt *domain.Receipt, channelRefundNo, evidenceRef string, now time.Time) error
 	// MarkReceiptPartiallyReversed 登记渠道外部部分冲正（少收）：处置置 partial_reversed，
@@ -69,7 +69,7 @@ type Store interface {
 	// ResolveUnpaidReceiptRefund 未决退款核实终止且确证未退后解冻：只清除在途退款标记并
 	// 记录审计原因，**不改写处置**——收款行原处置（attributed / exception）就是它的归属
 	// 事实，解冻后必须原样保留，否则任务回到可履约状态却查不到 attributed 收款行。
-	ResolveUnpaidReceiptRefund(receipt *domain.Receipt, now time.Time) error
+	ResolveUnpaidReceiptRefund(receipt *domain.Receipt, proof RefundProof, now time.Time) error
 	// ListReceiptsByOrderID 按父单检索全部收款行（含异常款），供退款额度与对账复核。
 	ListReceiptsByOrderID(orderID uint) ([]*domain.Receipt, error)
 	// FreezeTask 冻结任务：渠道外部冲正或同流水实收冲突都走这里。状态边允许时推进到

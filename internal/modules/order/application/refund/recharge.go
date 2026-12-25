@@ -142,7 +142,7 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 		if err != nil {
 			return err
 		}
-		claimed, err := rs.ClaimReceiptRefund(receipt, requestNo, operator, now)
+		claimed, err := rs.ClaimReceiptRefund(receipt, requestNo, operator, adminID, now)
 		if err != nil {
 			return err
 		}
@@ -213,11 +213,31 @@ func (s *RechargeRefundService) ConfirmRefund(receiptID, adminID uint, proof gpt
 		}
 
 		// 幂等：已到账收款行复核凭证与经办人一致后直接返回，不重复写账本。
+		// 渠道退款号必须与原落账一致：ZPay 未提供退款幂等请求号，不能假定渠道防重，
+		// 换号重复确认必须拒绝，否则同一笔实收可能被记成两次退款（缺陷 16/R9）。
 		if receipt.Disposition == gptcontract.ReceiptDispositionRefunded {
+			// 重复确认只允许原经办人重放：换人重放须重新走核验，不得凭旧凭证落账。
 			if proof.OperatorID != adminID {
 				return gptcontract.ErrRefundProofInvalid
 			}
-			return proof.Validate(receipt)
+			if receipt.RefundVerifiedBy != nil && *receipt.RefundVerifiedBy != adminID {
+				return gptcontract.ErrRefundProofInvalid
+			}
+			if err := proof.Validate(receipt); err != nil {
+				return err
+			}
+			persisted := ""
+			if receipt.ChannelRefundNo != nil {
+				persisted = strings.TrimSpace(*receipt.ChannelRefundNo)
+			}
+			provided := ""
+			if proof.ChannelRefundNo != nil {
+				provided = strings.TrimSpace(*proof.ChannelRefundNo)
+			}
+			if persisted != provided {
+				return gptcontract.ErrRefundProofInvalid
+			}
+			return nil
 		}
 		if !gptcontract.InFlightRefund(receipt) {
 			return gptcontract.ErrRefundNotPending
@@ -269,7 +289,7 @@ func (s *RechargeRefundService) ConfirmRefund(receiptID, adminID uint, proof gpt
 			}
 		}
 		// 异常款：不写订单账本、不动任务与卡，仅登记收款行退款事实。
-		if err := rs.ConfirmReceiptRefund(receipt, proof.ChannelRefundNo, now); err != nil {
+		if err := rs.ConfirmReceiptRefund(receipt, proof, now); err != nil {
 			return err
 		}
 		logger.Infow("gpt_recharge_refund_confirmed",
@@ -533,7 +553,7 @@ func (s *RechargeRefundService) ResolveUnpaidRefund(receiptID, adminID uint, pro
 				return gptcontract.ErrRefundNotEligible
 			}
 		}
-		if err := rs.ResolveUnpaidReceiptRefund(receipt, now); err != nil {
+		if err := rs.ResolveUnpaidReceiptRefund(receipt, proof, now); err != nil {
 			return err
 		}
 		logger.Infow("gpt_recharge_refund_resolved",

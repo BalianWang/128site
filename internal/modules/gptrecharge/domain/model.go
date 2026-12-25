@@ -89,9 +89,18 @@ type Receipt struct {
 	AuditReason        string       `gorm:"type:varchar(64);index" json:"audit_reason,omitempty"`
 	RefundRequestNo    *string      `gorm:"type:varchar(64)" json:"refund_request_no,omitempty"`
 	ChannelRefundNo    *string      `gorm:"type:varchar(128);uniqueIndex" json:"channel_refund_no,omitempty"`
-	CreatedAt          time.Time    `gorm:"index" json:"created_at"`
-	UpdatedAt          time.Time    `gorm:"index" json:"updated_at"`
-	DeletedAt          *time.Time   `gorm:"index" json:"-"`
+	// 退款经办与核验留痕：认领人、认领时间、核验时间、脱敏证据引用与终止依据。
+	// 与任务事件互补——异常款没有任务事件，认领人只能落在收款行上（缺陷 16）。
+	RefundOperatorID        *uint      `gorm:"index" json:"refund_operator_id,omitempty"`
+	RefundVerifiedBy        *uint      `gorm:"index" json:"refund_verified_by,omitempty"`
+	RefundClaimedAt         *time.Time `json:"refund_claimed_at,omitempty"`
+	RefundVerifiedAt        *time.Time `json:"refund_verified_at,omitempty"`
+	RefundEvidenceRef       string     `gorm:"type:varchar(255);not null;default:''" json:"refund_evidence_ref,omitempty"`
+	RefundTerminationRef    string     `gorm:"type:varchar(255);not null;default:''" json:"refund_termination_ref,omitempty"`
+	RefundChannelTerminated bool       `gorm:"not null;default:false" json:"refund_channel_terminated"`
+	CreatedAt               time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt               time.Time  `gorm:"index" json:"updated_at"`
+	DeletedAt               *time.Time `gorm:"index" json:"-"`
 }
 
 // TableName 指定表名。
