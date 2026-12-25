@@ -114,6 +114,23 @@
           </Button>
         </div>
 
+        <!-- 网关尚未给出可用入口时的中性提示（不走订单级 error，刷新订单不会把它清掉） -->
+        <div
+          v-if="payNotice"
+          class="theme-float mt-4 rounded-[22px] border border-amber-300/60 bg-amber-50/60 p-4 text-sm text-amber-900"
+        >
+          {{ payNotice }}
+        </div>
+
+        <!-- 网关只返回二维码时在本页展示，避免"点了没反应" -->
+        <div v-if="payQRCode" class="theme-float mt-4 rounded-[22px] bg-card p-5 md:p-6">
+          <p class="mb-3 text-sm font-semibold text-foreground">{{ t('gptRecharge.payQrTip') }}</p>
+          <div class="flex items-center justify-center">
+            <img :src="payQRCodeImage" alt="支付二维码" class="h-52 w-52 object-contain" />
+          </div>
+          <p class="mt-3 text-xs break-all text-muted-foreground">{{ payQRCode }}</p>
+        </div>
+
         <!-- 授权 / 目标账号确认 -->
         <section
           v-if="can('preview_grant') || can('confirm_grant') || can('change_account')"
@@ -160,7 +177,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -172,6 +189,7 @@ import { usePageSeo } from '../composables/usePageSeo'
 import { useRechargeOrder } from '../composables/useRechargeOrder'
 import { gptRechargeAPI } from '../api'
 import { copyText } from '../utils/clipboard'
+import QRCode from 'qrcode'
 
 const { t } = useI18n()
 const route = useRoute()
@@ -194,6 +212,8 @@ const {
   grantRef,
   grantError,
   copied,
+  payQRCode,
+  payNotice,
   isClosed,
   stageKey,
   stageVariant,
@@ -215,6 +235,18 @@ const {
   query: route.query as Record<string, unknown>,
   params: route.params as Record<string, unknown>,
 })
+
+// 二维码内容由网关给出，本地渲染成图片；无内容时 img 不渲染。
+const payQRCodeImage = ref('')
+watch(payQRCode, async (value) => {
+  payQRCodeImage.value = ''
+  if (!value) return
+  try {
+    payQRCodeImage.value = await QRCode.toDataURL(value, { margin: 1, width: 320 })
+  } catch {
+    payQRCodeImage.value = ''
+  }
+}, { immediate: true })
 
 const onCopyRecoveryCode = async () => {
   if (!recoveryCode.value) return

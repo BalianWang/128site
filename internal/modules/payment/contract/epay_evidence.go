@@ -89,10 +89,10 @@ type RechargeReceiptApplier interface {
 // 经校验的支付入口。Processing=true 表示网关尚未返回可跳转链接（处理中），
 // 前端不得再生成第二条链接。
 type PaymentStart struct {
-	PaymentID      uint
-	GatewayOrderNo string
-	Status         string
-	PayURL         string
-	QRCode         string
-	Processing     bool
+	PaymentID      uint   `json:"payment_id"`
+	GatewayOrderNo string `json:"gateway_order_no"`
+	Status         string `json:"status"`
+	PayURL         string `json:"pay_url"`
+	QRCode         string `json:"qr_code"`
+	Processing     bool   `json:"processing"`
 }

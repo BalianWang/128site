@@ -1804,6 +1804,8 @@
     "saleClosed": "Sales are paused right now; ordering is unavailable",
     "payButton": "Pay now",
     "paying": "Starting payment…",
+    "payProcessingTip": "Payment is still processing. Please recheck in a moment; no need to create another order.",
+    "payQrTip": "Scan the QR code below with Alipay to pay.",
     "recheck": "Re-check payment status",
     "orderNo": "Order No.",
     "plan": "Plan",

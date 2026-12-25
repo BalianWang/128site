@@ -73,6 +73,15 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   /** 授权区块内的可见错误（不顶掉订单级 error）。 */
   const grantError = ref('')
   const copied = ref(false)
+  /** 网关只给二维码时展示的支付码内容；空串表示当前没有二维码入口。 */
+  const payQRCode = ref('')
+  /** 发起支付后的中性提示（如"处理中"）。与订单级 error 分离：刷新订单会清 error。 */
+  const payNotice = ref('')
+  /** 二维码 / 支付提示只在同一张待支付订单上有效，换单或不再待支付时立即失效。 */
+  const resetPayEntry = () => {
+    payQRCode.value = ''
+    payNotice.value = ''
+  }
   let pollTimer: ReturnType<typeof setInterval> | null = null
 
   const isPaid = computed(() => (order.value?.status ?? '') !== 'pending_payment')
@@ -156,8 +165,12 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
       const response = await api.getOrder(orderNo)
       const data = (response.data?.data ?? null) as RechargeOrderSummary | null
       // 换单或摘要缺失时清空旧的授权/找回码状态，避免串单残留
-      if (!data || data.order_no !== order.value?.order_no) resetGrantState()
+      if (!data || data.order_no !== order.value?.order_no) {
+        resetGrantState()
+        resetPayEntry()
+      }
       order.value = data ?? null
+      if (order.value?.status !== 'pending_payment') resetPayEntry()
       viewState.value = order.value ? 'detail' : 'empty'
       if (order.value && !isTerminalRechargeStatus(order.value.status, isPaid.value)) {
         startPolling()
@@ -215,12 +228,23 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   const handlePay = async () => {
     if (!order.value) return
     acting.value = true
+    resetPayEntry()
     try {
       const response = await api.pay(order.value.order_no)
       const data = response.data.data || {}
-      const payUrl: string = data.pay_url || data.pay_link || ''
-      // 支付入口只作跳转入口；付款事实以服务端订单状态为准，不从跳转参数解锁
-      if (payUrl) openUrl(payUrl)
+      const payUrl: string = String(data.pay_url || data.pay_link || '')
+      const qrCode: string = String(data.qr_code || '').trim()
+      const processing = Boolean(data.processing)
+      // 支付入口只作跳转 / 扫码入口；付款事实以服务端订单状态为准，不从跳转参数解锁。
+      if (payUrl) {
+        openUrl(payUrl)
+      } else if (qrCode) {
+        // 网关只返回二维码：留在本页展示，由用户扫码支付。
+        payQRCode.value = qrCode
+      } else if (processing) {
+        // 网关尚未返回可用入口：明确提示处理中，不生成第二条链接。
+        payNotice.value = t('gptRecharge.payProcessingTip')
+      }
       await reloadCurrent()
     } catch (err: any) {
       error.value = resolveErrorMessage(err)
@@ -344,6 +368,8 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     challengeId,
     grantError,
     copied,
+    payQRCode,
+    payNotice,
     isPaid,
     isClosed,
     stageKey,
