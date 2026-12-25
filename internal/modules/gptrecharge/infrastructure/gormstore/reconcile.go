@@ -18,7 +18,7 @@ func (s *Store) ListExpiredQueued(now time.Time, afterID uint, limit int) ([]*gp
 	var tasks []*gptdomain.Task
 	err := s.db.Where("deleted_at IS NULL AND id > ? AND status = ? AND frozen_reason = ? "+
 		"AND upstream_uuid IS NULL AND grant_expires_at IS NOT NULL AND grant_expires_at <= ?",
-		afterID, string(gptdomain.StatusQueued), "", now, now).
+		afterID, string(gptdomain.StatusQueued), "", now).
 		Order("id ASC").Limit(limit).Find(&tasks).Error
 	return tasks, err
 }

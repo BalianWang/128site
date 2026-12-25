@@ -6,6 +6,8 @@ package gormstore_test
 
 import (
 	"fmt"
+	"regexp"
+	"strconv"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	"github.com/dujiao-next/internal/shared/money"
 	"github.com/glebarez/sqlite"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
 
@@ -189,5 +192,68 @@ func TestReviewListExpiredPendingParents(t *testing.T) {
 	}
 	if !again[2].ExpiresAt.Before(time.Now()) {
 		t.Fatalf("locally-written expiry must round-trip as a past instant, got %v", again[2].ExpiresAt)
+	}
+}
+
+// 补偿扫描的每条条件查询都必须"占位符与绑定参数逐一对应"。缺陷 N03 的根因就是多传了一个
+// now：SQLite 忽略多余参数、看起来一切正常，PostgreSQL 却直接报
+// "could not determine data type of parameter $5"，让整轮补偿（补投 / 批查 / 心跳）中断。
+// 这里用 PostgreSQL 方言 DryRun 把整族扫码方法一次覆盖，任何一处再跳号都会立刻失败。
+func TestReconcileScansBindEveryArgument(t *testing.T) {
+	dry, err := gorm.Open(postgres.Open("host=localhost dbname=unused sslmode=disable"),
+		&gorm.Config{DryRun: true, DisableAutomaticPing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var query string
+	var vars int
+	if err := dry.Callback().Query().After("gorm:query").Register("audit:bindings",
+		func(tx *gorm.DB) { query = tx.Statement.SQL.String(); vars = len(tx.Statement.Vars) }); err != nil {
+		t.Fatal(err)
+	}
+	store := gptgormstore.New(dry, "test")
+	now := time.Now().UTC()
+	cases := []struct {
+		name string
+		run  func() error
+	}{
+		// ListExpiredPendingParents 走 Scan，gorm 的 DryRun 直接拒绝执行，无法在无库环境
+		// 捕获 SQL；它的三个条件参数与三个占位符仍由人工核对 + PostgreSQL 联调覆盖。
+		{"ListExpiredQueued", func() error { _, err := store.ListExpiredQueued(now, 0, 25); return err }},
+		{"ListDueQueued", func() error { _, err := store.ListDueQueued(now, 0, 25); return err }},
+		{"ListDueInProgress", func() error { _, err := store.ListDueInProgress(now, 0, 25); return err }},
+		{"ListExpiredSubmitting", func() error { _, err := store.ListExpiredSubmitting(now, 0, 25); return err }},
+		{"ListStuckInFlight", func() error { _, err := store.ListStuckInFlight(now, time.Minute, 0, 25); return err }},
+		{"ListAttributedDueTasks", func() error { _, err := store.ListAttributedDueTasks(now, 0, 25); return err }},
+	}
+	placeholder := regexp.MustCompile(`\$(\d+)`)
+	for _, c := range cases {
+		query, vars = "", 0
+		if err := c.run(); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if vars == 0 || query == "" {
+			t.Fatalf("%s: no SQL captured", c.name)
+		}
+		seen := map[int]bool{}
+		highest := 0
+		for _, m := range placeholder.FindAllStringSubmatch(query, -1) {
+			n, err := strconv.Atoi(m[1])
+			if err != nil {
+				t.Fatalf("%s: bad placeholder %q", c.name, m[0])
+			}
+			seen[n] = true
+			if n > highest {
+				highest = n
+			}
+		}
+		if highest != vars {
+			t.Fatalf("%s: %d bound arguments but highest placeholder $%d: %s", c.name, vars, highest, query)
+		}
+		for i := 1; i <= vars; i++ {
+			if !seen[i] {
+				t.Fatalf("%s: argument %d of %d has no placeholder: %s", c.name, i, vars, query)
+			}
+		}
 	}
 }
