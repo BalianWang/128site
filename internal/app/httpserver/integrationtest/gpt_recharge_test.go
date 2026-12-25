@@ -1291,6 +1291,20 @@ func TestRechargeRecheckUsesChannelGatewayConfig(t *testing.T) {
 		_, has := reloaded.ProviderPayload[key]
 		require.False(t, has, "支付尝试快照不得保存 %s", key)
 	}
+
+	// 缺陷 36：另一台浏览器对别人的单主动查单 → 与不存在的单号给出同一结果。
+	// 未授权请求在归属校验处就被拒，不会再走到任何网关查询（外呼计数的正例在上面）。
+	other := establishBrowser(t, engine, nil)
+	otherRec := postWithSession(engine, "/api/v1/gpt-recharge/orders/"+orderBody.Data.OrderNo+"/recheck", other, other.csrfToken)
+	require.Equal(t, http.StatusNotFound, rechargeStatus(t, otherRec), "other browser recheck body=%s", otherRec.Body.String())
+	unknownRec := postWithSession(engine, "/api/v1/gpt-recharge/orders/DJ-NOT-EXIST-0001/recheck", other, other.csrfToken)
+	require.Equal(t, http.StatusNotFound, rechargeStatus(t, unknownRec), "unknown recheck body=%s", unknownRec.Body.String())
+	require.Equal(t, rechargeMessage(t, otherRec), rechargeMessage(t, unknownRec),
+		"non-owner and unknown order must be indistinguishable")
+	// 外呼计数不能只靠正例：非持有人与未知单号的两次请求都不允许让服务端替买家
+	// 打任何一次真实查单（同一份 gateway 计数，正例已消耗 1 次）。
+	otherQueries, _ := gateway.snapshot()
+	require.Equal(t, 1, otherQueries, "unauthorized recheck must not reach the gateway")
 }
 
 // TestRechargeCardSecretImportThroughRealContainer 守住缺陷 08 的装配侧：
@@ -1337,4 +1351,13 @@ func TestRechargeCardSecretImportThroughRealContainer(t *testing.T) {
 	opened, err := policy.Open(row.Secret)
 	require.NoError(t, err)
 	require.Equal(t, plaintext, opened, "用容器策略必须能解回原码体")
+}
+
+func rechargeMessage(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var body struct {
+		Msg string `json:"msg"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	return body.Msg
 }

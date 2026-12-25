@@ -10,6 +10,7 @@ import (
 
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
+	paymentrechargeapp "github.com/dujiao-next/internal/modules/payment/application/gptrecharge"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 
 	"github.com/gin-gonic/gin"
@@ -27,10 +28,11 @@ func decodeOrderStatus(t *testing.T, rec *httptest.ResponseRecorder) int {
 }
 
 type fakeRechargePayments struct {
-	orderID   uint
-	called    bool
-	recheckID uint
-	digest    string
+	orderID    uint
+	called     bool
+	recheckID  uint
+	digest     string
+	recheckErr error
 }
 
 func (f *fakeRechargePayments) StartRechargePayment(_ context.Context, orderID uint, browserDigest []byte) (paymentcontract.PaymentStart, error) {
@@ -45,10 +47,11 @@ func (f *fakeRechargePayments) RecheckRechargePayment(_ context.Context, payment
 	return nil
 }
 
-func (f *fakeRechargePayments) RecheckRechargePaymentByOrder(_ context.Context, orderID uint) error {
+func (f *fakeRechargePayments) RecheckRechargePaymentByOrder(_ context.Context, orderID uint, browserDigest []byte) error {
+	f.digest = string(browserDigest)
 	f.called = true
 	f.orderID = orderID
-	return nil
+	return f.recheckErr
 }
 
 type fakeOrderResolver struct {
@@ -150,6 +153,7 @@ func TestStorefrontRecheckResolvesByOrderNo(t *testing.T) {
 
 	router := newStorefrontRouter(payments, resolver, fakeSaleGate{})
 	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/ORD-5001/recheck", nil)
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 
@@ -158,6 +162,10 @@ func TestStorefrontRecheckResolvesByOrderNo(t *testing.T) {
 	}
 	if !payments.called || payments.orderID != 5001 {
 		t.Fatalf("recheck orderID=%d called=%v", payments.orderID, payments.called)
+	}
+	// 查单与支付同口径：传服务端派生摘要，不传 Cookie 原值（缺陷 35/36）。
+	if want := gptcontract.DeriveBrowserDigest(defaultSiteID, testBrowserRawA); payments.digest != want {
+		t.Fatalf("recheck digest=%q, want derived %q", payments.digest, want)
 	}
 
 	// 不存在的订单号：404，不把路径当支付 ID 解析，也不外呼。
@@ -171,6 +179,89 @@ func TestStorefrontRecheckResolvesByOrderNo(t *testing.T) {
 	}
 	if unknown.called {
 		t.Fatal("recheck must not reach payment service for unknown order")
+	}
+}
+
+// 缺凭据的查单请求在传输层就被拒绝：任何浏览器都不能让别人替它触发网关查询。
+func TestStorefrontRecheckWithoutCookieIsForbidden(t *testing.T) {
+	payments := &fakeRechargePayments{}
+	resolver := &fakeOrderResolver{order: &orderdomain.Order{ID: 5001, OrderNo: "ORD-5001"}}
+
+	router := newStorefrontRouter(payments, resolver, fakeSaleGate{})
+	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/ORD-5001/recheck", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if got := decodeOrderStatus(t, rec); got != http.StatusForbidden {
+		t.Fatalf("recheck without cookie status=%d body=%s, want 403", got, rec.Body.String())
+	}
+	if payments.called {
+		t.Fatal("recheck without cookie must not reach payment service")
+	}
+}
+
+// 非持有人与不存在必须给出同一个结果：都按查无此单应答（缺陷 36）。
+func TestStorefrontRecheckNonOwnerMatchesUnknownOrder(t *testing.T) {
+	notOwner := &fakeRechargePayments{recheckErr: paymentrechargeapp.ErrRechargeAccessVersion}
+	resolver := &fakeOrderResolver{order: &orderdomain.Order{ID: 5001, OrderNo: "ORD-5001"}}
+	router := newStorefrontRouter(notOwner, resolver, fakeSaleGate{})
+
+	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/ORD-5001/recheck", nil)
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawB)})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if got := decodeOrderStatus(t, rec); got != http.StatusNotFound {
+		t.Fatalf("non-owner recheck status=%d body=%s, want 404", got, rec.Body.String())
+	}
+	ownerResp := rec.Body.String()
+
+	unknown := &fakeRechargePayments{}
+	routerUnknown := newStorefrontRouter(unknown, resolver, fakeSaleGate{})
+	req = httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/ORD-9999/recheck", nil)
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawB)})
+	rec = httptest.NewRecorder()
+	routerUnknown.ServeHTTP(rec, req)
+	if got := decodeOrderStatus(t, rec); got != http.StatusNotFound {
+		t.Fatalf("unknown recheck status=%d body=%s, want 404", got, rec.Body.String())
+	}
+	// 差异只允许出现在 request_id 上：业务码与文案必须一致，否则可用来探测单号存在性。
+	if msg := notFoundMessage(ownerResp); msg != notFoundMessage(rec.Body.String()) {
+		t.Fatalf("non-owner msg=%q unknown msg=%q must match", msg, notFoundMessage(rec.Body.String()))
+	}
+	if unknown.called {
+		t.Fatal("unknown order must not reach payment service")
+	}
+}
+
+func notFoundMessage(body string) string {
+	var parsed struct {
+		Msg string `json:"msg"`
+	}
+	_ = json.Unmarshal([]byte(body), &parsed)
+	return parsed.Msg
+}
+
+// 归属通过但没有待核对的在途尝试：按客户端可识别的业务冲突应答，不再落成
+// 500「支付失败」——后者会让持单人误以为渠道出错而重复下单（复审 N5）。
+func TestStorefrontRecheckWithoutPendingAttemptIsConflict(t *testing.T) {
+	payments := &fakeRechargePayments{recheckErr: paymentrechargeapp.ErrRechargeAttemptNotFound}
+	resolver := &fakeOrderResolver{order: &orderdomain.Order{ID: 5001, OrderNo: "ORD-5001"}}
+	router := newStorefrontRouter(payments, resolver, fakeSaleGate{})
+
+	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/ORD-5001/recheck", nil)
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if got := decodeOrderStatus(t, rec); got != http.StatusConflict {
+		t.Fatalf("recheck without pending attempt status=%d body=%s, want 409", got, rec.Body.String())
+	}
+	// 与"查无此单"必须能区分：持有人有权知道本单已无待核对支付。
+	if msg := notFoundMessage(rec.Body.String()); msg == "" {
+		t.Fatalf("409 must carry a business message, body=%s", rec.Body.String())
+	}
+	if !payments.called {
+		t.Fatal("ownership-passed recheck must reach the service")
 	}
 }
 

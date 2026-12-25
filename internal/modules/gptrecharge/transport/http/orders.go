@@ -9,6 +9,7 @@ import (
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	orderapplication "github.com/dujiao-next/internal/modules/order/application"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
+	paymentrechargeapp "github.com/dujiao-next/internal/modules/payment/application/gptrecharge"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	"github.com/dujiao-next/internal/platform/http/ginutil"
 	"github.com/dujiao-next/internal/platform/http/response"
@@ -29,7 +30,7 @@ type CheckoutOrderService interface {
 type RechargePaymentService interface {
 	StartRechargePayment(ctx context.Context, orderID uint, browserDigest []byte) (paymentcontract.PaymentStart, error)
 	RecheckRechargePayment(ctx context.Context, paymentID uint) error
-	RecheckRechargePaymentByOrder(ctx context.Context, orderID uint) error
+	RecheckRechargePaymentByOrder(ctx context.Context, orderID uint, browserDigest []byte) error
 }
 
 // AuthorizeService 授权编排用例窄端口。
@@ -265,7 +266,22 @@ func (h *StorefrontHandler) Recheck(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := h.payments.RecheckRechargePaymentByOrder(c.Request.Context(), order.ID); err != nil {
+	actor, ok := requireActor(c, defaultSiteID)
+	if !ok {
+		return
+	}
+	// 未授权与不存在对外统一：都按"查无此单"应答，不确认该单存在、也不触达网关（缺陷 36）。
+	if err := h.payments.RecheckRechargePaymentByOrder(c.Request.Context(), order.ID, []byte(actor.BrowserDigest)); err != nil {
+		switch {
+		case errors.Is(err, paymentrechargeapp.ErrRechargeAccessVersion), errors.Is(err, paymentrechargeapp.ErrRechargeInvalid):
+			ginutil.RespondError(c, response.CodeNotFound, "error.order_not_found", nil)
+			return
+		case errors.Is(err, paymentrechargeapp.ErrRechargeAttemptNotFound):
+			// 归属已通过、只是本单没有待核对的在途尝试：明确告知"无需重新查询"。
+			// 落成 500「支付失败」会让持单人以为渠道出问题而重复下单（复审 N5）。
+			ginutil.RespondError(c, response.CodeConflict, "error.recharge_no_pending_attempt", nil)
+			return
+		}
 		h.mapPaymentError(c, err)
 		return
 	}

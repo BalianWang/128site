@@ -218,7 +218,7 @@ func (f *payStartStub) StartRechargePayment(context.Context, uint, []byte) (paym
 
 func (f *payStartStub) RecheckRechargePayment(context.Context, uint) error { return nil }
 
-func (f *payStartStub) RecheckRechargePaymentByOrder(context.Context, uint) error { return nil }
+func (f *payStartStub) RecheckRechargePaymentByOrder(context.Context, uint, []byte) error { return nil }
 
 func newPayRequest(orderNo string) *http.Request {
 	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/"+orderNo+"/pay", nil)

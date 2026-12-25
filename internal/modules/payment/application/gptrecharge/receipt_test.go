@@ -1099,3 +1099,95 @@ func TestReviewConflict(t *testing.T) {
 		t.Errorf("conflicting amount but task=%s frozen=%q payment.exception=%s err=%v", task.Status, task.FrozenReason, loadPayment(t, db, attemptID).ExceptionCode, err)
 	}
 }
+
+// TestRecheckRechargeByOrderRequiresOwnership 守住缺陷 36：按父单号主动查单必须先过
+// 归属校验——非持有人与匿名调用一律拒绝，且一行网关请求都不发；持单人正常查单一次。
+func TestRecheckRechargeByOrderRequiresOwnership(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{
+		ProviderType: constants.PaymentProviderEpay,
+		ChannelType:  constants.PaymentChannelTypeAlipay,
+		Active:       true,
+		MerchantID:   testRechargeMerchant,
+	})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{
+		BizType:   constants.FulfillmentTypeGPTRecharge,
+		ExpiresAt: time.Now().Add(time.Hour),
+		ProductID: 1,
+	})
+	seedRechargeAttempt(t, db, orderID, channelID, "RGP-RECHECK-1", constants.PaymentStatusInitiated, func(p *paymentdomain.Payment) {
+		p.ProviderPayload = jsonmap.JSON{
+			"biz_type":     constants.FulfillmentTypeGPTRecharge,
+			"merchant_id":  testRechargeMerchant,
+			"epay_version": "v1",
+		}
+	})
+	verifier := &fakeVerifier{evidence: paidQueryEvidence(testRechargeMerchant)}
+	svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, verifier)
+
+	// 他人的浏览器：拒绝，零外呼。
+	if err := svc.RecheckRechargePaymentByOrder(context.Background(), orderID, []byte("browser-digest-foreign")); !errors.Is(err, ErrRechargeAccessVersion) {
+		t.Fatalf("non-owner recheck err=%v, want ErrRechargeAccessVersion", err)
+	}
+	// 匿名（空 / 纯空白摘要）：拒绝，零外呼。
+	for _, digest := range [][]byte{nil, []byte("   ")} {
+		if err := svc.RecheckRechargePaymentByOrder(context.Background(), orderID, digest); !errors.Is(err, ErrRechargeAccessVersion) {
+			t.Fatalf("blank digest %q err=%v, want ErrRechargeAccessVersion", digest, err)
+		}
+	}
+	if len(verifier.queried) != 0 {
+		t.Fatalf("unauthorized recheck must not query gateway, got %v", verifier.queried)
+	}
+
+	// 持单人：真的查单一次（同一尝试，不产生第二条）。
+	if err := svc.RecheckRechargePaymentByOrder(context.Background(), orderID, []byte(testRechargeDigest)); err != nil {
+		t.Fatalf("owner recheck err=%v", err)
+	}
+	if len(verifier.queried) != 1 || verifier.queried[0] != "RGP-RECHECK-1" {
+		t.Fatalf("queried=%v, want exactly one query for RGP-RECHECK-1", verifier.queried)
+	}
+
+	// 不存在的父单：与服务端错误口径分开——按无效订单拒绝，同样零外呼。
+	before := len(verifier.queried)
+	if err := svc.RecheckRechargePaymentByOrder(context.Background(), 999999, []byte(testRechargeDigest)); err == nil {
+		t.Fatal("recheck for unknown order must fail")
+	}
+	if len(verifier.queried) != before {
+		t.Fatalf("unknown order must not query gateway, got %v", verifier.queried)
+	}
+
+	// 零值订单号：前置拒绝，不落库、不外呼。这条早退分支必须自己有用例，
+	// 否则删掉它不会有任何测试变红（复审 N2）。
+	if err := svc.RecheckRechargePaymentByOrder(context.Background(), 0, []byte(testRechargeDigest)); !errors.Is(err, ErrRechargeInvalid) {
+		t.Fatalf("order id 0 err=%v, want ErrRechargeInvalid", err)
+	}
+	if len(verifier.queried) != before {
+		t.Fatalf("order id 0 must not query gateway, got %v", verifier.queried)
+	}
+
+	// 脏数据：库里任务摘要为空时，任何请求（含空摘要）都必须 fail-closed，不得因
+	// "空 == 空"放行，也不得按"查无此单"之外的路径走到网关（复审 N1，同 35 的 M5）。
+	if err := db.Model(&gptdomain.Task{}).Where("parent_order_id = ?", orderID).
+		Update("browser_digest", "").Error; err != nil {
+		t.Fatalf("blank stored digest: %v", err)
+	}
+	// 白盒直调归属函数：端到端入口已对空摘要早退，只有直调才能把"库里空 + 入参空"
+	// 这一对同时送到比较处，从而钉住 assertOwnsRechargeOrder 自己的 fail-closed
+	// （只留 `!=` 会退化成"空 == 空"放行；删掉这层就靠这里变红）。
+	if err := svc.assertOwnsRechargeOrder(orderID, ""); !errors.Is(err, ErrRechargeAccessVersion) {
+		t.Fatalf("blank stored digest + blank actor must be rejected, err=%v", err)
+	}
+	for _, digest := range [][]byte{nil, []byte("   "), []byte(testRechargeDigest)} {
+		if err := svc.RecheckRechargePaymentByOrder(context.Background(), orderID, digest); !errors.Is(err, ErrRechargeAccessVersion) {
+			t.Fatalf("blank stored digest, request %q: err=%v, want ErrRechargeAccessVersion", digest, err)
+		}
+	}
+	if len(verifier.queried) != before {
+		t.Fatalf("blank stored digest must not query gateway, got %v", verifier.queried)
+	}
+	// 复原摘要后同一持单人仍能查单：证明上面的拒绝确实来自空摘要，不是别的副作用。
+	if err := db.Model(&gptdomain.Task{}).Where("parent_order_id = ?", orderID).
+		Update("browser_digest", testRechargeDigest).Error; err != nil {
+		t.Fatalf("restore digest: %v", err)
+	}
+}

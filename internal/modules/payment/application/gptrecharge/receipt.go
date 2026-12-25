@@ -258,11 +258,27 @@ func (s *Service) RecheckRechargePayment(ctx context.Context, paymentID uint) er
 
 // RecheckRechargePaymentByOrder 按父订单号定位最近一笔未成功支付尝试主动查单；
 // 已成功的历史尝试不重复查单。订单无在途尝试返回 ErrRechargeAttemptNotFound。
-func (s *Service) RecheckRechargePaymentByOrder(ctx context.Context, orderID uint) error {
+//
+// 归属校验是前置条件（缺陷 36）：此前只按公开单号定位就直接外呼网关，任何浏览器
+// 拿到单号都能让服务端替它打一次真实查单。判定口径与 StartRechargePayment 相同
+// （站点 + 浏览器摘要），未通过则一行网关请求都不发。
+func (s *Service) RecheckRechargePaymentByOrder(ctx context.Context, orderID uint, browserDigest []byte) error {
 	// 见 ApplyRechargeReceipt：按原单查证是存量能力，不受总开关影响。
+	if orderID == 0 {
+		return ErrRechargeInvalid
+	}
+	actorDigest := strings.TrimSpace(string(browserDigest))
+	if actorDigest == "" {
+		return ErrRechargeAccessVersion
+	}
+	if err := s.assertOwnsRechargeOrder(orderID, actorDigest); err != nil {
+		return err
+	}
+	// 读库失败不是"查无此单"：并进 404 会把存储故障伪装成正常业务拒绝，让真实漏账
+	// 一直没人发现。原样上抛，由传输层按服务端错误应答并留痕（复审 N3）。
 	payments, err := s.paymentStore.ListByOrderID(orderID)
 	if err != nil {
-		return ErrRechargeInvalid
+		return fmt.Errorf("list recharge payments of order %d: %w", orderID, err)
 	}
 	targetID := uint(0)
 	for i := range payments {
@@ -278,6 +294,45 @@ func (s *Service) RecheckRechargePaymentByOrder(ctx context.Context, orderID uin
 		return ErrRechargeAttemptNotFound
 	}
 	return s.RecheckRechargePayment(ctx, targetID)
+}
+
+// assertOwnsRechargeOrder 复核调用方是否为该充值父单的持有人：唯一子单、gpt_recharge
+// 类型、任务归属父单、站点 + 浏览器摘要相符。只读事务，不产生任何副作用。
+//
+// 与 StartRechargePayment 的归属判定同口径；两处都按摘要判定，任何一侧改回按任务
+// CAS 版本判定都会被各自的测试抓住（缺陷 35/36）。
+//
+// 这里只认身份事实，不校验父单状态 / 有效期 / 币种：按原单查证是核对"已经发生的事实"，
+// 单已取消、已过期或已交付仍可能有一笔真实的迟到款需要归属，用业务状态提前拦截等于
+// 把在途资金挡在门外（缺陷 14 的同一取舍）。状态与金额真伪由 ApplyRechargeReceipt
+// 的实收事务裁决，不在这里重复。
+func (s *Service) assertOwnsRechargeOrder(orderID uint, digest string) error {
+	return s.paymentStore.WithinTransaction(func(tx paymentcontract.Transaction) error {
+		rechargePort, ok := any(tx).(gptcontract.RechargeTx)
+		if !ok {
+			return ErrRechargeTxAdapterMissing
+		}
+		children, err := tx.Orders().ListChildren(orderID)
+		if err != nil || len(children) != 1 {
+			return ErrRechargeInvalid
+		}
+		child := children[0]
+		if child.BizType != constants.FulfillmentTypeGPTRecharge {
+			return ErrRechargeInvalid
+		}
+		task, err := rechargePort.Recharge().GetTaskByChildOrderID(child.ID)
+		if err != nil || task == nil {
+			return ErrRechargeInvalid
+		}
+		if task.ParentOrderID == nil || *task.ParentOrderID != orderID {
+			return ErrRechargeInvalid
+		}
+		// 资金与交付前置：摘要不符或库里摘要为空一律拒绝，绝不放行匿名调用。
+		if task.BrowserDigest == "" || task.BrowserDigest != digest {
+			return ErrRechargeAccessVersion
+		}
+		return nil
+	})
 }
 
 // channelQueryConfig 按原尝试绑定的渠道载入完整易支付网关配置，供主动查单复用。
