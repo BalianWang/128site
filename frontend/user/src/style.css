@@ -279,6 +279,13 @@ body.atelier-tokens {
   font-family: system-ui, Avenir, Helvetica, Arial, sans-serif;
 }
 
+/* vault 的 .vault-scope 自带 --font-body；只有 Teleport 到 body 的浮层落在作用域外，
+   它们今天继承到的是「Inter 未加载 → system-ui」的兜底值。Inter 真打包后若不管，
+   这些浮层会悄悄变成 Inter，所以同样钉死。 */
+body.vault-tokens {
+  font-family: system-ui, Avenir, Helvetica, Arial, sans-serif;
+}
+
 /* === editorial:dark:begin ===
    classic「Editorial」皮肤 · 暗色（派生，不是 DESIGN.md 原文）。 */
 html.dark body:not(.vault-tokens):not(.atelier-tokens) {

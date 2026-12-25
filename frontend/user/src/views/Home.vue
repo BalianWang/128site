@@ -208,7 +208,7 @@ import PlanCard from '../components/PlanCard.vue'
 import SectionHeading from '../components/SectionHeading.vue'
 import { useAnnouncement, type HomeAnnouncement } from '../composables/useAnnouncement'
 
-const { t, tm, rt } = useI18n()
+const { t, tm } = useI18n()
 const { getLocalizedText } = useLocalized()
 const appStore = useAppStore()
 
@@ -220,10 +220,10 @@ const latestSectionVisible = computed(() => blogEnabled.value || noticeEnabled.v
 const isListMode = computed(() => templateMode.value === 'list')
 
 // ==================== 套餐 / 背书 / FAQ 文案 ====================
-/** i18n 的 benefits 是字符串数组，tm 取出编译后的消息，rt 逐条渲染 */
+/** benefits 是字符串数组：tm 只取长度，逐条走 t() 的常规解析（预编译 AST 下同样成立） */
 const benefitsOf = (key: string): string[] => {
   const list = tm(key) as unknown
-  return Array.isArray(list) ? list.map((item) => rt(item as Parameters<typeof rt>[0])) : []
+  return Array.isArray(list) ? list.map((_, index) => t(`${key}.${index}`)) : []
 }
 
 const plans = computed(() => [
