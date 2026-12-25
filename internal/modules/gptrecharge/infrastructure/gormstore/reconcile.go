@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/dujiao-next/internal/constants"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 
 	"gorm.io/gorm"
@@ -19,6 +21,29 @@ func (s *Store) ListExpiredQueued(now time.Time, afterID uint, limit int) ([]*gp
 		afterID, string(gptdomain.StatusQueued), "", now, now).
 		Order("id ASC").Limit(limit).Find(&tasks).Error
 	return tasks, err
+}
+
+// ListExpiredPendingParents 列出"订单侧仍是待支付、且任务仍在待付款"的充值父单（缺陷 37）。
+//
+// 超时取消靠下单后投递的延迟消息触发：事务提交后宕机、消息遗失或队列清空都会让父单
+// 永远停在待支付，预占的内部卡与未付占位长期被占。这里按任务主键游标分页把它们找出来，
+// 交给订单侧既有的 CancelExpiredOrder 处理——到期判定、到期时再核实收（已付不放卡）、
+// 释放预留卡与占位都在那条路径内，补偿扫描不复制任何业务规则。
+//
+// 时间条件故意不放进 SQL：orders.expires_at 在不同后端 / 不同写入路径下时区表示不同
+// （SQLite 存文本、订单模块写本地时区），SQL 比较会退化成字典序比较而静默漏扫。
+// 这里只按状态粗筛并带回到期时间，由调用方按 Go 时间判定，语义与后端无关。
+// 已付 / 已取消 / 已交付由状态过滤排除，无需时间条件也不会误取消。
+func (s *Store) ListExpiredPendingParents(_ time.Time, afterID uint, limit int) ([]gptcontract.ExpiredPendingParent, error) {
+	var rows []gptcontract.ExpiredPendingParent
+	err := s.db.Table("gpt_recharge_tasks AS t").
+		Select("t.id AS task_id, t.parent_order_id AS parent_order_id, o.expires_at AS expires_at").
+		Joins("JOIN orders AS o ON o.id = t.parent_order_id AND o.deleted_at IS NULL").
+		Where("t.deleted_at IS NULL AND t.id > ? AND t.status = ? AND t.parent_order_id IS NOT NULL "+
+			"AND o.status = ? AND o.expires_at IS NOT NULL",
+			afterID, string(gptdomain.StatusPendingPayment), constants.OrderStatusPendingPayment).
+		Order("t.id ASC").Limit(limit).Scan(&rows).Error
+	return rows, err
 }
 
 // ReleaseExpiredQueued 原子撤销过期授权：queued 且未外发的任务回到 awaiting_auth，

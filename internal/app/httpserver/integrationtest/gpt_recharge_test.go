@@ -579,6 +579,17 @@ type noopAlert struct{}
 
 func (noopAlert) AlertRecharge(string, uint, int, string) {}
 
+// recordingAlert 记录告警类别与详情，便于在集成用例里断言"哪一步失败"。
+type recordingAlert struct {
+	kinds   []string
+	details []string
+}
+
+func (a *recordingAlert) AlertRecharge(kind string, _ uint, _ int, detail string) {
+	a.kinds = append(a.kinds, kind)
+	a.details = append(a.details, detail)
+}
+
 // TestRechargeCheckoutThroughRealContainer 是 C1 闭合的端到端证据：经真实 container.NewContainer
 // 与 gptrechargebootstrap.Assemble 装配，走真实 SetupRouter 发一次下单请求；队列与心跳为离线
 // 替身（OrderService / ReconcileService 本身仍是生产实现，未被 mock）。断言父子单落库且
@@ -737,6 +748,189 @@ func TestRechargeCheckoutThroughRealContainer(t *testing.T) {
 	require.Equal(t, gptdomain.StatusPendingPayment, task.Status)
 
 	require.Equal(t, 1, fakeQueue.enqueued, "timeout cancel task must be enqueued once")
+}
+
+// TestRechargeExpiredOrderSweptByReconcile 守住缺陷 37：超时取消靠下单后投递的延迟
+// 消息触发，消息丢失（提交后宕机 / 队列清空）会让父单永远停在待支付、预留卡与未付
+// 占位长期被占。这里模拟"消息从未到达"：真实下单后把父单到期时间推到过去、不让队列
+// 投递任何消息，然后只跑一次真实补偿扫描，必须由它把父单按原到期时间关掉，并释放确切
+// 预占卡、清未付占位、任务转 closed。
+func TestRechargeExpiredOrderSweptByReconcile(t *testing.T) {
+	originalDB, originalLog := gormdb.DB, logger.L
+	t.Cleanup(func() { gormdb.DB, logger.L = originalDB, originalLog })
+	logger.L = zap.NewNop()
+	require.NoError(t, gormdb.InitDB("sqlite", ":memory:", gormdb.DBPoolConfig{MaxOpenConns: 1, MaxIdleConns: 1}, "release"))
+	db, err := gormdb.DB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	require.NoError(t, migrations.AutoMigrate())
+
+	product := productdomain.Product{
+		ID:              1001,
+		Slug:            "gpt-recharge-plus-sweep",
+		TitleJSON:       jsonmap.JSON{"zh": "PLUS"},
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		IsActive:        true,
+	}
+	require.NoError(t, gormdb.DB.Create(&product).Error)
+	sku := productdomain.ProductSKU{
+		ProductID:        1001,
+		SKUCode:          "PLUS",
+		PriceAmount:      money.FromDecimal(decimal.NewFromInt(100)),
+		CostPriceAmount:  money.FromDecimal(decimal.NewFromInt(50)),
+		IsActive:         true,
+		ManualStockTotal: constants.ManualStockUnlimited,
+	}
+	require.NoError(t, gormdb.DB.Create(&sku).Error)
+	fp, keyVer := "sweep-fp-plus", "v1"
+	card := cardsecretdomain.Secret{
+		ProductID:   1001,
+		SKUID:       sku.ID,
+		Secret:      "sweep-sealed-plus-1",
+		Status:      cardsecretdomain.StatusAvailable,
+		Purpose:     cardsecretdomain.PurposeRecharge,
+		Fingerprint: &fp,
+		KeyVersion:  &keyVer,
+		CreatedAt:   time.Now(),
+		UpdatedAt:   time.Now(),
+	}
+	require.NoError(t, gormdb.DB.Create(&card).Error)
+
+	cfg := &config.Config{}
+	cfg.App.SecretKey = "integration-test-secret-key-with-32-bytes-long"
+	cfg.JWT.SecretKey = "integration-test-jwt-secret-key-with-32-bytes-long"
+	cfg.Web.AdminPath = "/admin"
+	cfg.GptRecharge.Enabled = true
+	cfg.GptRecharge.ProductID = "1001"
+	cfg.GptRecharge.MerchantBaseURL = "https://pay.example.com"
+	cfg.GptRecharge.MerchantAPIKey = "test-merchant-key"
+	cfg.GptRecharge.EpayVersion = "v1"
+	cfg.GptRecharge.AESSecret = "integration-aes-secret-0123456789abcdef01234567"
+	cfg.GptRecharge.ContactIndexSecret = "integration-index-secret-0123456789abcdef01"
+	cfg.GptRecharge.RecoveryCodeSecret = "integration-recovery-secret-0123456789abcdef"
+	cfg.GptRecharge.CardSecretKey = "card-encrypt-key-49063"
+	cfg.GptRecharge.CardSecretFingerprintKey = "card-fingerprint-key-49063"
+
+	c, err := container.NewContainer(cfg)
+	require.NoError(t, err)
+	c.PaymentProviderRegistry.Register(constants.PaymentProviderEpay, "", fakeRechargeVerifier{})
+	require.NoError(t, gptrechargebootstrap.Assemble(c))
+
+	// 订单服务复用真实容器仓储；队列替身只计数，不执行任何投递——"消息丢失"由此成立。
+	fakeQueue := &enabledOfflineQueue{}
+	c.OrderService = orderapp.NewOrderService(orderapp.OrderServiceOptions{
+		OrderStore:         c.OrderStore,
+		ProductStore:       c.ProductRepo,
+		ProductSKUStore:    c.ProductSKURepo,
+		Queue:              fakeQueue,
+		SettingService:     c.SettingService,
+		RiskControlService: c.OrderRiskControlService,
+		RechargeProductID:  1001,
+	})
+	c.OrderService.SetRechargeExpiryChecker(c.PaymentService)
+	coord := &freshSaleCoordinator{alive: time.Now().UTC()}
+	// 扫描服务用真实装配的补偿实现，只是把协调器换成离线替身；ExpiredOrders 沿用
+	// Assemble 装配的真实订单关单端口（不在测试里另造适配器，避免绕过接线）。
+	alerts := &recordingAlert{}
+	c.GptRechargeReconcile = gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+		Store:          c.GptRechargeStore,
+		Coordinator:    coord,
+		Alerts:         alerts,
+		AuthCapability: readyAuthContract{},
+		// 关单端口用真实适配器（生产同一实现）：补偿扫描必须与超时取消消息走同一入口。
+		ExpiredOrders: gptrechargebootstrap.NewOrderExpiredCanceller(c.OrderService),
+	})
+
+	engine := httpserver.SetupRouter(c.Config, c)
+
+	browserRec := httptest.NewRecorder()
+	engine.ServeHTTP(browserRec, httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/browser", nil))
+	require.Equal(t, http.StatusOK, browserRec.Code, "browser body=%s", browserRec.Body.String())
+	var browserBody struct {
+		Data struct {
+			CSRFToken string `json:"csrf_token"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(browserRec.Body.Bytes(), &browserBody))
+	var cookie string
+	for _, ck := range browserRec.Result().Cookies() {
+		if ck.Name == gpthttp.AccessCookieName {
+			cookie = ck.Value
+		}
+	}
+	require.NotEmpty(t, cookie)
+
+	orderReq := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/orders", strings.NewReader(`{"sku":"PLUS","contact":"buyer@example.com"}`))
+	orderReq.Header.Set("Content-Type", "application/json")
+	orderReq.AddCookie(&http.Cookie{Name: gpthttp.AccessCookieName, Value: cookie})
+	orderReq.Header.Set(csrf.TokenHeader, browserBody.Data.CSRFToken)
+	orderReq.Header.Set("Idempotency-Key", "rk-sweep-1")
+	orderRec := httptest.NewRecorder()
+	engine.ServeHTTP(orderRec, orderReq)
+	require.Equal(t, http.StatusOK, orderRec.Code, "order body=%s", orderRec.Body.String())
+	var orderBody struct {
+		Data struct {
+			OrderID uint `json:"order_id"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(orderRec.Body.Bytes(), &orderBody))
+	require.NotZero(t, orderBody.Data.OrderID)
+
+	var parent orderdomain.Order
+	require.NoError(t, gormdb.DB.First(&parent, orderBody.Data.OrderID).Error)
+	require.Equal(t, constants.OrderStatusPendingPayment, parent.Status)
+	var children []orderdomain.Order
+	require.NoError(t, gormdb.DB.Where("parent_id = ?", parent.ID).Find(&children).Error)
+	require.Len(t, children, 1)
+	var task gptdomain.Task
+	require.NoError(t, gormdb.DB.Where("parent_order_id = ?", parent.ID).First(&task).Error)
+	require.Equal(t, gptdomain.StatusPendingPayment, task.Status)
+	require.NotNil(t, task.PendingSlot)
+
+	// "取消消息从未到达"：把父单到期时间推到过去，队列里没有任何待处理消息。
+	expiredAt := time.Now().Add(-10 * time.Minute)
+	require.NoError(t, gormdb.DB.Model(&orderdomain.Order{}).Where("id = ?", parent.ID).
+		Update("expires_at", expiredAt).Error)
+
+	// 粗筛必须真的把这单找出来（订单表时间列按本地时区落库，SQL 层不做时间比较）。
+	swept, err := c.GptRechargeStore.ListExpiredPendingParents(time.Now(), 0, 10)
+	require.NoError(t, err)
+	require.Len(t, swept, 1, "sweep must see the only pending recharge parent")
+	require.Equal(t, parent.ID, swept[0].ParentOrderID)
+	require.WithinDuration(t, expiredAt, swept[0].ExpiresAt, time.Second, "expiry must round-trip for the caller's due check")
+
+	require.NoError(t, c.GptRechargeReconcile.Reconcile(context.Background(), time.Now()))
+	require.NotContains(t, alerts.kinds, "expired_order_cancel_failed",
+		"the sweep must cancel the expired parent, alerts=%v details=%v", alerts.kinds, alerts.details)
+
+	var reloadedParent, reloadedChild orderdomain.Order
+	require.NoError(t, gormdb.DB.First(&reloadedParent, parent.ID).Error)
+	require.Equal(t, constants.OrderStatusCanceled, reloadedParent.Status, "expired unpaid parent must be canceled by the sweep")
+	require.NoError(t, gormdb.DB.First(&reloadedChild, children[0].ID).Error)
+	require.Equal(t, constants.OrderStatusCanceled, reloadedChild.Status)
+	// 按原到期时间处置：取消时间必须落在原到期时间之后，且不能被"扫描时刻"重写成未来期限。
+	require.NotNil(t, reloadedParent.CanceledAt)
+	require.False(t, reloadedParent.CanceledAt.Before(expiredAt), "cancel must not precede the original expiry")
+
+	var reloadedTask gptdomain.Task
+	require.NoError(t, gormdb.DB.First(&reloadedTask, task.ID).Error)
+	require.Equal(t, gptdomain.StatusClosed, reloadedTask.Status, "task must be closed with the order")
+	require.Nil(t, reloadedTask.PendingSlot, "pending slot must be released")
+
+	var reloadedCard cardsecretdomain.Secret
+	require.NoError(t, gormdb.DB.First(&reloadedCard, card.ID).Error)
+	require.Equal(t, cardsecretdomain.StatusAvailable, reloadedCard.Status, "reserved card must be released back to available")
+	require.Nil(t, reloadedCard.OrderID)
+	require.Nil(t, reloadedCard.ReservedAt)
+
+	// 幂等：再扫一轮不得报错，也不得产生第二张卡或把订单改回待支付。
+	require.NoError(t, c.GptRechargeReconcile.Reconcile(context.Background(), time.Now()))
+	var afterAgain orderdomain.Order
+	require.NoError(t, gormdb.DB.First(&afterAgain, parent.ID).Error)
+	require.Equal(t, constants.OrderStatusCanceled, afterAgain.Status)
+	var cards []cardsecretdomain.Secret
+	require.NoError(t, gormdb.DB.Find(&cards).Error)
+	require.Len(t, cards, 1)
 }
 
 // TestRechargeSaleOffKeepsExistingCapability 守住缺陷 14：关闭总开关后，装配仍然成立

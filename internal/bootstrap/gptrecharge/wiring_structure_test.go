@@ -8,6 +8,7 @@ import (
 	"github.com/dujiao-next/internal/app/container"
 	"github.com/dujiao-next/internal/config"
 	"github.com/dujiao-next/internal/constants"
+	orderapp "github.com/dujiao-next/internal/modules/order/application"
 	rechargepaymentapp "github.com/dujiao-next/internal/modules/payment/application/gptrecharge"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	"github.com/dujiao-next/internal/modules/payment/infrastructure/gateway/provider"
@@ -28,6 +29,21 @@ func TestWiringOrphanRecoveryBound(t *testing.T) {
 		"ReconcileOptions 必须显式传入孤儿回收端口")
 	require.Contains(t, src, "orphanRecovery == nil",
 		"孤儿回收端口缺失必须在启动期拒绝，而不是运行时静默跳过")
+}
+
+// TestWiringExpiredOrdersBound 结构守卫（缺陷 37）：过期未付父单的取消端口必须在补偿
+// 扫描装配处接线。它是接口类型，漏接只会让"超时取消消息丢失"这一类静默失灵——扫描
+// 照常运行、心跳照常刷新、什么都不报，只是卡和未付占位永久泄漏。集成用例自己注入
+// 适配器，绕不过这条源码断言（复审 N1）。
+func TestWiringExpiredOrdersBound(t *testing.T) {
+	raw, err := os.ReadFile("wiring.go")
+	require.NoError(t, err)
+	src := string(raw)
+
+	require.Contains(t, src, "ExpiredOrders: NewOrderExpiredCanceller(c.OrderService)",
+		"ReconcileOptions 必须显式传入过期未付父单取消端口")
+	require.Contains(t, src, "errWiringExpiredCanceller",
+		"订单关单入口缺失必须在启动期拒绝，而不是让补偿扫描静默跳过")
 }
 
 // verifierOnlyProvider 只用于装配期能力断言：验证"实现主动查单能力的 epay 适配器"能被识别。
@@ -69,6 +85,8 @@ func rechargeContainerWithVerifier(cfg config.GptRechargeConfig, withVerifier bo
 	c.Config.GptRecharge = cfg
 	c.Config.App.SecretKey = "app-secret"
 	c.GptRechargeService = rechargepaymentapp.NewService(rechargepaymentapp.Options{Creator: stubRechargeCreator{}})
+	// 过期未付父单兜底需要订单关单入口（缺陷 37）；装配期只断言非空，零值实例足够。
+	c.OrderService = &orderapp.OrderService{}
 	if withVerifier {
 		registry := provider.NewRegistry()
 		// 与真实装配一致：epay 是单一渠道类型，按 (providerType, "") 注册。
@@ -95,6 +113,14 @@ func TestAssemblyBlockerSeparatesSaleFromCapability(t *testing.T) {
 		c := rechargeContainerWithVerifier(completeRechargeConfig(), true)
 		c.GptRechargeService = rechargepaymentapp.NewService(rechargepaymentapp.Options{})
 		require.ErrorIs(t, assemblyBlocker(c), errWiringPaymentCreator)
+	})
+
+	t.Run("missing_order_service_blocks", func(t *testing.T) {
+		// 缺陷 37：超时取消消息丢失后需要补偿扫描兜底关单，缺订单关单入口时
+		// 预占卡与未付占位会永久泄漏，必须启动期拒绝。
+		c := rechargeContainerWithVerifier(completeRechargeConfig(), true)
+		c.OrderService = nil
+		require.ErrorIs(t, assemblyBlocker(c), errWiringExpiredCanceller)
 	})
 
 	t.Run("missing_merchant_config_blocks", func(t *testing.T) {

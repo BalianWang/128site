@@ -137,6 +137,10 @@ type Store interface {
 	ReleaseExpiredQueued(id uint, expectedVersion uint64, now time.Time) (bool, error)
 	// ListExpiredQueued 列出授权已过期且未外发的排队任务，按主键升序、afterID 之后分页。
 	ListExpiredQueued(now time.Time, afterID uint, limit int) ([]*domain.Task, error)
+	// ListExpiredPendingParents 列出"订单侧待支付且已到到期时间"的充值任务承载父单，
+	// 按任务主键升序、afterID 之后分页。用于兜住超时取消消息丢失（下单事务提交后宕机、
+	// 延迟消息遗失）：补偿扫描按同一入口取消，已付 / 已关单不在此列（缺陷 37）。
+	ListExpiredPendingParents(now time.Time, afterID uint, limit int) ([]ExpiredPendingParent, error)
 
 	// ListDueQueued 列出到期可提交的排队任务（next_action_at 为空或已到期），按主键升序、afterID 之后分页。
 	ListDueQueued(now time.Time, afterID uint, limit int) ([]*domain.Task, error)
@@ -220,6 +224,23 @@ type SubmitGate interface {
 	TakeMerchantSlot(ctx context.Context, egress string) (bool, error)
 	// ReleaseMerchantSlot 归还占用的额度；未取到额度不得调用。
 	ReleaseMerchantSlot(ctx context.Context)
+}
+
+// ExpiredPendingParent 一笔"订单侧已到期但仍是待支付"的充值父单，由承载它的任务定位。
+// 只含定位所需主键：到期判定与取消后的资金 / 卡片处置都在订单侧既有关单路径内完成，
+// 补偿扫描不复制任何业务规则（缺陷 37）。
+type ExpiredPendingParent struct {
+	// TaskID 是承载该父单的充值任务主键，仅用于主键游标分页。
+	TaskID uint
+	// ParentOrderID 是待取消的充值父单主键。
+	ParentOrderID uint
+	// ExpiresAt 是父单原定到期时间，供调用方判断是否真的到期。
+	//
+	// 到期判定放在调用方而不是 SQL 里：订单表的时间列在不同后端（SQLite 文本 /
+	// PostgreSQL timestamptz）与不同写入路径（本地时区 / UTC）下表示不一致，
+	// 用 SQL 比较会退化成字符串字典序比较而静默漏扫。存储层只做状态粗筛，
+	// 到期与否则按 Go 时间比较，语义与后端无关（缺陷 37）。
+	ExpiresAt time.Time
 }
 
 // ReservedCard 提交边界读取的本单预留内部卡信息。

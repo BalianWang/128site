@@ -26,6 +26,7 @@ import (
 	gptqueue "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/queueadapter"
 	gptversion "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/version"
 	gpthttp "github.com/dujiao-next/internal/modules/gptrecharge/transport/http"
+	orderapp "github.com/dujiao-next/internal/modules/order/application"
 	orderrefund "github.com/dujiao-next/internal/modules/order/application/refund"
 	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
@@ -151,7 +152,9 @@ func Assemble(c *container.Container) error {
 		Versions:       resolver,
 		Alerts:         alerts,
 		OrphanRecovery: orphanRecovery,
-		SaleDisabled:   !cfg.Enabled,
+		// 超时取消消息丢失兜底：装配期已断言 OrderService 非空，这里不会有静默 nil（缺陷 37）。
+		ExpiredOrders: NewOrderExpiredCanceller(c.OrderService),
+		SaleDisabled:  !cfg.Enabled,
 		// 上游受托授权契约未提供时 AuthorizationContractReady() 恒 false，销售闸门据此停售；
 		// 与提交开关（coordinator.SubmissionAllowed）独立，任一不满足都停新售（缺陷 02）。
 		AuthCapability: merchantClient,
@@ -221,7 +224,39 @@ func assemblyBlocker(c *container.Container) error {
 		// 重试也只会返回 processing。开售前必须拒绝装配（缺陷 03）。
 		return errWiringPaymentCreator
 	}
+	if c.OrderService == nil {
+		// 过期未付父单兜底需要订单侧的关单入口。缺失时超时取消消息一旦丢失，预占卡与
+		// 未付占位将永久泄漏且无人兜底，因此装配期直接拒绝（缺陷 37）。
+		return errWiringExpiredCanceller
+	}
 	return nil
+}
+
+// errWiringExpiredCanceller 订单关单入口缺失：过期未付父单无法被补偿扫描兜底。
+var errWiringExpiredCanceller = errors.New("gpt recharge: order service (expired order canceller) not assembled")
+
+// OrderExpiredCanceller 把订单服务适配为补偿扫描的"过期未付父单取消"端口。
+// 只使用其关单语义（到期判定、到期时再核实收、释放预留卡与未付占位都在订单侧完成），
+// 关单后的订单快照不参与编排（缺陷 37）。
+//
+// 导出供集成用例按真实接线装配：补偿扫描与超时取消消息必须走同一个关单入口，
+// 测试里另造适配器会绕过这层接线。
+type OrderExpiredCanceller struct {
+	orders *orderapp.OrderService
+}
+
+// NewOrderExpiredCanceller 用真实订单服务构造关单端口；orders 为 nil 时
+// 端口调用返回错误（不静默成功），装配期已保证非空。
+func NewOrderExpiredCanceller(orders *orderapp.OrderService) *OrderExpiredCanceller {
+	return &OrderExpiredCanceller{orders: orders}
+}
+
+func (e *OrderExpiredCanceller) CancelExpiredOrder(ctx context.Context, orderID uint) error {
+	if e == nil || e.orders == nil {
+		return errors.New("gpt recharge: order service unavailable")
+	}
+	_, err := e.orders.CancelExpiredOrder(ctx, orderID)
+	return err
 }
 
 // errWiringCardSecretPolicy 内部卡密策略缺失：加密/指纹密钥未配置或同源。

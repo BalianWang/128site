@@ -59,6 +59,15 @@ type OrphanReceiptRecovery interface {
 	RecoverOrphanReceipts(ctx context.Context) error
 }
 
+// ExpiredOrderCanceller 过期未付父单的取消窄端口；实现为订单服务 CancelExpiredOrder。
+//
+// 与下单后投递的延迟取消消息走同一入口：到期判定、到期时再核实收（已付则不放卡、
+// 不重开）、释放预留卡与未付占位都在实现内完成。补偿扫描只负责"被发现"，不复制
+// 任何关单规则（缺陷 37）。
+type ExpiredOrderCanceller interface {
+	CancelExpiredOrder(ctx context.Context, orderID uint) error
+}
+
 // ReconcileOptions 补偿扫描服务构造参数。
 type ReconcileOptions struct {
 	Store          gptcontract.Store
@@ -69,6 +78,9 @@ type ReconcileOptions struct {
 	Versions       gptcontract.RechargeVersionResolver
 	Alerts         gptcontract.AlertSink
 	OrphanRecovery OrphanReceiptRecovery
+	// ExpiredOrders 过期未付父单取消端口；nil 表示未装配，此时跳过该扫描步骤
+	// （存量能力缺失不应让整轮扫描失败，但装配处必须显式传入）。
+	ExpiredOrders ExpiredOrderCanceller
 	// SaleDisabled 为总开关关闭标记：只拦"新收款"（下单 / 发起支付），
 	// 回调验款、原单核查与售后不受影响。零值表示允许新收款。
 	SaleDisabled bool
@@ -88,6 +100,7 @@ type ReconcileService struct {
 	versions    gptcontract.RechargeVersionResolver
 	alerts      gptcontract.AlertSink
 	orphan      OrphanReceiptRecovery
+	expired     ExpiredOrderCanceller
 	saleOff     bool
 	authCap     gptcontract.AuthCapability
 	now         func() time.Time
@@ -111,6 +124,7 @@ func NewReconcileService(opts ReconcileOptions) *ReconcileService {
 		versions:    opts.Versions,
 		alerts:      opts.Alerts,
 		orphan:      opts.OrphanRecovery,
+		expired:     opts.ExpiredOrders,
 		saleOff:     opts.SaleDisabled,
 		authCap:     opts.AuthCapability,
 		now:         now,
@@ -128,6 +142,35 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 	if s.orphan != nil {
 		if err := s.orphan.RecoverOrphanReceipts(ctx); err != nil {
 			s.alert("orphan_recovery_failed", nil, err)
+		}
+	}
+
+	// 过期未付父单兜底：超时取消依赖下单后投递的延迟消息，提交后宕机或消息遗失会让
+	// 父单永远停在待支付、卡与未付占位长期被占（缺陷 37）。这里按主键游标分页找出
+	// "订单侧已到期仍待支付"的父单，交给与队列消息同一个 CancelExpiredOrder 入口：
+	// 到期判定、到期时再核实收（已付不放卡）、释放预留卡与占位都在那里完成，补偿不复制
+	// 关单规则。单项失败不中断整轮，留待下一轮重试（取消是幂等的）。
+	if s.expired != nil {
+		afterID := uint(0)
+		for {
+			page, err := s.store.ListExpiredPendingParents(now, afterID, reconcilePageSize)
+			if err != nil {
+				return err
+			}
+			for _, item := range page {
+				afterID = item.TaskID
+				// 到期判定在应用层按 Go 时间做：存储层只做状态粗筛，避免各后端时间列
+				// 表示不一致导致 SQL 比较失真而漏扫（缺陷 37）。
+				if item.ExpiresAt.IsZero() || item.ExpiresAt.After(now) {
+					continue
+				}
+				if err := s.expired.CancelExpiredOrder(ctx, item.ParentOrderID); err != nil {
+					s.alert("expired_order_cancel_failed", nil, err)
+				}
+			}
+			if len(page) < reconcilePageSize {
+				break
+			}
 		}
 	}
 
