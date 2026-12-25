@@ -64,3 +64,35 @@ test('plan benefits stay non-empty string arrays in every locale', () => {
     }
   }
 })
+
+test('home hero never disappears when no banner is configured', () => {
+  const home = read(new URL('../src/views/Home.vue', import.meta.url))
+  // 新装未配 banner 时整段 v-if 掉会连 h1、主张、CTA 一起消失
+  assert.doesNotMatch(home, /id="home-hero"[^>]*v-if=/)
+  assert.match(home, /v-else-if="bannerCount === 0"/)
+  const from = home.indexOf('v-else-if="bannerCount === 0"')
+  assert.ok(from > 0, 'fallback branch not found')
+  const fallback = home.slice(from, from + 1200)
+  assert.match(fallback, /bg-\[#111114\]/, 'fallback lost the ink panel')
+  assert.match(fallback, /\/favicon\.svg/, 'fallback lost the Ai brand mark')
+  assert.match(fallback, /t\('home\.hero\.title'\)/)
+  assert.match(fallback, /t\('home\.hero\.subtitle'\)/)
+  assert.match(fallback, /to="\/products"/, 'fallback lost its primary CTA')
+})
+
+test('both hero variants title with the display role', () => {
+  const home = read(new URL('../src/views/Home.vue', import.meta.url))
+  const h1s = home.match(/<h1[^>]*>/g) || []
+  assert.equal(h1s.length, 2, 'expected one h1 per hero variant')
+  for (const tag of h1s) assert.match(tag, /class="[^"]*t-display/, `${tag} is not a display heading`)
+  // 本地 .hero-title 死样式随 t-display 迁移删除
+  assert.doesNotMatch(home, /\.hero-title\s*\{/)
+  assert.doesNotMatch(home, /text-2xl font-bold text-white/)
+})
+
+test('the hero fallback copies existing keys instead of inventing new ones', () => {
+  const zh = readJson('../src/i18n/locales/zh-CN.json').home.hero
+  for (const key of ['title', 'subtitle', 'cta']) {
+    assert.ok(typeof zh[key] === 'string' && zh[key].length > 0, `home.hero.${key} missing`)
+  }
+})

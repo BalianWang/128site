@@ -1,9 +1,25 @@
 <template>
   <div class="home-page min-h-screen bg-background text-foreground">
     <!-- Hero：banner，卡片模式下右侧并排最新动态 -->
-    <section id="home-hero" v-if="showHeroSection" class="relative z-10 pt-24">
+    <section id="home-hero" class="relative z-10 pt-24">
       <div class="container mx-auto grid gap-4 px-4 lg:grid-cols-12">
         <div v-if="bannerLoading" class="theme-skeleton" :class="[bannerSizeClass, showNewsPanel ? 'lg:col-span-8' : 'lg:col-span-12']"></div>
+        <!-- 新装未配置 banner：不能整段消失，墨底 + Ai 标 + 主张 + 主 CTA 静态回落 -->
+        <div
+          v-else-if="bannerCount === 0"
+          class="relative isolate flex flex-col justify-start overflow-hidden bg-[#111114] p-5 md:p-9"
+          :class="[bannerSizeClass, showNewsPanel ? 'lg:col-span-8' : 'lg:col-span-12']"
+        >
+          <img src="/favicon.svg" alt="" aria-hidden="true" class="h-9 w-9 md:h-10 md:w-10" />
+          <h1 class="t-display mt-auto max-w-[16em] text-white">{{ t('home.hero.title') }}</h1>
+          <p class="t-body mt-2 hidden max-w-xl text-white/75 md:block">{{ t('home.hero.subtitle') }}</p>
+          <router-link
+            to="/products"
+            class="mt-4 inline-flex h-9 w-fit items-center rounded-full bg-white px-4 text-sm font-semibold text-black transition-colors hover:bg-white/85 md:h-10 md:px-5"
+          >
+            {{ t('home.hero.cta') }}
+          </router-link>
+        </div>
         <div
           v-else
           class="relative isolate flex flex-col justify-end overflow-hidden bg-black p-5 md:p-9"
@@ -17,7 +33,7 @@
           <!-- 只压暗文字所在的左下角，图片其余部分保持原色 -->
           <div class="absolute inset-0 -z-10 bg-gradient-to-tr from-black/65 via-black/20 to-transparent"></div>
 
-          <h1 class="hero-title line-clamp-2 max-w-[16em] text-2xl font-bold text-white md:text-[40px]">{{ heroTitle }}</h1>
+          <h1 class="t-display line-clamp-2 max-w-[16em] text-white">{{ heroTitle }}</h1>
           <p class="t-body-lg mt-2.5 hidden max-w-xl truncate text-white/80 md:block">{{ heroSubtitle }}</p>
           <button
             type="button"
@@ -131,8 +147,7 @@
 
     <div id="home-catalog">
       <ProductCatalog
-        class="pb-14"
-        :class="showHeroSection ? 'pt-12 lg:pt-16' : 'pt-24'"
+        class="pb-14 pt-12 lg:pt-16"
         :layout="isListMode ? 'list' : 'grid'"
         @category-name="seoCategoryName = $event"
       />
@@ -257,7 +272,6 @@ const {
   bannerLoading,
   currentBannerIndex,
   bannerCount,
-  showHeroSection,
   heroImage,
   heroTitle,
   heroSubtitle,
@@ -342,12 +356,6 @@ onUnmounted(() => {
 /* Safari 不给 <summary> 支持 list-none，箭头要单独关掉 */
 summary::-webkit-details-marker {
   display: none;
-}
-
-.hero-title {
-  line-height: 1.1;
-  letter-spacing: -0.03em;
-  text-wrap: balance;
 }
 
 /* 时长需与 useBannerCarousel 的自动轮播间隔(5s)一致 */

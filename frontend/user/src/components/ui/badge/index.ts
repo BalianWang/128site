@@ -15,11 +15,11 @@ export const badgeVariants = cva(
         destructive:
           "border-transparent bg-destructive text-destructive-foreground shadow hover:bg-destructive/80",
         outline: "text-foreground",
-        danger: "border-destructive/30 bg-destructive/10 text-destructive",
-        success: "border-success/30 bg-success/10 text-success",
-        warning: "border-warning/30 bg-warning/10 text-warning",
-        info: "border-info/30 bg-info/10 text-info",
-        accent: "border-primary/30 bg-primary/10 text-primary",
+        danger: "border-danger/40 bg-danger-soft text-danger",
+        success: "border-success/40 bg-success-soft text-success",
+        warning: "border-warning/40 bg-warning-soft text-warning",
+        info: "border-info/40 bg-info-soft text-info",
+        accent: "border-primary/40 bg-primary-soft text-primary",
         neutral: "border-border bg-muted text-muted-foreground",
       },
       size: {

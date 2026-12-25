@@ -272,12 +272,13 @@ export function useProductDetail(options: { onLoaded?: () => void } = {}) {
     return formatSkuStockDisplay(display)
   }
 
+  // 库存徽章只走令牌：暗色由 --ui-*-soft 自动翻转，无需 dark: 变体
   const skuStockBadgeClass = (sku: any) => {
     const display = resolveSkuStockDisplay(product.value, sku)
-    if (display.kind === 'unlimited' || display.kind === 'hidden') return 'border-slate-200 text-slate-600 dark:border-slate-700 dark:text-slate-300'
-    if (display.kind === 'out') return 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-700 dark:bg-rose-950/30 dark:text-rose-300'
-    if (display.kind === 'low_stock' || (display.kind === 'range' && display.max <= 5)) return 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-700 dark:bg-amber-950/30 dark:text-amber-300'
-    return 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300'
+    if (display.kind === 'unlimited' || display.kind === 'hidden') return 'border-hairline text-muted-foreground'
+    if (display.kind === 'out') return 'border-danger/40 bg-danger-soft text-danger'
+    if (display.kind === 'low_stock' || (display.kind === 'range' && display.max <= 5)) return 'border-warning/40 bg-warning-soft text-warning'
+    return 'border-success/40 bg-success-soft text-success'
   }
 
   const quantityEffectiveLimit = computed(() => {

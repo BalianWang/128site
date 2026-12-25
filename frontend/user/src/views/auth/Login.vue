@@ -213,7 +213,7 @@
                 </p>
               </div>
               <div v-else-if="showTelegramOidc" class="space-y-2">
-                <Button type="button" variant="secondary" class="h-11 w-full rounded-full font-semibold" @click="startTelegramOidc">
+                <Button type="button" variant="outline" size="2xl" class="w-full font-semibold" @click="startTelegramOidc">
                   {{ t('auth.login.telegramOidcButton') }}
                 </Button>
                 <p class="text-center text-xs text-muted-foreground">
@@ -247,7 +247,7 @@
             <p class="text-center text-xs text-muted-foreground">
               {{ t('auth.login.telegramMiniAppEntryHint') }}
             </p>
-            <Button type="button" variant="secondary" class="h-11 w-full rounded-full font-semibold" @click="openTelegramMiniAppEntry">
+            <Button type="button" variant="outline" size="2xl" class="w-full font-semibold" @click="openTelegramMiniAppEntry">
               {{ t('auth.login.telegramMiniAppEntryAction') }}
             </Button>
           </div>
