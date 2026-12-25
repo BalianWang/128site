@@ -11,6 +11,7 @@ import (
 	ea "github.com/dujiao-next/internal/modules/payment/infrastructure/gateway/adapters/epay"
 	ps "github.com/dujiao-next/internal/modules/payment/infrastructure/gormstore"
 	rc "github.com/dujiao-next/internal/modules/payment/infrastructure/rechargecreator"
+	"github.com/dujiao-next/internal/shared/money"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 	"testing"
@@ -241,6 +242,85 @@ func TestReAuditPrimaryAmountConflictStillFreezes(t *testing.T) {
 	}
 	if f := loadTestTaskByParent(t, db, id).FrozenReason; f == "" {
 		t.Fatal("primary receipt conflict must freeze the task")
+	}
+}
+
+// B 被补查后必须独立登记异常、不得二次履约（缺陷 N11）：A 已归属父单，B 支付成功
+// 却无自己的收款行，孤儿扫描要把它拉出来查单，并按重复款登记 B 的异常行。
+func TestReAuditOrphanSecondAttemptRegisteredAsException(t *testing.T) {
+	db, ch, id := localOrder(t)
+	seedRechargeAttempt(t, db, id, ch, "RGP-S1", constants.PaymentStatusPending, nil)
+	s := newTestService(db, defaultConfig(ch), &fakeCreator{}, nil)
+	if _, err := s.ApplyRechargeReceipt(context.Background(), localReceipt("RGP-S1", "AT1", "100.00")); err != nil {
+		t.Fatal(err)
+	}
+	// B：同父单第二笔支付，已被渠道确认成功，但没有任何自己的收款行。
+	b := seedRechargeAttempt(t, db, id, ch, "RGP-S2", constants.PaymentStatusSuccess, nil)
+	verifier := &fakeVerifier{evidence: receiptEvidence("AT2", "RGP-S2", "100.00",
+		pc.EpayEvidenceSourceQuery, pc.EpayProofQueryKeyAuthenticated)}
+	recoverer := newTestService(db, defaultConfig(ch), &fakeCreator{}, verifier)
+	if err := recoverer.RecoverOrphanReceipts(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var row g.Receipt
+	if err := db.Where("channel_trade_no = ?", "AT2").First(&row).Error; err != nil {
+		t.Fatalf("second successful attempt not registered: %v", err)
+	}
+	if row.Disposition != g.ReceiptDispositionException {
+		t.Fatalf("second attempt disposition = %s, want exception", row.Disposition)
+	}
+	if row.PaymentID == nil || *row.PaymentID != b {
+		t.Fatalf("exception row not bound to second attempt: %v", row.PaymentID)
+	}
+	if n := countTestReceipts(t, db, g.ReceiptDispositionAttributed); n != 1 {
+		t.Fatalf("attributed rows = %d, want 1 (no second fulfillment)", n)
+	}
+	if n := countTestReceipts(t, db, g.ReceiptDispositionException); n != 1 {
+		t.Fatalf("exception rows = %d, want 1", n)
+	}
+	// 二次履约防护：任务仍停在 awaiting_auth，父单仍只有 A 那一笔线上实收。
+	if state := loadTestTaskByParent(t, db, id).Status; state != g.StatusAwaitingAuth {
+		t.Fatalf("task status = %s, want awaiting_auth", state)
+	}
+}
+
+// 空 provider_ref 不得被"同一条渠道流水"条件误匹配成已裁决：渠道流水号为空的
+// 历史/异常行属于别的支付，不能把本笔支付从孤儿队列里排掉（缺陷 N11 观察 O1）。
+func TestReAuditOrphanScanIgnoresEmptyProviderRef(t *testing.T) {
+	db, ch, id := localOrder(t)
+	target := seedRechargeAttempt(t, db, id, ch, "RGP-E1", constants.PaymentStatusSuccess, nil)
+	other := seedRechargeAttempt(t, db, id, ch, "RGP-E2", constants.PaymentStatusSuccess, nil)
+	now := time.Now().UTC()
+	blank := &g.Receipt{
+		Provider:        constants.PaymentProviderEpay,
+		MerchantAccount: testRechargeMerchant,
+		ChannelTradeNo:  "",
+		Disposition:     g.ReceiptDispositionException,
+		Amount:          money.FromDecimal(decimal.NewFromInt(100)),
+		Currency:        "CNY",
+		PaymentID:       &other,
+		OrderID:         &id,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if err := db.Create(blank).Error; err != nil {
+		t.Fatal(err)
+	}
+	rows, err := ps.New(db, testRechargeSecret).ListOrphanRechargePayments(0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, row := range rows {
+		if row.ID == target {
+			found = true
+		}
+		if row.ID == other {
+			t.Fatalf("payment with its own disposed row must stay excluded")
+		}
+	}
+	if !found {
+		t.Fatal("empty provider_ref must not mask an orphan payment")
 	}
 }
 

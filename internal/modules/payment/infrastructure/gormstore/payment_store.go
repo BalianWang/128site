@@ -129,6 +129,11 @@ const (
 // 与退款终止（refund_cancelled）都把 attributed/exception 行的处置改写过去，同样必须排除，
 // 否则正常全退的支付会重新落进孤儿队列。pending_evidence 不参与排除——那正是仍待核实的
 // 证据行。新增处置枚举必须登记到 disposed 列表：漏登记只会多查一次，不会漏账。
+//
+// 关联口径是"这笔支付自己"（payment_id）或"同一条渠道流水"（provider_ref），不再按
+// 父单上任意一条实收行判定：同一父单第二次支付成功（B）在 A 已归属后仍无自己的收款行，
+// 若按 fulfillment_order_id 关联就会被 A 的归属掩盖、永远进不了补查（缺陷 N11）。
+// fulfillment_order_id 只在历史行（payment_id 为空）上兜底，避免早期数据反复查单。
 func (r *Store) ListOrphanRechargePayments(afterID uint, limit int) ([]paymentdomain.Payment, error) {
 	if limit <= 0 {
 		limit = 50
@@ -149,7 +154,9 @@ func (r *Store) ListOrphanRechargePayments(afterID uint, limit int) ([]paymentdo
 		Where("payments.status = ?", constants.PaymentStatusSuccess).
 		Where("NOT EXISTS (SELECT 1 FROM gpt_recharge_receipts r WHERE r.deleted_at IS NULL "+
 			"AND r.disposition IN ? "+
-			"AND (r.fulfillment_order_id = payments.order_id OR r.payment_id = payments.id))", disposed).
+			"AND (r.payment_id = payments.id "+
+			"OR (payments.provider_ref <> '' AND r.channel_trade_no = payments.provider_ref) "+
+			"OR (r.payment_id IS NULL AND r.fulfillment_order_id = payments.order_id)))", disposed).
 		Where("payments.id > ?", afterID).
 		Order("payments.id ASC").
 		Limit(limit).
