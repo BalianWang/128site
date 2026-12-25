@@ -25,3 +25,17 @@ test('primitives do not paint a second focus ring', () => {
   const input = readSource(new URL('../src/components/ui/input/Input.vue', import.meta.url))
   assert.doesNotMatch(input, /ring-1|ring-ring/)
 })
+test('input keeps default geometry and only pill gets the control border', () => {
+  const input = readSource(new URL('../src/components/ui/input/Input.vue', import.meta.url))
+  assert.match(input, /rounded-md/)
+  assert.match(input, /border-input/)
+  assert.match(input, /shape === 'pill'/)
+  assert.match(input, /border-\[color:var\(--ui-border-control\)\]/)
+  assert.doesNotMatch(input, /ring-1|ring-ring/)
+})
+
+test('textarea stays a plain 6px field', () => {
+  const textarea = readSource(new URL('../src/components/ui/textarea/Textarea.vue', import.meta.url))
+  assert.match(textarea, /border-input/)
+  assert.doesNotMatch(textarea, /shape/)
+})
