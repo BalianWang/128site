@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,6 +50,35 @@ import (
 //     FAIL（不是 skip），不得在缺真实双库夹具时悄悄放行。
 
 const flowRechargeSecret = "flow-recharge-secret-with-32-bytes-0123456789ab"
+
+// releaseGateError 返回发布闸门的判定结果：RELEASE_CHECK=1 且缺任一夹具时返回错误，
+// 其余情况（含未开启发布检查）返回 nil。判定抽成纯函数，缺夹具 FAIL 语义才能被单测
+// 钉住——否则把 Fatalf 改成 Logf 悄悄放行也不会有用例变红（复审观察项 N4）。
+func releaseGateError(pgDSN, redisAddr, releaseCheck string) error {
+	if strings.TrimSpace(releaseCheck) != "1" {
+		return nil
+	}
+	if strings.TrimSpace(pgDSN) == "" || strings.TrimSpace(redisAddr) == "" {
+		return errors.New("GPT_RECHARGE_RELEASE_CHECK=1 要求同时注入 PostgreSQL DSN（GPT_RECHARGE_TEST_PG_DSN）" +
+			"与 Redis 地址（GPT_RECHARGE_TEST_REDIS_ADDR），当前缺夹具，拒绝放行")
+	}
+	return nil
+}
+
+// releaseFixtureSummary 只报告双库夹具是否就绪，不输出任何连接串内容。缺陷 30：
+// DSN 与 Redis 地址都可能内嵌密码，发布检查的 t.Logf 会随 -v 或失败日志进 CI，
+// 因此日志只允许出现 ready / missing，绝不回显地址本身。
+func releaseFixtureSummary(pgDSN, redisAddr string) string {
+	return fmt.Sprintf("fixtures ready (postgres: %s, redis: %s)", fixturePresence(pgDSN), fixturePresence(redisAddr))
+}
+
+// fixturePresence 把夹具注入情况压成 ready / missing，避免任何连接串片段外泄。
+func fixturePresence(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return "missing"
+	}
+	return "ready"
+}
 
 // flowDBSeq 给每个夹具分配独立的内存库名。不能用 time.Now().UnixNano()：
 // 并行子测试可能落在同一时钟刻度上，导致两个夹具共用同一个 cache=shared 内存库，
@@ -430,12 +460,11 @@ func TestRechargeEndToEnd(t *testing.T) {
 
 	// 发布验收闸门：RELEASE_CHECK=1 必须注入真实双库夹具；缺任一夹具直接 FAIL，
 	// 不允许 skip 或在 SQLite 上悄悄放行发布结论。
+	if err := releaseGateError(pgDSN, redisAddr, releaseCheck); err != nil {
+		t.Fatalf("%v", err)
+	}
 	if releaseCheck == "1" {
-		if pgDSN == "" || redisAddr == "" {
-			t.Fatalf("GPT_RECHARGE_RELEASE_CHECK=1 要求同时注入 PostgreSQL DSN（GPT_RECHARGE_TEST_PG_DSN）" +
-				"与 Redis 地址（GPT_RECHARGE_TEST_REDIS_ADDR），当前缺夹具，拒绝放行")
-		}
-		t.Logf("release gate: postgres=%s redis=%s", pgDSN, redisAddr)
+		t.Logf("release gate: %s", releaseFixtureSummary(pgDSN, redisAddr))
 	} else {
 		t.Log("release gate: off (default SQLite in-memory; PG/Redis 路径未验证)")
 	}
@@ -1094,4 +1123,51 @@ func TestRechargeEndToEnd(t *testing.T) {
 		require.NoError(t, coord.MarkAlive(ctx))
 		require.NoError(t, reconcile.ReadyForSale(ctx), "recovered heartbeat must reopen sale gate")
 	})
+}
+
+// TestReleaseGateLogOmitsCredentials 用虚构密码验证发布检查日志不含任何连接凭据：
+// 日志只说明夹具是否就绪（缺陷 30）。DSN / Redis 地址都可能内嵌密码，一旦进
+// -v 或失败日志就等同于把生产凭据写进 CI。
+func TestReleaseGateLogOmitsCredentials(t *testing.T) {
+	const password = "s3cr3t-pg-pass-9f2c"
+	pg := "postgres://tester:" + password + "@db.example.com:5432/dujiao?sslmode=disable&password=" + password
+	redis := "redis://:" + password + "@redis.example.com:6379/0"
+
+	logged := releaseFixtureSummary(pg, redis)
+	require.NotContains(t, logged, password)
+	require.NotContains(t, logged, "db.example.com")
+	require.NotContains(t, logged, "redis.example.com")
+	require.Contains(t, logged, "postgres: ready")
+	require.Contains(t, logged, "redis: ready")
+	require.Equal(t, "fixtures ready (postgres: missing, redis: missing)", releaseFixtureSummary("", "   "))
+}
+
+// TestReleaseGateLogSiteNeverPrintsRawFixtures 守住调用点本身：发布闸门的 Logf 只能
+// 打印就绪摘要，不能把 pgDSN / redisAddr 直接拼进格式串（缺陷 30 的原始写法）。
+func TestReleaseGateLogSiteNeverPrintsRawFixtures(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	require.True(t, ok, "locate test source")
+	source, err := os.ReadFile(thisFile)
+	require.NoError(t, err)
+	text := string(source)
+
+	require.Contains(t, text, `t.Logf("release gate: %s", releaseFixtureSummary(pgDSN, redisAddr))`,
+		"release gate must log the readiness summary only")
+	// 断言字符串分片拼接，避免本守卫自身成为被搜索的字面量。
+	forbidden := `"release gate: ` + `postgres=%s redis=%s"`
+	require.NotContains(t, text, forbidden,
+		"release gate must not format raw fixture values into the log")
+}
+
+// TestReleaseGateFailsWithoutFixtures 钉住发布闸门的 FAIL 语义：开启发布检查后缺任一
+// 夹具必须报错（上游会 t.Fatalf），不得退化成 skip / 放行；未开启时不拦普通测试。
+func TestReleaseGateFailsWithoutFixtures(t *testing.T) {
+	require.NoError(t, releaseGateError("postgres://tester:pw@db.example.com/db", "redis.example.com:6379", "1"))
+	require.Error(t, releaseGateError("", "redis.example.com:6379", "1"), "missing pg dsn must fail the gate")
+	require.Error(t, releaseGateError("postgres://tester:pw@db.example.com/db", "", "1"), "missing redis must fail the gate")
+	require.Error(t, releaseGateError("", "", "1"), "missing both fixtures must fail the gate")
+	require.NoError(t, releaseGateError("", "", ""), "gate off must not block ordinary test runs")
+	require.NoError(t, releaseGateError("", "", "0"), "gate off must not block ordinary test runs")
+	err := releaseGateError("", "", "1")
+	require.NotContains(t, err.Error(), "pw", "gate error must not echo credentials")
 }
