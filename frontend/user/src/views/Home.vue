@@ -167,6 +167,8 @@
       </div>
     </section>
 
+    <Testimonials />
+
     <!-- 常见问题 -->
     <section id="home-faq" class="container mx-auto px-4 pb-20 md:pb-24">
       <SectionHeading :title="t('home.faq.title')" />
@@ -210,6 +212,7 @@ import ProductCatalog from '../components/ProductCatalog.vue'
 import AnnouncementModal from '../components/AnnouncementModal.vue'
 import PlanCard from '../components/PlanCard.vue'
 import SectionHeading from '../components/SectionHeading.vue'
+import Testimonials from '../components/Testimonials.vue'
 import { useAnnouncement, type HomeAnnouncement } from '../composables/useAnnouncement'
 
 const { t, tm } = useI18n()

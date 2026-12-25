@@ -193,6 +193,10 @@
           "benefits": ["超快回應速度", "我們最強大的前沿 Pro 模型", "能承擔更多任務的 Dots", "每週最高用量", "最高記憶容量和 100 GB 儲存空間", "搶先體驗新工具和模型", "無廣告"]
         }
       },
+      "testimonials": {
+        "title": "客戶怎麼說",
+        "ariaLabel": "客戶評價"
+      },
       "evidence": {
         "title": "為什麼選擇 128PLUS",
         "delivery": { "title": "交付", "description": "付款後自動出貨，憑證即時可查。" },
