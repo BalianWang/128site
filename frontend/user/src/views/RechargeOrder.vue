@@ -91,6 +91,27 @@
           <AlertDescription>{{ t('gptRecharge.orderClosed') }}</AlertDescription>
         </Alert>
 
+        <!-- 动作级失败提示（缺陷 N21）：详情已渲染时订单级 error 不会显示，
+             支付 / 重新查询 / 发找回码 / 更换账号失败必须在这里给回执和重试出口。 -->
+        <Alert v-if="actionError" variant="destructive" class="mt-6">
+          <AlertDescription>
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <span>{{ actionError }}</span>
+              <!-- 动作已被撤销（actionUnavailable）时不再给重试按钮：留着只会点了没反应 -->
+              <Button
+                v-if="lastFailedAction"
+                type="button"
+                variant="outline"
+                size="sm"
+                :disabled="acting"
+                @click="retryLastAction"
+              >
+                {{ t('gptRecharge.actionRetry') }}
+              </Button>
+            </div>
+          </AlertDescription>
+        </Alert>
+
         <!-- 一次性找回码（仅显示一次） -->
         <section v-if="recoveryCode" class="theme-float mt-6 rounded-[22px] bg-card p-5 md:p-6">
           <h2 class="mb-2 text-base font-bold">{{ t('gptRecharge.recoveryCodeTitle') }}</h2>
@@ -216,6 +237,8 @@ const {
   viewState,
   order,
   error,
+  actionError,
+  lastFailedAction,
   acting,
   recovering,
   recoverError,
@@ -242,6 +265,7 @@ const {
   handlePreviewGrant,
   handleConfirmGrant,
   handleChangeAccount,
+  retryLastAction,
   stopPolling,
 } = useRechargeOrder({
   api: gptRechargeAPI,

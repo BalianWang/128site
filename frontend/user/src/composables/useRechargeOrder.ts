@@ -18,6 +18,12 @@ import {
 export type RechargeViewState = 'loading' | 'recover' | 'detail' | 'empty' | 'error'
 
 /**
+ * 会产生"买家动作失败提示"的动作（缺陷 N21）。
+ * 授权预览 / 确认已有独立 `grantError` 展示位，找回已有 `recoverError`，故不重复纳入。
+ */
+export type RechargeActionKey = 'pay' | 'recheck' | 'issue_recovery_code' | 'change_account'
+
+/**
  * 后端授权动作词表（与后端 allowed_actions 逐字对齐）。
  * can() 只判定「后端是否授权该动作」，不在这里复制订单状态白名单；
  * 状态→阶段聚合仍由 rechargeStage 纯函数负责。
@@ -68,6 +74,13 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   const viewState = ref<RechargeViewState>('loading')
   const order = ref<RechargeOrderSummary | null>(null)
   const error = ref('')
+  /**
+   * 动作级失败提示（缺陷 N21）：详情已渲染时 `error` 只用于整页错误态，
+   * 买家点"去支付 / 重新查询 / 发找回码 / 更换账号"失败若只写 `error`，
+   * 详情态下没有任何可见反馈。这里单独记一条并在页面详情区展示 + 提供重试。
+   */
+  const actionError = ref('')
+  const lastFailedAction = ref<RechargeActionKey | ''>('')
   const acting = ref(false)
   const recovering = ref(false)
   const recoverError = ref('')
@@ -147,6 +160,17 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     if (status === 429) return t('gptRecharge.errors.rateLimited')
     if (err?.name === 'AbortError') return t('gptRecharge.errors.network')
     return err?.message || t('gptRecharge.errors.generic')
+  }
+
+  /** 动作开始：清掉上一条动作级失败，避免旧提示跟着新动作走。 */
+  const beginAction = () => {
+    actionError.value = ''
+    lastFailedAction.value = ''
+  }
+
+  const failAction = (key: RechargeActionKey, err: any) => {
+    actionError.value = resolveErrorMessage(err)
+    lastFailedAction.value = key
   }
 
   const stopPolling = () => {
@@ -252,6 +276,7 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   const handlePay = async () => {
     if (!order.value) return
     acting.value = true
+    beginAction()
     resetPayEntry()
     try {
       const response = await api.pay(order.value.order_no)
@@ -271,7 +296,7 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
       }
       await reloadCurrent()
     } catch (err: any) {
-      error.value = resolveErrorMessage(err)
+      failAction('pay', err)
     } finally {
       acting.value = false
     }
@@ -280,11 +305,12 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   const handleRecheck = async () => {
     if (!order.value) return
     acting.value = true
+    beginAction()
     try {
       await api.recheck(order.value.order_no)
       await reloadCurrent()
     } catch (err: any) {
-      error.value = resolveErrorMessage(err)
+      failAction('recheck', err)
     } finally {
       acting.value = false
     }
@@ -293,12 +319,13 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   const handleIssueRecoveryCode = async () => {
     if (!order.value) return
     acting.value = true
+    beginAction()
     try {
       const response = await api.issueRecoveryCode(order.value.order_no)
       const data = response.data.data || {}
       recoveryCode.value = data.recovery_code || ''
     } catch (err: any) {
-      error.value = resolveErrorMessage(err)
+      failAction('issue_recovery_code', err)
     } finally {
       acting.value = false
     }
@@ -372,22 +399,42 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   const handleChangeAccount = async () => {
     if (!order.value || acting.value) return
     acting.value = true
+    beginAction()
     try {
       await api.changeAccount(order.value.order_no)
       resetGrantState()
       recoveryCode.value = ''
       await reloadCurrent()
     } catch (err: any) {
-      error.value = resolveErrorMessage(err)
+      failAction('change_account', err)
     } finally {
       acting.value = false
     }
+  }
+
+  /** 重试出口：按失败时记下的动作原样再发一次，买家不必自己找按钮。 */
+  const retryLastAction = async (): Promise<void> => {
+    const key = lastFailedAction.value
+    if (!key || acting.value) return
+    // 重试前重查后端是否仍授权该动作（复审 O6）：若两次尝试之间动作被撤销，
+    // 重发只会换来一次无效写请求，这里直接改口说清"已不可用"。
+    if (!can(key)) {
+      actionError.value = t('gptRecharge.actionUnavailable')
+      lastFailedAction.value = ''
+      return
+    }
+    if (key === 'pay') return handlePay()
+    if (key === 'recheck') return handleRecheck()
+    if (key === 'issue_recovery_code') return handleIssueRecoveryCode()
+    return handleChangeAccount()
   }
 
   return {
     viewState,
     order,
     error,
+    actionError,
+    lastFailedAction,
     acting,
     recovering,
     recoverError,
@@ -417,6 +464,7 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     handlePreviewGrant,
     handleConfirmGrant,
     handleChangeAccount,
+    retryLastAction,
     ensureChallenge,
     stopPolling,
   }

@@ -1805,6 +1805,8 @@
     "payButton": "去支付",
     "paying": "正在發起支付…",
     "payProcessingTip": "支付處理中，請稍候重新查詢；無需重複建立訂單",
+    "actionRetry": "重試",
+    "actionUnavailable": "該操作目前不可用，請重新整理頁面後再試",
     "payQrTip": "請使用支付寶掃描下方 QR Code 完成付款",
     "recheck": "重新查詢支付狀態",
     "orderNo": "訂單號",

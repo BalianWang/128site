@@ -1805,6 +1805,8 @@
     "payButton": "Pay now",
     "paying": "Starting payment…",
     "payProcessingTip": "Payment is still processing. Please recheck in a moment; no need to create another order.",
+    "actionRetry": "Retry",
+    "actionUnavailable": "This action is no longer available. Please refresh the page and try again.",
     "payQrTip": "Scan the QR code below with Alipay to pay.",
     "recheck": "Re-check payment status",
     "orderNo": "Order No.",

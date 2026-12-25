@@ -1805,6 +1805,8 @@
     "payButton": "去支付",
     "paying": "正在发起支付…",
     "payProcessingTip": "支付处理中，请稍候重新查询；无需重复创建订单",
+    "actionRetry": "重试",
+    "actionUnavailable": "该操作当前不可用，请刷新页面后重试",
     "payQrTip": "请使用支付宝扫描下方二维码完成支付",
     "recheck": "重新查询支付状态",
     "orderNo": "订单号",

@@ -301,6 +301,15 @@ vi.mock('../src/stores/auth', () => ({
   }),
 }))
 
+const routerMock = vi.hoisted(() => ({ replaced: [] as string[] }))
+vi.mock('vue-router', () => ({
+  useRouter: () => ({
+    replace: (path: string) => {
+      routerMock.replaced.push(path)
+    },
+  }),
+}))
+
 vi.mock('../src/utils/confirm', () => ({ confirmAction: vi.fn() }))
 vi.mock('../src/utils/notify', () => ({ notifyError: vi.fn(), notifySuccess: vi.fn(), notifyInfo: vi.fn() }))
 
@@ -511,6 +520,10 @@ const listReceiptsCall = () =>
 beforeEach(() => {
   vi.clearAllMocks()
   granted.clear()
+  // N21 起页面按权限裁剪 tab 与首屏加载：页面用例的公共前提是"读得动订单与收款行"，
+  // 各用例再按需补动作权限；无权限行为由下方"只有库存权限"用例单独覆盖。
+  granted.add(permissionKeys.ordersRead)
+  granted.add(permissionKeys.receiptsRead)
   vi.mocked(api.get).mockImplementation(async (path: string) => {
     if (path === '/admin/gpt-recharge/orders') {
       return { data: { data: fixtureOrders, pagination: { page: 1, page_size: 20, total: 2, total_page: 1 } } }
@@ -533,6 +546,35 @@ describe('gpt recharge admin page', () => {
     await flush()
     expect(api.get).toHaveBeenCalledWith('/admin/gpt-recharge/orders', expect.objectContaining({ params: expect.objectContaining({ page: 1, page_size: 20 }) }))
     expect(api.get).toHaveBeenCalledWith('/admin/gpt-recharge/receipts', expect.objectContaining({ params: expect.objectContaining({ page: 1, page_size: 20 }) }))
+  })
+
+  it('loads only the inventory view for an operations role that has inventory read alone', async () => {
+    granted.clear()
+    granted.add(permissionKeys.inventoryRead)
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === '') return { data: {} }
+      return { data: { data: [], pagination: { page: 1, page_size: 20, total: 0, total_page: 1 } } }
+    })
+    mountPage()
+    await nextTick()
+    await vi.waitFor(() => expect(api.get).toHaveBeenCalled())
+    const paths = [...api.get.mock.calls].map(([path]) => path)
+    expect(paths).not.toContain('/admin/gpt-recharge/orders')
+    expect(paths).not.toContain('/admin/gpt-recharge/receipts')
+    const tabLabels = [...root.querySelectorAll('button')].map((b) => b.textContent || '')
+    expect(tabLabels.some((label) => label.includes('admin.gptRecharge.tabs.orders'))).toBe(false)
+    expect(tabLabels.some((label) => label.includes('admin.gptRecharge.tabs.receipts'))).toBe(false)
+    expect(tabLabels.some((label) => label.includes('admin.gptRecharge.tabs.inventory'))).toBe(true)
+  })
+
+  it('bounces to /forbidden without any list request when no view permission is granted', async () => {
+    granted.clear()
+    routerMock.replaced.length = 0
+    mountPage()
+    await nextTick()
+    await nextTick()
+    expect(routerMock.replaced).toContain('/forbidden')
+    expect(api.get).not.toHaveBeenCalled()
   })
 
   it('passes status / contact / time filters through to the orders API', async () => {

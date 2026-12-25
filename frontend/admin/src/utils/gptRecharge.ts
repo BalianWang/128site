@@ -40,6 +40,34 @@ export const permissionKeys = {
 } as const
 
 /**
+ * 充值后台入口权限：订单查询或库存只读任一即可进入。
+ * 运营角色只持库存只读权限（后端 authz 种子），入口不能只认订单查询，
+ * 否则运营看不到菜单、进不了库存视图（缺陷 N21）。
+ */
+export const rechargeEntryPermissions = [permissionKeys.ordersRead, permissionKeys.inventoryRead] as const
+
+export type RechargeAdminTab = 'orders' | 'receipts' | 'inventory'
+
+/**
+ * 进页落在哪个 tab：优先订单列表，其次收款行，最后库存只读。
+ * 三个视图权限全无时返回 `null`——该账号本应被路由守卫拦在门外，
+ * 返回 null 让页面能明确处置（跳 /forbidden），而不是落在一个空 tab 上。
+ */
+export function resolveRechargeAdminTab(has: (key: string) => boolean): RechargeAdminTab | null {
+  if (has(permissionKeys.ordersRead)) return 'orders'
+  if (has(permissionKeys.receiptsRead)) return 'receipts'
+  if (has(permissionKeys.inventoryRead)) return 'inventory'
+  return null
+}
+
+/** tab 是否对该岗位可见：与后端权限键一一对应，隐藏只为减少无意义的 403。 */
+export function isRechargeAdminTabVisible(tab: RechargeAdminTab, has: (key: string) => boolean): boolean {
+  if (tab === 'orders') return has(permissionKeys.ordersRead)
+  if (tab === 'receipts') return has(permissionKeys.receiptsRead)
+  return has(permissionKeys.inventoryRead)
+}
+
+/**
  * 资金 / 审核动作的本地门禁：任务冻结时一律不放行；权限键需精确命中。
  * 后端会对同一动作二次复核，前端隐藏仅用于减少误操作。
  */

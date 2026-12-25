@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { canReverseReceipt, permissionKeys, validateReversalAmount } from './gptRecharge'
+import {
+  canReverseReceipt,
+  isRechargeAdminTabVisible,
+  permissionKeys,
+  rechargeEntryPermissions,
+  resolveRechargeAdminTab,
+  validateReversalAmount,
+} from './gptRecharge'
 
 describe('gptRecharge 权限键（缺陷 29：内部卡只读库存汇总）', () => {
   it('库存汇总权限键必须与后端 Casbin object 完全一致', () => {
@@ -37,5 +44,33 @@ describe('gptRecharge 冲正登记（缺陷 N07：扣回金额与重放核对）
     expect(validateReversalAmount({ amount: '100.01', original: '100' }).ok).toBe(false)
     expect(validateReversalAmount({ amount: '1.234', original: '100' }).ok).toBe(false)
     expect(validateReversalAmount({ amount: '', original: '100' }).ok).toBe(false)
+  })
+})
+
+describe('充值后台入口与视图裁剪（缺陷 N21：运营库存入口）', () => {
+  // 后端 internal/authz/bootstrap.go 运营角色种子：只有 /admin/gpt-recharge/inventory GET。
+  const operationsOnly = (key: string) => key === permissionKeys.inventoryRead
+  const superAdmin = () => true
+
+  it('入口按"订单查询或库存只读任一"放行，且不额外要求订单权限', () => {
+    expect([...rechargeEntryPermissions]).toEqual([permissionKeys.ordersRead, permissionKeys.inventoryRead])
+    expect(rechargeEntryPermissions.some((key) => operationsOnly(key))).toBe(true)
+  })
+
+  it('只有库存只读权限的运营直接落在库存视图，且订单/收款行 tab 不展示', () => {
+    expect(resolveRechargeAdminTab(operationsOnly)).toBe('inventory')
+    expect(isRechargeAdminTabVisible('orders', operationsOnly)).toBe(false)
+    expect(isRechargeAdminTabVisible('receipts', operationsOnly)).toBe(false)
+    expect(isRechargeAdminTabVisible('inventory', operationsOnly)).toBe(true)
+  })
+
+  it('三个视图权限全无时返回 null，交由页面兜底而不是落空 tab', () => {
+    expect(resolveRechargeAdminTab(() => false)).toBeNull()
+  })
+
+  it('有订单查询权限的岗位仍按订单 → 收款行 → 库存的顺序落位', () => {
+    expect(resolveRechargeAdminTab(superAdmin)).toBe('orders')
+    const receiptsOnly = (key: string) => key === permissionKeys.receiptsRead || key === permissionKeys.inventoryRead
+    expect(resolveRechargeAdminTab(receiptsOnly)).toBe('receipts')
   })
 })

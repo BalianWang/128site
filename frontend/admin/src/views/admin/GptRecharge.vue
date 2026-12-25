@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { gptRechargeAPI, type RechargeInventoryRow, type RechargeReceiptItem, type RechargeTaskItem } from '@/api/gptRecharge'
 import { adminAPI } from '@/api/admin'
@@ -15,12 +16,15 @@ import {
   canConfirmRefund,
   canResolveUnpaid,
   canReverseReceipt,
+  isRechargeAdminTabVisible,
   isSettleEligible,
   permissionKeys,
+  resolveRechargeAdminTab,
   toRfc3339,
   validateRechargeProof,
   validateReversalAmount,
   validateUnpaidResolution,
+  type RechargeAdminTab,
 } from '@/utils/gptRecharge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -35,6 +39,7 @@ import { Label } from '@/components/ui/label'
 
 const auth = useAdminAuthStore()
 const { t } = useI18n()
+const router = useRouter()
 
 const can = (key: string) => auth.hasPermission(key)
 
@@ -47,7 +52,13 @@ const orders = ref<RechargeTaskItem[]>([])
 const receipts = ref<RechargeReceiptItem[]>([])
 const ordersPagination = ref({ page: 1, page_size: 20, total: 0, total_page: 1 })
 const receiptsPagination = ref({ page: 1, page_size: 20, total: 0, total_page: 1 })
-const activeTab = ref<'orders' | 'receipts' | 'inventory'>('orders')
+// 运营只持库存只读权限时，页面直接落在库存视图：默认停在无权限的订单页只会
+// 让运营看到一串 403（缺陷 N21）。判据与菜单/路由守卫共用同一组权限键。
+const canReadOrders = isRechargeAdminTabVisible('orders', can)
+const canReadReceipts = isRechargeAdminTabVisible('receipts', can)
+const canReadInventory = isRechargeAdminTabVisible('inventory', can)
+const initialTab = resolveRechargeAdminTab(can)
+const activeTab = ref<RechargeAdminTab | null>(initialTab)
 const pageError = ref('')
 
 const orderFilters = reactive({ status: '', contact: '', created_from: '', created_to: '' })
@@ -458,8 +469,26 @@ const dispositionLabel = (disposition: string) =>
   t(`admin.gptRecharge.disposition.${disposition}`)
 
 onMounted(() => {
-  fetchOrders()
-  fetchReceipts()
+  // 三个视图权限全无：路由守卫本应拦住，这里兜底回到 /forbidden，
+  // 避免停在一个没有任何 tab 的空页面上（复审 O1）。
+  if (!initialTab) {
+    void router.replace('/forbidden')
+    return
+  }
+  // 只拉有权限的数据：无权限的列表请求会 403，把无关错误顶到页面顶部。
+  if (canReadOrders) {
+    fetchOrders()
+  } else {
+    loadingOrders.value = false
+  }
+  if (canReadReceipts) {
+    fetchReceipts()
+  } else {
+    loadingReceipts.value = false
+  }
+  if (activeTab.value === 'inventory' && canReadInventory) {
+    void openInventoryTab()
+  }
 })
 </script>
 
@@ -474,6 +503,7 @@ onMounted(() => {
 
     <div class="flex gap-2 border-b border-border">
       <button
+        v-if="canReadOrders"
         type="button"
         class="border-b-2 px-3 py-2 text-sm"
         :class="activeTab === 'orders' ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground'"
@@ -482,6 +512,7 @@ onMounted(() => {
         {{ t('admin.gptRecharge.tabs.orders') }}
       </button>
       <button
+        v-if="canReadReceipts"
         type="button"
         class="border-b-2 px-3 py-2 text-sm"
         :class="activeTab === 'receipts' ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground'"
@@ -490,7 +521,7 @@ onMounted(() => {
         {{ t('admin.gptRecharge.tabs.receipts') }}
       </button>
       <button
-        v-if="can(permissionKeys.inventoryRead)"
+        v-if="canReadInventory"
         type="button"
         class="border-b-2 px-3 py-2 text-sm"
         :class="activeTab === 'inventory' ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground'"

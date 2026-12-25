@@ -185,6 +185,18 @@ export const useAdminAuthStore = defineStore('adminAuth', {
       })
     },
 
+    /**
+     * 任一权限命中即通过：同一个页面可能被多种岗位使用（例如充值后台同时服务
+     * "订单查询"与"库存只读"两个权限），菜单与路由守卫都按"任一"放行。
+     */
+    hasAnyPermission(permissions?: Array<string | undefined>) {
+      const required = (permissions || []).filter((item): item is string => Boolean(item))
+      if (required.length === 0) {
+        return true
+      }
+      return required.some((item) => this.hasPermission(item))
+    },
+
     clearAuthzCache() {
       this.isSuper = false
       this.roles = []

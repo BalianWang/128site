@@ -174,6 +174,11 @@ interface FakeHttpOptions {
   writeFailures?: Array<Error | undefined>
   /** 浏览器会话令牌；缺省按调用序号签发，模拟服务端重签。 */
   csrfTokens?: string[]
+  /**
+   * 按端点注入写失败（缺陷 N21）：传入的对象按引用读取，
+   * 用例中途 delete 某个键即可模拟"重试时后端恢复"。
+   */
+  pathWriteErrors?: Record<string, any>
 }
 
 const makeFakeHttp = (opts: FakeHttpOptions = {}) => {
@@ -214,6 +219,8 @@ const makeFakeHttp = (opts: FakeHttpOptions = {}) => {
       const failure = opts.writeFailures?.[writeAttempts]
       writeAttempts += 1
       if (failure) throw failure
+      const pathFailure = opts.pathWriteErrors?.[path]
+      if (pathFailure) throw pathFailure
       if (opts.recoverError && path === '/gpt-recharge/recover') throw opts.recoverError
       if (path === '/gpt-recharge/recover') return { data: { data: opts.recoverData ?? {} } }
       if (path.endsWith('/recovery-code')) return { data: { data: { recovery_code: 'RC-128' } } }
@@ -358,6 +365,7 @@ const makeOrderStore = (opts: {
   orderError?: any
   recoverData?: any
   recoverError?: any
+  pathWriteErrors?: Record<string, any>
 } = {}) => {
   const intervalCalls: Array<{ ms: number }> = []
   const { api, calls } = makeFakeHttp({
@@ -365,6 +373,7 @@ const makeOrderStore = (opts: {
     orderError: opts.orderError,
     recoverData: opts.recoverData,
     recoverError: opts.recoverError,
+    pathWriteErrors: opts.pathWriteErrors,
   })
   const timers = {
     setInterval: (cb: () => void, ms: number) => {
@@ -551,6 +560,104 @@ test('确认授权 / 换号后清空一次性找回码，不残留', async () =>
   assert.ok(store.recoveryCode.value.length > 0)
   await store.handleChangeAccount()
   assert.equal(store.recoveryCode.value, '')
+})
+
+// ---------------------------------------------------------------------------
+// 缺陷 N21：详情态下买家动作失败必须有可见回执 + 重试出口
+// ---------------------------------------------------------------------------
+
+const DETAIL_QUERY = { biz_type: 'gpt_recharge', order_no: 'R2026001' }
+
+test('支付失败：详情态给出动作级提示并可原动作重试，不吞成整页错误', async () => {
+  const payPath = '/gpt-recharge/orders/R2026001/pay'
+  const failures: Record<string, any> = { [payPath]: Object.assign(new Error('upstream down'), { status: 502 }) }
+  const payable = { ...SUMMARY, allowed_actions: ['pay', 'recheck'] }
+  const { store, calls } = makeOrderStore({ query: DETAIL_QUERY, orderData: payable, pathWriteErrors: failures })
+  store.init()
+  await tick()
+  assert.equal(store.viewState.value, 'detail')
+
+  await store.handlePay()
+  // 详情仍可见（不退回 error 整页），失败原因落在动作级字段上
+  assert.equal(store.viewState.value, 'detail')
+  assert.equal(store.error.value, '')
+  assert.equal(store.actionError.value, 'upstream down')
+  assert.equal(store.lastFailedAction.value, 'pay')
+
+  // 后端恢复后重试同一条动作：提示清空、请求再次发出
+  delete failures[payPath]
+  const before = calls.filter((c) => c.path === payPath).length
+  await store.retryLastAction()
+  assert.equal(store.actionError.value, '')
+  assert.equal(store.lastFailedAction.value, '')
+  assert.equal(calls.filter((c) => c.path === payPath).length, before + 1)
+})
+
+test('重试前重查授权：动作已撤销时给出"不可用"而不是再打一次无效写请求', async () => {
+  const payPath = '/gpt-recharge/orders/R2026001/pay'
+  const failures: Record<string, any> = { [payPath]: Object.assign(new Error('upstream down'), { status: 502 }) }
+  const { store, calls } = makeOrderStore({
+    query: DETAIL_QUERY,
+    orderData: { ...SUMMARY, allowed_actions: ['pay', 'recheck'] },
+    pathWriteErrors: failures,
+  })
+  store.init()
+  await tick()
+  await store.handlePay()
+  assert.equal(store.lastFailedAction.value, 'pay')
+
+  // 模拟后端在两次尝试之间撤销了 pay 动作（轮询刷新把 allowed_actions 换掉）
+  store.order.value = { ...store.order.value, allowed_actions: ['recheck'] } as any
+  delete failures[payPath]
+  const before = calls.filter((c) => c.path === payPath).length
+  await store.retryLastAction()
+  assert.equal(calls.filter((c) => c.path === payPath).length, before)
+  assert.equal(store.actionError.value, 'gptRecharge.actionUnavailable')
+  assert.equal(store.lastFailedAction.value, '')
+})
+
+test('重新查询 / 发找回码 / 更换账号失败同样落到动作级提示', async () => {
+  const paths = {
+    recheck: '/gpt-recharge/orders/R2026001/recheck',
+    issue_recovery_code: '/gpt-recharge/orders/R2026001/recovery-code',
+    change_account: '/gpt-recharge/orders/R2026001/change-account',
+  }
+  const failures: Record<string, any> = {
+    [paths.recheck]: Object.assign(new Error('recheck failed'), { status: 503 }),
+    [paths.issue_recovery_code]: Object.assign(new Error('code failed'), { status: 429 }),
+    [paths.change_account]: Object.assign(new Error('change failed'), { status: 500 }),
+  }
+  const { store } = makeOrderStore({ query: DETAIL_QUERY, orderData: AUTH_SUMMARY, pathWriteErrors: failures })
+  store.init()
+  await tick()
+
+  await store.handleRecheck()
+  assert.equal(store.actionError.value, 'recheck failed')
+  assert.equal(store.lastFailedAction.value, 'recheck')
+  assert.equal(store.error.value, '')
+
+  await store.handleIssueRecoveryCode()
+  // 429 走统一错误话术，说明动作级提示复用了同一套错误解析
+  assert.equal(store.actionError.value, 'gptRecharge.errors.rateLimited')
+  assert.equal(store.lastFailedAction.value, 'issue_recovery_code')
+
+  await store.handleChangeAccount()
+  assert.equal(store.actionError.value, 'change failed')
+  assert.equal(store.lastFailedAction.value, 'change_account')
+
+  // 换动作时旧提示不残留
+  delete failures[paths.change_account]
+  await store.handleChangeAccount()
+  assert.equal(store.actionError.value, '')
+})
+
+test('订单详情页把动作级提示渲染出来并接重试出口', () => {
+  const pageSrc = readFileSync(join(srcRoot, 'views/RechargeOrder.vue'), 'utf8')
+  assert.match(pageSrc, /v-if="actionError"/)
+  assert.match(pageSrc, /@click="retryLastAction"/)
+  // 动作已撤销时（lastFailedAction 被清空）不渲染重试按钮，避免点了没反应
+  assert.match(pageSrc, /v-if="lastFailedAction"/)
+  assert.match(pageSrc, /t\('gptRecharge\.actionRetry'\)/)
 })
 
 // ---------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAdminAuthStore } from '@/stores/auth'
 import { ADMIN_BASE } from '@/utils/adminBase'
+import { rechargeEntryPermissions } from '@/utils/gptRecharge'
 
 const routes = [
   {
@@ -88,7 +89,9 @@ const routes = [
         path: 'gpt-recharge',
         name: 'gpt-recharge',
         component: () => import('@/views/admin/GptRecharge.vue'),
-        meta: { permission: 'GET:/admin/gpt-recharge/orders' },
+        // 运营只持库存只读权限：进页按"订单查询或库存只读任一"，页内再按权限裁视图
+        // （缺陷 N21）。不为了入口去扩大订单或财务权限。
+        meta: { permission: [...rechargeEntryPermissions] },
       },
       {
         path: 'payments',
@@ -437,8 +440,13 @@ router.beforeEach(async (to) => {
     }
   }
 
-  const requiredPermission = typeof to.meta.permission === 'string' ? to.meta.permission : ''
-  if (requiredPermission && !authStore.hasPermission(requiredPermission)) {
+  const rawPermission = to.meta.permission
+  const requiredPermissions = Array.isArray(rawPermission)
+    ? rawPermission.filter((item): item is string => typeof item === 'string')
+    : typeof rawPermission === 'string'
+      ? [rawPermission]
+      : []
+  if (requiredPermissions.length > 0 && !requiredPermissions.some((item) => authStore.hasPermission(item))) {
     if (to.path !== '/forbidden') {
       return {
         path: '/forbidden',
