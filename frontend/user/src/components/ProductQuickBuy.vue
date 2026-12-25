@@ -302,6 +302,7 @@
             </div>
             <div v-else class="flex gap-3">
               <Button
+                v-if="siteModules.cart"
                 variant="secondary"
                 :disabled="!canPurchase"
                 class="flex-1 py-3 h-auto min-h-[44px] rounded-xl text-sm font-semibold gap-1.5"
@@ -339,6 +340,7 @@ import { getFirstImageUrl, getImageUrl } from '../utils/image'
 import { normalizeSkuId, buildSkuDisplayText } from '../utils/sku'
 import { normalizeAutoStock, resolveSkuAvailableStock, resolveSkuStockDisplay, type PublicStockDisplay } from '../utils/publicStock'
 import { useLocalized, useProductLabels } from '../composables/useProduct'
+import { siteModules } from '../composables/useNavConfig'
 import { toast } from '../composables/useToast'
 import { X, Image as ImageIcon, Tag, Minus, Plus, ShoppingCart } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'

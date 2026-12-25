@@ -34,8 +34,8 @@
 
       <!-- Right Side Actions -->
       <div class="flex items-center shrink-0 space-x-2 lg:space-x-4">
-        <!-- Cart (desktop only, mobile has bottom nav) -->
-        <Button as-child variant="ghost" size="sm" class="hidden lg:flex relative gap-2 text-muted-foreground">
+        <!-- Cart（桌面端；移动端在底部标签，已随 siteModules.cart 一并关闭） -->
+        <Button v-if="siteModules.cart" as-child variant="ghost" size="sm" class="hidden lg:flex relative gap-2 text-muted-foreground">
           <router-link to="/cart">
             <ShoppingCart class="w-4 h-4 shrink-0" />
             <span class="text-xs font-medium">{{ t('navbar.cart') }}</span>
@@ -207,7 +207,7 @@ import { useCartStore } from '../stores/cart'
 import { useUserAuthStore } from '../stores/userAuth'
 import { useTheme } from '../utils/theme'
 import { getImageUrl } from '../utils/image'
-import { useNavConfig } from '../composables/useNavConfig'
+import { useNavConfig, siteModules } from '../composables/useNavConfig'
 import {
   Sun, Moon, ShoppingCart, ClipboardList, LogIn, User, LogOut, Languages,
   EllipsisVertical, X,

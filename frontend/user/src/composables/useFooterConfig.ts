@@ -1,7 +1,7 @@
 import { computed, type Component } from 'vue'
 import { Bell, Home, Info, LayoutGrid, Newspaper } from 'lucide-vue-next'
 import { useAppStore } from '../stores/app'
-import { useNavConfig } from './useNavConfig'
+import { useNavConfig, siteModules } from './useNavConfig'
 import { getImageUrl } from '../utils/image'
 import { getLocalizedText } from '../utils/resellerSiteConfig'
 
@@ -71,7 +71,7 @@ export const useFooterConfig = (options: UseFooterConfigOptions = {}) => {
 
   const quickLinks = computed<FooterQuickLink[]>(() => {
     const items: FooterQuickLink[] = [{ path: '/', label: 'nav.home', icon: Home }]
-    if (!isListMode.value) {
+    if (siteModules.products && !isListMode.value) {
       items.push({ path: '/products', label: 'nav.products', icon: LayoutGrid })
     }
     if (blogEnabled.value) {

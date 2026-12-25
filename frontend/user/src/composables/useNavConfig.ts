@@ -16,6 +16,20 @@ import { getLocalizedText } from '../utils/resellerSiteConfig'
  * 一律用这个 composable，不要再抄一遍解析逻辑。
  */
 
+/**
+ * 站点在售模块开关（前端硬编码，非后台配置）。
+ *
+ * 关闭只隐藏**导航入口**（顶栏、页脚、移动端底部标签），路由与页面一律保留：
+ * 收藏夹、分享链接、下单后的返回路径仍然可用，不会 404。要彻底下线模块，
+ * 那是路由层的事，不在这里顺手删。
+ */
+export const siteModules = {
+    /** 商品中心（/products） */
+    products: false,
+    /** 购物车（/cart） */
+    cart: false,
+} as const
+
 export interface NavItem {
     key: string
     path: string
@@ -128,7 +142,7 @@ export const useNavConfig = () => {
         const items: NavItem[] = [
             { key: 'home', path: '/', label: t('nav.home'), icon: Home, type: 'route', target: '_self' },
         ]
-        if (!isListMode.value) {
+        if (siteModules.products && !isListMode.value) {
             items.push({ key: 'products', path: '/products', label: t('nav.products'), icon: LayoutGrid, type: 'route', target: '_self' })
         }
         items.push(...builtinNavItems.value, ...customNavItems.value)

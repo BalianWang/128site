@@ -177,8 +177,8 @@
               <Button v-if="requiresLogin" size="xl" class="w-full" @click="goLogin">
                 {{ t('productDetail.loginToBuy') }}
               </Button>
-              <div v-else class="grid grid-cols-2 gap-3">
-                <Button variant="outline" size="xl" :disabled="!canPurchase" @click="addToCart">
+              <div v-else :class="siteModules.cart ? 'grid grid-cols-2 gap-3' : 'grid gap-3'">
+                <Button v-if="siteModules.cart" variant="outline" size="xl" :disabled="!canPurchase" @click="addToCart">
                   <ShoppingCart />
                   {{ t('productDetail.addToCart') }}
                 </Button>
@@ -288,6 +288,7 @@ import ProductStage from '../components/product/ProductStage.vue'
 import { resolveDetailPrice } from '../utils/detailPrice'
 import ProductMobileBar from '../components/product/ProductMobileBar.vue'
 import BreadcrumbNav from '../components/BreadcrumbNav.vue'
+import { siteModules } from '../composables/useNavConfig'
 import EmptyState from '../components/EmptyState.vue'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
