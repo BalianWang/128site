@@ -1,21 +1,33 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { join } from 'node:path'
-import { readSource as read, walkVue } from './helpers/fsWalk.ts'
+import { classicVue as allClassicVue, readSource as read, srcDir, walkTs } from './helpers/fsWalk.ts'
 
 // templates / reseller 仍在使用自己的调色板；views/Recharge* 属于另一分支
 const ALLOW = [/(^|\/)(templates|reseller)(\/|$)/, /\/views\/Recharge/]
 const PALETTE = /(?:text|bg|border|from|to|via|ring|divide|decoration|fill|stroke|outline)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-\d{2,3}\b/
 
-const classicVue = () => {
-  const root = new URL('../src/', import.meta.url).pathname
-  return [...walkVue(join(root, 'views')), ...walkVue(join(root, 'components'))]
-    .filter((f) => !ALLOW.some((re) => re.test(f)))
-}
+const classicVue = () => allClassicVue().filter((f) => !ALLOW.some((re) => re.test(f)))
+
+/**
+ * 调色板也可能藏在 composables / utils 里（库存徽章就是这样漏出去的），
+ * 所以颜色守卫必须扫到它们，而不只是 .vue。
+ */
+const classicSources = () => [
+  ...classicVue(),
+  ...walkTs(join(srcDir(), 'composables')),
+  ...walkTs(join(srcDir(), 'utils')),
+].filter((f) => !ALLOW.some((re) => re.test(f)))
 
 test('classic surfaces speak in tokens, not the tailwind palette', () => {
-  const offenders = classicVue().filter((f) => PALETTE.test(read(f)))
+  const offenders = classicSources().filter((f) => PALETTE.test(read(f)))
   assert.deepEqual(offenders, [])
+})
+
+test('the color scan really covers composables and utils', () => {
+  const scanned = classicSources()
+  assert.ok(scanned.some((f) => /\/composables\/useProductDetail\.ts$/.test(f)), 'composables missing from the palette sweep')
+  assert.ok(scanned.some((f) => /\/utils\/money\.ts$/.test(f)), 'utils missing from the palette sweep')
 })
 
 test('no hue-derived placeholder survived the cover-art migration', () => {

@@ -1,16 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { join } from 'node:path'
-import { readSource as read, walkVue } from './helpers/fsWalk.ts'
+import { classicVue as allClassicVue, readSource as read } from './helpers/fsWalk.ts'
 
 // templates / reseller 不在 classic 范围；views/Recharge* 属于另一分支
 const ALLOW = [/(^|\/)(templates|reseller)(\/|$)/, /\/views\/Recharge/]
 
-const classicVue = () => {
-  const root = new URL('../src/', import.meta.url).pathname
-  return [...walkVue(join(root, 'views')), ...walkVue(join(root, 'components'))]
-    .filter((f) => !ALLOW.some((re) => re.test(f)))
-}
+const classicVue = () => allClassicVue().filter((f) => !ALLOW.some((re) => re.test(f)))
 
 test('classic code carries no ad-hoc tracking utilities', () => {
   // 前面带 : 的是 [.vault-tokens_&]:tracking-wider 这类模板作用域规则，必须保留

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { join } from 'node:path'
-import { readSource as read, walkVue } from './helpers/fsWalk.ts'
+import { readSource as read, srcDir, walkVue } from './helpers/fsWalk.ts'
 
 const css = read(new URL('../src/style.css', import.meta.url))
 
@@ -132,11 +132,67 @@ test('html background follows the classic theme', () => {
 })
 
 test('classic views and components have no oversized radius left', () => {
-  const root = new URL('../src/', import.meta.url).pathname
+  const root = srcDir()
   // 白名单只有一类：views/Recharge* 属于另一分支（wigo/gpt-recharge）在改的页面，本分支不碰
   const whitelist: RegExp[] = [/\/views\/Recharge/]
   const offenders = [...walkVue(join(root, 'views')), ...walkVue(join(root, 'components'))]
     .filter((f) => !whitelist.some((re) => re.test(f)))
     .filter((f) => /rounded(-[trbl]{1,2})?-\[(1[6-9]|2[0-9]|3[0-9])px\]/.test(read(f)))
   assert.deepEqual(offenders, [])
+})
+
+const GEOMETRY_TOKEN = /^--ui-(?:radius|leading)-|^--ui-section-gap$/
+const tokenNames = (mode: 'light' | 'dark'): string[] =>
+  [...block(mode).matchAll(/(--[\w-]+)\s*:/g)].map((m) => m[1])
+
+test('dark block declares every colour token the light block has', () => {
+  // 只断言 3 个令牌曾让暗色漏键静默通过；这里要求：亮色的每个颜色令牌暗色都必须重声明
+  const light = tokenNames('light').filter((k) => !GEOMETRY_TOKEN.test(k))
+  const dark = new Set(tokenNames('dark'))
+  assert.deepEqual(light.filter((k) => !dark.has(k)), [], 'dark block is missing a colour token')
+  assert.ok(light.length >= 34, 'light block lost colour tokens')
+})
+
+test('geometry and type scale stay mode-independent', () => {
+  // 几何/字号阶梯与明暗无关：暗色块刻意不重复，靠亮色块的选择器在 .dark 下继续命中
+  const dark = new Set(tokenNames('dark'))
+  for (const key of tokenNames('light').filter((k) => GEOMETRY_TOKEN.test(k))) {
+    assert.ok(!dark.has(key), `${key} must not be duplicated in the dark block`)
+  }
+})
+
+test('dark block carries the derived inversion values, not placeholders', () => {
+  const dark = block('dark')
+  for (const [token, value] of Object.entries({
+    '--ui-bg-page': '#0a0a0b',
+    '--ui-bg-elevated': '#141416',
+    '--ui-text-primary': '#f4f4f5',
+    '--ui-text-secondary': '#c9c9cf',
+    '--ui-text-muted': '#8f8f98',
+    '--ui-text-disabled': '#5f5f68',
+    '--ui-border': 'rgba(255, 255, 255, 0.1)',
+    '--ui-border-control': '#6b6b73',
+    '--ui-accent': '#f5f5f7',
+    '--ui-focus-ring': '#60a5fa',
+    '--ui-success': '#3ccb7f',
+    '--ui-warning': '#f5a524',
+    '--ui-danger': '#ff6b5e',
+    '--ui-info': '#84adff',
+    '--ui-price-primary': '#f4f4f5',
+    '--ui-price-promotion': '#ff8a65',
+    '--ui-price-original': '#8f8f98',
+  })) {
+    assert.match(dark, new RegExp(`${token}:\\s*${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')};`), `${token} wrong in dark block`)
+  }
+  assert.match(dark, /--ui-danger-soft:\s*rgba\(255, 107, 94, 0\.16\);/)
+  assert.match(dark, /--ui-warning-soft:\s*rgba\(245, 165, 36, 0\.16\);/)
+})
+
+test('dark text and control pairs also meet WCAG AA / 3:1', () => {
+  assert.ok(contrast('#f4f4f5', '#0a0a0b') >= 12)
+  assert.ok(contrast('#c9c9cf', '#0a0a0b') >= 7)
+  assert.ok(contrast('#8f8f98', '#0a0a0b') >= 4.5)
+  assert.ok(contrast('#ff6b5e', '#0a0a0b') >= 4.5)
+  assert.ok(contrast('#ff8a65', '#0a0a0b') >= 4.5)
+  assert.ok(contrast('#6b6b73', '#0a0a0b') >= 3)
 })
