@@ -48,7 +48,7 @@
           </div>
         </div>
 
-        <aside v-if="showNewsPanel && leadPost" class="theme-float hidden flex-col overflow-hidden rounded-[28px] bg-card p-5 pb-3 lg:col-span-4 lg:flex lg:h-80">
+        <aside v-if="showNewsPanel && leadPost" class="theme-float hidden flex-col overflow-hidden rounded-[6px] bg-card p-5 pb-3 lg:col-span-4 lg:flex lg:h-80">
           <h2 class="flex items-center justify-between gap-3 px-1 text-[17px] font-bold">
             {{ t('home.latest.title') }}
             <span class="flex gap-1.5">
@@ -121,7 +121,7 @@
           <article
             v-for="post in posts"
             :key="post.id"
-            class="theme-float group flex cursor-pointer flex-col rounded-[22px] bg-card p-5"
+            class="theme-float group flex cursor-pointer flex-col rounded-[6px] bg-card p-5"
             @click="goToPost(post.slug)"
           >
             <div class="mb-2 text-xs text-muted-foreground">{{ formatDate(post.published_at) }}</div>
@@ -204,7 +204,7 @@ const showNewsPanel = computed(() => latestSectionVisible.value && posts.value.l
 const leadPost = computed(() => posts.value[0])
 const postTypeIcon = (post: { type?: string }) => (post.type === 'notice' ? Bell : Newspaper)
 const postTypeLabel = (post: { type?: string }) => (post.type === 'notice' ? t('nav.notice') : t('nav.blog'))
-const bannerSizeClass = 'h-48 rounded-[22px] md:h-64 md:rounded-[28px] lg:h-80'
+const bannerSizeClass = 'h-48 rounded-[6px] md:h-64 md:rounded-[6px] lg:h-80'
 
 // ==================== SEO ====================
 const route = useRoute()

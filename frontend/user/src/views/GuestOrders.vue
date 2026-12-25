@@ -9,7 +9,7 @@
         <p class="text-muted-foreground text-sm">{{ t('guestOrders.subtitle') }}</p>
       </div>
 
-      <div class="theme-float rounded-[22px] bg-card p-5 md:p-6 mb-8">
+      <div class="theme-float rounded-[6px] bg-card p-5 md:p-6 mb-8">
         <div v-if="hasSavedAuth"
           class="mb-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3 text-xs text-muted-foreground rounded-2xl bg-secondary/60 px-4 py-3">
           <span>{{ t('guestOrders.savedHint', { email: savedAuth.email || '-' }) }}</span>
@@ -40,7 +40,7 @@
 
       <div v-else class="space-y-4">
         <div v-for="order in orders" :key="order.order_no"
-          class="theme-float rounded-[22px] bg-card p-5 md:p-6 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+          class="theme-float rounded-[6px] bg-card p-5 md:p-6 flex flex-col md:flex-row md:items-center md:justify-between gap-4">
           <div>
             <div class="text-xs text-muted-foreground">{{ t('orders.orderNo') }}：{{ order.order_no }}</div>
             <div class="text-lg font-bold text-foreground mt-1">{{ formatMoney(order.total_amount,

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { readSource as read } from './helpers/fsWalk.ts'
+import { join } from 'node:path'
+import { readSource as read, walkVue } from './helpers/fsWalk.ts'
 
 const css = read(new URL('../src/style.css', import.meta.url))
 
@@ -128,4 +129,14 @@ test('dead editorial leftovers are removed', () => {
 
 test('html background follows the classic theme', () => {
   assert.match(css, /html:has\(body:not\(\.vault-tokens\):not\(\.atelier-tokens\)\)\s*\{[^}]*background-color:\s*#ffffff;/)
+})
+
+test('classic views and components have no oversized radius left', () => {
+  const root = new URL('../src/', import.meta.url).pathname
+  // 白名单只有一类：views/Recharge* 属于另一分支（wigo/gpt-recharge）在改的页面，本分支不碰
+  const whitelist: RegExp[] = [/\/views\/Recharge/]
+  const offenders = [...walkVue(join(root, 'views')), ...walkVue(join(root, 'components'))]
+    .filter((f) => !whitelist.some((re) => re.test(f)))
+    .filter((f) => /rounded(-[trbl]{1,2})?-\[(1[6-9]|2[0-9]|3[0-9])px\]/.test(read(f)))
+  assert.deepEqual(offenders, [])
 })

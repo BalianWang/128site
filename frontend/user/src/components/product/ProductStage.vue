@@ -2,7 +2,7 @@
   <div>
     <!-- 与商品卡同一套语言：同图虚化做底，原图浮在上面；无图时用首字母占位 -->
     <div
-      class="relative flex aspect-[4/3] items-center justify-center overflow-hidden rounded-[22px] p-6 md:rounded-[28px] md:p-12"
+      class="relative flex aspect-[4/3] items-center justify-center overflow-hidden rounded-[6px] p-6 md:rounded-[6px] md:p-12"
       :class="shownImage ? 'bg-muted' : 'bg-[hsl(var(--h)_62%_94%)] dark:bg-[hsl(var(--h)_32%_17%)]'"
       :style="{ '--h': hue }"
       @touchstart.passive="onTouchStart"
@@ -70,6 +70,7 @@ const onTouchEnd = (e: TouchEvent) => {
 </script>
 
 <style scoped>
+/* 商品主图的投影属于图片自身层次（不是 chrome），保留一层柔影 */
 .stage-tile {
   box-shadow: 0 2px 4px rgba(0, 0, 0, 0.06), 0 24px 48px -20px rgba(0, 0, 0, 0.35);
 }

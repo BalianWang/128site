@@ -1,7 +1,7 @@
 <template>
   <div class="min-h-screen bg-background pb-16 pt-24 text-foreground">
     <div class="container mx-auto px-4">
-      <div class="theme-float mx-auto max-w-2xl rounded-[22px] bg-card p-6 text-center md:rounded-[28px] md:p-12">
+      <div class="theme-float mx-auto max-w-2xl rounded-[6px] bg-card p-6 text-center md:rounded-[6px] md:p-12">
         <p class="text-7xl font-bold tracking-tighter tabular-nums md:text-8xl">404</p>
         <h1 class="mt-4 text-2xl font-bold tracking-tight md:text-[28px]">
           {{ t('notFoundPage.title') }}

@@ -3,7 +3,7 @@
     <div class="container mx-auto max-w-3xl px-4">
       <div v-if="loading" class="space-y-5">
         <div class="theme-skeleton h-5 w-1/3 rounded"></div>
-        <div class="theme-skeleton h-96 rounded-[22px]"></div>
+        <div class="theme-skeleton h-96 rounded-[6px]"></div>
       </div>
 
       <article v-else-if="post">
@@ -15,7 +15,7 @@
           <span class="min-w-0 truncate text-foreground">{{ getLocalizedText(post.title) }}</span>
         </nav>
 
-        <div class="theme-float rounded-[22px] bg-card p-5 md:rounded-[28px] md:p-10">
+        <div class="theme-float rounded-[6px] bg-card p-5 md:rounded-[6px] md:p-10">
           <header>
             <p class="flex items-center gap-2 text-[13px] text-muted-foreground">
               <span class="rounded-full bg-secondary px-2.5 py-0.5 font-medium text-foreground">{{ post.type === 'blog' ? t('nav.blog') : t('nav.notice') }}</span>
@@ -66,7 +66,7 @@
         </div>
       </article>
 
-      <div v-else class="theme-float rounded-[22px] bg-card px-6 py-20 text-center">
+      <div v-else class="theme-float rounded-[6px] bg-card px-6 py-20 text-center">
         <AlertCircle class="mx-auto mb-5 h-14 w-14 text-muted-foreground" :stroke-width="1.5" />
         <p class="mb-6 text-lg text-muted-foreground">{{ t('blogDetail.notFound') }}</p>
         <Button as-child class="h-11 rounded-full bg-foreground px-6 font-semibold text-background hover:bg-foreground/85">

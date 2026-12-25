@@ -7,7 +7,7 @@
         </router-link>
       </div>
 
-      <div class="theme-float rounded-[22px] bg-card p-6 sm:rounded-[28px] sm:p-9">
+      <div class="theme-float rounded-[6px] bg-card p-6 sm:rounded-[6px] sm:p-9">
         <div class="mb-7">
           <p class="text-[13px] font-semibold text-muted-foreground">{{ brandSiteName }}</p>
           <h1 class="mt-2 text-[28px] font-bold leading-tight tracking-tight">{{ t('auth.forgot.title') }}</h1>

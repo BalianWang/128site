@@ -64,7 +64,7 @@
           </section>
 
           <CheckoutManualForm
-            class="theme-float rounded-[22px]! border-0!"
+            class="theme-float rounded-[6px]! border-0!"
             :manual-form-products="manualFormProducts"
             v-model="manualFormData"
             :submit-attempted="submitAttempted"
@@ -132,7 +132,7 @@
           </section>
         </div>
 
-        <aside class="theme-float h-fit rounded-[22px] bg-card p-5 md:rounded-[28px] md:p-6 lg:sticky lg:top-24 lg:col-span-5">
+        <aside class="theme-float h-fit rounded-[6px] bg-card p-5 md:rounded-[6px] md:p-6 lg:sticky lg:top-24 lg:col-span-5">
           <h2 :class="panelTitle">{{ t('checkout.submitTitle') }}</h2>
 
           <!-- 没有金额的优惠行不占位 -->
@@ -274,7 +274,7 @@ import { useCheckout } from '../composables/useCheckout'
 
 const { t } = useI18n()
 
-const panel = 'theme-float rounded-[22px] bg-card p-5 md:p-6'
+const panel = 'theme-float rounded-[6px] bg-card p-5 md:p-6'
 const panelTitle = 'text-[17px] font-bold'
 
 const {

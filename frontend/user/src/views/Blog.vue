@@ -28,7 +28,7 @@
       </div>
 
       <div v-if="loading" class="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
-        <div v-for="i in 6" :key="i" class="theme-skeleton h-[280px] rounded-[22px]"></div>
+        <div v-for="i in 6" :key="i" class="theme-skeleton h-[280px] rounded-[6px]"></div>
       </div>
 
       <div v-else-if="posts.length > 0">
@@ -37,7 +37,7 @@
           <article
             v-for="(post, index) in posts"
             :key="post.id"
-            class="post-card theme-float group flex cursor-pointer flex-col rounded-[22px] bg-card p-2"
+            class="post-card theme-float group flex cursor-pointer flex-col rounded-[6px] bg-card p-2"
             :class="index === 0 && 'md:col-span-2 md:flex-row'"
             @click="goToPost(post.slug)"
           >

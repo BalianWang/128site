@@ -26,7 +26,7 @@
           <article
             v-for="item in cartItems"
             :key="cartItemKey(item)"
-            class="theme-float flex gap-3 rounded-[22px] bg-card p-3 md:gap-5 md:p-4"
+            class="theme-float flex gap-3 rounded-[6px] bg-card p-3 md:gap-5 md:p-4"
           >
             <router-link :to="`/products/${item.slug}`" class="h-20 w-20 shrink-0 overflow-hidden rounded-2xl bg-secondary md:h-24 md:w-24" tabindex="-1" aria-hidden="true">
               <SmartImage :src="cartItemImage(item)" alt="" img-class="h-full w-full object-cover" />
@@ -105,7 +105,7 @@
           </article>
         </div>
 
-        <aside class="theme-float h-fit rounded-[22px] bg-card p-6 md:rounded-[28px] lg:sticky lg:top-24 lg:col-span-4">
+        <aside class="theme-float h-fit rounded-[6px] bg-card p-6 md:rounded-[6px] lg:sticky lg:top-24 lg:col-span-4">
           <h2 class="text-[17px] font-bold">{{ t('cart.summaryTitle') }}</h2>
           <div class="mt-4 flex items-center justify-between text-sm text-muted-foreground">
             <span>{{ t('cart.itemsCount') }}</span>

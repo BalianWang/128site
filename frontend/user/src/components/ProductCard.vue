@@ -84,7 +84,7 @@
   <!-- 无边框卡片：浅色托盘上浮着一块封面。lead 为分类首位的大卡 -->
   <article
     v-else
-    class="pcard theme-float group relative flex h-full cursor-pointer flex-col rounded-[22px] bg-card p-1.5 text-card-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+    class="pcard theme-float group relative flex h-full cursor-pointer flex-col rounded-[6px] bg-card p-1.5 text-card-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
     :class="[lead && 'col-span-2 max-md:flex-row md:row-span-2 md:p-2', soldOut && 'opacity-60']"
     :style="{ '--h': hue }"
     role="link"
@@ -291,6 +291,7 @@ const handleImageError = () => {
   transition: transform 250ms var(--ui-ease-out), box-shadow 250ms;
 }
 
+/* 缩略图自身的投影属于图片层次，不属于 chrome */
 .pcard-tile {
   box-shadow: 0 10px 20px -10px rgba(0, 0, 0, 0.4);
   transition: transform 350ms var(--ui-ease-out);
@@ -299,10 +300,10 @@ const handleImageError = () => {
 @media (hover: hover) {
   .pcard:hover {
     transform: translateY(-3px);
-    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05), 0 24px 44px -18px rgba(0, 0, 0, 0.26);
+    box-shadow: var(--ui-shadow-1);
   }
   .dark .pcard:hover {
-    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.16), 0 24px 44px -18px rgba(0, 0, 0, 0.8);
+    box-shadow: var(--ui-shadow-1);
   }
   .pcard:hover .pcard-tile {
     transform: scale(1.06) rotate(-2deg);
@@ -320,11 +321,11 @@ const handleImageError = () => {
   .prow:hover {
     background: var(--color-card);
     transform: translateY(-1px);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05), 0 14px 28px -16px rgba(0, 0, 0, 0.22);
+    box-shadow: var(--ui-shadow-1);
   }
   .dark .prow:hover {
     background: var(--color-secondary);
-    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.12);
+    box-shadow: var(--ui-shadow-1);
   }
 }
 .prow-buy {

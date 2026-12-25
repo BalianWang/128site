@@ -5,8 +5,8 @@
       <div v-if="loading" class="space-y-6" aria-hidden="true">
         <div class="h-5 w-48 rounded theme-skeleton"></div>
         <div class="grid gap-5 lg:grid-cols-12 lg:gap-6">
-          <div class="aspect-[4/3] rounded-[28px] theme-skeleton lg:col-span-7"></div>
-          <div class="theme-float space-y-5 rounded-[28px] bg-card p-6 md:p-8 lg:col-span-5">
+          <div class="aspect-[4/3] rounded-[6px] theme-skeleton lg:col-span-7"></div>
+          <div class="theme-float space-y-5 rounded-[6px] bg-card p-6 md:p-8 lg:col-span-5">
             <div class="h-3 w-24 rounded theme-skeleton"></div>
             <div class="h-8 w-3/4 rounded theme-skeleton"></div>
             <div class="h-4 w-full rounded theme-skeleton"></div>
@@ -38,7 +38,7 @@
             @update:current-image="currentImage = $event"
           />
 
-          <div class="buy-panel theme-float rounded-[22px] bg-card p-5 md:rounded-[28px] md:p-8 lg:sticky lg:top-24 lg:col-span-5 lg:row-span-2 lg:self-start lg:overflow-y-auto">
+          <div class="buy-panel theme-float rounded-[6px] bg-card p-5 md:rounded-[6px] md:p-8 lg:sticky lg:top-24 lg:col-span-5 lg:row-span-2 lg:self-start lg:overflow-y-auto">
             <div v-if="categoryName" class="mb-2 line-clamp-1 text-[13px] text-muted-foreground">{{ categoryName }}</div>
 
             <h1 class="text-balance text-2xl font-bold leading-snug tracking-tight md:text-[28px]">
@@ -196,7 +196,7 @@
           </div>
 
           <div v-if="product.content || relatedPosts.length" class="min-w-0 space-y-5 lg:col-span-7 lg:space-y-6">
-            <section v-if="product.content" class="theme-float rounded-[22px] bg-card p-5 md:rounded-[28px] md:p-8">
+            <section v-if="product.content" class="theme-float rounded-[6px] bg-card p-5 md:rounded-[6px] md:p-8">
               <h2 class="mb-5 text-[19px] font-bold tracking-tight md:text-[22px]">{{ t('productDetail.details') }}</h2>
               <div
                 v-html="processHtmlForDisplay(getLocalizedText(product.content))"
@@ -211,7 +211,7 @@
                   v-for="rp in relatedPosts"
                   :key="rp.id"
                   :to="`/blog/${rp.slug}`"
-                  class="theme-float group flex flex-col overflow-hidden rounded-[22px] bg-card p-1.5"
+                  class="theme-float group flex flex-col overflow-hidden rounded-[6px] bg-card p-1.5"
                 >
                   <div v-if="rp.thumbnail" class="h-32 overflow-hidden rounded-2xl">
                     <img :src="getImageUrl(rp.thumbnail)" :alt="getLocalizedText(rp.title)" loading="lazy" class="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105" />

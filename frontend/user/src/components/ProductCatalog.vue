@@ -2,7 +2,7 @@
   <div ref="rootRef">
     <div class="container mx-auto px-4 lg:flex lg:items-start lg:gap-6">
       <!-- 大屏：左侧分类栏，跟随滚动。小屏：搜索框 + 分类开关，点开才展开列表 -->
-      <aside class="catalog-aside lg:sticky lg:top-20 lg:w-60 lg:shrink-0 lg:overflow-y-auto lg:rounded-[22px] lg:bg-card lg:p-3">
+      <aside class="catalog-aside lg:sticky lg:top-20 lg:w-60 lg:shrink-0 lg:overflow-y-auto lg:rounded-[6px] lg:bg-card lg:p-3">
         <div class="flex gap-2">
           <div class="relative min-w-0 flex-1">
             <Search class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
@@ -71,7 +71,7 @@
       </aside>
 
       <div class="min-w-0 flex-1 pt-4 lg:pt-0">
-        <div v-if="loading" :class="isList ? 'theme-float rounded-[22px] bg-card p-2 md:p-3' : gridClass" aria-hidden="true">
+        <div v-if="loading" :class="isList ? 'theme-float rounded-[6px] bg-card p-2 md:p-3' : gridClass" aria-hidden="true">
           <template v-if="isList">
             <div v-for="i in 8" :key="i" class="flex items-center gap-3 px-2 py-2 md:px-3">
               <div class="h-12 w-12 shrink-0 rounded-xl theme-skeleton"></div>
@@ -79,7 +79,7 @@
               <div class="ml-auto h-5 w-20 rounded theme-skeleton"></div>
             </div>
           </template>
-          <div v-for="i in 12" v-else :key="i" class="theme-float rounded-[22px] bg-card p-1.5">
+          <div v-for="i in 12" v-else :key="i" class="theme-float rounded-[6px] bg-card p-1.5">
             <div class="aspect-[16/10] rounded-2xl theme-skeleton"></div>
             <div class="space-y-2 px-2.5 pb-2 pt-3">
               <div class="h-4 w-full rounded theme-skeleton"></div>
@@ -95,9 +95,9 @@
         <template v-else-if="groups.length > 0">
           <!-- 列表模式：每个分类是一张价目表，表头一行、商品一行一条 -->
           <template v-if="isList">
-            <section v-for="group in groups" :key="group.categoryId ?? 'uncategorized'" class="theme-float mb-5 rounded-[22px] bg-card p-2 last:mb-0 md:p-3">
+            <section v-for="group in groups" :key="group.categoryId ?? 'uncategorized'" class="theme-float mb-5 rounded-[6px] bg-card p-2 last:mb-0 md:p-3">
               <div class="flex items-center gap-3 px-2 pb-2 pt-1.5 md:px-3 md:pt-2">
-                <img v-if="group.categoryIcon" :src="getImageUrl(group.categoryIcon)" alt="" loading="lazy" class="h-8 w-8 shrink-0 rounded-[10px] object-cover" />
+                <img v-if="group.categoryIcon" :src="getImageUrl(group.categoryIcon)" alt="" loading="lazy" class="h-8 w-8 shrink-0 rounded-[6px] object-cover" />
                 <h2 class="min-w-0 truncate text-[17px] font-bold tracking-tight md:text-[19px]">{{ group.categoryName }}</h2>
                 <span class="shrink-0 rounded-full bg-secondary px-2 text-xs font-semibold leading-[22px] tabular-nums text-muted-foreground">{{ group.products.length }}</span>
                 <button
@@ -133,7 +133,7 @@
           <template v-else>
           <section v-for="group in groups" :key="group.categoryId ?? 'uncategorized'" class="mb-9 last:mb-0">
             <div class="mb-4 flex items-center gap-3">
-              <img v-if="group.categoryIcon" :src="getImageUrl(group.categoryIcon)" alt="" loading="lazy" class="h-9 w-9 shrink-0 rounded-[11px] object-cover" />
+              <img v-if="group.categoryIcon" :src="getImageUrl(group.categoryIcon)" alt="" loading="lazy" class="h-9 w-9 shrink-0 rounded-[6px] object-cover" />
               <h2 class="min-w-0 truncate text-[19px] font-bold tracking-tight md:text-[22px]">{{ group.categoryName }}</h2>
               <!-- 分页下一页里未必装得下整个分类，可点进去看全部 -->
               <button
@@ -310,10 +310,7 @@ onUnmounted(cleanup)
 @media (min-width: 1024px) {
   .catalog-aside {
     max-height: calc(100vh - 6.5rem);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 10px 28px -14px rgba(0, 0, 0, 0.14);
-  }
-  .dark .catalog-aside {
-    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--ui-border);
   }
 }
 
@@ -321,12 +318,9 @@ onUnmounted(cleanup)
 @media (max-width: 1023.98px) {
   .catalog-rail {
     padding: 0.5rem;
-    border-radius: 22px;
+    border-radius: 6px;
+    border: 1px solid var(--ui-border);
     background: var(--color-card);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 10px 28px -14px rgba(0, 0, 0, 0.14);
-  }
-  .dark .catalog-rail {
-    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.06);
   }
 }
 
