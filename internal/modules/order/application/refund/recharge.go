@@ -109,16 +109,22 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 			}
 		}
 
-		payment, err := s.boundPayment(receipt)
+		// 退款边界 = 本收款行自己的实收 + 商户 + 原流水：本次金额以本行实收为上限，
+		// 同一收款行最多全退一次（认领 CAS 的 refund_request_no IS NULL 保证）。
+		// 跨行只保留"整单总退款不超过整单实收"这一条总量不变量——旧实现把同父单
+		// 已退 / 在途累加后与**单行**实收比较，先退正常款后另一笔重复实收就再也退不出去。
+		principal, gross, _, _, err := s.refundAmountsFor(receipt)
 		if err != nil {
 			return err
 		}
-		_, _, _, gross := gptapplication.RefundSnapshot(
-			payment.Amount.Decimal, payment.FeeAmount.Decimal, payment.FeePolicy)
-
-		// 累计口径：该收款行对应父单已退 + 其他在途退款 + 本次申请 ≤ 实收。
-		// 取数来源（不新增迁移）：已退 = 父单退款账本记录（本金 + 渠道手续费退款额）；
-		// 在途 = 同父单其他 RefundRequestNo 未释放的收款行实收；本次 = 当前快照 gross。
+		if principal.Decimal.GreaterThan(receipt.Amount.Decimal) ||
+			gross.Decimal.GreaterThan(receipt.Amount.Decimal) {
+			return gptcontract.ErrRefundNotEligible
+		}
+		orderReceiptsGross, err := s.receiptGrossOfOrder(rs, safeUint(receipt.OrderID))
+		if err != nil {
+			return err
+		}
 		refundedGross, err := s.refundedGross(tx.Orders(), safeUint(receipt.OrderID))
 		if err != nil {
 			return err
@@ -127,7 +133,7 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 		if err != nil {
 			return err
 		}
-		if refundedGross.Add(inFlightGross).Add(gross.Decimal).GreaterThan(receipt.Amount.Decimal) {
+		if refundedGross.Add(inFlightGross).Add(gross.Decimal).GreaterThan(orderReceiptsGross) {
 			return gptcontract.ErrRefundNotEligible
 		}
 
@@ -223,12 +229,10 @@ func (s *RechargeRefundService) ConfirmRefund(receiptID, adminID uint, proof gpt
 			return gptcontract.ErrRefundProofInvalid
 		}
 
-		payment, err := s.boundPayment(receipt)
+		principal, gross, feeRefunded, feeRefundAmount, err := s.refundAmountsFor(receipt)
 		if err != nil {
 			return err
 		}
-		principal, feeRefunded, feeRefundAmount, gross := gptapplication.RefundSnapshot(
-			payment.Amount.Decimal, payment.FeeAmount.Decimal, payment.FeePolicy)
 
 		var order *orderdomain.Order
 		var task *gptdomain.Task
@@ -602,6 +606,81 @@ func (s *RechargeRefundService) boundPayment(receipt *gptdomain.Receipt) (*payme
 		return nil, gptcontract.ErrRefundProofInvalid
 	}
 	return payment, nil
+}
+
+// refundAmountsFor 计算本收款行的退款金额（认领与落账共用同一口径）：
+//   - 已归属正常实收：沿用支付单的应付 / 手续费快照，本金 + 渠道手续费退款；但合计与
+//     本金都以该收款行自身实收为上限，绝不退超过真实到账的钱。
+//   - 异常实收（重复 / 少付 / 冲突）：退款对象就是这笔异常到账，按收款行实收全额退，
+//     不带手续费快照（手续费属于原正常款那一笔）。
+func (s *RechargeRefundService) refundAmountsFor(receipt *gptdomain.Receipt) (money.Amount, money.Amount, bool, money.Amount, error) {
+	zero := money.FromDecimal(decimal.Zero)
+	if receipt == nil {
+		return zero, zero, false, zero, gptcontract.ErrRefundNotEligible
+	}
+	if receipt.Disposition == gptdomain.ReceiptDispositionException {
+		if err := s.boundPaymentIdentity(receipt); err != nil {
+			return zero, zero, false, zero, err
+		}
+		return receipt.Amount, receipt.Amount, false, zero, nil
+	}
+	payment, err := s.boundPayment(receipt)
+	if err != nil {
+		return zero, zero, false, zero, err
+	}
+	principal, feeRefunded, feeRefundAmount, gross := gptapplication.RefundSnapshot(
+		payment.Amount.Decimal, payment.FeeAmount.Decimal, payment.FeePolicy)
+	if gross.Decimal.GreaterThan(receipt.Amount.Decimal) ||
+		principal.Decimal.GreaterThan(receipt.Amount.Decimal) {
+		principal = receipt.Amount
+		gross = receipt.Amount
+		feeRefunded = false
+		feeRefundAmount = zero
+	}
+	return principal, gross, feeRefunded, feeRefundAmount, nil
+}
+
+// boundPaymentIdentity 只核支付单存在、与收款行同单，不要求支付状态已成功：异常实收的
+// "钱确实到账"由收款行本身证明，用支付状态把它们挡在退款之外会让异常款永远退不掉。
+func (s *RechargeRefundService) boundPaymentIdentity(receipt *gptdomain.Receipt) error {
+	if s.payments == nil || receipt == nil || receipt.PaymentID == nil {
+		return gptcontract.ErrRefundNotEligible
+	}
+	payment, err := s.payments.GetByID(*receipt.PaymentID)
+	if err != nil {
+		return err
+	}
+	if payment == nil {
+		return gptcontract.ErrRefundNotEligible
+	}
+	orderID := safeUint(receipt.OrderID)
+	if orderID == 0 {
+		orderID = safeUint(receipt.FulfillmentOrderID)
+	}
+	if orderID == 0 || payment.OrderID != orderID {
+		return gptcontract.ErrRefundProofInvalid
+	}
+	return nil
+}
+
+// receiptGrossOfOrder 汇总父单全部收款行（正常 + 异常）的实收合计，作为"整单总退款
+// 不超过整单实收"的总量上限；不使用订单应付快照，避免把重复实收当成同一笔钱。
+func (s *RechargeRefundService) receiptGrossOfOrder(rs gptcontract.Store, orderID uint) (decimal.Decimal, error) {
+	if orderID == 0 {
+		return decimal.Zero, nil
+	}
+	receipts, err := rs.ListReceiptsByOrderID(orderID)
+	if err != nil {
+		return decimal.Zero, err
+	}
+	sum := decimal.Zero
+	for _, r := range receipts {
+		if r == nil {
+			continue
+		}
+		sum = sum.Add(r.Amount.Decimal)
+	}
+	return sum, nil
 }
 
 // refundedGross 汇总父单已落账的充值退款总额（本金 + 渠道手续费退款额）；非充值类型记录不计入。
