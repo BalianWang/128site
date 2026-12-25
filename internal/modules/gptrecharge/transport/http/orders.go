@@ -202,6 +202,7 @@ func (h *StorefrontHandler) CreateOrder(c *gin.Context) {
 		Contact:       strings.TrimSpace(req.Contact),
 		BrowserDigest: actor.BrowserDigest,
 		RequestKey:    requestKey,
+		ClientIP:      c.ClientIP(),
 	})
 	if err != nil {
 		h.mapOrderError(c, err)

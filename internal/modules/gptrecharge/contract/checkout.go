@@ -17,6 +17,9 @@ type CheckoutInput struct {
 	Contact       string
 	BrowserDigest string
 	RequestKey    string
+	// ClientIP 由传输层用可信代理链解析出的客户端 IP（不接受请求体自报）：
+	// 风控与支付都依赖它，缺失会让风控参数为空、支付直接拒绝。
+	ClientIP string
 }
 
 // SupportedSKUCodes 首发固定的四个套餐编码，与卡密前缀一一对应。

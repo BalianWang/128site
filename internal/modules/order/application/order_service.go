@@ -331,6 +331,8 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 		UserID:  0,
 		IsGuest: true,
 		Items:   []CreateOrderItem{{ProductID: s.rechargeProductID, Quantity: 1}},
+		// 客户端 IP 由传输层按可信代理链解析后传入：风控与支付都读它，缺失即空值。
+		ClientIP: strings.TrimSpace(input.ClientIP),
 	}
 	if err := s.checkOrderRisk(&riskParams, true); err != nil {
 		return nil, err
