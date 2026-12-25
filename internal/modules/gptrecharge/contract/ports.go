@@ -2,6 +2,7 @@ package contract
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/dujiao-next/internal/modules/gptrecharge/domain"
@@ -98,7 +99,9 @@ type Store interface {
 
 	// Settle 在上游确认成功后同一事务内完成落账：复核实收归属、状态 / 代次 / UUID / 持卡
 	// 与唯一交付，核销一张预留内部卡，写唯一安全交付，同步父子单并把任务推进到 succeeded。
-	// 终态、代次 / 版本 / 状态 / 冻结 / UUID 不符或前置事实不满足时返回 (false, nil)；
+	// 终态、代次 / 版本 / 状态 / 冻结 / UUID 不符或前置事实不满足时返回 (false, nil)（此时
+	// 尚无任何写操作）；一旦开始写（核销卡 / 交付 / 父子单）而末尾任务 CAS 未命中，必须返回
+	// ErrSettleConflict 让整个事务回滚——绝不允许部分提交后按"未命中"静默返回。
 	// 不重复核销、不重复交付。
 	Settle(taskID uint, expectedVersion uint64, attemptNo int, result Result, now time.Time) (bool, error)
 	// MarkReviewAfterQuery 把 processing / verification 任务按上游查询结果冻结到
@@ -166,6 +169,10 @@ type RechargeCoordinator interface {
 type RechargeTx interface {
 	Recharge() Store
 }
+
+// ErrSettleConflict 落账事务内任务 CAS 未命中（并发推进 / 旧代次 / 已被冻结）：
+// 已发生的写操作必须随事务回滚，调用方按冲突重查，不得当成"无需处理"。
+var ErrSettleConflict = errors.New("recharge settle conflict")
 
 // SubmitGate 提交闸门：新提交开关与共享外呼额度。真实限流实现归 T12、装配归 T13；
 // 端口缺失时调用方一律按关闭处理，拒绝新提交，不得默认放行。

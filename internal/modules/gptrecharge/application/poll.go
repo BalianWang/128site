@@ -211,6 +211,11 @@ func (s *PollService) Settle(taskID uint, attempt uint64, result gptcontract.Res
 
 	ok, err := s.store.Settle(task.ID, task.Version, task.AttemptNo, result, now)
 	if err != nil {
+		if errors.Is(err, gptcontract.ErrSettleConflict) {
+			// 事务已整体回滚（卡未核销、无交付、父子单未推进）：按可重查的冲突上报。
+			s.alert("settle_conflict", task, err.Error())
+			return ErrSettleConflict
+		}
 		s.alert("settle_failed", task, err.Error())
 		return err
 	}

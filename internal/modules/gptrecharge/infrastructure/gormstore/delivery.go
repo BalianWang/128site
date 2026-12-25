@@ -199,7 +199,10 @@ func (s *Store) Settle(taskID uint, expectedVersion uint64, attemptNo int, resul
 			return claim.Error
 		}
 		if claim.RowsAffected != 1 {
-			return nil
+			// 卡已核销、交付已写、父子单已推进，此时任务 CAS 未命中说明并发已改变
+			// 版本 / 状态或置了冻结：必须以错误结束事务整体回滚，禁止部分提交后按
+			// "未命中" 静默返回（否则外层报冲突而库里已核销卡 + 已写交付）。
+			return gptcontract.ErrSettleConflict
 		}
 
 		dedupKey := fmt.Sprintf("settle:%d:%d", taskID, attemptNo)
