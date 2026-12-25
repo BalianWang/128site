@@ -625,6 +625,13 @@ func (s *Service) applyReceiptInTx(
 			return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
 				evidence, amount, currency, constants.PaymentExceptionRechargeDuplicate, true, false, nil)
 		}
+		// 既有行是同一尝试已登记的异常/重复款（不是主款实收）：同一交易号又出现另一种
+		// 金额或币种，只说明这条异常流水自身的事实不稳定，不足以证明主款有风险。差异
+		// 金额与来源单独留在该异常行上，任务与主款都不动（缺陷 N10）。主款（attributed）
+		// 自身金额冲突仍在下面按原路冻结。
+		if existing.Disposition == gptdomain.ReceiptDispositionException {
+			return s.recordReceiptAmountConflict(rechargeStore, lockedPayment, parent, evidence, amount, currency, existing)
+		}
 		if !existing.Amount.Decimal.Equal(amount) || !strings.EqualFold(existing.Currency, currency) {
 			// 同一笔尝试迟到事实与既有实收不符：冻结差异，不回退、不覆盖，并冻结任务——
 			// 否则任务仍可授权 / 领取 / 提交，用对不上账的金额履约。
@@ -842,6 +849,15 @@ func (s *Service) recordException(
 
 	// 同一交易号已有实收记录（跨笔/跨单冻结）时不重复落库，仅冻结标记。
 	if existing != nil {
+		// 既有行与新证据金额或币种不一致时，把差异金额与脱敏来源留在既有行上，
+		// 保留"渠道对同一流水给了两种事实"的可核对痕迹（缺陷 N10）；原金额、
+		// 币种与处置一律不改写。
+		if !existing.Amount.Decimal.Equal(amount) || !strings.EqualFold(existing.Currency, currency) {
+			if err := rechargeStore.RecordReceiptAmountConflict(existing.ID,
+				money.FromDecimal(amount), amountConflictEvidence(evidence, now), now); err != nil {
+				return nil, err
+			}
+		}
 		logger.Errorw("gpt_recharge_receipt_exception",
 			"order_no", parent.OrderNo,
 			"task_id", task.ID,
@@ -879,6 +895,47 @@ func (s *Service) recordException(
 		"exception_code", exceptionCode,
 	)
 	return lockedPayment, nil
+}
+
+// recordReceiptAmountConflict 处理"同一交易号的既有异常/重复款行又收到另一种金额"：
+// 主款实收完好、任务已按主款履约，这类波动只说明异常流水自身事实不稳定，不足以
+// 证明主款有风险。差异金额与脱敏来源单独留痕，任务不冻结、原行不改写（缺陷 N10）。
+// 金额与币种完全一致时是纯重复通知，幂等返回。
+func (s *Service) recordReceiptAmountConflict(
+	rechargeStore gptcontract.Store,
+	lockedPayment *paymentdomain.Payment,
+	parent *orderdomain.Order,
+	evidence paymentcontract.EpayEvidence,
+	amount decimal.Decimal,
+	currency string,
+	existing *gptdomain.Receipt,
+) (*paymentdomain.Payment, error) {
+	if existing.Amount.Decimal.Equal(amount) && strings.EqualFold(existing.Currency, currency) {
+		return lockedPayment, nil
+	}
+	now := time.Now().UTC()
+	evidenceRef := amountConflictEvidence(evidence, now)
+	if err := rechargeStore.RecordReceiptAmountConflict(existing.ID,
+		money.FromDecimal(amount), evidenceRef, now); err != nil {
+		return nil, err
+	}
+	logger.Errorw("gpt_recharge_receipt_amount_conflict",
+		"order_no", parent.OrderNo,
+		"receipt_id", existing.ID,
+		"disposition", existing.Disposition,
+		"trade_no", strings.TrimSpace(evidence.TradeNo),
+		"booked_amount", existing.Amount.String(),
+		"observed_amount", amount.String(),
+		"observed_currency", currency,
+		"evidence", evidenceRef,
+	)
+	return lockedPayment, nil
+}
+
+// amountConflictEvidence 只保留渠道、证明类型与观测时刻，不写付款人联系方式或 IP。
+func amountConflictEvidence(evidence paymentcontract.EpayEvidence, at time.Time) string {
+	return fmt.Sprintf("%s/%s/%s",
+		strings.TrimSpace(evidence.Source), strings.TrimSpace(evidence.ProofKind), at.Format(time.RFC3339))
 }
 
 // receiptAuditReason 只返回审计原因标签；证据未携带付款人 IP 时记录缺 IP 原因，

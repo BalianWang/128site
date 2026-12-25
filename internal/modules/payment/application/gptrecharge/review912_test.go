@@ -190,6 +190,60 @@ func TestReAuditPendingPromotedOnOrphanSuccess(t *testing.T) {
 	}
 }
 
+// 重复/异常款自身的金额波动只留痕：不改写原行金额与处置，也不冻结主款任务。
+func TestReAuditDuplicateAmountConflictIsRecordedNotFrozen(t *testing.T) {
+	db, ch, id := localOrder(t)
+	seedRechargeAttempt(t, db, id, ch, "RGP-T", constants.PaymentStatusPending, nil)
+	s := newTestService(db, defaultConfig(ch), &fakeCreator{}, nil)
+	for _, e := range []pc.EpayEvidence{
+		localReceipt("RGP-T", "A2", "100.00"),
+		localReceipt("RGP-T", "B2", "100.00"),
+		localReceipt("RGP-T", "B2", "99.00"),
+	} {
+		if _, err := s.ApplyRechargeReceipt(context.Background(), e); err != nil {
+			t.Fatalf("apply %s: %v", e.TradeNo, err)
+		}
+	}
+	if f := loadTestTaskByParent(t, db, id).FrozenReason; f != "" {
+		t.Fatalf("primary task frozen by duplicate drift: %s", f)
+	}
+	var dup g.Receipt
+	if err := db.Where("channel_trade_no = ?", "B2").First(&dup).Error; err != nil {
+		t.Fatal(err)
+	}
+	if dup.Disposition != g.ReceiptDispositionException {
+		t.Fatalf("duplicate disposition = %s, want exception", dup.Disposition)
+	}
+	if !dup.Amount.Decimal.Equal(decimal.RequireFromString("100.00")) {
+		t.Fatalf("booked amount rewritten: %s", dup.Amount.String())
+	}
+	if dup.ConflictAmount == nil || !dup.ConflictAmount.Decimal.Equal(decimal.RequireFromString("99.00")) {
+		t.Fatalf("conflict amount not recorded: %+v", dup.ConflictAmount)
+	}
+	if dup.ConflictEvidenceRef == "" {
+		t.Fatal("conflict evidence ref missing")
+	}
+	if n := countTestReceipts(t, db, g.ReceiptDispositionAttributed); n != 1 {
+		t.Fatalf("attributed rows = %d, want 1", n)
+	}
+}
+
+// 主款（attributed）自身的金额冲突仍须冻结任务，不能借"异常款留痕"放宽。
+func TestReAuditPrimaryAmountConflictStillFreezes(t *testing.T) {
+	db, ch, id := localOrder(t)
+	seedRechargeAttempt(t, db, id, ch, "RGP-U", constants.PaymentStatusPending, nil)
+	s := newTestService(db, defaultConfig(ch), &fakeCreator{}, nil)
+	if _, err := s.ApplyRechargeReceipt(context.Background(), localReceipt("RGP-U", "A3", "100.00")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyRechargeReceipt(context.Background(), localReceipt("RGP-U", "A3", "99.00")); err != nil {
+		t.Fatal(err)
+	}
+	if f := loadTestTaskByParent(t, db, id).FrozenReason; f == "" {
+		t.Fatal("primary receipt conflict must freeze the task")
+	}
+}
+
 func TestReAuditOrphanSecondAttempt(t *testing.T) {
 	db, ch, id := localOrder(t)
 	seedRechargeAttempt(t, db, id, ch, "RGP-A", constants.PaymentStatusPending, nil)

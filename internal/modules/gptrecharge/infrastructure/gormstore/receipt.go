@@ -3,9 +3,11 @@ package gormstore
 import (
 	"errors"
 	"strings"
+	"time"
 
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	domain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+	"github.com/dujiao-next/internal/shared/money"
 
 	"gorm.io/gorm"
 )
@@ -64,6 +66,29 @@ func (s *Store) PromotePendingReceipt(pendingID uint, receipt *domain.Receipt) (
 		return false, result.Error
 	}
 	return result.RowsAffected == 1, nil
+}
+
+// RecordReceiptAmountConflict 在既有收款行上留痕"同一交易号出现另一种金额"的观测
+// （缺陷 N10）：只写差异金额与脱敏来源，不改写金额、币种与处置。行不存在返回错误，
+// 由调用方回滚整个记账事务。
+func (s *Store) RecordReceiptAmountConflict(receiptID uint, amount money.Amount, evidenceRef string, now time.Time) error {
+	if receiptID == 0 {
+		return errors.New("recharge receipt id is empty")
+	}
+	result := s.db.Model(&domain.Receipt{}).
+		Where("id = ? AND deleted_at IS NULL", receiptID).
+		Updates(map[string]any{
+			"conflict_amount":       amount,
+			"conflict_evidence_ref": strings.TrimSpace(evidenceRef),
+			"updated_at":            now,
+		})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("recharge receipt conflict target missing")
+	}
+	return nil
 }
 
 // ListReceiptsFiltered 按过滤条件分页列出实收行，供财务复核；返回当前页收款行与总数。

@@ -98,6 +98,11 @@ type Receipt struct {
 	// NULL 表示未冲正。重放核对靠它与渠道冲正号一起判定同一事实，避免同号换金额被当成
 	// 重复通知静默放过（缺陷 N07）。
 	ReversalAmount *money.Amount `gorm:"type:decimal(20,2)" json:"reversal_amount,omitempty"`
+	// ConflictAmount / ConflictEvidenceRef 记录同一交易号上最近一次与既有实收互相矛盾的
+	// 观测金额与脱敏来源：重复/异常款自身的金额波动单独留痕，作为判断"主款是否有风险"
+	// 的依据，不得改写成既有行的金额（缺陷 N10）。
+	ConflictAmount      *money.Amount `gorm:"type:decimal(20,2)" json:"conflict_amount,omitempty"`
+	ConflictEvidenceRef string        `gorm:"type:varchar(255);not null;default:''" json:"conflict_evidence_ref,omitempty"`
 	// 退款经办与核验留痕：认领人、认领时间、核验时间、脱敏证据引用与终止依据。
 	// 与任务事件互补——异常款没有任务事件，认领人只能落在收款行上（缺陷 16）。
 	RefundOperatorID        *uint      `gorm:"index" json:"refund_operator_id,omitempty"`

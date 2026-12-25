@@ -209,3 +209,15 @@ func TestReAuditPromotePendingReceiptRefusesResettledRow(t *testing.T) {
 		t.Fatalf("settled row overwritten: disposition=%s payment=%v", kept.Disposition, kept.PaymentID)
 	}
 }
+
+// 留痕目标行不存在时必须报错让调用方回滚，而不是静默成功（缺陷 N10 观察 O3）。
+func TestReAuditRecordReceiptAmountConflictRequiresExistingRow(t *testing.T) {
+	db := setupRechargeSchemaDB(t)
+	s := gs.New(db, "test")
+	if err := s.RecordReceiptAmountConflict(0, money.FromDecimal(decimal.RequireFromString("99.00")), "callback/ref", time.Now().UTC()); err == nil {
+		t.Fatal("empty receipt id must be rejected")
+	}
+	if err := s.RecordReceiptAmountConflict(4242, money.FromDecimal(decimal.RequireFromString("99.00")), "callback/ref", time.Now().UTC()); err == nil {
+		t.Fatal("missing receipt row must fail instead of silently succeeding")
+	}
+}

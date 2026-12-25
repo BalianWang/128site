@@ -48,6 +48,9 @@ type Store interface {
 	// 只在原行处置仍为 pending_evidence 时更新归属与处置，命中一行返回 true。
 	// 待核行从未归属任何支付或父单，不是"已归属他单"，不能被跨单冲突判据误撞。
 	PromotePendingReceipt(pendingID uint, receipt *domain.Receipt) (bool, error)
+	// RecordReceiptAmountConflict 在同一交易号的既有收款行上留痕最近一次矛盾观测
+	// （差异金额 + 脱敏来源），不改写原金额/币种，也不改变处置（缺陷 N10）。
+	RecordReceiptAmountConflict(receiptID uint, amount money.Amount, evidenceRef string, now time.Time) error
 
 	// IssueChallenge 在事务内签发一次性挑战；条件含版本、状态、冻结与在途状态，
 	// 覆盖旧挑战摘要与到期时间；不匹配时影响行数为 0。
