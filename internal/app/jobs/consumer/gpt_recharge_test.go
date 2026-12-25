@@ -13,9 +13,11 @@ import (
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
+	"github.com/dujiao-next/internal/queue"
 	"github.com/dujiao-next/internal/shared/money"
 
 	"github.com/glebarez/sqlite"
+	"github.com/hibiken/asynq"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
@@ -124,6 +126,7 @@ type fakeRechargeSubmitter struct {
 	mu          sync.Mutex
 	store       gptcontract.Store
 	submitCalls []uint
+	submitErr   error
 	resolve     []fakeRechargeResolve
 }
 
@@ -136,7 +139,7 @@ func (f *fakeRechargeSubmitter) Submit(_ context.Context, taskID uint, _ uint64)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.submitCalls = append(f.submitCalls, taskID)
-	return nil
+	return f.submitErr
 }
 
 func (f *fakeRechargeSubmitter) ResolveUnknown(_ context.Context, taskID uint, _ uint64, reason string) error {
@@ -820,6 +823,76 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		}
 		if coord.aliveCalls != 1 {
 			t.Fatalf("completed round with single-item alert must write heartbeat once, calls=%d", coord.aliveCalls)
+		}
+	})
+}
+
+// TestGptRechargeSubmitMessageSemantics 锁定建单消息的收尾口径（缺陷 38）：
+// 领取前的暂时性拒绝与"消息作废"必须正常结束消息——错误收尾会被 Asynq 归档，
+// 归档条目的任务 ID 长期存在，补投同代次只会持续冲突；真实故障仍要冒泡留证。
+func TestGptRechargeSubmitMessageSemantics(t *testing.T) {
+	ctx := context.Background()
+	newTask := func(t *testing.T) *asynq.Task {
+		t.Helper()
+		task, err := queue.NewGptRechargeSubmitTask(queue.RechargeTaskPayload{TaskID: 42, Attempt: 1})
+		if err != nil {
+			t.Fatalf("build task failed: %v", err)
+		}
+		return task
+	}
+
+	transient := map[string]error{
+		"quota_busy":      gptapplication.ErrSubmitBusy,
+		"submit_disabled": gptapplication.ErrSubmitDisabled,
+		"claim_conflict":  gptapplication.ErrSubmitConflict,
+		"stale_attempt":   gptapplication.ErrStaleAttempt,
+		"not_ready":       gptapplication.ErrSubmitNotReady,
+	}
+	for name, sentinel := range transient {
+		t.Run(name+"_ends_message_without_archive", func(t *testing.T) {
+			submitter := &fakeRechargeSubmitter{submitErr: fmt.Errorf("wrapped: %w", sentinel)}
+			consumer := &Consumer{GptSubmitter: submitter}
+			if err := consumer.handleGptRechargeSubmit(ctx, newTask(t)); err != nil {
+				t.Fatalf("%s must not fail the message, got %v", name, err)
+			}
+			if len(submitter.submitCalls) != 1 {
+				t.Fatalf("submit must be attempted once, got %v", submitter.submitCalls)
+			}
+		})
+	}
+
+	// 反向守卫（复审 N1）：吞的边界不能被随手放宽。ErrSubmitInvalid 表示前置事实不满足
+	// （授权退回、卡缺失、归属不符），必须留证归档，不得当成"暂时失败"静默丢掉。
+	for name, mustSurface := range map[string]error{
+		"invalid": gptapplication.ErrSubmitInvalid,
+		"unknown": errors.New("merchant transport broken"),
+	} {
+		t.Run(name+"_still_propagates", func(t *testing.T) {
+			consumer := &Consumer{GptSubmitter: &fakeRechargeSubmitter{submitErr: mustSurface}}
+			err := consumer.handleGptRechargeSubmit(ctx, newTask(t))
+			if !errors.Is(err, mustSurface) {
+				t.Fatalf("%s must propagate for evidence, got %v", name, err)
+			}
+		})
+	}
+
+	t.Run("upstream_failure_still_propagates_for_evidence", func(t *testing.T) {
+		upstream := errors.New("merchant transport broken")
+		consumer := &Consumer{GptSubmitter: &fakeRechargeSubmitter{submitErr: upstream}}
+		err := consumer.handleGptRechargeSubmit(ctx, newTask(t))
+		if !errors.Is(err, upstream) {
+			t.Fatalf("real failure must propagate, got %v", err)
+		}
+	})
+
+	t.Run("bad_payload_is_dropped", func(t *testing.T) {
+		submitter := &fakeRechargeSubmitter{}
+		consumer := &Consumer{GptSubmitter: submitter}
+		if err := consumer.handleGptRechargeSubmit(ctx, asynq.NewTask(queue.TaskGptRechargeSubmit, []byte("{not-json"))); err != nil {
+			t.Fatalf("bad payload must be dropped, got %v", err)
+		}
+		if len(submitter.submitCalls) != 0 {
+			t.Fatalf("bad payload must not reach submitter, got %v", submitter.submitCalls)
 		}
 	})
 }

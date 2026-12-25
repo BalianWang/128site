@@ -33,6 +33,10 @@ type AuthorizeOptions struct {
 	Store    gptcontract.Store
 	Merchant gptcontract.Merchant
 	Reader   gptcontract.OrderSnapshotReader
+	// Queue 建单任务入队端口；缺省时确认后只靠周期补偿扫描补发。
+	Queue gptcontract.RechargeTaskQueue
+	// Alerts 告警出口；未注入时投递失败只留本地日志与补偿兜底。
+	Alerts gptcontract.AlertSink
 	// AESSecret 受限授权引用加密主密钥；IndexSecret 挑战 / 目标摘要 HMAC 密钥。
 	AESSecret    string
 	IndexSecret  string
@@ -47,6 +51,8 @@ type AuthorizeService struct {
 	store        gptcontract.Store
 	merchant     gptcontract.Merchant
 	reader       gptcontract.OrderSnapshotReader
+	queue        gptcontract.RechargeTaskQueue
+	alerts       gptcontract.AlertSink
 	now          func() time.Time
 	challengeTTL time.Duration
 	aesKey       []byte
@@ -73,6 +79,8 @@ func NewAuthorizeService(opts AuthorizeOptions) *AuthorizeService {
 		store:        opts.Store,
 		merchant:     opts.Merchant,
 		reader:       opts.Reader,
+		queue:        opts.Queue,
+		alerts:       opts.Alerts,
 		now:          now,
 		challengeTTL: ttl,
 		aesKey:       crypto.DeriveKey(aesSecret),
@@ -243,7 +251,23 @@ func (s *AuthorizeService) ConfirmGrant(_ context.Context, orderID uint, actor g
 	if err != nil || !ok {
 		return ErrChallengeInvalid
 	}
+	// 确认即投建单：排队到补偿扫描之间最多有一分钟空档，短授权窗口下等不起（缺陷 38）。
+	// 投递失败只告警——任务已经是 queued，下一轮扫描按 due 条件仍会补发。
+	if s.queue != nil {
+		if err := s.queue.EnqueueSubmit(task.ID, task.AttemptNo, 0); err != nil {
+			s.alert("enqueue_submit_failed", task, "submit task enqueue failed")
+		}
+	}
 	return nil
+}
+
+// alert 记录调度类告警（如确认后投递失败）；未注入告警出口时静默，
+// 业务结果不受影响——任务已是 queued，补偿扫描仍会补发。
+func (s *AuthorizeService) alert(kind string, task *gptdomain.Task, detail string) {
+	if s.alerts == nil || task == nil {
+		return
+	}
+	s.alerts.AlertRecharge(kind, task.ID, task.AttemptNo, truncate(detail, 200))
 }
 
 // ownedPaidTask 复核访问权、任务状态、冻结与已归属实收；任一不满足返回 ErrAccessDenied。

@@ -108,10 +108,14 @@ func Assemble(c *container.Container) error {
 		RecoverySecret: cfg.RecoveryCodeSecret,
 	})
 
+	// 确认即投建单、受理即投查询：两条即时通道复用同一个协调器，省掉一次分钟级空档，
+	// 短授权窗口才赶得上（缺陷 38）。
 	authorize := gptapplication.NewAuthorizeService(gptapplication.AuthorizeOptions{
 		Store:        store,
 		Merchant:     merchantClient,
 		Reader:       reader,
+		Queue:        coordinator,
+		Alerts:       alerts,
 		AESSecret:    cfg.AESSecret,
 		IndexSecret:  cfg.ContactIndexSecret,
 		ChallengeTTL: time.Duration(cfg.ChallengeTTLMinutes) * time.Minute,
@@ -121,6 +125,7 @@ func Assemble(c *container.Container) error {
 		Store:       store,
 		Merchant:    merchantClient,
 		Gate:        coordinator,
+		Queue:       coordinator,
 		Cards:       cards,
 		Alerts:      alerts,
 		Reader:      reader,

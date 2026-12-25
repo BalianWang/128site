@@ -1001,3 +1001,381 @@ func TestRechargeSubmitRequiresFreshAuthorization(t *testing.T) {
 		}
 	})
 }
+
+// fakeSubmitQueue 记录编排服务发出的即时投递，用于锁定"受理即投查询"（缺陷 38）。
+type fakeSubmitQueue struct {
+	mu       sync.Mutex
+	enqueued []fakeSubmitEnqueue
+	err      error
+}
+
+type fakeSubmitEnqueue struct {
+	Kind    string
+	TaskID  uint
+	Attempt int
+	Delay   time.Duration
+}
+
+func (q *fakeSubmitQueue) EnqueueSubmit(taskID uint, attempt int, delay time.Duration) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.enqueued = append(q.enqueued, fakeSubmitEnqueue{Kind: "submit", TaskID: taskID, Attempt: attempt, Delay: delay})
+	return q.err
+}
+
+func (q *fakeSubmitQueue) EnqueueQuery(taskID uint, attempt int, delay time.Duration) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.enqueued = append(q.enqueued, fakeSubmitEnqueue{Kind: "query", TaskID: taskID, Attempt: attempt, Delay: delay})
+	return q.err
+}
+
+func (q *fakeSubmitQueue) EnqueueReconcile() error { return nil }
+
+func (q *fakeSubmitQueue) items() []fakeSubmitEnqueue {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return append([]fakeSubmitEnqueue(nil), q.enqueued...)
+}
+
+// TestRechargeSubmitPreClaimDefer 锁定"领取前暂时失败"的落库口径（缺陷 38）：
+// 只推后下次动作时间，任务保持 queued、代次 / 版本不动，绝不消耗额度或改写事实。
+func TestRechargeSubmitPreClaimDefer(t *testing.T) {
+	ctx := context.Background()
+	seed := func(t *testing.T, db *gorm.DB) *gptdomain.Task {
+		t.Helper()
+		return seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1101, childID: 2101, grant: true, target: true})
+	}
+	assertDeferred := func(t *testing.T, db *gorm.DB, task *gptdomain.Task, before time.Time) {
+		t.Helper()
+		reloaded := reloadSubmitTask(t, db, task.ID)
+		if reloaded.Status != gptdomain.StatusQueued {
+			t.Fatalf("pre-claim defer must keep task queued, got %s", reloaded.Status)
+		}
+		if reloaded.Version != task.Version || reloaded.AttemptNo != task.AttemptNo {
+			t.Fatalf("pre-claim defer must not touch generation: %+v", reloaded)
+		}
+		if reloaded.NextActionAt == nil {
+			t.Fatalf("pre-claim defer must schedule next action")
+		}
+		// 退避窗口须明显长于一次立即重试，又明显短于分钟级扫描。
+		if reloaded.NextActionAt.Before(before.Add(10 * time.Second)) {
+			t.Fatalf("next action too early: %v", reloaded.NextActionAt)
+		}
+		if reloaded.NextActionAt.After(before.Add(2 * time.Minute)) {
+			t.Fatalf("next action too late: %v", reloaded.NextActionAt)
+		}
+	}
+
+	t.Run("quota_exhausted_schedules_next_action", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{}
+		gate := &fakeSubmitGate{enabled: true, slot: false}
+		svc := newSubmitService(db, merchant, gate, &fakeSubmitCards{}, nil)
+		task := seed(t, db)
+		before := time.Now().UTC()
+
+		if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptapplication.ErrSubmitBusy) {
+			t.Fatalf("exhausted quota must report busy, got %v", err)
+		}
+		if merchant.calls() != 0 {
+			t.Fatalf("busy quota must not call merchant, calls=%d", merchant.calls())
+		}
+		assertDeferred(t, db, task, before)
+	})
+
+	t.Run("slot_error_schedules_next_action", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{}
+		gate := &fakeSubmitGate{enabled: true, slot: true, slotErr: errors.New("limiter store unavailable")}
+		svc := newSubmitService(db, merchant, gate, &fakeSubmitCards{}, nil)
+		task := seed(t, db)
+		before := time.Now().UTC()
+
+		if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptapplication.ErrSubmitBusy) {
+			t.Fatalf("limiter error must report busy, got %v", err)
+		}
+		if merchant.calls() != 0 {
+			t.Fatalf("limiter error must not call merchant, calls=%d", merchant.calls())
+		}
+		assertDeferred(t, db, task, before)
+	})
+
+	t.Run("submission_switch_off_schedules_next_action", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{}
+		gate := &fakeSubmitGate{enabled: false, slot: true}
+		svc := newSubmitService(db, merchant, gate, &fakeSubmitCards{}, nil)
+		task := seed(t, db)
+		before := time.Now().UTC()
+
+		if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptapplication.ErrSubmitDisabled) {
+			t.Fatalf("closed switch must report disabled, got %v", err)
+		}
+		if gate.taken != 0 {
+			t.Fatalf("closed switch must not take quota, taken=%d", gate.taken)
+		}
+		assertDeferred(t, db, task, before)
+	})
+
+	t.Run("alert_when_defer_write_fails", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		alerts := &fakeSubmitAlerts{}
+		svc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+			Store:    &scheduleFailStore{Store: gptgormstore.New(db, testSubmitSecret), err: errors.New("schedule write failed")},
+			Merchant: &fakeSubmitMerchant{},
+			Gate:     &fakeSubmitGate{enabled: true, slot: false},
+			Cards:    &fakeSubmitCards{},
+			Alerts:   alerts,
+			Reader:   &fakeSubmitSnapshotReader{},
+			Secret:   testSubmitSecret,
+			Now:      time.Now().UTC,
+		})
+		task := seed(t, db)
+		if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptapplication.ErrSubmitBusy) {
+			t.Fatalf("defer write failure must still report busy, got %v", err)
+		}
+		if !containsKind(alerts.kinds(), "submit_defer_failed") {
+			t.Fatalf("failed defer must raise submit_defer_failed, got %v", alerts.kinds())
+		}
+		// 写库失败与 CAS 未命中必须是两个信号：前者是故障，后者是并发作废。
+		if containsKind(alerts.kinds(), "submit_defer_skipped") {
+			t.Fatalf("write failure must not be reported as cas miss, got %v", alerts.kinds())
+		}
+	})
+
+	t.Run("alert_when_defer_cas_misses", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		alerts := &fakeSubmitAlerts{}
+		svc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+			Store:    &scheduleFailStore{Store: gptgormstore.New(db, testSubmitSecret), miss: true},
+			Merchant: &fakeSubmitMerchant{},
+			Gate:     &fakeSubmitGate{enabled: true, slot: false},
+			Cards:    &fakeSubmitCards{},
+			Alerts:   alerts,
+			Reader:   &fakeSubmitSnapshotReader{},
+			Secret:   testSubmitSecret,
+			Now:      time.Now().UTC,
+		})
+		task := seed(t, db)
+		if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptapplication.ErrSubmitBusy) {
+			t.Fatalf("cas miss must still report busy, got %v", err)
+		}
+		if !containsKind(alerts.kinds(), "submit_defer_skipped") {
+			t.Fatalf("cas miss must raise submit_defer_skipped, got %v", alerts.kinds())
+		}
+		if containsKind(alerts.kinds(), "submit_defer_failed") {
+			t.Fatalf("cas miss must not be reported as write failure, got %v", alerts.kinds())
+		}
+	})
+}
+
+// scheduleFailStore 让下次动作写入失败（err）或 CAS 未命中（miss），
+// 验证"写库故障"与"并发作废"被区分成两个信号（缺陷 38）。
+type scheduleFailStore struct {
+	*gptgormstore.Store
+	err  error
+	miss bool
+}
+
+func (s *scheduleFailStore) ScheduleNextAction(_ uint, _ uint64, _, _ time.Time) (bool, error) {
+	if s.err != nil {
+		return false, s.err
+	}
+	if s.miss {
+		return false, nil
+	}
+	return true, nil
+}
+
+// containsKind 判断告警类型集合是否包含指定类型。
+func containsKind(kinds []string, want string) bool {
+	for _, kind := range kinds {
+		if kind == want {
+			return true
+		}
+	}
+	return false
+}
+
+// TestRechargeSubmitAcceptedEnqueuesQuery 锁定"受理即投查询"（缺陷 38）：
+// 受理事实落库后立刻排一次查询，不必等分钟级扫描；投递失败不得影响受理结果。
+func TestRechargeSubmitAcceptedEnqueuesQuery(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("accepted_schedules_immediate_query", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-Q1", OrderType: "card_key", PlanType: "plus"}}
+		gate := &fakeSubmitGate{enabled: true, slot: true}
+		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 11, SKUID: 21, CardKey: "PLUS-cdk-q1"}}
+		jobQueue := &fakeSubmitQueue{}
+		svc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+			Store:    gptgormstore.New(db, testSubmitSecret),
+			Merchant: merchant,
+			Gate:     gate,
+			Cards:    cards,
+			Reader:   &fakeSubmitSnapshotReader{},
+			Queue:    jobQueue,
+			Secret:   testSubmitSecret,
+			Now:      time.Now().UTC,
+		})
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1102, childID: 2102, grant: true, target: true})
+
+		if err := svc.Submit(ctx, task.ID, 0); err != nil {
+			t.Fatalf("submit failed: %v", err)
+		}
+		items := jobQueue.items()
+		if len(items) != 1 {
+			t.Fatalf("accepted submit must enqueue exactly one query, got %+v", items)
+		}
+		if items[0].Kind != "query" || items[0].TaskID != task.ID || items[0].Attempt != task.AttemptNo {
+			t.Fatalf("query must target the same task/generation, got %+v", items[0])
+		}
+		if items[0].Delay <= 0 || items[0].Delay > 30*time.Second {
+			t.Fatalf("query delay must be a short backoff, got %v", items[0].Delay)
+		}
+		reloaded := reloadSubmitTask(t, db, task.ID)
+		if reloaded.Status != gptdomain.StatusProcessing {
+			t.Fatalf("task must be processing after acceptance, got %s", reloaded.Status)
+		}
+	})
+
+	t.Run("enqueue_failure_does_not_change_acceptance", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-Q2", OrderType: "card_key", PlanType: "plus"}}
+		gate := &fakeSubmitGate{enabled: true, slot: true}
+		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 12, SKUID: 22, CardKey: "PLUS-cdk-q2"}}
+		alerts := &fakeSubmitAlerts{}
+		jobQueue := &fakeSubmitQueue{err: errors.New("redis: connection refused")}
+		svc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+			Store:    gptgormstore.New(db, testSubmitSecret),
+			Merchant: merchant,
+			Gate:     gate,
+			Cards:    cards,
+			Alerts:   alerts,
+			Reader:   &fakeSubmitSnapshotReader{},
+			Queue:    jobQueue,
+			Secret:   testSubmitSecret,
+			Now:      time.Now().UTC,
+		})
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1103, childID: 2103, grant: true, target: true})
+
+		if err := svc.Submit(ctx, task.ID, 0); err != nil {
+			t.Fatalf("enqueue failure must not fail acceptance, got %v", err)
+		}
+		reloaded := reloadSubmitTask(t, db, task.ID)
+		if reloaded.Status != gptdomain.StatusProcessing || reloaded.UpstreamUUID == nil {
+			t.Fatalf("acceptance must be persisted regardless of enqueue, got %+v", reloaded)
+		}
+		var sawAlert bool
+		for _, kind := range alerts.kinds() {
+			if kind == "enqueue_query_failed" {
+				sawAlert = true
+			}
+		}
+		if !sawAlert {
+			t.Fatalf("enqueue failure must raise enqueue_query_failed, got %v", alerts.kinds())
+		}
+		// 失败分支同样必须投的是当前代次，不能因为失败就不核对载荷。
+		items := jobQueue.items()
+		if len(items) != 1 || items[0].Kind != "query" || items[0].TaskID != task.ID || items[0].Attempt != task.AttemptNo {
+			t.Fatalf("failed enqueue must still target the same task/generation, got %+v", items)
+		}
+		// 告警不得带队列错误原文（可能含连接串细节）。
+		for _, detail := range alerts.detailTexts() {
+			if strings.Contains(detail, "connection refused") {
+				t.Fatalf("alert must not carry raw queue error, got %q", detail)
+			}
+		}
+		// 查询投递失败后仍要靠扫描兜底：受理把下次动作置空，即立刻 due。
+		if reloaded.NextActionAt != nil {
+			t.Fatalf("acceptance must leave next action empty (immediately due), got %v", reloaded.NextActionAt)
+		}
+	})
+}
+
+// TestRechargeSubmitRecoversAfterQuotaReturns 复现缺陷 38 的原始场景（本机无 Redis，
+// 用闸门替身模拟"先限流、后恢复"）：限流期间任务保持排队且不建单，恢复后只建一次单。
+func TestRechargeSubmitRecoversAfterQuotaReturns(t *testing.T) {
+	ctx := context.Background()
+	db := setupSubmitDB(t)
+	merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-R1", OrderType: "card_key", PlanType: "plus"}}
+	gate := &fakeSubmitGate{enabled: true, slot: false}
+	cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 13, SKUID: 23, CardKey: "PLUS-cdk-r1"}}
+	jobQueue := &fakeSubmitQueue{}
+	svc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+		Store:    gptgormstore.New(db, testSubmitSecret),
+		Merchant: merchant,
+		Gate:     gate,
+		Cards:    cards,
+		Reader:   &fakeSubmitSnapshotReader{},
+		Queue:    jobQueue,
+		Secret:   testSubmitSecret,
+		Now:      time.Now().UTC,
+	})
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1104, childID: 2104, grant: true, target: true})
+
+	// 第一轮：额度耗尽，只推后下次动作，绝不外呼、绝不领取。
+	for i := 0; i < 3; i++ {
+		if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptapplication.ErrSubmitBusy) {
+			t.Fatalf("round %d: busy quota must report busy, got %v", i, err)
+		}
+	}
+	if merchant.calls() != 0 {
+		t.Fatalf("busy rounds must not call merchant, calls=%d", merchant.calls())
+	}
+	if status := reloadSubmitTask(t, db, task.ID).Status; status != gptdomain.StatusQueued {
+		t.Fatalf("busy rounds must keep task queued, got %s", status)
+	}
+
+	// 第二轮：额度恢复，同代次补投必须能建单。
+	gate.mu.Lock()
+	gate.slot = true
+	gate.mu.Unlock()
+	if err := svc.Submit(ctx, task.ID, 0); err != nil {
+		t.Fatalf("recovered quota must allow submit, got %v", err)
+	}
+	if merchant.calls() != 1 {
+		t.Fatalf("recovered round must create exactly once, calls=%d", merchant.calls())
+	}
+
+	// 第三轮：同代次再投（补扫/重复消息）不得重复建单。
+	if err := svc.Submit(ctx, task.ID, 0); err == nil {
+		t.Fatalf("accepted generation must reject further submit")
+	}
+	if merchant.calls() != 1 {
+		t.Fatalf("accepted generation must not create again, calls=%d", merchant.calls())
+	}
+	items := jobQueue.items()
+	if len(items) != 1 || items[0].Kind != "query" {
+		t.Fatalf("only the accepted round may enqueue a query, got %+v", items)
+	}
+}

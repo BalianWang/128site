@@ -34,6 +34,10 @@ var (
 // submitLeaseTTL 领取后执行租约；到期未决按未知请求转人工，不恢复 queued。
 const submitLeaseTTL = 5 * time.Minute
 
+// submitDeferDelay 领取前暂时失败的退避窗口。额度按滚动窗口发放，立刻重试没有意义；
+// 但也不能拖到分钟级补偿扫描才恢复——短授权窗口可能就此错过（缺陷 38）。
+const submitDeferDelay = 20 * time.Second
+
 // SubmitOptions 提交编排服务的构造参数。
 type SubmitOptions struct {
 	Store    gptcontract.Store
@@ -42,6 +46,8 @@ type SubmitOptions struct {
 	Cards    gptcontract.RechargeCardSource
 	Alerts   gptcontract.AlertSink
 	Reader   gptcontract.OrderSnapshotReader
+	// Queue 查询任务入队端口；缺省时受理后只靠周期补偿扫描查询。
+	Queue gptcontract.RechargeTaskQueue
 	// AESSecret 联系方式解密主密钥；IndexSecret 联系索引 HMAC 密钥。
 	// 二者必须相互独立；Secret 为单密钥遗留兼容入口。
 	AESSecret   string
@@ -59,6 +65,7 @@ type SubmitService struct {
 	cards    gptcontract.RechargeCardSource
 	alerts   gptcontract.AlertSink
 	reader   gptcontract.OrderSnapshotReader
+	queue    gptcontract.RechargeTaskQueue
 	now      func() time.Time
 	aesKey   []byte
 	indexKey []byte
@@ -83,6 +90,7 @@ func NewSubmitService(opts SubmitOptions) *SubmitService {
 		cards:    opts.Cards,
 		alerts:   opts.Alerts,
 		reader:   opts.Reader,
+		queue:    opts.Queue,
 		now:      now,
 		aesKey:   crypto.DeriveKey(aesSecret),
 		indexKey: sum[:],
@@ -117,13 +125,32 @@ func authorizationGap(task *gptdomain.Task, now time.Time) string {
 	return ""
 }
 
+// deferPreClaim 记录"领取前暂时失败"：只把下次动作时间推后，任务保持排队、版本与状态
+// 一律不动，也不消耗额度。
+//
+// 这一步是缺陷 38 的核心：建单任务禁自动重试，消息以错误结束会被 Asynq 直接归档，而归档
+// 条目的任务 ID 仍然存在，后续补投同一代次的固定 ID 会持续拿到 ID 冲突、永远进不了队列，
+// 任务于是再也领不到（叠加短授权窗口就是"付了钱不建单"）。所以暂时不可领既要有下次时间，
+// 也不能让调用方把消息当成失败处理。
+func (s *SubmitService) deferPreClaim(task *gptdomain.Task, now time.Time, reason string) {
+	if task == nil {
+		return
+	}
+	ok, err := s.store.ScheduleNextAction(task.ID, task.Version, now.Add(submitDeferDelay), now)
+	if err != nil {
+		s.alert("submit_defer_failed", task.ID, task.AttemptNo, reason+":write_error")
+		return
+	}
+	if !ok {
+		// 版本 / 状态 CAS 未命中：任务已被并发推进（领取、冻结、换号），本次投递本就作废，
+		// 不需要写调度；但如果每次都静默，调度长期不生效也看不出来，因此单独留信号。
+		s.alert("submit_defer_skipped", task.ID, task.AttemptNo, reason+":cas_miss")
+	}
+}
+
 // Submit 领取一个排队任务并向上游建单。同代次仅一个 Worker 领取成功；
 // 外呼失败、无受理 UUID 或结果不确定一律转人工留证，绝不重放建单。
 func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64) error {
-	// 1. 闸门先于外呼：缺实现即拒，不得默认放行。
-	if s.gate == nil || !s.gate.SubmissionAllowed() {
-		return ErrSubmitDisabled
-	}
 	now := s.now()
 	task, err := s.store.GetTaskByID(taskID)
 	if err != nil {
@@ -140,11 +167,19 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	if task.Status != gptdomain.StatusQueued || task.FrozenReason != "" {
 		return ErrSubmitNotReady
 	}
+	// 闸门先于外呼：缺实现即拒，不得默认放行。放在任务复核之后，是为了让"暂时
+	// 不可领"能写回具体任务的下次动作时间（只知道任务 ID 不知道版本，写不了 CAS）。
+	if s.gate == nil || !s.gate.SubmissionAllowed() {
+		s.deferPreClaim(task, now, "submit_disabled")
+		return ErrSubmitDisabled
+	}
 	slot, err := s.gate.TakeMerchantSlot(ctx, s.egress(task))
 	if err != nil {
+		s.deferPreClaim(task, now, "submit_quota_unavailable")
 		return ErrSubmitBusy
 	}
 	if !slot {
+		s.deferPreClaim(task, now, "submit_quota_exhausted")
 		return ErrSubmitBusy
 	}
 	defer s.gate.ReleaseMerchantSlot(ctx)
@@ -233,6 +268,16 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		// 代次已被推进：迟到受理回包不得覆盖当前事实，留证冻结并告警。
 		_, _ = s.store.FreezeLateEvidence(task.ID, task.AttemptNo, "accepted_stale_generation", accepted.UpstreamUUID, now)
 		s.alert("accepted_stale_generation", task.ID, task.AttemptNo, accepted.UpstreamUUID)
+		return nil
+	}
+	// 受理后立即排一次查询：上游从建单到进入可查询态有间隔，独立查询任务能在退避窗口内
+	// 拿到结果，不必等分钟级扫描——短授权窗口下扫描可能已经错过（缺陷 38）。投递失败只
+	// 告警：受理事实已落库，补偿扫描仍会按 due 条件把该任务查起来。
+	if s.queue != nil {
+		if err := s.queue.EnqueueQuery(task.ID, task.AttemptNo, queryInitialDelay); err != nil {
+			// 队列错误原文可能带上游连接串细节，告警只留安全描述（缺陷 28 口径）。
+			s.alert("enqueue_query_failed", task.ID, task.AttemptNo, "query task enqueue failed")
+		}
 	}
 	return nil
 }

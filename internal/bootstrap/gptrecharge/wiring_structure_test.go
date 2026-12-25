@@ -3,6 +3,7 @@ package gptrecharge
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/dujiao-next/internal/app/container"
@@ -44,6 +45,32 @@ func TestWiringExpiredOrdersBound(t *testing.T) {
 		"ReconcileOptions 必须显式传入过期未付父单取消端口")
 	require.Contains(t, src, "errWiringExpiredCanceller",
 		"订单关单入口缺失必须在启动期拒绝，而不是让补偿扫描静默跳过")
+}
+
+// TestWiringImmediateSubmitChannelsBound 结构守卫（缺陷 38）：确认即投建单、受理即投查询
+// 依赖把协调器注入授权 / 提交两个编排服务。两个字段都是接口类型，漏接不会报错，只会让
+// 每一次授权确认与每一次受理都退化成"等下一分钟扫描"——短授权窗口下就是错过窗口，
+// 且没有任何日志或告警。这里按构造函数切片断言，防止后续重构悄悄摘掉。
+func TestWiringImmediateSubmitChannelsBound(t *testing.T) {
+	raw, err := os.ReadFile("wiring.go")
+	require.NoError(t, err)
+	src := string(raw)
+
+	submitAt := strings.Index(src, "NewSubmitService(")
+	require.GreaterOrEqual(t, submitAt, 0, "提交服务必须在 wiring 内构造")
+	authorizeAt := strings.Index(src, "NewAuthorizeService(")
+	require.GreaterOrEqual(t, authorizeAt, 0, "授权服务必须在 wiring 内构造")
+	pollAt := strings.Index(src, "NewPollService(")
+	require.GreaterOrEqual(t, pollAt, 0, "查询服务必须在 wiring 内构造")
+
+	section := func(name string, from, to int) string {
+		require.Less(t, from, to, name+" 构造位置异常")
+		return src[from:to]
+	}
+	require.Regexp(t, `Queue:\s+coordinator,`, section("授权服务", authorizeAt, submitAt),
+		"授权确认后必须能立刻投递建单任务")
+	require.Regexp(t, `Queue:\s+coordinator,`, section("提交服务", submitAt, pollAt),
+		"受理后必须能立刻投递单笔查询任务")
 }
 
 // verifierOnlyProvider 只用于装配期能力断言：验证"实现主动查单能力的 epay 适配器"能被识别。

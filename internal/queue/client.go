@@ -1,7 +1,10 @@
 package queue
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -247,6 +250,22 @@ func (c *Client) EnqueueTelegramBroadcast(payload TelegramBroadcastPayload, opts
 	return err
 }
 
+// rechargeTaskID 生成充值任务的 asynq 任务 ID：前缀保留任务 / 代次便于排查，
+// 后缀每次投递唯一。
+//
+// 不能只用 "前缀:任务ID:代次" 作固定 ID：Asynq 用 Redis 里的 task key 存在性判重，
+// 而失败且不重试的任务只被搬去归档集合、key 仍然保留，于是同一代次的后续投递会一直
+// 拿到 ErrTaskIDConflict 而永远进不了队列（缺陷 38）。同一代次至多一次建单 / 一次查询
+// 的事实由领取与落账的版本 CAS 保证，不依赖队列 ID：重复投递只会撞 CAS 后作废。
+func rechargeTaskID(prefix string, taskID uint, attempt int) string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%s:%d:%d:%s", prefix, taskID, attempt,
+			strconv.FormatInt(time.Now().UnixNano(), 36))
+	}
+	return fmt.Sprintf("%s:%d:%d:%s", prefix, taskID, attempt, hex.EncodeToString(b[:]))
+}
+
 // EnqueueGptRechargeSubmit 推送充值建单任务。建单任务禁自动重试：崩溃后由补偿扫描
 // 按未知请求处置，不允许队列层隐式重放建单。
 func (c *Client) EnqueueGptRechargeSubmit(payload RechargeTaskPayload, opts ...asynq.Option) error {
@@ -260,7 +279,7 @@ func (c *Client) EnqueueGptRechargeSubmit(payload RechargeTaskPayload, opts ...a
 	options := append([]asynq.Option{
 		asynq.Queue(c.defaultQueue),
 		asynq.MaxRetry(0),
-		asynq.TaskID(fmt.Sprintf("gpt-submit:%d:%d", payload.TaskID, payload.Attempt)),
+		asynq.TaskID(rechargeTaskID("gpt-submit", payload.TaskID, int(payload.Attempt))),
 	}, opts...)
 	_, err = c.client.Enqueue(task, options...)
 	return err
@@ -282,7 +301,7 @@ func (c *Client) EnqueueGptRechargeQuery(payload RechargeTaskPayload, delay time
 		asynq.Queue(c.defaultQueue),
 		asynq.MaxRetry(3),
 		asynq.ProcessIn(delay),
-		asynq.TaskID(fmt.Sprintf("gpt-query:%d:%d", payload.TaskID, payload.Attempt)),
+		asynq.TaskID(rechargeTaskID("gpt-query", payload.TaskID, int(payload.Attempt))),
 	)
 	return err
 }
