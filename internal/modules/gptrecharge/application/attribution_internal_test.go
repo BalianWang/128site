@@ -29,7 +29,7 @@ func TestBuildAttributionRequiresProvableFacts(t *testing.T) {
 			name:     "order_type_mismatch_direct",
 			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "direct", PlanType: "plus", CardKey: "PLUS-CDK-1"},
 			email:    "buyer@example.com",
-			want:     "accepted_order_type_mismatch:direct",
+			want:     "accepted_order_type_mismatch:unrecognized",
 		},
 		{
 			name:     "plan_type_missing",
@@ -59,7 +59,19 @@ func TestBuildAttributionRequiresProvableFacts(t *testing.T) {
 			name:     "accepted_plan_type_mismatch",
 			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "card_key", PlanType: "pro5", CardKey: "PLUS-CDK-1"},
 			email:    "buyer@example.com",
-			want:     "accepted_plan_type_mismatch:pro5",
+			want:     "accepted_plan_type_mismatch:unrecognized",
+		},
+		{
+			name:     "order_type_mismatch_sensitive_text_not_echoed",
+			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "direct 4111-1111 buyer@example.com", PlanType: "plus", CardKey: "PLUS-CDK-1"},
+			email:    "buyer@example.com",
+			want:     "accepted_order_type_mismatch:unrecognized",
+		},
+		{
+			name:     "plan_type_mismatch_sensitive_text_not_echoed",
+			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "card_key", PlanType: "pro5 4111-1111 buyer@example.com", CardKey: "PLUS-CDK-1"},
+			email:    "buyer@example.com",
+			want:     "accepted_plan_type_mismatch:unrecognized",
 		},
 		{
 			name:     "ok_without_reported_email",
@@ -221,7 +233,7 @@ func TestBuildAttributionDerivesPlanFromTrustedCardBody(t *testing.T) {
 		t.Fatalf("gap=%q, want local_plan_missing", gap)
 	}
 	if _, gap := buildAttribution(&gptdomain.Task{}, gptcontract.ReservedCard{CardKey: "PRO5-ABC-1"}, "buyer@example.test",
-		gptcontract.Accepted{OrderType: "card_key", PlanType: "plus", CardKey: "PRO5-ABC-1"}); gap != "accepted_plan_type_mismatch:plus" {
+		gptcontract.Accepted{OrderType: "card_key", PlanType: "plus", CardKey: "PRO5-ABC-1"}); gap != "accepted_plan_type_mismatch:unrecognized" {
 		t.Fatalf("gap=%q, want plan mismatch against derived plan", gap)
 	}
 }

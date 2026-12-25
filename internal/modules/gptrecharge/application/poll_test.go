@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,11 +80,23 @@ func (g *fakePollGate) TakeMerchantSlot(_ context.Context, _ string) (bool, erro
 func (g *fakePollGate) ReleaseMerchantSlot(_ context.Context) {}
 
 type fakePollAlerts struct {
-	kinds []string
+	kinds   []string
+	details []string
 }
 
-func (f *fakePollAlerts) AlertRecharge(kind string, _ uint, _ int, _ string) {
+func (f *fakePollAlerts) AlertRecharge(kind string, _ uint, _ int, detail string) {
 	f.kinds = append(f.kinds, kind)
+	f.details = append(f.details, detail)
+}
+
+// mentions 告警描述里是否出现过某段文本；用于证明上游原文没被带进告警通道。
+func (f *fakePollAlerts) mentions(text string) bool {
+	for _, detail := range f.details {
+		if strings.Contains(detail, text) {
+			return true
+		}
+	}
+	return false
 }
 
 // has 判断是否上报过指定类型；批级异常（无任务归属）也走同一告警通道。
@@ -116,6 +129,12 @@ func seedPollTask(t *testing.T, db *gorm.DB, status gptdomain.Status, upstreamUU
 }
 
 func newPollService(db *gorm.DB, merchant gptcontract.Merchant, cards gptcontract.RechargeCardSource) *gptapplication.PollService {
+	svc, _ := newPollServiceWithAlerts(db, merchant, cards)
+	return svc
+}
+
+// newPollServiceWithAlerts 同上，额外回传告警收集器，供"上游原文不进告警"类断言使用。
+func newPollServiceWithAlerts(db *gorm.DB, merchant gptcontract.Merchant, cards gptcontract.RechargeCardSource) (*gptapplication.PollService, *fakePollAlerts) {
 	alerts := &fakePollAlerts{}
 	return gptapplication.NewPollService(gptapplication.PollOptions{
 		Store:    gptgormstore.New(db, testSubmitSecret),
@@ -123,7 +142,7 @@ func newPollService(db *gorm.DB, merchant gptcontract.Merchant, cards gptcontrac
 		Cards:    cards,
 		Gate:     &fakePollGate{enabled: true, slot: true},
 		Alerts:   alerts,
-	})
+	}), alerts
 }
 
 func reloadPollTask(t *testing.T, db *gorm.DB, id uint) gptdomain.Task {
@@ -420,8 +439,11 @@ func TestReviewSinglePollConflictingDuplicates(t *testing.T) {
 			t.Fatalf("poll returned error: %v", err)
 		}
 		got := reloadPollTask(t, db, task.ID)
-		if got.Status != gptdomain.StatusManualReview || got.FrozenReason != "failed:provider rejected" {
+		if got.Status != gptdomain.StatusManualReview || !strings.HasPrefix(got.FrozenReason, "failed:unclassified:") {
 			t.Fatalf("identical duplicates must dispatch normally, got status=%q frozen=%q", got.Status, got.FrozenReason)
+		}
+		if strings.Contains(got.FrozenReason, "provider rejected") {
+			t.Fatalf("upstream failure text must not be persisted: %q", got.FrozenReason)
 		}
 	})
 }
@@ -503,6 +525,27 @@ func TestReviewRequeryManualReviewOnlyCollectsEvidence(t *testing.T) {
 		if after.Status != gptdomain.StatusManualReview {
 			t.Fatalf("conflict requery must keep manual_review, got %s", after.Status)
 		}
+	})
+
+	t.Run("unknown_status_is_redacted", func(t *testing.T) {
+		const secretStatus = "SECRET-REQUERY-7c1"
+		db, task, merchant := build(t, []gptcontract.Result{{
+			UpstreamUUID: "UP-MR",
+			Status:       secretStatus,
+		}})
+		svc, alerts := newPollServiceWithAlerts(db, merchant, &fakePollCards{})
+
+		if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
+			t.Fatalf("requery returned error: %v", err)
+		}
+		var event gptdomain.Event
+		if err := db.Where("task_id = ? AND event = ?", task.ID, "manual_requery").First(&event).Error; err != nil {
+			t.Fatalf("requery evidence missing: %v", err)
+		}
+		if event.EvidenceRef != "manual_requery:unrecognized" {
+			t.Fatalf("evidence ref=%q, want manual_requery:unrecognized", event.EvidenceRef)
+		}
+		assertNoUpstreamText(t, db, task.ID, alerts, secretStatus)
 	})
 
 	t.Run("missing_result_recorded", func(t *testing.T) {
@@ -762,5 +805,85 @@ func TestReAuditRequeryUsesLateAcceptedEvidence(t *testing.T) {
 	}
 	if after.AttemptNo != task.AttemptNo {
 		t.Fatalf("attempt_no changed by requery: %d", after.AttemptNo)
+	}
+}
+
+// TestUpstreamFreeTextStaysOutOfPersistedFacts 上游自由文本只允许以受控码形式落进
+// 任务冻结原因、事件与告警：未知状态收敛成 unrecognized，失败原因只留类别与不可逆
+// 指纹，模拟的敏感原文不得在任何一处出现（缺陷 N18）。
+func TestUpstreamFreeTextStaysOutOfPersistedFacts(t *testing.T) {
+	const secretStatus = "SECRET-STATUS-9f3a"
+	const secretReason = "card 4111-1111-1111-1111 owner buyer@example.com"
+
+	t.Run("unknown_status", func(t *testing.T) {
+		db := setupPollDB(t)
+		task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
+		merchant := &fakePollMerchant{results: []gptcontract.Result{{
+			UpstreamUUID: "UP-A",
+			Status:       secretStatus,
+		}}}
+		svc, alerts := newPollServiceWithAlerts(db, merchant, &fakePollCards{})
+
+		if err := svc.Poll(context.Background(), task.ID, 0); err != nil {
+			t.Fatalf("poll returned error: %v", err)
+		}
+		got := reloadPollTask(t, db, task.ID)
+		if got.Status != gptdomain.StatusManualReview || got.FrozenReason != "unknown:unrecognized" {
+			t.Fatalf("unknown status must be stored as a controlled code, got status=%q frozen=%q", got.Status, got.FrozenReason)
+		}
+		assertNoUpstreamText(t, db, task.ID, alerts, secretStatus)
+	})
+
+	t.Run("failed_reason", func(t *testing.T) {
+		db := setupPollDB(t)
+		task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
+		merchant := &fakePollMerchant{results: []gptcontract.Result{{
+			UpstreamUUID:  "UP-A",
+			Status:        gptcontract.MerchantStatusFailed,
+			FailureReason: secretReason,
+		}}}
+		svc, alerts := newPollServiceWithAlerts(db, merchant, &fakePollCards{})
+
+		if err := svc.Poll(context.Background(), task.ID, 0); err != nil {
+			t.Fatalf("poll returned error: %v", err)
+		}
+		got := reloadPollTask(t, db, task.ID)
+		const prefix = "failed:unclassified:"
+		if got.Status != gptdomain.StatusManualReview || !strings.HasPrefix(got.FrozenReason, prefix) ||
+			len(got.FrozenReason) != len(prefix)+12 {
+			t.Fatalf("failure reason must keep only a controlled code plus fingerprint, got status=%q frozen=%q", got.Status, got.FrozenReason)
+		}
+		for _, fragment := range []string{"4111", "buyer@example.com", "card"} {
+			if strings.Contains(got.FrozenReason, fragment) {
+				t.Fatalf("upstream reason fragment %q leaked into frozen reason: %q", fragment, got.FrozenReason)
+			}
+			assertNoUpstreamText(t, db, task.ID, alerts, fragment)
+		}
+	})
+}
+
+// assertNoUpstreamText 断言任务原因 / 冻结原因、事件证据与告警描述都不含上游原文。
+func assertNoUpstreamText(t *testing.T, db *gorm.DB, taskID uint, alerts *fakePollAlerts, text string) {
+	t.Helper()
+	// 大小写不敏感地比对：把原文小写化后写出去同样是泄露。
+	needle := strings.ToLower(text)
+	contains := func(field string) bool { return strings.Contains(strings.ToLower(field), needle) }
+	task := reloadPollTask(t, db, taskID)
+	if contains(task.Reason) || contains(task.FrozenReason) {
+		t.Fatalf("upstream text %q leaked into task: reason=%q frozen=%q", text, task.Reason, task.FrozenReason)
+	}
+	var events []gptdomain.Event
+	if err := db.Where("task_id = ?", taskID).Find(&events).Error; err != nil {
+		t.Fatalf("load events failed: %v", err)
+	}
+	for _, event := range events {
+		if contains(event.EvidenceRef) {
+			t.Fatalf("upstream text %q leaked into event evidence: %q", text, event.EvidenceRef)
+		}
+	}
+	for _, detail := range alerts.details {
+		if contains(detail) {
+			t.Fatalf("upstream text %q leaked into alerts: %v", text, alerts.details)
+		}
 	}
 }

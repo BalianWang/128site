@@ -111,6 +111,62 @@ func SafeErrorDetail(err error) string {
 	return err.Error()
 }
 
+// 上游自由文本的受控留存（缺陷 N18）。渠道回显的 order_type / status /
+// failure_reason / verification_state 都可能是任意字符串，甚至直接回显敏感内容；
+// 任务冻结原因、事件与告警只允许写受控码，原文一律不落地。原文与受控码之间
+// 只保留不可逆指纹，用于把同类取值聚到一起。
+const (
+	// UpstreamTokenUnrecognized 未知枚举取值的受控占位（status / order_type / 核验子状态）。
+	UpstreamTokenUnrecognized = "unrecognized"
+	// UpstreamTokenUnspecified 上游没有给出该自由文本。
+	UpstreamTokenUnspecified = "unspecified"
+	// UpstreamTokenUnclassified 自由文本无法归入受控类别，只留指纹。
+	UpstreamTokenUnclassified = "unclassified"
+)
+
+// upstreamStatusWhitelist 订单状态白名单，逐字对应 merchant-api.md 状态表。
+var upstreamStatusWhitelist = []string{
+	MerchantStatusPending,
+	MerchantStatusProcessing,
+	MerchantStatusChecking,
+	MerchantStatusPendingVerification,
+	MerchantStatusSuccess,
+	MerchantStatusFailed,
+}
+
+// UpstreamStatusToken 把上游状态收敛成受控码：白名单内返回规范化取值，
+// 其余一律 UpstreamTokenUnrecognized。绝不返回上游原文。
+func UpstreamStatusToken(status string) string {
+	return UpstreamEnumToken(status, upstreamStatusWhitelist, UpstreamTokenUnrecognized)
+}
+
+// UpstreamEnumToken 把上游枚举取值收敛成受控码：命中 allowed（忽略大小写与
+// 首尾空白）返回规范化取值，否则返回 placeholder。绝不返回上游原文。
+func UpstreamEnumToken(value string, allowed []string, placeholder string) string {
+	normalized := strings.ToLower(strings.TrimSpace(value))
+	if normalized == "" {
+		return placeholder
+	}
+	for _, candidate := range allowed {
+		if normalized == strings.ToLower(strings.TrimSpace(candidate)) {
+			return normalized
+		}
+	}
+	return placeholder
+}
+
+// UpstreamFailureReasonToken 把上游失败原因收敛成受控码：空值返回
+// UpstreamTokenUnspecified，其余返回 "unclassified:<12 位指纹>"。指纹是
+// SHA-256 摘要前缀，不可逆、无法反查原文，只用于把同类失败聚到一起；
+// 失败原因常带卡号、目标账号或渠道内部信息，原文绝不落地。
+func UpstreamFailureReasonToken(reason string) string {
+	fingerprint := EvidenceFingerprint(reason)
+	if fingerprint == "" {
+		return UpstreamTokenUnspecified
+	}
+	return UpstreamTokenUnclassified + ":" + fingerprint[:12]
+}
+
 // 授权核验分类错误，便于排障与分流。
 var (
 	ErrGrantInvalid        = errors.New("recharge grant invalid")

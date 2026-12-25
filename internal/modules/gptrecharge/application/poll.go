@@ -402,6 +402,8 @@ func (s *PollService) dispatch(task *gptdomain.Task, result gptcontract.Result, 
 	case result.Status == gptcontract.MerchantStatusPendingVerification:
 		if result.VerificationState == verificationStateNeedsAttention ||
 			result.VerificationState == verificationStateFailed {
+			// 核验子状态已由上面的门槛收敛到受控集合（needs_attention / failed），
+			// 只有这两个值能进入冻结原因，因此此处拼接不引入上游自由文本（缺陷 N18）。
 			return s.markReview(task, "verification:"+result.VerificationState, result.UpstreamUUID, now)
 		}
 		// 仍在自动核验：processing → verification 停留，继续轮询。
@@ -414,14 +416,15 @@ func (s *PollService) dispatch(task *gptdomain.Task, result gptcontract.Result, 
 		return nil
 
 	case result.NeedsManualReview():
-		reason := "unknown:" + result.Status
+		// 未知状态与失败原因都是上游自由文本：只落受控码，原文不进事件 / 告警 / 冻结原因（缺陷 N18）。
+		reason := "unknown:" + gptcontract.UpstreamStatusToken(result.Status)
 		if result.Status == gptcontract.MerchantStatusFailed {
-			reason = "failed:" + strings.TrimSpace(result.FailureReason)
+			reason = "failed:" + gptcontract.UpstreamFailureReasonToken(result.FailureReason)
 		}
 		return s.markReview(task, reason, result.UpstreamUUID, now)
 
 	default:
-		return s.markReview(task, "unknown:"+result.Status, result.UpstreamUUID, now)
+		return s.markReview(task, "unknown:"+gptcontract.UpstreamStatusToken(result.Status), result.UpstreamUUID, now)
 	}
 }
 
@@ -494,7 +497,7 @@ func (s *PollService) Requery(ctx context.Context, taskID uint, attempt uint64) 
 			detail = "manual_requery:conflict"
 			s.alert("requery_conflict", task, uuid)
 		} else {
-			detail = "manual_requery:" + strings.ToLower(strings.TrimSpace(result.Status))
+			detail = "manual_requery:" + gptcontract.UpstreamStatusToken(result.Status)
 			if result.IsDeliverable() {
 				// 明确标记"上游称成功但未落账"，供人工复核裁决。
 				detail += ":deliverable"

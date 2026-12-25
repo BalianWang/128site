@@ -388,7 +388,9 @@ func buildAttribution(
 		return gptcontract.Attribution{}, "accepted_order_type_missing"
 	}
 	if orderType != expectedRechargeOrderType {
-		return gptcontract.Attribution{}, "accepted_order_type_mismatch:" + truncate(orderType, 32)
+		// 订单类型是上游自由文本：不匹配时只记录受控码，原文不进事件 / 告警（缺陷 N18）。
+		return gptcontract.Attribution{}, "accepted_order_type_mismatch:" + gptcontract.UpstreamEnumToken(
+			orderType, []string{expectedRechargeOrderType}, gptcontract.UpstreamTokenUnrecognized)
 	}
 	planType := strings.ToLower(strings.TrimSpace(accepted.PlanType))
 	if planType == "" {
@@ -420,7 +422,9 @@ func buildAttribution(
 		return gptcontract.Attribution{}, "local_plan_missing"
 	}
 	if planType != localPlan {
-		return gptcontract.Attribution{}, "accepted_plan_type_mismatch:" + truncate(planType, 32)
+		// 套餐类型同样来自上游回执：不匹配时只记录受控码（缺陷 N18 / 复审 O1）。
+		return gptcontract.Attribution{}, "accepted_plan_type_mismatch:" + gptcontract.UpstreamEnumToken(
+			planType, []string{localPlan}, gptcontract.UpstreamTokenUnrecognized)
 	}
 	cardDigest := localCard
 	emailDigest := gptcontract.EvidenceFingerprint(email)
