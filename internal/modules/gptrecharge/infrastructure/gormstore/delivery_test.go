@@ -465,3 +465,27 @@ func TestRechargeDelivery(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewSettlementAtomicity(t *testing.T) {
+	db := setupDeliveryDB(t)
+	fx := seedDeliveryScenario(t, db, "UP-A", gptdomain.StatusProcessing, "")
+	store := gptgormstore.New(db, "")
+	now := time.Now().UTC()
+	result := gptcontract.Result{UpstreamUUID: "UP-A", Status: "success", PaymentConfirmed: true, CardKey: "PLUS-1"}
+
+	// Simulate a lost final compare-and-swap without relying on scheduling.
+	if err := db.Exec("CREATE TRIGGER ignore_settle BEFORE UPDATE OF status ON gpt_recharge_tasks WHEN NEW.status = 'succeeded' BEGIN SELECT RAISE(IGNORE); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	ok, err := store.Settle(fx.task.ID, fx.task.Version, fx.task.AttemptNo, result, now)
+	task := reloadTask(t, db, fx.task.ID)
+	card := reloadCard(t, db, fx.card.ID)
+	n := countFulfillments(t, db, fx.childID)
+	var parent orderdomain.Order
+	if e := db.First(&parent, fx.parentID).Error; e != nil {
+		t.Fatal(e)
+	}
+	if ok || n != 0 || card.Status == cardsecretdomain.StatusUsed || parent.Status == "completed" {
+		t.Errorf("ok=%v err=%v task=%s card=%s deliveries=%d parent=%s", ok, err, task.Status, card.Status, n, parent.Status)
+	}
+}

@@ -140,3 +140,11 @@ func TestStorefrontRecheckResolvesByOrderNo(t *testing.T) {
 		t.Fatal("recheck must not reach payment service for unknown order")
 	}
 }
+
+func TestReviewCheckout(t *testing.T) {
+	b, _ := json.Marshal(PlanItem{SKUID: 123})
+	var r checkoutRequest
+	if err := json.Unmarshal(b, &r); err != nil {
+		t.Fatal(err)
+	}
+}

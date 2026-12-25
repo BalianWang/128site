@@ -1106,3 +1106,82 @@ func TestRechargeRefundReleasesUnusedHold(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewRefund(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, _ := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		PaymentAmount: decimal.NewFromInt(102),
+		FeeAmount:     decimal.NewFromInt(2),
+		FeePolicy:     constants.PaymentFeePolicyCustomerSurcharge,
+		ReceiptAmount: decimal.NewFromInt(99),
+		Disposition:   gptdomain.ReceiptDispositionException,
+		ExceptionCode: constants.PaymentExceptionRechargeDuplicate,
+	})
+
+	if err := db.Model(receipt).Update("fulfillment_order_id", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatalf("begin exception refund failed: %v", err)
+	}
+}
+func TestReviewRefundRestore(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		TaskStatus:    gptdomain.StatusQueued,
+		PaymentAmount: decimal.NewFromInt(100),
+		ReceiptAmount: decimal.NewFromInt(100),
+		GrantRef:      "",
+	})
+
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatalf("begin refund failed: %v", err)
+	}
+	proof := refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "")
+	proof.ChannelTerminated = true
+	proof.TerminationRef = "epay终止单号(脱敏):RGP-TERM-001"
+	if err := fx.svc.ResolveUnpaidRefund(receipt.ID, 7, proof); err != nil {
+		t.Fatalf("resolve unpaid refund failed: %v", err)
+	}
+	refreshedTask := loadTask(t, db, task.ID)
+	if refreshedTask.Status != gptdomain.StatusAwaitingAuth {
+		t.Fatalf("task status=%s, want awaiting_auth", refreshedTask.Status)
+	}
+
+	r, err := gptgormstore.New(db, testRechargeRefundSecret).GetAttributedReceipt(*receipt.OrderID)
+	if err != nil || r == nil {
+		t.Errorf("task=%s but attributed receipt missing, err=%v", refreshedTask.Status, err)
+	}
+}
+func TestReviewPartialReversal(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{TaskStatus: gptdomain.StatusQueued, PaymentAmount: decimal.NewFromInt(100), ReceiptAmount: decimal.NewFromInt(100)})
+	proof := refundProofFor(receipt, 7, decimal.NewFromInt(20), "REV-1")
+	err := fx.svc.RecordReversal(receipt.ID, 7, proof)
+	after := loadTask(t, db, task.ID)
+	if after.Status == gptdomain.StatusQueued && after.FrozenReason == "" && loadReceipt(t, db, receipt.ID).Disposition == gptdomain.ReceiptDispositionAttributed {
+		t.Errorf("partial reversal unblocked: status=%s err=%v", after.Status, err)
+	}
+}
+func TestReviewRefundIdentity(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, _ := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{Disposition: gptdomain.ReceiptDispositionException, PaymentAmount: decimal.NewFromInt(100), ReceiptAmount: decimal.NewFromInt(100)})
+	if err := db.Model(receipt).Update("fulfillment_order_id", nil).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatal(err)
+	}
+	proof := refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "REF-A")
+	if err := fx.svc.ConfirmRefund(receipt.ID, 7, proof); err != nil {
+		t.Fatal(err)
+	}
+	proof.ChannelRefundNo = strPtr("REF-B")
+	if err := fx.svc.ConfirmRefund(receipt.ID, 7, proof); err == nil {
+		t.Error("accepted inconsistent refund number on replay")
+	}
+}

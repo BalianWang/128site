@@ -975,3 +975,44 @@ func TestEpayRechargeReceiptAuditLogFields(t *testing.T) {
 	checkMessage("gpt_recharge_receipt_exception")
 	_ = attemptID
 }
+
+func TestReviewOrphan99(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+	_ = seedRechargeAttempt(t, db, orderID, channelID, "RGP-ORPHAN", constants.PaymentStatusSuccess, nil)
+	verifier := &fakeVerifier{evidence: receiptEvidence("T-ORPHAN", "RGP-ORPHAN", "99.00",
+		paymentcontract.EpayEvidenceSourceQuery, paymentcontract.EpayProofQueryKeyAuthenticated)}
+	svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, verifier)
+
+	if err := svc.RecoverOrphanReceipts(context.Background()); err != nil {
+		t.Fatalf("orphan recovery failed: %v", err)
+	}
+
+	task := loadTestTaskByParent(t, db, orderID)
+	if countTestReceipts(t, db, gptdomain.ReceiptDispositionAttributed) != 0 || task.Status == gptdomain.StatusAwaitingAuth {
+		t.Errorf("underpayment accepted, task=%s", task.Status)
+	}
+}
+func TestReviewConflict(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+	attemptID := seedRechargeAttempt(t, db, orderID, channelID, "RGP-R1", constants.PaymentStatusInitiated, nil)
+	svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+
+	callback := receiptEvidence("T1", "RGP-R1", "100.00",
+		paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)
+	if _, err := svc.ApplyRechargeReceipt(context.Background(), callback); err != nil {
+		t.Fatalf("callback receipt failed: %v", err)
+	}
+
+	assertReceiptAttributed(t, db, attemptID, orderID, "T1")
+
+	query := receiptEvidence("T1", "RGP-R1", "99.00", paymentcontract.EpayEvidenceSourceQuery, paymentcontract.EpayProofQueryKeyAuthenticated)
+	_, err := svc.ApplyRechargeReceipt(context.Background(), query)
+	task := loadTestTaskByParent(t, db, orderID)
+	if task.FrozenReason == "" && task.Status == gptdomain.StatusAwaitingAuth && countTestReceipts(t, db, gptdomain.ReceiptDispositionAttributed) == 1 {
+		t.Errorf("conflicting amount but task=%s frozen=%q payment.exception=%s err=%v", task.Status, task.FrozenReason, loadPayment(t, db, attemptID).ExceptionCode, err)
+	}
+}
