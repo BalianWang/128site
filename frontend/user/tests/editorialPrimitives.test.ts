@@ -1,0 +1,27 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { buttonVariants } from '../src/components/ui/button/variants.ts'
+import { readSource } from './helpers/fsWalk.ts'
+
+test('button gains xl / 2xl without touching existing sizes', () => {
+  assert.match(buttonVariants({ size: 'xl' }), /h-12/)
+  assert.match(buttonVariants({ size: '2xl' }), /h-13/)
+  assert.match(buttonVariants({ size: 'default' }), /h-9/)
+  assert.match(buttonVariants({ size: 'lg' }), /h-10/)
+})
+
+test('base class keeps rounded-md; pill comes from the classic scope', () => {
+  assert.match(buttonVariants(), /rounded-md/)
+  assert.doesNotMatch(buttonVariants(), /rounded-full/)
+})
+
+test('outline variant uses the control border for 3:1 contrast', () => {
+  assert.match(buttonVariants({ variant: 'outline' }), /border-\[color:var\(--ui-border-control\)\]/)
+})
+
+test('primitives do not paint a second focus ring', () => {
+  // 全局 outline 已经压过 ring 工具，留着只会出现「墨环 + 蓝描边」双焦点
+  assert.doesNotMatch(buttonVariants(), /ring-1|ring-ring/)
+  const input = readSource(new URL('../src/components/ui/input/Input.vue', import.meta.url))
+  assert.doesNotMatch(input, /ring-1|ring-ring/)
+})

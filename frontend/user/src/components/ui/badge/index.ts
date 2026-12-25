@@ -4,7 +4,7 @@ import { cva } from "class-variance-authority"
 export { default as Badge } from "./Badge.vue"
 
 export const badgeVariants = cva(
-  "inline-flex gap-1 items-center rounded-md border font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2",
+  "inline-flex gap-1 items-center rounded-full border font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2",
   {
     variants: {
       variant: {
@@ -23,7 +23,7 @@ export const badgeVariants = cva(
         neutral: "border-border bg-muted text-muted-foreground",
       },
       size: {
-        default: "px-2.5 py-0.5 text-xs",
+        default: "px-2.5 py-1 text-xs",
         sm: "px-2 py-0.5 text-[11px]",
         xs: "px-1.5 py-0.5 text-[10px]",
       },
