@@ -369,6 +369,39 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 		if err != nil {
 			return err
 		}
+		// 1b) 与内部卡首批入库、套餐改绑按同一顺序（product → SKU）加行锁后重读：
+		// 锁外解析到的编码 / 价格 / 启用状态可能已被并发改绑改掉，旧请求不能按旧价
+		// 或旧编码占卡落单（缺陷 N13）。锁序与 cardsecret gormstore.LockProductSKUs、
+		// product SKUStore.LockProductSKUs 完全一致，三处不得单独改动。
+		locker, ok := tx.CardSecrets().(cardsecretcontract.SKUBindingLocker)
+		if !ok {
+			return ErrRechargeTxAdapterMissing
+		}
+		lockedProduct, lockedSKUs, lockErr := locker.LockProductSKUs(s.rechargeProductID)
+		if lockErr != nil {
+			return lockErr
+		}
+		if lockedProduct.ID != s.rechargeProductID ||
+			strings.TrimSpace(lockedProduct.FulfillmentType) != constants.FulfillmentTypeGPTRecharge ||
+			!lockedProduct.IsActive {
+			return ErrProductNotAvailable
+		}
+		var fresh *productdomain.ProductSKU
+		for i := range lockedSKUs {
+			if lockedSKUs[i].ID == sku.ID {
+				fresh = &lockedSKUs[i]
+				break
+			}
+		}
+		if fresh == nil || fresh.ProductID != s.rechargeProductID || !fresh.IsActive {
+			return ErrProductSKUInvalid
+		}
+		// 编码入口：锁内编码必须仍是玩家请求的那个套餐，改绑后不得把旧意图落成新套餐。
+		if strings.TrimSpace(req.SKU) != "" &&
+			!strings.EqualFold(strings.TrimSpace(fresh.SKUCode), strings.TrimSpace(req.SKU)) {
+			return ErrProductSKUInvalid
+		}
+		sku = fresh
 		skuCode, ok := gptcontract.NormalizeSKUCode(sku.SKUCode)
 		if !ok {
 			return ErrRechargeSKUUnsupported

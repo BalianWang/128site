@@ -2,15 +2,24 @@ package application_test
 
 import (
 	"context"
+	"errors"
+	"strconv"
 	"testing"
 	"time"
 
+	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
+	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
+	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	productgormstore "github.com/dujiao-next/internal/modules/catalog/product/store/gormstore"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	. "github.com/dujiao-next/internal/modules/order/application"
+	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	ordergormstore "github.com/dujiao-next/internal/modules/order/infrastructure/gormstore"
+	"github.com/dujiao-next/internal/shared/money"
+	"github.com/shopspring/decimal"
 
 	"github.com/dujiao-next/internal/constants"
 )
@@ -204,4 +213,225 @@ func TestReAuditExpiredCancelRejectsAdvanceTask(t *testing.T) {
 	if cards := f.reservedCards(t); len(cards) != 1 {
 		t.Fatalf("reserved card must stay held, got %d", len(cards))
 	}
+}
+
+// 下单事务必须拿到同序行锁端口：卡密装配不提供锁能力时必须 fail-closed，
+// 不能在"没加锁"的情况下照旧按旧编码/旧价落单（缺陷 N13）。
+func TestReAuditCheckoutRequiresSKULockPort(t *testing.T) {
+	f := newRechargeFixture(t, 15, nil, nil)
+	f.addInternalCard(t, "PLUS", "fp-n13-nolock")
+	store := noLockStore{Store: ordergormstore.New(f.db, "test-guest-credential-secret-with-32-bytes")}
+	svc := NewOrderService(OrderServiceOptions{
+		OrderStore:        store,
+		ProductStore:      productgormstore.NewProductStore(f.db),
+		ProductSKUStore:   productgormstore.NewSKUStore(f.db),
+		PromotionRepo:     noopPromotionRepo{},
+		Queue:             f.queue,
+		ExpireMinutes:     15,
+		RechargeProductID: f.product.ID,
+	})
+	if _, err := svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-n13-nolock", "buyer@example.com")); !errors.Is(err, ErrRechargeTxAdapterMissing) {
+		t.Fatalf("missing SKU lock port must fail closed, got %v", err)
+	}
+	if n := f.countOrders(t); n != 0 {
+		t.Fatalf("failed checkout must not leave orders: %d", n)
+	}
+	if cards := f.reservedCards(t); len(cards) != 0 {
+		t.Fatalf("failed checkout must not reserve cards: %d", len(cards))
+	}
+}
+
+// 真实交错时序（SQLite 顺序仿真）：锁外解析读到旧编码后，并发改绑事务立即提交，
+// 锁内重读必须看到新编码并拒绝——旧请求不能把"PLUS"的意图落成改绑后的套餐（缺陷 N13）。
+// 第二个子例把编码改到另一条白名单内套餐：下游归一化不会拒绝，只有锁内编码一致性判定
+// 能识别"旧意图被落成新套餐"，用来单独钉住这一层（复审观察 5.2）。
+func TestReAuditCheckoutRejectsRecodedPlan(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rebind func(f rechargeFixture, repo productcontract.SKURepository)
+	}{
+		{name: "renamed_off_whitelist", rebind: func(f rechargeFixture, repo productcontract.SKURepository) {
+			bound := f.skus["PLUS"]
+			bound.SKUCode = "PRO20-RENAMED"
+			if err := repo.Update(&bound); err != nil {
+				t.Fatalf("concurrent rename failed: %v", err)
+			}
+		}},
+		{name: "rebound_to_whitelisted_plan", rebind: func(f rechargeFixture, repo productcontract.SKURepository) {
+			// 先把原 PRO5 让位（避免编码唯一索引冲突），再把 PLUS 行改成 PRO5：
+			// 语义等价于后台把本 SKU 改绑成另一个真实可售套餐。
+			shadow := f.skus["PRO5"]
+			shadow.SKUCode = "PRO5-SHADOW"
+			if err := repo.Update(&shadow); err != nil {
+				t.Fatalf("shadow rename failed: %v", err)
+			}
+			bound := f.skus["PLUS"]
+			bound.SKUCode = "PRO5"
+			if err := repo.Update(&bound); err != nil {
+				t.Fatalf("concurrent rebind failed: %v", err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRechargeFixture(t, 15, nil, nil)
+			f.addInternalCard(t, "PLUS", "fp-n13-recoded-"+tc.name)
+			store := interleavedStore{
+				Store: ordergormstore.New(f.db, "test-guest-credential-secret-with-32-bytes"),
+				skus: func(repo productcontract.SKURepository) productcontract.SKURepository {
+					return &hookSKURepository{SKURepository: repo, afterLookup: func() { tc.rebind(f, repo) }}
+				},
+			}
+			svc := NewOrderService(OrderServiceOptions{
+				OrderStore:        store,
+				ProductStore:      productgormstore.NewProductStore(f.db),
+				ProductSKUStore:   productgormstore.NewSKUStore(f.db),
+				PromotionRepo:     noopPromotionRepo{},
+				Queue:             f.queue,
+				ExpireMinutes:     15,
+				RechargeProductID: f.product.ID,
+			})
+			if _, err := svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-n13-recoded-"+tc.name, "buyer@example.com")); !errors.Is(err, ErrProductSKUInvalid) {
+				t.Fatalf("locked re-read must reject the recoded plan, got %v", err)
+			}
+			if n := f.countOrders(t); n != 0 {
+				t.Fatalf("rejected checkout must not create orders: %d", n)
+			}
+			if cards := f.reservedCards(t); len(cards) != 0 {
+				t.Fatalf("rejected checkout must not reserve cards: %d", len(cards))
+			}
+		})
+	}
+}
+
+// 真实交错时序：锁外解析读到旧价后并发改价提交，落单必须用锁内重读的新价（缺陷 N13）。
+func TestReAuditCheckoutUsesLockedPrice(t *testing.T) {
+	f := newRechargeFixture(t, 15, nil, nil)
+	f.addInternalCard(t, "PLUS", "fp-n13-price")
+	store := interleavedStore{
+		Store: ordergormstore.New(f.db, "test-guest-credential-secret-with-32-bytes"),
+		skus: func(repo productcontract.SKURepository) productcontract.SKURepository {
+			return &hookSKURepository{SKURepository: repo, afterLookup: func() {
+				bound := f.skus["PLUS"]
+				bound.PriceAmount = money.FromDecimal(decimal.NewFromInt(250))
+				if err := repo.Update(&bound); err != nil {
+					t.Fatalf("concurrent repricing failed: %v", err)
+				}
+			}}
+		},
+	}
+	svc := NewOrderService(OrderServiceOptions{
+		OrderStore:        store,
+		ProductStore:      productgormstore.NewProductStore(f.db),
+		ProductSKUStore:   productgormstore.NewSKUStore(f.db),
+		PromotionRepo:     noopPromotionRepo{},
+		Queue:             f.queue,
+		ExpireMinutes:     15,
+		RechargeProductID: f.product.ID,
+	})
+	input := f.checkoutInput("", "req-n13-price", "buyer@example.com")
+	input.SKUID = strconv.FormatUint(uint64(f.skus["PLUS"].ID), 10)
+	order, err := svc.CreateRechargeOrder(input)
+	if err != nil {
+		t.Fatalf("checkout with locked repricing failed: %v", err)
+	}
+	if !order.TotalAmount.Equal(decimal.NewFromInt(250)) {
+		t.Fatalf("order must be priced from the locked re-read (250), got %s", order.TotalAmount.String())
+	}
+}
+
+// interleavedStore / hookSKURepository 在事务内第一次解析套餐之后立刻执行一个副作用，
+// 用来复现"解析与加锁之间被并发事务提交"的交错，不改动被测代码路径。
+type interleavedStore struct {
+	ordercontract.Store
+	skus func(productcontract.SKURepository) productcontract.SKURepository
+}
+
+func (s interleavedStore) WithinTransaction(fn func(ordercontract.Transaction) error) error {
+	return s.Store.WithinTransaction(func(tx ordercontract.Transaction) error {
+		return fn(hookTx{Transaction: tx, skus: s.skus(tx.ProductSKUs())})
+	})
+}
+
+type hookTx struct {
+	ordercontract.Transaction
+	skus productcontract.SKURepository
+}
+
+func (t hookTx) ProductSKUs() productcontract.SKURepository { return t.skus }
+
+// 事务窄端口断言（gptcontract.RechargeTx / rechargeSecretsTx）落在包裹后的 tx 上，
+// 必须原样转发，否则会被误判成装配缺口。
+func (t hookTx) Recharge() gptcontract.Store {
+	return any(t.Transaction).(gptcontract.RechargeTx).Recharge()
+}
+
+func (t hookTx) RechargeSecrets() cardsecretcontract.RechargeRepository {
+	return any(t.Transaction).(rechargeSecretsPort).RechargeSecrets()
+}
+
+// rechargeSecretsPort 复刻订单事务的充值卡密窄端口，用于在包裹事务上原样转发。
+type rechargeSecretsPort interface {
+	RechargeSecrets() cardsecretcontract.RechargeRepository
+}
+
+type hookSKURepository struct {
+	productcontract.SKURepository
+	afterLookup func()
+	fired       bool
+}
+
+func (r *hookSKURepository) fire() {
+	if r.fired {
+		return
+	}
+	r.fired = true
+	if r.afterLookup != nil {
+		r.afterLookup()
+	}
+}
+
+func (r *hookSKURepository) GetByProductAndCode(productID uint, skuCode string) (*productdomain.ProductSKU, error) {
+	sku, err := r.SKURepository.GetByProductAndCode(productID, skuCode)
+	r.fire()
+	return sku, err
+}
+
+func (r *hookSKURepository) GetByID(id uint) (*productdomain.ProductSKU, error) {
+	sku, err := r.SKURepository.GetByID(id)
+	r.fire()
+	return sku, err
+}
+
+// noLockStore / noLockTx 把同事务卡密仓储换成不提供 SKU 行锁能力的替身，
+// 用来证明下单路径在装配缺口下 fail-closed。
+type noLockStore struct {
+	ordercontract.Store
+}
+
+func (s noLockStore) WithinTransaction(fn func(ordercontract.Transaction) error) error {
+	return s.Store.WithinTransaction(func(tx ordercontract.Transaction) error {
+		return fn(noLockTx{Transaction: tx})
+	})
+}
+
+type noLockTx struct {
+	ordercontract.Transaction
+}
+
+func (t noLockTx) CardSecrets() cardsecretcontract.Repository {
+	return plainCardSecretRepo{Repository: t.Transaction.CardSecrets()}
+}
+
+// 其余窄端口原样转发：本用例只让 SKU 行锁端口缺失，避免被更早的装配断言顶掉（假绿）。
+func (t noLockTx) Recharge() gptcontract.Store {
+	return any(t.Transaction).(gptcontract.RechargeTx).Recharge()
+}
+
+func (t noLockTx) RechargeSecrets() cardsecretcontract.RechargeRepository {
+	return any(t.Transaction).(rechargeSecretsPort).RechargeSecrets()
+}
+
+// plainCardSecretRepo 只保留基础仓储能力，不实现 SKUBindingLocker。
+type plainCardSecretRepo struct {
+	cardsecretcontract.Repository
 }

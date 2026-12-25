@@ -27,6 +27,21 @@ type OrderHistoryRepository interface {
 	CountOrderItemsByProduct(productID uint) (int64, error)
 }
 
+// ProductStockRepository 是删除事务内的库存计数端口：事务外检查只是快速失败，
+// 删除前的最终裁决必须在锁定的事务里重算（缺陷 N13）。
+type ProductStockRepository interface {
+	CountAvailable(productID, skuID uint) (int64, error)
+	CountReserved(productID, skuID uint) (int64, error)
+	CountRechargeSecrets(productID uint) (int64, error)
+}
+
+// ProductSKULocker 按 product → SKU 顺序对商品行与 SKU 行加锁并重读，供商品级联删除
+// 与内部卡首批入库 / 套餐改绑互相排除（缺陷 N13）。锁序与
+// cardsecret gormstore.LockProductSKUs、product SKUStore.LockProductSKUs 完全一致。
+type ProductSKULocker interface {
+	LockProductSKUs(productID uint) (productdomain.Product, []productdomain.ProductSKU, error)
+}
+
 type ProductDeleteRepository interface {
 	Delete(id string) error
 }
@@ -66,6 +81,10 @@ type DeleteRepositories struct {
 	UserPrices        MemberLevelPriceDeleteRepository
 	Carts             CartDeleteRepository
 	ProductMappings   ProductMappingDeleteRepository
+	// StockLock / Stock 是删除事务内的最终裁决端口：缺失即视为装配缺口，
+	// Delete 必须拒绝而不是跳过锁与库存重算（缺陷 N13）。
+	StockLock ProductSKULocker
+	Stock     ProductStockRepository
 }
 
 // UnitOfWork 隔离应用层与具体数据库事务实现。

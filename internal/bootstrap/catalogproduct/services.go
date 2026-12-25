@@ -172,17 +172,38 @@ func (unit *productAdminUnitOfWork) WithinTransaction(fn func(productadmin.Delet
 		return errors.New("product transaction repository is nil")
 	}
 	return unit.products.Transaction(func(tx *gorm.DB) error {
+		boundSecrets := unit.cardSecrets.BindTx(tx)
 		return fn(productadmin.DeleteRepositories{
 			Products:          unit.products.BindTx(tx),
-			CardSecrets:       unit.cardSecrets.BindTx(tx),
+			CardSecrets:       boundSecrets,
 			CardSecretBatches: unit.cardSecretBatches.BindTx(tx),
 			SKUs:              unit.productSKUs.BindTx(tx),
 			MemberLevelPrices: priceDeleteAdapter{tx: tx, cleaner: unit.memberLevelPrices},
 			UserPrices:        priceDeleteAdapter{tx: tx, cleaner: unit.userPrices},
 			Carts:             unit.carts.WithTx(tx),
 			ProductMappings:   bindMappingDeleteTx(unit.productMappings, tx),
+			// 级联删除前的最终裁决要跟内部卡首批入库 / 套餐改绑互相排除（缺陷 N13）：
+			// 卡密仓储在同一事务句柄上提供 product → SKU 行锁与库存计数。
+			StockLock: bindProductSKULocker(boundSecrets),
+			Stock:     bindProductStock(boundSecrets),
 		})
 	})
+}
+
+// bindProductSKULocker 把同事务的卡密仓储适配成商品删除所需的行锁端口。
+func bindProductSKULocker(repo cardsecretcontract.Repository) productadmin.ProductSKULocker {
+	if locker, ok := repo.(productadmin.ProductSKULocker); ok {
+		return locker
+	}
+	return nil
+}
+
+// bindProductStock 把同事务的卡密仓储适配成商品删除所需的库存计数端口。
+func bindProductStock(repo cardsecretcontract.Repository) productadmin.ProductStockRepository {
+	if stock, ok := repo.(productadmin.ProductStockRepository); ok {
+		return stock
+	}
+	return nil
 }
 
 func bindMappingDeleteTx(repo MappingStore, tx *gorm.DB) productadmin.ProductMappingDeleteRepository {

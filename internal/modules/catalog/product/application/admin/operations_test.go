@@ -56,6 +56,8 @@ func TestAdminServiceDeleteUsesAllCascadePorts(t *testing.T) {
 		UserPrices:        productRelationDeleteStub{name: "user_prices", deleted: deleted},
 		Carts:             productRelationDeleteStub{name: "carts", deleted: deleted},
 		ProductMappings:   productMappingDeleteStub{deleted: deleted},
+		StockLock:         stockLockStub{},
+		Stock:             stockRepositoryStub{},
 	}
 	transactions := &unitOfWorkStub{repositories: repositories}
 	service := NewAdminService(Options{
@@ -179,6 +181,13 @@ func (repository categoryRepositoryStub) CountChildren(id string) (int64, error)
 	return repository.children[id], nil
 }
 
+// stockLockStub 提供删除事务内的行锁端口；计数器全零，等价于"锁定后确认无库存"。
+type stockLockStub struct{}
+
+func (stockLockStub) LockProductSKUs(productID uint) (productdomain.Product, []productdomain.ProductSKU, error) {
+	return productdomain.Product{ID: productID}, nil, nil
+}
+
 type stockRepositoryStub struct {
 	available       int64
 	reserved        int64
@@ -241,4 +250,102 @@ type productMappingDeleteStub struct {
 func (repository productMappingDeleteStub) DeleteByLocalProduct(uint) error {
 	repository.deleted["product_mappings"]++
 	return nil
+}
+
+// 事务外快照干净、锁内重算发现库存时必须拒绝删除：这是"首批入库刚在检查与删除之间提交"
+// 的等价时序，也是删除侧参加商品库存互斥的唯一可观测证据（缺陷 N13）。
+func TestAdminServiceDeleteRechecksStockInsideLock(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stock  stockRepositoryStub
+		expect error
+	}{
+		{name: "available", stock: stockRepositoryStub{available: 1}, expect: productcontract.ErrProductHasStock},
+		{name: "reserved", stock: stockRepositoryStub{reserved: 1}, expect: productcontract.ErrProductHasStock},
+		{name: "recharge", stock: stockRepositoryStub{rechargeSecrets: 1}, expect: productcontract.ErrProductHasRechargeSecrets},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deleted := make(map[string]int)
+			locker := &recordingStockLock{}
+			repositories := DeleteRepositories{
+				Products:          productDeleteStub{deleted: deleted},
+				CardSecrets:       productRelationDeleteStub{name: "card_secrets", deleted: deleted},
+				CardSecretBatches: productRelationDeleteStub{name: "card_secret_batches", deleted: deleted},
+				SKUs:              productRelationDeleteStub{name: "skus", deleted: deleted},
+				MemberLevelPrices: productRelationDeleteStub{name: "member_level_prices", deleted: deleted},
+				UserPrices:        productRelationDeleteStub{name: "user_prices", deleted: deleted},
+				Carts:             productRelationDeleteStub{name: "carts", deleted: deleted},
+				ProductMappings:   productMappingDeleteStub{deleted: deleted},
+				StockLock:         locker,
+				Stock:             tc.stock,
+			}
+			service := NewAdminService(Options{
+				Products: &productRepositoryStub{product: &productdomain.Product{ID: 11}},
+				// 事务外快照全部为 0，只有锁内重算能看到库存。
+				CardSecrets:  stockRepositoryStub{},
+				Orders:       orderRepositoryStub{},
+				Transactions: &unitOfWorkStub{repositories: repositories},
+			})
+
+			if err := service.Delete("11"); !errors.Is(err, tc.expect) {
+				t.Fatalf("expected %v from locked recount, got %v", tc.expect, err)
+			}
+			if len(locker.locked) != 1 || locker.locked[0] != 11 {
+				t.Fatalf("expected product 11 locked once, got %v", locker.locked)
+			}
+			if len(deleted) != 0 {
+				t.Fatalf("locked recount must block every cascade delete, got %v", deleted)
+			}
+		})
+	}
+}
+
+// 锁/库存端口缺失属装配缺口：必须 fail-closed，不得在无锁状态下照常级联删除（缺陷 N13）。
+func TestAdminServiceDeleteRejectsMissingStockPorts(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		lock  ProductSKULocker
+		stock ProductStockRepository
+	}{
+		{name: "no_lock", lock: nil, stock: stockRepositoryStub{}},
+		{name: "no_stock", lock: &recordingStockLock{}, stock: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deleted := make(map[string]int)
+			service := NewAdminService(Options{
+				Products:    &productRepositoryStub{product: &productdomain.Product{ID: 12}},
+				CardSecrets: stockRepositoryStub{},
+				Orders:      orderRepositoryStub{},
+				Transactions: &unitOfWorkStub{repositories: DeleteRepositories{
+					Products:          productDeleteStub{deleted: deleted},
+					CardSecrets:       productRelationDeleteStub{name: "card_secrets", deleted: deleted},
+					CardSecretBatches: productRelationDeleteStub{name: "card_secret_batches", deleted: deleted},
+					SKUs:              productRelationDeleteStub{name: "skus", deleted: deleted},
+					MemberLevelPrices: productRelationDeleteStub{name: "member_level_prices", deleted: deleted},
+					UserPrices:        productRelationDeleteStub{name: "user_prices", deleted: deleted},
+					Carts:             productRelationDeleteStub{name: "carts", deleted: deleted},
+					ProductMappings:   productMappingDeleteStub{deleted: deleted},
+					StockLock:         tc.lock,
+					Stock:             tc.stock,
+				}},
+			})
+
+			if err := service.Delete("12"); !errors.Is(err, productcontract.ErrProductDeletePortMissing) {
+				t.Fatalf("expected port-missing error, got %v", err)
+			}
+			if len(deleted) != 0 {
+				t.Fatalf("missing ports must block cascade, got %v", deleted)
+			}
+		})
+	}
+}
+
+// recordingStockLock 记录被锁过的商品 ID，用来断言加锁发生在库存重算之前。
+type recordingStockLock struct {
+	locked []uint
+}
+
+func (locker *recordingStockLock) LockProductSKUs(productID uint) (productdomain.Product, []productdomain.ProductSKU, error) {
+	locker.locked = append(locker.locked, productID)
+	return productdomain.Product{ID: productID}, nil, nil
 }
