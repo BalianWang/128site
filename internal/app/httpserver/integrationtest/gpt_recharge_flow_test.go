@@ -432,7 +432,7 @@ func TestRechargeEndToEnd(t *testing.T) {
 	t.Run("concurrent_submit_single_acquisition", func(t *testing.T) {
 		t.Parallel()
 		db, _ := flowTestDB(t)
-		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-F1", CardKey: "PLUS-cdk-1", OrderType: "card_key"}}
+		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-F1", CardKey: "PLUS-cdk-1", OrderType: "card_key", PlanType: "plus"}}
 		gate := &flowGate{enabled: true, slot: true}
 		cards := &flowCards{card: gptcontract.ReservedCard{CardID: 11, SKUID: 101, CardKey: "PLUS-cdk-1"}}
 		reader := &flowReader{}
@@ -775,7 +775,7 @@ func TestRechargeEndToEnd(t *testing.T) {
 			Settings:   nil,
 		})
 
-		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-F3", CardKey: "PLUS-cdk-3", OrderType: "card_key"}}
+		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-F3", CardKey: "PLUS-cdk-3", OrderType: "card_key", PlanType: "plus"}}
 		gate := &flowGate{enabled: true, slot: true}
 		cards := &flowCards{card: gptcontract.ReservedCard{CardID: 31, SKUID: 101, CardKey: "PLUS-cdk-3"}}
 		reader := &flowReader{}
@@ -948,7 +948,7 @@ func TestRechargeEndToEnd(t *testing.T) {
 	t.Run("replay_stale_attempt_no_redelivery", func(t *testing.T) {
 		t.Parallel()
 		db, _ := flowTestDB(t)
-		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-F6", CardKey: "PLUS-cdk-6", OrderType: "card_key"}}
+		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-F6", CardKey: "PLUS-cdk-6", OrderType: "card_key", PlanType: "plus"}}
 		gate := &flowGate{enabled: true, slot: true}
 		cards := &flowCards{card: gptcontract.ReservedCard{CardID: 51, SKUID: 101, CardKey: "PLUS-cdk-6"}}
 		reader := &flowReader{}
@@ -978,7 +978,7 @@ func TestRechargeEndToEnd(t *testing.T) {
 	t.Run("fault_before_payment_rejected", func(t *testing.T) {
 		t.Parallel()
 		db, _ := flowTestDB(t)
-		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-F7", CardKey: "PLUS-cdk-7"}}
+		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-F7", CardKey: "PLUS-cdk-7", OrderType: "card_key", PlanType: "plus"}}
 		gate := &flowGate{enabled: true, slot: true}
 		cards := &flowCards{card: gptcontract.ReservedCard{CardID: 61, SKUID: 101, CardKey: "PLUS-cdk-7"}}
 		reader := &flowReader{}
@@ -1000,7 +1000,7 @@ func TestRechargeEndToEnd(t *testing.T) {
 		t.Parallel()
 		db, _ := flowTestDB(t)
 		merchant := &flowMerchant{
-			accepted: gptcontract.Accepted{UpstreamUUID: "UP-F8", CardKey: "PLUS-cdk-8"},
+			accepted: gptcontract.Accepted{UpstreamUUID: "UP-F8", CardKey: "PLUS-cdk-8", OrderType: "card_key", PlanType: "plus"},
 			err:      errors.New("upstream gateway timeout: result uncertain"),
 		}
 		gate := &flowGate{enabled: true, slot: true}
@@ -1045,7 +1045,7 @@ func TestRechargeEndToEnd(t *testing.T) {
 
 		// 停卖只拦截新收款入口；已付 / 在途任务不经过开售闸门，断连期间仍可推进既有任务。
 		inFlightTask := seedFlowOrder(t, db, 1009, constants.OrderStatusPaid, gptdomain.StatusQueued, true, true)
-		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-F9", CardKey: "PLUS-cdk-9"}}
+		merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-F9", CardKey: "PLUS-cdk-9", OrderType: "card_key", PlanType: "plus"}}
 		gate := &flowGate{enabled: true, slot: true}
 		cards := &flowCards{card: gptcontract.ReservedCard{CardID: 81, SKUID: 101, CardKey: "PLUS-cdk-9"}}
 		submitSvc := flowSubmissionService(db, merchant, gate, cards, &flowReader{})

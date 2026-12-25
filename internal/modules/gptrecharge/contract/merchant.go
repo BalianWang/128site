@@ -2,7 +2,10 @@ package contract
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -130,6 +133,29 @@ type Accepted struct {
 	UpstreamUUID string
 	CardKey      string
 	OrderType    string
+	PlanType     string
+	Email        string
+}
+
+// Attribution 是受理时固化的不可逆归属快照：上游订单号之外的归属证明。
+// 只保存类型与指纹，不含卡号 / 邮箱明文；核销时逐项复核（缺陷 15）。
+type Attribution struct {
+	OrderType   string
+	PlanType    string
+	CardDigest  string
+	EmailDigest string
+	AttemptNo   int
+}
+
+// EvidenceFingerprint 计算归属指纹：SHA-256 摘要，不可逆、不可反查，用于
+// 证明"核销结果与受理事实是同一张卡、同一个目标"。空值返回空串（视为缺失）。
+func EvidenceFingerprint(value string) string {
+	normalized := strings.ToLower(strings.TrimSpace(value))
+	if normalized == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(normalized))
+	return hex.EncodeToString(sum[:])
 }
 
 // Result 是上游订单查询结果；未匹配项不出现在结果切片中。

@@ -210,8 +210,16 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		s.alert("submit_missing_uuid", task.ID, task.AttemptNo, "accepted without upstream uuid")
 		return ErrSubmitInvalid
 	}
+	// 受理归属证据：上游回执必须能证明"受理的是这张卡、这个目标、这个套餐、这一代次"。
+	// 不可证明一律冻结待核，不把不可信 UUID 当中可核销事实（缺陷 15）。
+	attribution, reason := buildAttribution(task, card, email, accepted)
+	if reason != "" {
+		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, reason, accepted.UpstreamUUID, now)
+		s.alert("submit_attribution_mismatch", task.ID, task.AttemptNo, reason)
+		return ErrSubmitInvalid
+	}
 
-	recorded, err := s.store.RecordAccepted(task.ID, task.Version+1, accepted, now)
+	recorded, err := s.store.RecordAccepted(task.ID, task.Version+1, accepted, attribution, now)
 	if err != nil {
 		return err
 	}
@@ -306,6 +314,49 @@ func (s *SubmitService) reservedCard(childID uint) (gptcontract.ReservedCard, er
 		return gptcontract.ReservedCard{}, err
 	}
 	return card, nil
+}
+
+// expectedRechargeOrderType 是本系统建单使用的上游模式：始终以内部 CDK 建单。
+const expectedRechargeOrderType = "card_key"
+
+// buildAttribution 用受理回执与本端事实构造不可逆归属快照；返回非空原因表示
+// 证据不足或不一致，调用方必须冻结待核（不得继续核销）。
+func buildAttribution(
+	task *gptdomain.Task,
+	card gptcontract.ReservedCard,
+	email string,
+	accepted gptcontract.Accepted,
+) (gptcontract.Attribution, string) {
+	orderType := strings.ToLower(strings.TrimSpace(accepted.OrderType))
+	if orderType == "" {
+		return gptcontract.Attribution{}, "accepted_order_type_missing"
+	}
+	if orderType != expectedRechargeOrderType {
+		return gptcontract.Attribution{}, "accepted_order_type_mismatch:" + truncate(orderType, 32)
+	}
+	planType := strings.ToLower(strings.TrimSpace(accepted.PlanType))
+	if planType == "" {
+		return gptcontract.Attribution{}, "accepted_plan_type_missing"
+	}
+	cardDigest := gptcontract.EvidenceFingerprint(card.CardKey)
+	emailDigest := gptcontract.EvidenceFingerprint(email)
+	if cardDigest == "" {
+		return gptcontract.Attribution{}, "accepted_card_missing"
+	}
+	if emailDigest == "" {
+		return gptcontract.Attribution{}, "accepted_email_missing"
+	}
+	// 回执邮箱可缺省（本端已知下单邮箱），但一旦回传就必须与本端一致。
+	if reported := gptcontract.EvidenceFingerprint(accepted.Email); reported != "" && reported != emailDigest {
+		return gptcontract.Attribution{}, "accepted_email_mismatch"
+	}
+	return gptcontract.Attribution{
+		OrderType:   orderType,
+		PlanType:    planType,
+		CardDigest:  cardDigest,
+		EmailDigest: emailDigest,
+		AttemptNo:   task.AttemptNo,
+	}, ""
 }
 
 func (s *SubmitService) decryptContact(task *gptdomain.Task) (string, error) {

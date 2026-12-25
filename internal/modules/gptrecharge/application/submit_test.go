@@ -233,7 +233,7 @@ func TestRechargeSubmit(t *testing.T) {
 
 	t.Run("two_workers_same_generation_only_one_outbound", func(t *testing.T) {
 		db := setupSubmitDB(t)
-		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-1", CardKey: "PLUS-1", OrderType: "card_key"}}
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-1", CardKey: "PLUS-1", OrderType: "card_key", PlanType: "plus"}}
 		gate := &fakeSubmitGate{enabled: true, slot: true}
 		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 11, SKUID: 21, CardKey: "PLUS-cdk-1"}}
 		svc := newSubmitService(db, merchant, gate, cards, nil)
@@ -298,7 +298,7 @@ func TestRechargeSubmit(t *testing.T) {
 
 	t.Run("disabled_gate_rejects_new_submission_without_outbound", func(t *testing.T) {
 		db := setupSubmitDB(t)
-		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-2"}}
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-2", OrderType: "card_key", PlanType: "plus"}}
 		gate := &fakeSubmitGate{enabled: false, slot: true}
 		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: "PLUS-cdk-2"}}
 		svc := newSubmitService(db, merchant, gate, cards, nil)
@@ -341,7 +341,7 @@ func TestRechargeSubmit(t *testing.T) {
 
 	t.Run("quota_busy_keeps_task_queued", func(t *testing.T) {
 		db := setupSubmitDB(t)
-		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-3"}}
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-3", OrderType: "card_key", PlanType: "plus"}}
 		gate := &fakeSubmitGate{enabled: true, slot: false}
 		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: "PLUS-cdk-3"}}
 		svc := newSubmitService(db, merchant, gate, cards, nil)
@@ -467,7 +467,7 @@ func TestRechargeSubmit(t *testing.T) {
 
 	t.Run("stale_attempt_rejected_without_overwrite", func(t *testing.T) {
 		db := setupSubmitDB(t)
-		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-7"}}
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-7", OrderType: "card_key", PlanType: "plus"}}
 		gate := &fakeSubmitGate{enabled: true, slot: true}
 		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: "PLUS-cdk-7"}}
 		svc := newSubmitService(db, merchant, gate, cards, nil)
@@ -709,7 +709,7 @@ func TestRechargeSubmit(t *testing.T) {
 
 	t.Run("gate_slot_error_keeps_task_queued", func(t *testing.T) {
 		db := setupSubmitDB(t)
-		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-15"}}
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-15", OrderType: "card_key", PlanType: "plus"}}
 		gate := &fakeSubmitGate{enabled: true, slot: true, slotErr: errors.New("slot store unavailable")}
 		svc := newSubmitService(db, merchant, gate, &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: "PLUS-cdk-15"}}, nil)
 		task := seedSubmitTask(t, db, struct {
@@ -868,7 +868,7 @@ func TestRechargeSubmitRequiresFreshAuthorization(t *testing.T) {
 			Update("grant_expires_at", expired).Error; err != nil {
 			t.Fatalf("expire grant failed: %v", err)
 		}
-		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-1", CardKey: "PLUS-1"}}
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-1", CardKey: "PLUS-1", OrderType: "card_key", PlanType: "plus"}}
 		alerts := &fakeSubmitAlerts{}
 		svc := newSubmitService(db, merchant, &fakeSubmitGate{enabled: true, slot: true}, &fakeSubmitCards{}, alerts)
 
@@ -908,7 +908,7 @@ func TestRechargeSubmitRequiresFreshAuthorization(t *testing.T) {
 			grant     bool
 			target    bool
 		}{status: gptdomain.StatusQueued, attemptNo: 2, parentID: 5202, childID: 6202, grant: false, target: false})
-		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-2", CardKey: "PLUS-2"}}
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-2", CardKey: "PLUS-2", OrderType: "card_key", PlanType: "plus"}}
 		svc := newSubmitService(db, merchant, &fakeSubmitGate{enabled: true, slot: true}, &fakeSubmitCards{}, &fakeSubmitAlerts{})
 
 		if err := svc.Submit(ctx, task.ID, 2); !errors.Is(err, gptapplication.ErrSubmitInvalid) {

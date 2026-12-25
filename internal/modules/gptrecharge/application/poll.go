@@ -209,6 +209,15 @@ func (s *PollService) Settle(taskID uint, attempt uint64, result gptcontract.Res
 		return ErrSettleEvidenceMismatch
 	}
 
+	// 归属复核：受理快照必须能证明"这次核销的卡、目标、套餐、代次"与受理事实一致。
+	// 任一不符 / 缺失即视为不可证明归属，冻结待核，不换卡、不自动重发（缺陷 15）。
+	if reason := settleAttributionGap(task, card, result); reason != "" {
+		s.alert("settle_attribution_mismatch", task, reason)
+		_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
+			reason, gptcontract.EvidenceMerchantQuery, now)
+		return ErrSettleEvidenceMismatch
+	}
+
 	ok, err := s.store.Settle(task.ID, task.Version, task.AttemptNo, result, now)
 	if err != nil {
 		if errors.Is(err, gptcontract.ErrSettleConflict) {
@@ -223,6 +232,39 @@ func (s *PollService) Settle(taskID uint, attempt uint64, result gptcontract.Res
 		return ErrSettleConflict
 	}
 	return nil
+}
+
+// settleAttributionGap 复核上游成功结果与受理归属快照是否同源；返回空串表示可核销。
+// 快照缺失（历史任务 / 受理时未落证据）同样视为不可证明，转人工核对。
+func settleAttributionGap(task *gptdomain.Task, card gptcontract.ReservedCard, result gptcontract.Result) string {
+	switch {
+	case task.AttributedOrderType == "":
+		return "attribution_order_type_missing"
+	case task.AttributedPlanType == "":
+		return "attribution_plan_type_missing"
+	case task.AttributedCardDigest == "":
+		return "attribution_card_missing"
+	case task.AttributedEmailDigest == "":
+		return "attribution_email_missing"
+	case task.AttributedAttemptNo != task.AttemptNo:
+		return "attribution_stale_attempt"
+	}
+	if strings.ToLower(strings.TrimSpace(result.OrderType)) != task.AttributedOrderType {
+		return "result_order_type_mismatch"
+	}
+	if strings.ToLower(strings.TrimSpace(result.PlanType)) != task.AttributedPlanType {
+		return "result_plan_type_mismatch"
+	}
+	if gptcontract.EvidenceFingerprint(card.CardKey) != task.AttributedCardDigest {
+		return "attribution_card_changed"
+	}
+	if reported := gptcontract.EvidenceFingerprint(result.CardKey); reported != task.AttributedCardDigest {
+		return "result_card_mismatch"
+	}
+	if gptcontract.EvidenceFingerprint(result.Email) != task.AttributedEmailDigest {
+		return "result_email_mismatch"
+	}
+	return ""
 }
 
 // dispatch 按上游状态分流：可交付落账；待核验 / 失败 / 未知转人工；中间态继续轮询。

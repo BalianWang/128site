@@ -160,7 +160,7 @@ func (s *Store) RequeueForAuthorization(id uint, expectedVersion uint64, attempt
 
 // RecordAccepted 事务内保存受理 UUID、擦除在途授权与挑战，并 submitting→processing。
 // 版本 / 状态 / 已绑定 UUID 不匹配返回 (false, nil)。
-func (s *Store) RecordAccepted(id uint, expectedVersion uint64, accepted gptcontract.Accepted, now time.Time) (bool, error) {
+func (s *Store) RecordAccepted(id uint, expectedVersion uint64, accepted gptcontract.Accepted, attribution gptcontract.Attribution, now time.Time) (bool, error) {
 	if id == 0 || accepted.UpstreamUUID == "" {
 		return false, nil
 	}
@@ -182,17 +182,22 @@ func (s *Store) RecordAccepted(id uint, expectedVersion uint64, accepted gptcont
 			Where("id = ? AND version = ? AND status = ? AND upstream_uuid IS NULL AND deleted_at IS NULL",
 				id, expectedVersion, string(gptdomain.StatusSubmitting)).
 			Updates(map[string]any{
-				"status":               string(gptdomain.StatusProcessing),
-				"version":              expectedVersion + 1,
-				"upstream_uuid":        accepted.UpstreamUUID,
-				"challenge_digest":     nil,
-				"challenge_expires_at": nil,
-				"target_digest":        nil,
-				"target_account_id":    nil,
-				"grant_ref_ciphertext": "",
-				"grant_expires_at":     nil,
-				"next_action_at":       nil,
-				"updated_at":           now,
+				"status":                  string(gptdomain.StatusProcessing),
+				"version":                 expectedVersion + 1,
+				"upstream_uuid":           accepted.UpstreamUUID,
+				"attributed_order_type":   attribution.OrderType,
+				"attributed_plan_type":    attribution.PlanType,
+				"attributed_card_digest":  attribution.CardDigest,
+				"attributed_email_digest": attribution.EmailDigest,
+				"attributed_attempt_no":   attribution.AttemptNo,
+				"challenge_digest":        nil,
+				"challenge_expires_at":    nil,
+				"target_digest":           nil,
+				"target_account_id":       nil,
+				"grant_ref_ciphertext":    "",
+				"grant_expires_at":        nil,
+				"next_action_at":          nil,
+				"updated_at":              now,
 			})
 		if result.Error != nil {
 			return result.Error

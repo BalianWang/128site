@@ -53,9 +53,16 @@ type Task struct {
 	GrantRefCiphertext string `gorm:"type:text;not null;default:''" json:"-"`
 	// GrantExpiresAt 上游授权有效期截止；NULL 表示无在途授权。
 	GrantExpiresAt *time.Time `gorm:"index" json:"-"`
-	CreatedAt      time.Time  `gorm:"index" json:"created_at"`
-	UpdatedAt      time.Time  `gorm:"index" json:"updated_at"`
-	DeletedAt      *time.Time `gorm:"index" json:"-"`
+	// Attributed* 是上游受理时的不可逆归属快照：只落类型与指纹，不含卡号/邮箱明文。
+	// 核销时必须逐项复核，任一不符即视为不可证明归属，冻结待核而不落账（缺陷 15）。
+	AttributedOrderType   string     `gorm:"type:varchar(32);not null;default:''" json:"-"`
+	AttributedPlanType    string     `gorm:"type:varchar(32);not null;default:''" json:"-"`
+	AttributedCardDigest  string     `gorm:"type:varchar(64);not null;default:''" json:"-"`
+	AttributedEmailDigest string     `gorm:"type:varchar(64);not null;default:''" json:"-"`
+	AttributedAttemptNo   int        `gorm:"not null;default:0" json:"-"`
+	CreatedAt             time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt             time.Time  `gorm:"index" json:"updated_at"`
+	DeletedAt             *time.Time `gorm:"index" json:"-"`
 }
 
 // TableName 指定表名。

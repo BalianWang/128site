@@ -93,7 +93,7 @@ type Store interface {
 	ClaimSubmit(id uint, expectedVersion uint64, attemptNo int, idempotencyKey string, leaseAt, now time.Time) (bool, error)
 	// RecordAccepted 事务内保存受理 UUID、擦除在途授权与挑战，并 submitting→processing；
 	// 版本 / 状态 / 已绑定 UUID 不匹配返回 (false, nil)。
-	RecordAccepted(id uint, expectedVersion uint64, accepted Accepted, now time.Time) (bool, error)
+	RecordAccepted(id uint, expectedVersion uint64, accepted Accepted, attribution Attribution, now time.Time) (bool, error)
 	// MarkManualReview 事务内把不确定结果冻结到 manual_review，保留脱敏证据；
 	// 不擦除已有授权事实。版本 / 状态不匹配返回 (false, nil)。
 	MarkManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error)

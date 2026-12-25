@@ -109,6 +109,8 @@ func (c *Client) Create(ctx context.Context, input gptcontract.CreateInput) (gpt
 		OrderNo   string `json:"order_no"`
 		CardKey   string `json:"card_key"`
 		OrderType string `json:"order_type"`
+		PlanType  string `json:"plan_type"`
+		Email     string `json:"email"`
 	}
 	if err := json.Unmarshal(data, &body); err != nil {
 		return gptcontract.Accepted{}, fmt.Errorf("%w: %v", gptcontract.ErrMerchantProtocol, err)
@@ -120,6 +122,8 @@ func (c *Client) Create(ctx context.Context, input gptcontract.CreateInput) (gpt
 		UpstreamUUID: body.OrderNo,
 		CardKey:      body.CardKey,
 		OrderType:    body.OrderType,
+		PlanType:     body.PlanType,
+		Email:        body.Email,
 	}, nil
 }
 
