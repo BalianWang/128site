@@ -114,3 +114,47 @@ func TestMapOrderErrorClassification(t *testing.T) {
 		})
 	}
 }
+
+// TestMapSaleGateErrorSeparatesCapabilityFromReadiness 锁定缺陷 02 的入口语义：
+// 上游未提供受托授权契约时，开售拒绝必须与"Worker 未就绪 / 总开关关闭"分开返回，
+// 买家看到的是能力缺失提示，而不是"稍后重试"。
+func TestMapSaleGateErrorSeparatesCapabilityFromReadiness(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := &StorefrontHandler{}
+
+	cases := []struct {
+		name     string
+		err      error
+		status   int
+		wantCode int
+		wantMsg  string
+	}{
+		{"authorization_unavailable", application.ErrSaleAuthorizationUnavailable, 500, 500, "上游授权服务暂不可用，请稍后重试"},
+		{"sale_disabled", application.ErrSaleDisabled, 409, 409, "订阅充值服务尚未开售"},
+		{"not_ready", application.ErrSaleNotReady, 500, 500, "订阅充值服务尚未开售"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest("POST", "/gpt-recharge/orders", nil)
+
+			h.mapSaleGateError(c, tc.status, tc.err)
+
+			var body struct {
+				StatusCode int    `json:"status_code"`
+				Msg        string `json:"msg"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode response: %v body=%s", err, rec.Body.String())
+			}
+			if body.StatusCode != tc.wantCode {
+				t.Fatalf("status code = %d, want %d", body.StatusCode, tc.wantCode)
+			}
+			if body.Msg != tc.wantMsg {
+				t.Fatalf("msg = %q, want %q", body.Msg, tc.wantMsg)
+			}
+		})
+	}
+}

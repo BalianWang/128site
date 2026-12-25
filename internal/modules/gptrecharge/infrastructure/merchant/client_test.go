@@ -804,3 +804,23 @@ func TestMerchantEvidence(t *testing.T) {
 		}
 	})
 }
+
+// TestClientAuthorizationContractNotReady 守住缺陷 02：上游契约未提供受托授权接口时，
+// 适配器必须同时表现为"拒绝核验授权"和"不具备销售能力"，不得出现"能卖但不能充值"。
+func TestClientAuthorizationContractNotReady(t *testing.T) {
+	client, err := gptmerchant.NewClient(gptmerchant.Config{
+		BaseURL: "https://merchant.example.com",
+		APIKey:  "merchant-api-key",
+	})
+	if err != nil {
+		t.Fatalf("new client failed: %v", err)
+	}
+
+	var capability gptcontract.AuthCapability = client
+	if capability.AuthorizationContractReady() {
+		t.Fatal("hosted authorization contract is not delivered yet: capability must stay false")
+	}
+	if _, err := client.VerifyGrant(context.Background(), "grant-ref"); !errors.Is(err, gptcontract.ErrMerchantGrantNotConfigured) {
+		t.Fatalf("err=%v, want ErrMerchantGrantNotConfigured（拒绝伪授权桩必须保留）", err)
+	}
+}

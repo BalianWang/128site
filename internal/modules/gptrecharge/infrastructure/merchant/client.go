@@ -79,6 +79,11 @@ func (c *Client) VerifyGrant(_ context.Context, _ string) (gptcontract.Grant, er
 	return gptcontract.Grant{}, gptcontract.ErrMerchantGrantNotConfigured
 }
 
+// AuthorizationContractReady 上游尚未提供受托授权契约：VerifyGrant 只有拒绝桩，
+// 此时开售必然出现"已收款但无法充值"，因此恒返回 false（缺陷 02）。
+// 供应商给出契约后，按契约版本判定并在此切换，不得用收集登录会话的方式绕过。
+func (c *Client) AuthorizationContractReady() bool { return false }
+
 // Create 以 card_key 模式创建上游充值订单；仅 HTTP 2xx 且业务 code=0 视为受理。
 func (c *Client) Create(ctx context.Context, input gptcontract.CreateInput) (gptcontract.Accepted, error) {
 	token := map[string]any{

@@ -23,6 +23,7 @@ import (
 	complianceapp "github.com/dujiao-next/internal/modules/compliance/application"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+	gptmerchant "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/merchant"
 	gpthttp "github.com/dujiao-next/internal/modules/gptrecharge/transport/http"
 	admindomain "github.com/dujiao-next/internal/modules/identity/admin/domain"
 	adminstore "github.com/dujiao-next/internal/modules/identity/admin/infrastructure/gormstore"
@@ -505,6 +506,13 @@ func (q *enabledOfflineQueue) EnqueueTimeoutCancel(uint, time.Duration) error {
 
 func (q *enabledOfflineQueue) EnqueueStatusEmail(uint, string) error { return nil }
 
+// readyAuthContract 授权契约能力替身：仅用于构造"契约已就绪"的测试场景，
+// 生产装配（bootstrap/wiring.go）恒传上游真实适配器，其 AuthorizationContractReady()
+// 在契约未落地前恒为 false，因此真实装配必然停售（缺陷 02）。
+type readyAuthContract struct{}
+
+func (readyAuthContract) AuthorizationContractReady() bool { return true }
+
 // freshSaleCoordinator 协调器测试替身：队列启用、限流可达、心跳新鲜，使 ReadyForSale 通过，
 // 离线不依赖共享 Redis。
 type freshSaleCoordinator struct {
@@ -613,9 +621,10 @@ func TestRechargeCheckoutThroughRealContainer(t *testing.T) {
 	// 开售闸门用真实补偿服务 + 新鲜心跳协调器替身。
 	coord := &freshSaleCoordinator{alive: time.Now().UTC()}
 	c.GptRechargeReconcile = gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
-		Store:       c.GptRechargeStore,
-		Coordinator: coord,
-		Alerts:      noopAlert{},
+		Store:          c.GptRechargeStore,
+		Coordinator:    coord,
+		Alerts:         noopAlert{},
+		AuthCapability: readyAuthContract{},
 	})
 
 	engine := httpserver.SetupRouter(c.Config, c)
@@ -738,4 +747,57 @@ func TestRechargeSaleOffKeepsExistingCapability(t *testing.T) {
 
 	// 新收款：开售闸门按总开关拒绝。
 	require.ErrorIs(t, c.GptRechargeReconcile.ReadyForSale(context.Background()), gptapplication.ErrSaleDisabled)
+}
+
+// TestRechargeRealAssemblyBlocksSaleWithoutAuthorizationContract 守住缺陷 02：
+// 总开关打开、队列启用、心跳新鲜都不足以开售——上游受托授权契约未交付时，真实装配的
+// 销售闸门必须直接拒绝新收款（下单与发起支付共用同一闸门），避免"收款却无法充值"。
+func TestRechargeRealAssemblyBlocksSaleWithoutAuthorizationContract(t *testing.T) {
+	originalDB, originalLog := gormdb.DB, logger.L
+	t.Cleanup(func() { gormdb.DB, logger.L = originalDB, originalLog })
+	logger.L = zap.NewNop()
+	require.NoError(t, gormdb.InitDB("sqlite", ":memory:", gormdb.DBPoolConfig{MaxOpenConns: 1, MaxIdleConns: 1}, "release"))
+	db, err := gormdb.DB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	require.NoError(t, migrations.AutoMigrate())
+
+	product := productdomain.Product{
+		ID:              1001,
+		Slug:            "gpt-recharge-plus-contract",
+		TitleJSON:       jsonmap.JSON{"zh": "PLUS"},
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		IsActive:        true,
+	}
+	require.NoError(t, gormdb.DB.Create(&product).Error)
+
+	cfg := &config.Config{}
+	cfg.App.SecretKey = "integration-test-secret-key-with-32-bytes-long"
+	cfg.JWT.SecretKey = "integration-test-jwt-secret-key-with-32-bytes-long"
+	cfg.GptRecharge.Enabled = true
+	cfg.GptRecharge.ProductID = "1001"
+	cfg.GptRecharge.AESSecret = "recharge-aes-secret-value"
+	cfg.GptRecharge.ContactIndexSecret = "recharge-index-secret-value"
+	cfg.GptRecharge.RecoveryCodeSecret = "recharge-recovery-secret-value"
+	cfg.GptRecharge.MerchantBaseURL = "https://merchant.example.com"
+	cfg.GptRecharge.MerchantAPIKey = "merchant-api-key"
+	cfg.GptRecharge.EpayVersion = "v1"
+
+	c, err := container.NewContainer(cfg)
+	require.NoError(t, err)
+	require.NoError(t, gptrechargebootstrap.Assemble(c))
+	require.NotNil(t, c.GptRechargeReconcile)
+
+	// 真实装配的闸门：不依赖心跳 / 队列就绪，直接以"授权契约缺失"停售。
+	err = c.GptRechargeReconcile.ReadyForSale(context.Background())
+	require.ErrorIs(t, err, gptapplication.ErrSaleAuthorizationUnavailable,
+		"契约未交付时即使开关打开也必须停售，实际 err=%v", err)
+
+	// 上游核验授权仍是拒绝桩：不得出现"能核验授权"的假象。
+	merchantClient, mErr := gptmerchant.NewClient(gptmerchant.Config{
+		BaseURL: cfg.GptRecharge.MerchantBaseURL,
+		APIKey:  cfg.GptRecharge.MerchantAPIKey,
+	})
+	require.NoError(t, mErr)
+	require.False(t, merchantClient.AuthorizationContractReady())
 }

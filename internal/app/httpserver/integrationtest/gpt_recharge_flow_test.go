@@ -1028,9 +1028,10 @@ func TestRechargeEndToEnd(t *testing.T) {
 		db, _ := flowTestDB(t)
 		coord := &flowCoordinator{queueEnabled: true, submissionOn: true}
 		reconcile := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
-			Store:       gptgormstore.New(db, flowRechargeSecret),
-			Coordinator: coord,
-			Alerts:      &flowAlerts{},
+			Store:          gptgormstore.New(db, flowRechargeSecret),
+			Coordinator:    coord,
+			Alerts:         &flowAlerts{},
+			AuthCapability: readyAuthContract{},
 		})
 		ctx := context.Background()
 
@@ -1067,10 +1068,11 @@ func TestRechargeEndToEnd(t *testing.T) {
 		// 总开关关闭（SaleDisabled）：即使心跳新鲜、队列启用也拒绝新收款（缺陷 14）。
 		coord.queueEnabled = true
 		saleOff := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
-			Store:        gptgormstore.New(db, flowRechargeSecret),
-			Coordinator:  coord,
-			Alerts:       &flowAlerts{},
-			SaleDisabled: true,
+			Store:          gptgormstore.New(db, flowRechargeSecret),
+			Coordinator:    coord,
+			Alerts:         &flowAlerts{},
+			AuthCapability: readyAuthContract{},
+			SaleDisabled:   true,
 		})
 		require.NoError(t, coord.MarkAlive(ctx))
 		require.ErrorIs(t, saleOff.ReadyForSale(ctx), gptapplication.ErrSaleDisabled,

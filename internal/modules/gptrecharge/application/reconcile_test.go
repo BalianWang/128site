@@ -20,13 +20,14 @@ type sharedGateHeartbeat struct {
 type fakeGateCoordinator struct {
 	queueEnabled     bool
 	limiterAvailable bool
+	submitPaused     bool
 	heartbeat        *sharedGateHeartbeat
 }
 
 func (f *fakeGateCoordinator) EnqueueSubmit(uint, int, time.Duration) error { return nil }
 func (f *fakeGateCoordinator) EnqueueQuery(uint, int, time.Duration) error  { return nil }
 func (f *fakeGateCoordinator) EnqueueReconcile() error                      { return nil }
-func (f *fakeGateCoordinator) SubmissionAllowed() bool                      { return true }
+func (f *fakeGateCoordinator) SubmissionAllowed() bool                      { return !f.submitPaused }
 func (f *fakeGateCoordinator) TakeMerchantSlot(context.Context, string) (bool, error) {
 	return true, nil
 }
@@ -51,10 +52,65 @@ func (f *fakeGateCoordinator) RateLimiterAvailable(_ context.Context) (bool, err
 	return f.limiterAvailable, nil
 }
 
+// fakeAuthCapability 销售闸门用的授权契约能力替身；真契约未落地时生产实现恒为 false。
+type fakeAuthCapability struct{ ready bool }
+
+func (f fakeAuthCapability) AuthorizationContractReady() bool { return f.ready }
+
+// newGateService 构造只关心"队列 / 限流 / 心跳"的开售闸门服务：
+// 授权契约按已就绪处理，契约缺失本身由 TestSaleGateRequiresAuthorizationContract 单独覆盖。
 func newGateService(coord gptcontract.RechargeCoordinator) *ReconcileService {
 	return NewReconcileService(ReconcileOptions{
-		Store:       gptgormstore.New(nil, "test-reconcile-secret"),
-		Coordinator: coord,
+		Store:          gptgormstore.New(nil, "test-reconcile-secret"),
+		Coordinator:    coord,
+		AuthCapability: fakeAuthCapability{ready: true},
+	})
+}
+
+// TestSaleGateRequiresAuthorizationContract 守住缺陷 02：上游只有拒绝伪授权的桩时，
+// 即使队列、限流、心跳全绿也必须停售，且"提交开关关闭"独立停售。
+func TestSaleGateRequiresAuthorizationContract(t *testing.T) {
+	ctx := context.Background()
+	fresh := func() *fakeGateCoordinator {
+		return &fakeGateCoordinator{
+			queueEnabled:     true,
+			limiterAvailable: true,
+			heartbeat:        &sharedGateHeartbeat{at: time.Now().UTC()},
+		}
+	}
+	build := func(coord gptcontract.RechargeCoordinator, cap gptcontract.AuthCapability) *ReconcileService {
+		return NewReconcileService(ReconcileOptions{
+			Store:          gptgormstore.New(nil, "test-reconcile-secret"),
+			Coordinator:    coord,
+			AuthCapability: cap,
+		})
+	}
+
+	t.Run("stub_grant_capability_blocks_sale_even_with_fresh_heartbeat", func(t *testing.T) {
+		err := build(fresh(), fakeAuthCapability{ready: false}).ReadyForSale(ctx)
+		if !errors.Is(err, ErrSaleAuthorizationUnavailable) {
+			t.Fatalf("err=%v, want ErrSaleAuthorizationUnavailable", err)
+		}
+	})
+
+	t.Run("nil_capability_blocks_sale", func(t *testing.T) {
+		if err := build(fresh(), nil).ReadyForSale(ctx); !errors.Is(err, ErrSaleAuthorizationUnavailable) {
+			t.Fatalf("err=%v, want ErrSaleAuthorizationUnavailable", err)
+		}
+	})
+
+	t.Run("submit_paused_stops_new_sale", func(t *testing.T) {
+		coord := fresh()
+		coord.submitPaused = true
+		if err := build(coord, fakeAuthCapability{ready: true}).ReadyForSale(ctx); !errors.Is(err, ErrSaleDisabled) {
+			t.Fatalf("err=%v, want ErrSaleDisabled", err)
+		}
+	})
+
+	t.Run("ready_capability_and_submit_allows_sale", func(t *testing.T) {
+		if err := build(fresh(), fakeAuthCapability{ready: true}).ReadyForSale(ctx); err != nil {
+			t.Fatalf("must allow sale: %v", err)
+		}
 	})
 }
 

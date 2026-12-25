@@ -170,7 +170,7 @@ func (h *StorefrontHandler) CreateOrder(c *gin.Context) {
 		return
 	}
 	if err := h.gate.ReadyForSale(c.Request.Context()); err != nil {
-		ginutil.RespondError(c, response.CodeInternal, "error.recharge_not_ready", err)
+		h.mapSaleGateError(c, response.CodeInternal, err)
 		return
 	}
 	var req checkoutRequest
@@ -222,7 +222,7 @@ func (h *StorefrontHandler) Pay(c *gin.Context) {
 		return
 	}
 	if err := h.gate.ReadyForSale(c.Request.Context()); err != nil {
-		ginutil.RespondError(c, 409, "error.recharge_not_ready", err)
+		h.mapSaleGateError(c, 409, err)
 		return
 	}
 	order, ok := h.resolveOrder(c)
@@ -387,6 +387,17 @@ func (h *StorefrontHandler) mapOrderError(c *gin.Context, err error) {
 		return
 	}
 	ginutil.RespondError(c, response.CodeInternal, "error.recharge_checkout_failed", err)
+}
+
+// mapSaleGateError 把开售闸门拒绝映射为稳定业务码。"上游未提供受托授权契约"与
+// "总开关关闭 / 计划性暂停 / Worker 未就绪"语义不同：前者是能力缺失，买家不可能自行
+// 纠正，必须与暂不可用分开返回，便于前端展示与排障（缺陷 02）。
+func (h *StorefrontHandler) mapSaleGateError(c *gin.Context, status int, err error) {
+	if errors.Is(err, application.ErrSaleAuthorizationUnavailable) {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_authorization_unavailable", err)
+		return
+	}
+	ginutil.RespondError(c, status, "error.recharge_not_ready", err)
 }
 
 // mapPaymentError 把支付发起错误映射为稳定业务码：预期 4xx 不带 err，服务端失败保留。

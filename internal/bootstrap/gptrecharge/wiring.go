@@ -146,6 +146,9 @@ func Assemble(c *container.Container) error {
 		Alerts:         alerts,
 		OrphanRecovery: orphanRecovery,
 		SaleDisabled:   !cfg.Enabled,
+		// 上游受托授权契约未提供时 AuthorizationContractReady() 恒 false，销售闸门据此停售；
+		// 与提交开关（coordinator.SubmissionAllowed）独立，任一不满足都停新售（缺陷 02）。
+		AuthCapability: merchantClient,
 	})
 
 	refund := orderrefund.NewRechargeRefundService(orderrefund.RechargeRefundOptions{

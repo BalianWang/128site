@@ -66,6 +66,13 @@ type Merchant interface {
 	Query(ctx context.Context, ids []string) ([]Result, error)
 }
 
+// AuthCapability 声明上游是否已提供受托授权契约（VerifyGrant 能真实核验授权材料）。
+// 未提供时禁止开售：收款通道健康但无法把买家的账号授权交给上游，等于"收款后无法充值"，
+// 风险由买家承担（缺陷 02）。销售闸门据此停售，与提交开关相互独立。
+type AuthCapability interface {
+	AuthorizationContractReady() bool
+}
+
 // Challenge 是服务端签发的一次性授权挑战：绑定订单、访问版本、提交代次与到期时间。
 // 明文挑战 ID 仅本次返回，库中只存摘要；确认时锁内重验，消费后不可复用。
 type Challenge struct {

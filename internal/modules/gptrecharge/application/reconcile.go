@@ -19,6 +19,9 @@ var (
 	ErrSaleNotReady = errors.New("recharge worker not ready")
 	// ErrSaleStale 共享心跳超过 3 个周期未刷新，判定 Worker 失活，拒绝新收款。
 	ErrSaleStale = errors.New("recharge worker heartbeat stale")
+	// ErrSaleAuthorizationUnavailable 上游未提供受托授权契约，开售即"收款后无法充值"，
+	// 因此即使队列、限流与心跳全绿也必须拒绝新收款（缺陷 02）。
+	ErrSaleAuthorizationUnavailable = errors.New("recharge sale blocked: authorization contract unavailable")
 )
 
 // 补偿扫描与查询退避参数。
@@ -69,7 +72,9 @@ type ReconcileOptions struct {
 	// SaleDisabled 为总开关关闭标记：只拦"新收款"（下单 / 发起支付），
 	// 回调验款、原单核查与售后不受影响。零值表示允许新收款。
 	SaleDisabled bool
-	Now          func() time.Time
+	// AuthCapability 上游受托授权契约能力；nil 或未就绪一律停售（fail-closed）。
+	AuthCapability gptcontract.AuthCapability
+	Now            func() time.Time
 }
 
 // ReconcileService 周期补偿编排：过期租约回收、卡死转人工、到期任务入队与合并查询。
@@ -84,6 +89,7 @@ type ReconcileService struct {
 	alerts      gptcontract.AlertSink
 	orphan      OrphanReceiptRecovery
 	saleOff     bool
+	authCap     gptcontract.AuthCapability
 	now         func() time.Time
 	rng         *rand.Rand
 }
@@ -106,6 +112,7 @@ func NewReconcileService(opts ReconcileOptions) *ReconcileService {
 		alerts:      opts.Alerts,
 		orphan:      opts.OrphanRecovery,
 		saleOff:     opts.SaleDisabled,
+		authCap:     opts.AuthCapability,
 		now:         now,
 		rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
@@ -225,6 +232,15 @@ func (s *ReconcileService) ReadyForSale(ctx context.Context) error {
 	}
 	if s.saleOff {
 		// 总开关关闭：停止一切新收款，但回调验款 / 原单核查 / 售后不走本闸（缺陷 14）。
+		return ErrSaleDisabled
+	}
+	// 授权契约与提交开关：收款能力不等于履约能力。上游只有拒绝桩时开售会把
+	// "收款后无法充值"的风险留给买家；计划性暂停（提交开关关闭）同样默认停止新售。
+	// 这两条与总开关独立，先于队列 / 心跳判定，避免"心跳新鲜即开售"。
+	if s.authCap == nil || !s.authCap.AuthorizationContractReady() {
+		return ErrSaleAuthorizationUnavailable
+	}
+	if !s.coordinator.SubmissionAllowed() {
 		return ErrSaleDisabled
 	}
 	if !s.coordinator.QueueEnabled() {

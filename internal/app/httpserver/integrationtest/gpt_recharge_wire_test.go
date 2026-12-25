@@ -127,9 +127,10 @@ func wireSetup(t *testing.T) *wireFixture {
 	})
 	coord := &freshSaleCoordinator{alive: time.Now().UTC()}
 	c.GptRechargeReconcile = gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
-		Store:       c.GptRechargeStore,
-		Coordinator: coord,
-		Alerts:      noopAlert{},
+		Store:          c.GptRechargeStore,
+		Coordinator:    coord,
+		Alerts:         noopAlert{},
+		AuthCapability: readyAuthContract{},
 	})
 
 	return &wireFixture{engine: httpserver.SetupRouter(c.Config, c)}

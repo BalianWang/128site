@@ -331,16 +331,23 @@ func newReconcileService(db *gorm.DB, coord *fakeRechargeCoordinator, merchant *
 		resolver = versions[0]
 	}
 	return gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
-		Store:       store,
-		Submitter:   submitter,
-		Poller:      poller,
-		Merchant:    merchant,
-		Coordinator: coord,
-		Versions:    resolver,
-		Alerts:      alerts,
-		Now:         func() time.Time { return now },
+		Store:          store,
+		Submitter:      submitter,
+		Poller:         poller,
+		Merchant:       merchant,
+		Coordinator:    coord,
+		Versions:       resolver,
+		Alerts:         alerts,
+		AuthCapability: readyAuthContract{},
+		Now:            func() time.Time { return now },
 	})
 }
+
+// readyAuthContract 授权契约能力替身：本包用例只关心心跳 / 队列 / 限流判断，
+// 契约能力缺失的停售由 gptrecharge/application 的专项用例覆盖（缺陷 02）。
+type readyAuthContract struct{}
+
+func (readyAuthContract) AuthorizationContractReady() bool { return true }
 
 func (f *fakeRechargeCoordinator) alertKinds() []string {
 	f.mu.Lock()
@@ -404,7 +411,8 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 			t.Fatalf("missing heartbeat must reject new sale")
 		}
 
-		fresh := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, aliveAt: now.Add(-30 * time.Second)}
+		// 开售后放行还需提交开关开启（缺陷 02：计划性暂停默认停新售）。
+		fresh := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, submissionAllowed: true, aliveAt: now.Add(-30 * time.Second)}
 		svcFresh := newReconcileService(db, fresh, &fakeRechargeMerchant{}, &fakeRechargeSubmitter{}, &fakeRechargePoller{}, now)
 		if err := svcFresh.ReadyForSale(ctx); err != nil {
 			t.Fatalf("fresh heartbeat must allow sale, got %v", err)
