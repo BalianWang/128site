@@ -105,20 +105,51 @@ func (r *Store) FindRechargeAttempt(gatewayNo string) (*paymentdomain.Payment, e
 	return &rows[0], nil
 }
 
-// ListOrphanRechargePayments 按主键游标分页列出已成功但尚无 attributed 收款行的充值
-// 支付。订单 biz_type 限定 gpt_recharge；attributed 收款行按 fulfillment_order_id
-// 匹配父订单。孤儿判定与归属都在数据库内完成，不回退按最新记录挑选。
+// 充值收款行处置状态，与 gptrecharge 领域的 ReceiptDisposition 枚举逐字一致。
+// 跨模块不能引用对方领域包，因此只在这里落一次字面量，供孤儿判定使用。
+// 除 pending_evidence（仍待核）外，其余处置都代表这笔实收已有裁决结论，不再需要查单。
+// refund_cancelled 目前没有写入路径（退款终止时解冻保留原处置），列在这里是前向兼容：
+// 一旦该处置被落库，已确证未退的实收同样不应再进孤儿队列。
+const (
+	receiptDispositionAttributed      = "attributed"
+	receiptDispositionException       = "exception"
+	receiptDispositionRefunded        = "refunded"
+	receiptDispositionReversed        = "reversed"
+	receiptDispositionRefundCancelled = "refund_cancelled"
+	receiptDispositionPartialReversed = "partial_reversed"
+)
+
+// ListOrphanRechargePayments 按主键游标分页列出"支付已成功但仍需核实归属"的充值支付。
+// 订单 biz_type 限定 gpt_recharge；孤儿判定与归属都在数据库内完成，不回退按最新记录挑选。
+//
+// 判据是"这笔支付没有任何已裁决收款行"，而不是"没有 attributed 行"：迟到 / 重复 /
+// 金额异常等已登记异常款落的是 exception 行，它按 payment_id 记账、不占
+// fulfillment_order_id 的唯一槽位；只排 attributed 会让同一笔支付每分钟被重新拉出来
+// 查一次网关（缺陷 39）。已退（refunded）、冲正（reversed）、部分冲正（partial_reversed）
+// 与退款终止（refund_cancelled）都把 attributed/exception 行的处置改写过去，同样必须排除，
+// 否则正常全退的支付会重新落进孤儿队列。pending_evidence 不参与排除——那正是仍待核实的
+// 证据行。新增处置枚举必须登记到 disposed 列表：漏登记只会多查一次，不会漏账。
 func (r *Store) ListOrphanRechargePayments(afterID uint, limit int) ([]paymentdomain.Payment, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	var rows []paymentdomain.Payment
+	disposed := []string{
+		receiptDispositionAttributed,
+		receiptDispositionException,
+		receiptDispositionRefunded,
+		receiptDispositionReversed,
+		receiptDispositionRefundCancelled,
+		receiptDispositionPartialReversed,
+	}
 	err := r.db.Model(&paymentdomain.Payment{}).
 		Joins("JOIN orders o ON o.id = payments.order_id").
 		Where("payments.deleted_at IS NULL AND o.deleted_at IS NULL").
 		Where("o.biz_type = ?", constants.FulfillmentTypeGPTRecharge).
 		Where("payments.status = ?", constants.PaymentStatusSuccess).
-		Where("NOT EXISTS (SELECT 1 FROM gpt_recharge_receipts r WHERE r.fulfillment_order_id = payments.order_id AND r.disposition = ? AND r.deleted_at IS NULL)", "attributed").
+		Where("NOT EXISTS (SELECT 1 FROM gpt_recharge_receipts r WHERE r.deleted_at IS NULL "+
+			"AND r.disposition IN ? "+
+			"AND (r.fulfillment_order_id = payments.order_id OR r.payment_id = payments.id))", disposed).
 		Where("payments.id > ?", afterID).
 		Order("payments.id ASC").
 		Limit(limit).

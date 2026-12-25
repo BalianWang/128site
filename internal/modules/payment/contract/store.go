@@ -35,8 +35,11 @@ type Store interface {
 // 零条或多条均视为歧义拒绝，禁止回退按商城订单号或最新记录认领。
 type RechargePaymentLookup interface {
 	FindRechargeAttempt(gatewayNo string) (*paymentdomain.Payment, error)
-	// ListOrphanRechargePayments 按主键游标分页列出已成功但尚无 attributed 收款行的
-	// 充值支付；afterID 为上一页最后一条主键，limit 为页大小。
+	// ListOrphanRechargePayments 按主键游标分页列出已成功但仍需核实归属的充值支付：
+	// 这笔支付没有任何已裁决收款行：归属（attributed）、异常登记（exception）、
+	// 已退（refunded）、冲正（reversed）、部分冲正（partial_reversed）与退款终止
+	// （refund_cancelled）都算已有结论。只登记 pending_evidence 的仍算待核，照常列出。
+	// afterID 为上一页最后一条主键，limit 为页大小。
 	ListOrphanRechargePayments(afterID uint, limit int) ([]paymentdomain.Payment, error)
 }
 
