@@ -3,7 +3,8 @@ import { useI18n } from 'vue-i18n'
 import { guestOrderAPI } from '../api'
 import { orderStatusVariant, orderStatusLabel } from '../utils/status'
 import { debounceAsync } from '../utils/debounce'
-import { amountToCents } from '../utils/money'
+import { amountToCents, formatMoneyOrDash } from '../utils/money'
+import { useAppStore } from '../stores/app'
 import { clearGuestOrderAuth, loadGuestOrderAuth, saveGuestOrderAuth } from '../utils/guestOrderAuth'
 
 /**
@@ -11,6 +12,7 @@ import { clearGuestOrderAuth, loadGuestOrderAuth, saveGuestOrderAuth } from '../
  */
 export function useGuestOrders() {
   const { t } = useI18n()
+  const appStore = useAppStore()
 
   const savedAuth = ref<{ email: string; order_password: string }>({ email: '', order_password: '' })
   const email = ref('')
@@ -122,13 +124,7 @@ export function useGuestOrders() {
     return map[orderStatusVariant(status)] || 'pill-out'
   }
 
-  const formatMoney = (amount?: string, currency?: string) => {
-    if (amount === null || amount === undefined || amount === '') return '-'
-    if (currency === null || currency === undefined || currency === '') {
-      return String(amount)
-    }
-    return `${amount} ${currency}`
-  }
+  const formatMoney = (amount?: string, currency?: string) => formatMoneyOrDash(amount, currency, appStore.locale)
 
   const formatDiscountMoney = (amount?: string, currency?: string) => {
     return hasDiscountAmount(amount) ? `-${formatMoney(amount, currency)}` : formatMoney(amount, currency)

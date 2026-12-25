@@ -166,7 +166,7 @@
           <div class="mt-4 flex items-baseline justify-between border-t pt-4">
             <span class="text-sm text-muted-foreground">{{ t('checkout.previewTotal') }}</span>
             <span class="t-heading-l t-num" :class="(previewLoading || couponRefreshing) && 'opacity-40'">
-              {{ formatPrice(previewTotal, '') }}<span class="ml-1.5 text-sm font-medium text-muted-foreground">{{ previewCurrency }}</span>
+              {{ formatPrice(previewTotal, previewCurrency) }}
             </span>
           </div>
           <p v-if="previewLoading || couponRefreshing" class="mt-2 text-right text-xs text-muted-foreground">{{ previewStatusText }}</p>

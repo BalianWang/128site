@@ -3,6 +3,8 @@ import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import QRCode from 'qrcode'
 import { walletAPI } from '../api/wallet'
+import { useAppStore } from '../stores/app'
+import { formatMoneyOrDash } from '../utils/money'
 import { useTelegramMiniAppStore } from '../stores/telegramMiniApp'
 import { copyText } from '../utils/clipboard'
 import { isCustomerSurchargePayment, resolvePaymentLinkNavigationTarget, resolvePaymentPresentationMode, shouldAutoOpenPaymentLink } from '../utils/paymentResumePolicy'
@@ -13,6 +15,7 @@ import type { BadgeTone } from '../utils/status'
  */
 export function useRechargeOrderDetail() {
   const { t } = useI18n()
+  const appStore = useAppStore()
   const route = useRoute()
   const telegramMiniAppStore = useTelegramMiniAppStore()
 
@@ -120,11 +123,7 @@ export function useRechargeOrderDetail() {
     return 'pill-low'
   }
 
-  const formatMoney = (amount?: string, currency?: string) => {
-    if (amount === null || amount === undefined || amount === '') return '-'
-    if (currency === null || currency === undefined || currency === '') return String(amount)
-    return `${amount} ${currency}`
-  }
+  const formatMoney = (amount?: string, currency?: string) => formatMoneyOrDash(amount, currency, appStore.locale)
 
   const formatDate = (raw?: string) => {
     if (!raw) return ''

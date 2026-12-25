@@ -44,7 +44,7 @@ import { useI18n } from 'vue-i18n'
 import { walletAPI } from '../../api'
 import { useAppStore } from '../../stores/app'
 import type { PageAlert } from '../../utils/alerts'
-import { amountToCents, basisPointsToPercent, calculateFeeCents, centsToAmount, rateToBasisPoints } from '../../utils/money'
+import { amountToCents, basisPointsToPercent, calculateFeeCents, centsToAmount, formatMoneyOrDash, rateToBasisPoints } from '../../utils/money'
 import WalletBalanceCard from '../../components/wallet/WalletBalanceCard.vue'
 import WalletRechargeForm from '../../components/wallet/WalletRechargeForm.vue'
 import WalletTransactionList from '../../components/wallet/WalletTransactionList.vue'
@@ -246,13 +246,7 @@ const scheduleLoadPaymentChannels = () => {
   }, 300)
 }
 
-const formatMoney = (amount?: string, currency?: string) => {
-  if (amount === null || amount === undefined || amount === '') return '-'
-  if (currency === null || currency === undefined || currency === '') {
-    return String(amount)
-  }
-  return `${amount} ${currency}`
-}
+const formatMoney = (amount?: string, currency?: string) => formatMoneyOrDash(amount, currency, appStore.locale)
 
 const selectedChannelCurrency = computed(() => String(appStore.config?.currency || 'CNY'))
 const selectedChannelFeeRateDisplay = computed(() => {

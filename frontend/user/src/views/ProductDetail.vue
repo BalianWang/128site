@@ -66,11 +66,11 @@
               <Badge v-for="(tag, index) in product.tags || []" :key="index" variant="neutral">{{ tag }}</Badge>
             </div>
 
-            <!-- 价格：数字大、币种小；有优惠时原价划线跟在后面，下面一行说明省了多少 -->
+            <!-- 价格：全站统一 ¥1,299.00 口径（符号 + 千分位）；有优惠时原价划线跟在后面 -->
             <div class="mt-6" :class="price.tone">
               <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
                 <span class="t-heading-l t-num" :class="!price.tone && 'text-foreground'">
-                  {{ formatPrice(price.final, '') }}<span class="ml-1.5 text-sm font-medium text-muted-foreground">{{ siteCurrency }}</span>
+                  {{ formatPrice(price.final, siteCurrency) }}
                 </span>
                 <span v-if="price.original" class="theme-price-original">{{ formatPrice(price.original, siteCurrency) }}</span>
                 <Badge v-if="(selectedSku && hasSkuPromotionPrice(selectedSku)) || (!selectedSku && hasPromotionPrice(product))" variant="danger">

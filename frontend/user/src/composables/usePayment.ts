@@ -8,7 +8,7 @@ import { orderStatusLabel } from '../utils/status'
 import { fulfillmentTypeLabel } from '../utils/fulfillment'
 import { debounceAsync } from '../utils/debounce'
 import { copyText } from '../utils/clipboard'
-import { amountToCents, centsToAmount } from '../utils/money'
+import { amountToCents, centsToAmount, formatMoneyOrDash } from '../utils/money'
 import { buildSkuDisplayTextFromSnapshot } from '../utils/sku'
 import {
   getCachedPaymentRestorePolicy,
@@ -1159,13 +1159,8 @@ export function usePayment() {
 
   const statusLabel = (status: string) => orderStatusLabel(t, status)
 
-  const formatMoney = (amount?: string, currency?: string) => {
-    if (amount === null || amount === undefined || amount === '') return '-'
-    if (currency === null || currency === undefined || currency === '') {
-      return String(amount)
-    }
-    return `${amount} ${currency}`
-  }
+  // 展示口径唯一：币种符号 + 千分位都交给 utils/money，任何 wrapper 都不许自己拼
+  const formatMoney = (amount?: string, currency?: string) => formatMoneyOrDash(amount, currency, appStore.locale)
 
   const hasDiscountAmount = (amount?: string) => {
     if (amount === null || amount === undefined || amount === '') return false

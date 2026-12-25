@@ -8,6 +8,7 @@ import { useAppStore } from '../stores/app'
 import { useUserProfileStore } from '../stores/userProfile'
 import type { PublicMemberLevel } from '../api'
 import { useLocalized } from './useProduct'
+import { formatMoneyOrDash } from '../utils/money'
 import { formatSkuSpecValues } from '../utils/sku'
 import { filterVisiblePersonalSections } from '../utils/tenantFeature'
 
@@ -94,11 +95,7 @@ export function usePersonalCenter(sectionGetter: () => PersonalSection) {
     return map[orderStatusVariant(status)] || 'pill-out'
   }
 
-  const formatMoney = (amount?: string, currency?: string) => {
-    if (!amount) return '-'
-    if (!currency) return amount
-    return `${amount} ${currency}`
-  }
+  const formatMoney = (amount?: string, currency?: string) => formatMoneyOrDash(amount, currency, appStore.locale)
 
   const formatDate = (raw?: string) => {
     if (!raw) return '-'

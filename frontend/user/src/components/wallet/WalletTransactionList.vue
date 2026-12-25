@@ -65,6 +65,8 @@
 import { useI18n } from 'vue-i18n'
 import { ReceiptText } from 'lucide-vue-next'
 import PanelHeading from '../shared/PanelHeading.vue'
+import { useAppStore } from '../../stores/app'
+import { formatMoneyOrDash } from '../../utils/money'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -91,14 +93,9 @@ defineEmits<{
 }>()
 
 const { t } = useI18n()
+const appStore = useAppStore()
 
-const formatMoney = (amount?: string, currency?: string) => {
-  if (amount === null || amount === undefined || amount === '') return '-'
-  if (currency === null || currency === undefined || currency === '') {
-    return String(amount)
-  }
-  return `${amount} ${currency}`
-}
+const formatMoney = (amount?: string, currency?: string) => formatMoneyOrDash(amount, currency, appStore.locale)
 
 const formatDate = (raw?: string) => {
   if (!raw) return '-'

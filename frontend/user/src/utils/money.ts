@@ -72,7 +72,8 @@ export const parseInteger = (value: unknown): number | null => {
 
 /** 展示层金额格式化：locale 决定符号与千分位；非法输入原样带币种返回，不吞成 NaN。 */
 export const formatMoney = (amount: string, currency: string, locale: string): string => {
-  const cur = currency.trim().toUpperCase()
+  // 空值防御：currency 未加载(undefined)时不能抛 TypeError，按「无币种」处理
+  const cur = String(currency ?? '').trim().toUpperCase()
   const value = Number(amount)
   // 空币种：只输出分组后的纯数字（调用方自己排币种），atelier 的 splitPrice 也靠这一支拆分
   if (!cur) {
@@ -90,4 +91,13 @@ export const formatMoney = (amount: string, currency: string, locale: string): s
   } catch {
     return `${amount} ${cur}`
   }
+}
+
+/**
+ * 页面级金额展示唯一入口：空值给占位符 '-'，其余全部交给 formatMoney。
+ * 任何 composable / 页面都不许再自己拼 `${amount} ${currency}`——口径必须只有一处。
+ */
+export const formatMoneyOrDash = (amount: unknown, currency: unknown, locale: string): string => {
+  if (amount === null || amount === undefined || amount === '') return '-'
+  return formatMoney(String(amount), String(currency ?? ''), locale)
 }

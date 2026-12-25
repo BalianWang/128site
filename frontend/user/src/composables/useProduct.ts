@@ -26,7 +26,8 @@ export function useLocalized() {
     const cents = amountToCents(amount)
     const displayAmount = cents === null ? String(amount) : centsToAmount(cents)
     if (cur === null || cur === undefined || cur === '') {
-      return displayAmount
+      // 纯数字入口（atelier splitPrice 依赖）也要分组，展示口径只有一处
+      return formatMoney(displayAmount, '', appStore.locale)
     }
     return formatMoney(displayAmount, String(cur), appStore.locale)
   }

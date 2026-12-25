@@ -248,7 +248,8 @@ import { userOrderAPI } from '../../api'
 import { walletAPI } from '../../api/wallet'
 import { orderStatusVariant, orderStatusLabel, type BadgeTone } from '../../utils/status'
 import { debounceAsync } from '../../utils/debounce'
-import { amountToCents } from '../../utils/money'
+import { amountToCents, formatMoneyOrDash } from '../../utils/money'
+import { useAppStore } from '../../stores/app'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
@@ -260,6 +261,7 @@ import PanelHeading from '../../components/shared/PanelHeading.vue'
 import StatCard from '../../components/shared/StatCard.vue'
 
 const { t } = useI18n()
+const appStore = useAppStore()
 
 
 // ========== Tab 状态 ==========
@@ -462,11 +464,7 @@ const rechargeStatusVariant = (status?: string): BadgeTone => {
 }
 
 // ========== 共用工具 ==========
-const formatMoney = (amount?: string, currency?: string) => {
-  if (amount === null || amount === undefined || amount === '') return '-'
-  if (currency === null || currency === undefined || currency === '') return String(amount)
-  return `${amount} ${currency}`
-}
+const formatMoney = (amount?: string, currency?: string) => formatMoneyOrDash(amount, currency, appStore.locale)
 
 const formatDiscountMoney = (amount?: string, currency?: string) => {
   return hasDiscountAmount(amount) ? `-${formatMoney(amount, currency)}` : formatMoney(amount, currency)
