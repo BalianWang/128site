@@ -10,7 +10,7 @@
         ]"
       />
       <div class="mb-6">
-        <h1 class="mb-1 text-[28px] font-bold tracking-tight">{{ t('orderDetail.title') }}</h1>
+        <h1 class="mb-1 text-[28px] font-bold">{{ t('orderDetail.title') }}</h1>
         <p class="text-muted-foreground text-sm">{{ t('orderDetail.subtitle') }}</p>
       </div>
 

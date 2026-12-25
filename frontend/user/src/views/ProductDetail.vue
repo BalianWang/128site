@@ -197,7 +197,7 @@
 
           <div v-if="product.content || relatedPosts.length" class="min-w-0 space-y-5 lg:col-span-7 lg:space-y-6">
             <section v-if="product.content" class="theme-float rounded-[6px] bg-card p-5 md:rounded-[6px] md:p-8">
-              <h2 class="mb-5 text-[19px] font-bold tracking-tight md:text-[22px]">{{ t('productDetail.details') }}</h2>
+              <h2 class="mb-5 text-[19px] font-bold md:text-[22px]">{{ t('productDetail.details') }}</h2>
               <div
                 v-html="processHtmlForDisplay(getLocalizedText(product.content))"
                 class="prose prose-gray max-w-none theme-prose dark:prose-invert"
@@ -205,7 +205,7 @@
             </section>
 
             <section v-if="relatedPosts.length">
-              <h2 class="mb-4 text-[19px] font-bold tracking-tight md:text-[22px]">{{ t('productDetail.relatedPosts') }}</h2>
+              <h2 class="mb-4 text-[19px] font-bold md:text-[22px]">{{ t('productDetail.relatedPosts') }}</h2>
               <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <router-link
                   v-for="rp in relatedPosts"

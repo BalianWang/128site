@@ -9,12 +9,12 @@
       </div>
 
       <div v-else class="theme-float rounded-[6px] bg-card p-5 md:rounded-[6px] md:p-10">
-        <h1 class="mb-8 border-b pb-6 text-[28px] font-bold leading-tight tracking-tight md:text-[40px]">
+        <h1 class="mb-8 border-b pb-6 text-[28px] font-bold leading-tight md:text-[40px]">
           {{ title }}
         </h1>
 
         <div
-          class="prose prose-gray max-w-none dark:prose-invert md:prose-lg prose-headings:font-bold prose-headings:tracking-tight prose-a:no-underline transition-colors theme-prose"
+          class="prose prose-gray max-w-none dark:prose-invert md:prose-lg prose-headings:font-bold prose-headings: prose-a:no-underline transition-colors theme-prose"
           v-html="content"></div>
 
         <div v-if="!content" class="text-center text-muted-foreground py-20 flex flex-col items-center">

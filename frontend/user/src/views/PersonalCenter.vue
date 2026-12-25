@@ -8,10 +8,10 @@
               {{ displayInitial }}
             </div>
             <div class="min-w-0">
-              <p class="text-[13px] font-semibold text-muted-foreground">
+              <p class="t-caption text-muted-foreground">
                 {{ t('personalCenter.title') }}
               </p>
-              <h1 class="mt-1 truncate text-2xl font-bold tracking-tight lg:text-[28px]">{{ userProfileStore.displayName }}</h1>
+              <h1 class="t-heading-l mt-1 truncate">{{ userProfileStore.displayName }}</h1>
               <p class="mt-1 truncate text-sm text-muted-foreground">{{ userProfileStore.profile?.email || t('personalCenter.subtitle') }}</p>
             </div>
           </div>
@@ -58,7 +58,7 @@
                   :key="item.key"
                   type="button"
                   @click="switchSection(item.key)"
-                  class="h-9 shrink-0 rounded-full px-3.5 text-[13px] font-semibold transition-colors"
+                  class="t-label h-9 shrink-0 rounded-full px-3.5 transition-colors"
                   :class="currentSection === item.key
                     ? 'bg-foreground text-background'
                     : 'text-muted-foreground hover:bg-secondary hover:text-foreground'"
@@ -128,7 +128,7 @@
                   </div>
                   <div class="min-w-0">
                     <p class="text-xs font-medium text-muted-foreground">{{ t('personalCenter.memberLevel.currentLevel') }}</p>
-                    <p class="mt-0.5 truncate text-[17px] font-bold">{{ levelName(userProfileStore.currentLevel) }}</p>
+                    <p class="t-heading-s mt-0.5 truncate">{{ levelName(userProfileStore.currentLevel) }}</p>
                   </div>
                 </div>
                 <div class="flex flex-wrap items-center gap-2">
@@ -212,7 +212,7 @@
             <div v-if="exclusivePriceItems.length > 0" class="theme-float rounded-[6px] bg-card p-5 md:p-6">
               <div class="mb-1 flex items-center gap-2">
                 <BadgePercent class="h-5 w-5 text-muted-foreground" />
-                <h3 class="text-[17px] font-bold">{{ t('personalCenter.exclusivePrice.title') }}</h3>
+                <h3 class="t-heading-s">{{ t('personalCenter.exclusivePrice.title') }}</h3>
                 <span v-if="hasMoreExclusivePrices" class="text-xs text-muted-foreground">{{ t('personalCenter.exclusivePrice.total', { n: exclusivePriceItems.length }) }}</span>
               </div>
               <p class="mb-4 text-xs text-muted-foreground">{{ t('personalCenter.exclusivePrice.hint') }}</p>
@@ -232,7 +232,7 @@
                     <div v-if="item.skuText" class="mt-0.5 truncate text-xs text-muted-foreground">{{ item.skuText }}</div>
                     <div v-if="item.unavailable" class="mt-0.5 text-xs text-muted-foreground">{{ t('personalCenter.exclusivePrice.unavailable') }}</div>
                   </div>
-                  <div class="shrink-0 text-[17px] font-bold tabular-nums">{{ item.priceText }}</div>
+                  <div class="t-heading-s t-num shrink-0">{{ item.priceText }}</div>
                 </div>
               </div>
               <div v-if="hasMoreExclusivePrices" class="mt-3 text-center">
@@ -246,7 +246,7 @@
 
             <div class="theme-float rounded-[6px] bg-card p-5 md:p-6">
               <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
-                <h3 class="text-[17px] font-bold">{{ t('personalCenter.overview.recentOrdersTitle') }}</h3>
+                <h3 class="t-heading-s">{{ t('personalCenter.overview.recentOrdersTitle') }}</h3>
                 <router-link to="/me/orders" class="theme-pill-link">{{ t('personalCenter.overview.viewAllOrders') }}<ChevronRight class="h-3.5 w-3.5" aria-hidden="true" /></router-link>
               </div>
 

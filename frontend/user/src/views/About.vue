@@ -3,7 +3,7 @@
     class="min-h-screen bg-background pb-16 pt-24 text-foreground">
     <div class="container mx-auto px-4 max-w-4xl">
       <div class="mb-6">
-        <h1 class="text-[28px] font-bold tracking-tight md:text-[40px]">{{ heroTitle }}</h1>
+        <h1 class="text-[28px] font-bold md:text-[40px]">{{ heroTitle }}</h1>
         <p
           class="mt-2 max-w-2xl text-[17px] leading-relaxed text-muted-foreground">
           {{ heroSubtitle }}

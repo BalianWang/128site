@@ -2,7 +2,7 @@
   <div class="min-h-screen bg-background text-foreground pt-24 pb-16">
     <div class="container mx-auto px-4">
       <div class="mb-6">
-        <h1 class="mb-1 text-[28px] font-bold tracking-tight flex items-center gap-3">
+        <h1 class="mb-1 text-[28px] font-bold flex items-center gap-3">
           <ClipboardList class="w-8 h-8 opacity-70" />
           {{ t('guestOrders.title') }}
         </h1>

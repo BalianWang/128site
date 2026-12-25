@@ -3,7 +3,7 @@
     <div class="container mx-auto px-4">
       <div class="mb-8 flex items-center justify-between">
         <div>
-          <h1 class="mb-1 text-[28px] font-bold tracking-tight">{{ t('guestOrderDetail.title') }}</h1>
+          <h1 class="mb-1 text-[28px] font-bold">{{ t('guestOrderDetail.title') }}</h1>
           <p class="text-muted-foreground text-sm">{{ t('guestOrderDetail.subtitle') }}</p>
         </div>
         <Button as-child variant="link" class="h-auto p-0 text-sm font-normal text-muted-foreground hover:text-foreground">

@@ -434,7 +434,8 @@ html[data-telegram-mini-app="true"] body {
     min-width: 0;
     font-size: 1rem;
     font-weight: 700;
-    letter-spacing: -0.018em;
+    /* 品牌字标用宽字距；中文由 :lang(zh) 收口清零，拉丁域名保持 0.12em */
+    letter-spacing: 0.12em;
     line-height: 1;
     white-space: nowrap;
     overflow: hidden;

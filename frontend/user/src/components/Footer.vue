@@ -32,7 +32,7 @@
 
         <!-- Links -->
         <div>
-          <h4 class="t-caption mb-4 uppercase tracking-wide text-muted-foreground">{{ t('footer.quickLinks') }}</h4>
+          <h4 class="t-caption mb-4 uppercase text-muted-foreground">{{ t('footer.quickLinks') }}</h4>
           <ul class="space-y-3 text-sm">
             <li v-for="item in quickLinks" :key="item.path">
               <router-link :to="item.path" class="text-muted-foreground hover:text-foreground transition-colors flex items-center gap-2 group">
@@ -45,7 +45,7 @@
 
         <!-- Contact -->
         <div>
-          <h4 class="t-caption mb-4 uppercase tracking-wide text-muted-foreground">{{ t('footer.contact') }}</h4>
+          <h4 class="t-caption mb-4 uppercase text-muted-foreground">{{ t('footer.contact') }}</h4>
           <div class="space-y-4">
             <a v-if="config?.contact?.telegram" :href="config.contact.telegram" target="_blank"
               rel="noopener noreferrer"
@@ -88,7 +88,7 @@
             <img src="/favicon.svg" alt="" class="h-4 w-4 opacity-80" />
             <span class="font-semibold text-foreground">128PLUS</span>
           </p>
-          <p>&copy; {{ currentYear }} {{ brandSiteName }}. {{ t('footer.rights') }}</p>
+          <p class="tabular-nums">&copy; {{ currentYear }} {{ brandSiteName }}. {{ t('footer.rights') }}</p>
           <p class="flex items-center justify-center gap-1 md:justify-start">
             <a
               href="https://github.com/dujiao-next"

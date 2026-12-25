@@ -62,7 +62,7 @@
         {{ formatPrice(product.price_amount, siteCurrency) }}
       </span>
       <span class="flex items-baseline gap-1 whitespace-nowrap" :class="price.class" :aria-label="price.aria">
-        <b class="text-[19px] font-bold leading-tight tracking-tight">{{ formatPrice(price.amount, '') }}</b>
+        <b class="text-[19px] font-bold leading-tight">{{ formatPrice(price.amount, '') }}</b>
         <span v-if="siteCurrency" class="text-[11px] font-semibold text-muted-foreground">{{ siteCurrency }}</span>
       </span>
     </div>
@@ -144,7 +144,7 @@
             {{ formatPrice(product.price_amount, siteCurrency) }}
           </span>
           <span class="flex items-baseline gap-1 whitespace-nowrap" :class="price.class" :aria-label="price.aria">
-            <b class="text-[19px] font-bold leading-tight tracking-tight" :class="lead && 'md:text-[28px]'">{{ formatPrice(price.amount, '') }}</b>
+            <b class="text-[19px] font-bold leading-tight" :class="lead && 'md:text-[28px]'">{{ formatPrice(price.amount, '') }}</b>
             <span v-if="siteCurrency" class="text-[11px] font-semibold text-muted-foreground" :class="lead && 'md:text-[13px]'">{{ siteCurrency }}</span>
           </span>
         </div>

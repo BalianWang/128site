@@ -3,7 +3,7 @@
     <div class="container mx-auto px-4">
       <div class="mb-6 flex flex-wrap items-end justify-between gap-x-8 gap-y-4">
         <div>
-          <h1 class="text-[28px] font-bold tracking-tight">{{ t('nav.blog') }}</h1>
+          <h1 class="t-display">{{ t('nav.blog') }}</h1>
           <p class="mt-1 text-sm text-muted-foreground">{{ t('blog.subtitle') }}</p>
         </div>
         <label class="flex h-11 w-full items-center gap-2 rounded-full bg-card px-4 theme-float focus-within:outline-2 focus-within:outline-primary sm:w-80">
@@ -41,14 +41,10 @@
             :class="index === 0 && 'md:col-span-2 md:flex-row'"
             @click="goToPost(post.slug)"
           >
-            <!-- 没封面时用标题首字占位，色相按文章 id 取，和商品卡同一套做法 -->
+            <!-- 没封面时走与商品卡同一套确定性封面艺术 -->
             <div
-              class="flex shrink-0 items-center justify-center overflow-hidden rounded-2xl"
-              :class="[
-                index === 0 ? 'h-48 md:h-auto md:min-h-64 md:w-1/2' : 'h-44',
-                post.thumbnail ? 'bg-secondary' : 'bg-[hsl(var(--h)_62%_94%)] dark:bg-[hsl(var(--h)_32%_17%)]',
-              ]"
-              :style="{ '--h': placeholderHue(post.id) }"
+              class="flex shrink-0 items-center justify-center overflow-hidden rounded-[6px]"
+              :class="[index === 0 ? 'h-48 md:h-auto md:min-h-64 md:w-1/2' : 'h-44', post.thumbnail && 'bg-secondary']"
             >
               <img
                 v-if="post.thumbnail"
@@ -57,16 +53,14 @@
                 loading="lazy"
                 class="h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.04]"
               />
-              <span v-else class="select-none text-6xl font-black text-[hsl(var(--h)_55%_38%)] dark:text-[hsl(var(--h)_60%_76%)]" aria-hidden="true">
-                {{ Array.from(getLocalizedText(post.title).trim())[0] }}
-              </span>
+              <CoverArt v-else :seed="post.slug || String(post.id)" :label="getLocalizedText(post.title)" class="h-full w-full" />
             </div>
 
             <div class="flex flex-1 flex-col p-4" :class="index === 0 && 'md:p-6'">
               <time class="text-xs tabular-nums text-muted-foreground">{{ formatDate(post.published_at) }}</time>
               <h2
-                class="mt-2 line-clamp-2 font-bold leading-snug tracking-tight"
-                :class="index === 0 ? 'text-xl md:text-[26px]' : 'text-[17px]'"
+                class="mt-2 line-clamp-2 font-bold leading-snug"
+                :class="index === 0 ? 't-heading-m' : 't-heading-s'"
               >
                 <router-link :to="`/blog/${post.slug}`" class="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" @click.stop>
                   {{ getLocalizedText(post.title) }}
@@ -99,8 +93,9 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 import { BookOpen, ChevronRight, Search, X } from 'lucide-vue-next'
-import { getImageUrl, placeholderHue } from '../utils/image'
+import { getImageUrl } from '../utils/image'
 import EmptyState from '../components/EmptyState.vue'
+import CoverArt from '../components/CoverArt.vue'
 import PaginationNav from '../components/PaginationNav.vue'
 import { usePostList } from '../composables/usePostList'
 

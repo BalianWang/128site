@@ -2,7 +2,7 @@
   <div class="flex h-full flex-col rounded-[6px] border p-8" :class="popular ? 'border-foreground' : 'border-hairline'">
     <div class="flex items-baseline justify-between gap-3">
       <span class="t-heading-m">{{ name }}</span>
-      <span v-if="popular" class="t-caption uppercase tracking-wide text-muted-foreground">
+      <span v-if="popular" class="t-caption uppercase text-muted-foreground">
         {{ t('home.plans.popular') }}
       </span>
     </div>

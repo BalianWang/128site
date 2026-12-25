@@ -2,7 +2,7 @@
   <div class="min-h-screen bg-background pb-16 pt-24 text-foreground">
     <div class="container mx-auto max-w-4xl px-4">
       <div class="mb-6">
-        <h1 class="text-[28px] font-bold tracking-tight">{{ t('nav.notice') }}</h1>
+        <h1 class="t-display">{{ t('nav.notice') }}</h1>
         <p class="mt-1 text-sm text-muted-foreground">{{ t('notice.subtitle') }}</p>
       </div>
 
@@ -24,11 +24,11 @@
               <Bell v-else class="h-5 w-5" aria-hidden="true" />
             </div>
             <div class="min-w-0 flex-1">
-              <h2 class="truncate text-[15px] font-semibold md:text-base">{{ getLocalizedText(notice.title) }}</h2>
-              <p v-if="getLocalizedText(notice.summary)" class="mt-0.5 truncate text-[13px] text-muted-foreground">{{ getLocalizedText(notice.summary) }}</p>
+              <h2 class="t-heading-s truncate">{{ getLocalizedText(notice.title) }}</h2>
+              <p v-if="getLocalizedText(notice.summary)" class="t-caption mt-0.5 truncate text-muted-foreground">{{ getLocalizedText(notice.summary) }}</p>
               <time class="mt-1 block text-xs tabular-nums text-muted-foreground md:hidden">{{ formatDate(notice.published_at) }}</time>
             </div>
-            <time class="hidden shrink-0 text-[13px] tabular-nums text-muted-foreground md:block">{{ formatDate(notice.published_at) }}</time>
+            <time class="t-caption hidden shrink-0 tabular-nums text-muted-foreground md:block">{{ formatDate(notice.published_at) }}</time>
             <ChevronRight class="h-4 w-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" aria-hidden="true" />
           </router-link>
         </div>
