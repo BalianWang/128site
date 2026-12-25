@@ -54,8 +54,10 @@ test('every plan carries a name, a title, a tagline and benefits in all locales'
   const names = ['Plus', 'Pro 100', 'Pro 200', 'Pro 500']
   for (const loc of LOCALES) {
     const plans = readJson(`../src/i18n/locales/${loc}.json`).home.plans
-    const keys = Object.keys(plans).filter((k) => (PLAN_KEYS as readonly string[]).includes(k))
-    assert.deepEqual(keys, [...PLAN_KEYS], `${loc} plan lineup drifted`)
+    // 档位块是唯一的对象值；按对象取值而不是按档位名过滤，
+    // 这样残留的旧档位（如 pro20）会当场报出来，不会被筛掉
+    const planBlocks = Object.keys(plans).filter((k) => typeof plans[k] === 'object')
+    assert.deepEqual(planBlocks, [...PLAN_KEYS], `${loc} plan lineup drifted`)
     PLAN_KEYS.forEach((key, index) => {
       assert.equal(plans[key].name, names[index], `${loc}/${key} name drifted`)
       for (const field of ['title', 'tagline']) {

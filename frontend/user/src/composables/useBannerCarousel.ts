@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, onScopeDispose, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { bannerAPI } from '../api'
@@ -53,9 +53,20 @@ export function useBannerCarousel() {
     }
   }
 
+  // 系统开了「减少动态效果」就别自转：Home 的 CSS 只停了进度条，行为也得停
+  const prefersReducedMotion = () =>
+    typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+  // banner 请求在途时组件就卸载了，await 之后不能再拉起定时器，否则没人清得掉
+  let disposed = false
+  onScopeDispose(() => {
+    disposed = true
+    stopHeroAutoPlay()
+  })
+
   const startHeroAutoPlay = () => {
     stopHeroAutoPlay()
-    if (banners.value.length <= 1) return
+    if (banners.value.length <= 1 || prefersReducedMotion()) return
     heroAutoPlayTimer = setInterval(() => {
       nextHeroBanner()
     }, 5000)
@@ -141,7 +152,7 @@ export function useBannerCarousel() {
       const response = await bannerAPI.list({ position: 'home_hero', limit: 5 })
       banners.value = response.data.data || []
       currentBannerIndex.value = 0
-      startHeroAutoPlay()
+      if (!disposed) startHeroAutoPlay()
     } catch (error) {
       banners.value = []
       currentBannerIndex.value = 0

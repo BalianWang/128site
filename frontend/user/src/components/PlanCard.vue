@@ -1,7 +1,9 @@
 <template>
   <!--
     单选组里的一张卡：整卡可点只是为了鼠标顺手，真正的控件是底部按钮
-    （未选中「选择此方案」/ 选中「订阅」），键盘与读屏走按钮，不额外造 role。
+    （未选中「选择此方案」/ 选中「订阅」），键盘与读屏走按钮，不额外造 role ——
+    卡片里已经有 RouterLink 和 Button，再声明 role="radio" 就成了 radio 套可交互元素。
+    选中的是哪一档由按钮标签表达，可访问名里带上档位名，读屏不至于只念「订阅」。
   -->
   <div
     class="flex h-full cursor-pointer flex-col rounded-[6px] border p-7 transition-colors"
@@ -23,11 +25,22 @@
     <div class="mt-5">
       <Button v-if="selected" variant="default" size="2xl" as-child class="w-full">
         <!-- 档位带进 query：订阅商品按 plan 挂上去后，列表可以直接按它定位 -->
-        <RouterLink :to="{ path: '/products', query: { plan: planKey } }" @click.stop>
+        <RouterLink
+          :to="{ path: '/products', query: { plan: planKey } }"
+          :aria-label="`${t('home.plans.cta')} · ${name}`"
+          @click.stop
+        >
           {{ t('home.plans.cta') }}
         </RouterLink>
       </Button>
-      <Button v-else variant="outline" size="2xl" class="w-full" @click.stop="emit('select')">
+      <Button
+        v-else
+        variant="outline"
+        size="2xl"
+        class="w-full"
+        :aria-label="`${t('home.plans.select')} · ${name}`"
+        @click.stop="emit('select')"
+      >
         {{ t('home.plans.select') }}
       </Button>
     </div>

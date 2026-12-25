@@ -8,7 +8,11 @@
     <!-- 8% 噪点只做质感，不参与识别 -->
     <div class="pointer-events-none absolute inset-0 opacity-[0.08]" :style="{ backgroundImage: NOISE }" />
     <span v-if="initial" class="t-heading-l relative text-foreground/[0.82]">{{ initial }}</span>
-    <img v-else src="/brand-mark-ink.svg" alt="" class="relative h-1/3 w-auto opacity-90" />
+    <!-- 封面底色跟主题走，深色下墨标同样会糊掉，换成白标 -->
+    <template v-else>
+      <img src="/brand-mark-ink.svg" alt="" class="relative h-1/3 w-auto opacity-90 dark:hidden" />
+      <img src="/brand-mark-white.svg" alt="" class="relative hidden h-1/3 w-auto opacity-90 dark:block" />
+    </template>
   </div>
 </template>
 
