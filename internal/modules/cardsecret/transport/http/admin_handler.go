@@ -335,6 +335,9 @@ func (h *AdminHandler) UpdateCardSecret(c *gin.Context) {
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_protected", nil)
 		case errors.Is(err, cardsecretapp.ErrNotFound):
 			ginutil.RespondError(c, response.CodeNotFound, "error.card_secret_not_found", nil)
+		case errors.Is(err, cardsecretapp.ErrRechargeReservedPrefix):
+			// 普通卡密明文不得使用充值内部保留前缀（缺陷 26）；与导入/批量导入同口径按 400 拒绝。
+			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
 		case errors.Is(err, cardsecretapp.ErrInvalid):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
 		case errors.Is(err, cardsecretapp.ErrUpdateFailed):

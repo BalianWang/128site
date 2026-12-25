@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	cardsecretrecharge "github.com/dujiao-next/internal/modules/cardsecret/application/recharge"
 	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 )
@@ -126,6 +127,12 @@ func (s *Service) UpdateCardSecret(id uint, secret, status string) (*cardsecretd
 	}
 	trimmedSecret := strings.TrimSpace(secret)
 	if trimmedSecret != "" {
+		// 普通编辑与导入同一口径：保留前缀（PLUS-/PRO5-/PRO20-/PRO50-）一律拒绝，避免把
+		// 内部卡前缀写进普通库存后进入普通导出/发货链（缺陷 26）。拒绝时旧值原样保留，
+		// 不做任何部分写入。
+		if _, ok := cardsecretrecharge.ReservedPrefix(trimmedSecret); ok {
+			return nil, ErrRechargeReservedPrefix
+		}
 		item.Secret = trimmedSecret
 	}
 	trimmedStatus := strings.TrimSpace(status)

@@ -715,6 +715,74 @@ func TestRechargeInventory(t *testing.T) {
 		}
 	})
 
+	// 缺陷 26：普通卡的编辑入口必须与导入同口径拒绝内部保留前缀，否则内部前缀会
+	// 混进普通库存，被普通导出与普通发货链当成内部卡处理。
+	t.Run("edit_ordinary_card_rejects_reserved_prefixes", func(t *testing.T) {
+		for _, prefix := range []string{"PLUS-", "PRO5-", "PRO20-", "PRO50-"} {
+			db := setupRechargeTestDB(t)
+			ordinary := createOrdinaryAutoProduct(t, db)
+			svc := newTestService(db, newTestPolicy())
+
+			if _, _, err := svc.CreateCardSecretBatch(cardsecretapp.CreateCardSecretBatchInput{
+				ProductID: ordinary.ID,
+				Secrets:   []string{"ORD-EDIT-ORIGIN-" + strings.TrimSuffix(prefix, "-")},
+				BatchNo:   "ORD-EDIT",
+			}); err != nil {
+				t.Fatalf("%s: ordinary import failed: %v", prefix, err)
+			}
+			rows, total, err := svc.ListCardSecrets(cardsecretapp.ListCardSecretInput{ProductID: ordinary.ID, Page: 1, PageSize: 10})
+			if err != nil || total != 1 || len(rows) != 1 {
+				t.Fatalf("%s: list ordinary cards failed: total=%d err=%v", prefix, total, err)
+			}
+			before := loadSecret(t, db, rows[0].ID)
+
+			// 用保留前缀写普通卡：必须 ErrRechargeReservedPrefix，且旧值与状态原样保留。
+			_, err = svc.UpdateCardSecret(rows[0].ID, prefix+"EDITED-SECRET", cardsecretdomain.StatusUsed)
+			if !errors.Is(err, cardsecretapp.ErrRechargeReservedPrefix) {
+				t.Fatalf("%s: editing ordinary card with reserved prefix must be rejected, got %v", prefix, err)
+			}
+			after := loadSecret(t, db, rows[0].ID)
+			if after.Secret != before.Secret {
+				t.Fatalf("%s: reserverd-prefix edit must not overwrite secret", prefix)
+			}
+			if after.Status != before.Status {
+				t.Fatalf("%s: reserved-prefix edit must not change status: %s -> %s", prefix, before.Status, after.Status)
+			}
+			if !after.UpdatedAt.Equal(before.UpdatedAt) {
+				t.Fatalf("%s: reserved-prefix edit must not touch updated_at", prefix)
+			}
+
+			// 控制组：同一张卡换成普通码体必须成功，证明拒绝来自前缀而不是编辑链路本身坏了。
+			if _, err := svc.UpdateCardSecret(rows[0].ID, "ORD-EDIT-REPLACED", cardsecretdomain.StatusUsed); err != nil {
+				t.Fatalf("%s: ordinary secret edit must succeed, got %v", prefix, err)
+			}
+		}
+	})
+
+	// 前缀判定必须在归一化之后：大小写/首尾空白不得成为绕过手段。
+	t.Run("edit_ordinary_card_rejects_reserved_prefix_after_normalization", func(t *testing.T) {
+		db := setupRechargeTestDB(t)
+		ordinary := createOrdinaryAutoProduct(t, db)
+		svc := newTestService(db, newTestPolicy())
+
+		if _, _, err := svc.CreateCardSecretBatch(cardsecretapp.CreateCardSecretBatchInput{
+			ProductID: ordinary.ID,
+			Secrets:   []string{"ORD-NORM-001"},
+			BatchNo:   "ORD-NORM",
+		}); err != nil {
+			t.Fatalf("ordinary import failed: %v", err)
+		}
+		rows, _, err := svc.ListCardSecrets(cardsecretapp.ListCardSecretInput{ProductID: ordinary.ID, Page: 1, PageSize: 10})
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("list ordinary cards failed: %v", err)
+		}
+		for _, attempt := range []string{"  PLUS-TRIMMED  ", "PRO20-PADDED"} {
+			if _, err := svc.UpdateCardSecret(rows[0].ID, attempt, ""); !errors.Is(err, cardsecretapp.ErrRechargeReservedPrefix) {
+				t.Fatalf("attempt %q must be rejected after normalization, got %v", attempt, err)
+			}
+		}
+	})
+
 	t.Run("batch_import_normal_cards_remain_listed", func(t *testing.T) {
 		db := setupRechargeTestDB(t)
 		ordinary := createOrdinaryAutoProduct(t, db)
