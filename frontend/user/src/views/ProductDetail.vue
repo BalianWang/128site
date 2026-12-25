@@ -83,8 +83,8 @@
             </div>
 
             <!-- 批发价规则展示 -->
-            <div v-if="selectedSkuWholesaleRules.length" class="mt-5 rounded-2xl border border-emerald-200 bg-emerald-50/50 px-4 py-3 dark:border-emerald-800/50 dark:bg-emerald-950/20">
-              <h2 class="mb-2 flex items-center gap-1.5 text-sm font-bold text-emerald-700 dark:text-emerald-300">
+            <div v-if="selectedSkuWholesaleRules.length" class="mt-5 rounded-2xl border border-success/40 bg-success/10 px-4 py-3 dark:border-success/40 dark:bg-success/10">
+              <h2 class="mb-2 flex items-center gap-1.5 text-sm font-bold text-success">
                 {{ t('products.wholesaleRulesTitle') }}
               </h2>
               <div class="flex flex-wrap gap-2">
@@ -95,14 +95,14 @@
             </div>
 
             <!-- 活动规则展示 -->
-            <div v-if="hasPromotionRules(product)" class="mt-5 rounded-2xl border border-orange-200 dark:border-orange-800/50 bg-orange-50/50 dark:bg-orange-950/20 px-4 py-3">
-              <h2 class="mb-2 text-sm font-bold text-orange-700 dark:text-orange-300 flex items-center gap-1.5">
+            <div v-if="hasPromotionRules(product)" class="mt-5 rounded-2xl border border-warning/40 bg-warning/10 px-4 py-3">
+              <h2 class="mb-2 text-sm font-bold text-warning flex items-center gap-1.5">
                 <Tag class="w-4 h-4" />
                 {{ t('products.promotionRulesTitle') }}
               </h2>
               <ul class="space-y-1">
-                <li v-for="rule in getPromotionRules(product)" :key="rule.id" class="text-sm text-orange-600 dark:text-orange-300/90 flex items-center gap-1.5">
-                  <span class="w-1 h-1 rounded-full bg-orange-400 dark:bg-orange-500 shrink-0"></span>
+                <li v-for="rule in getPromotionRules(product)" :key="rule.id" class="text-sm text-warning flex items-center gap-1.5">
+                  <span class="w-1 h-1 rounded-full bg-warning shrink-0"></span>
                   <span>{{ formatPromotionRule(rule) }}</span>
                 </li>
               </ul>
@@ -131,7 +131,7 @@
                   </span>
                 </button>
               </div>
-              <p v-if="requiresSKUSelection" class="mt-2 text-xs text-amber-500">{{ t('productDetail.skuRequired') }}</p>
+              <p v-if="requiresSKUSelection" class="mt-2 text-xs text-warning">{{ t('productDetail.skuRequired') }}</p>
             </div>
 
             <div class="mt-6 flex items-center justify-between gap-4">
@@ -344,9 +344,9 @@ const {
 } = useProductDetail({ onLoaded: () => setupMobileBarObserver() })
 
 const TONE = {
-  member: 'text-amber-600 dark:text-amber-300',
-  wholesale: 'text-emerald-600 dark:text-emerald-300',
-  promotion: 'text-rose-600 dark:text-rose-300',
+  member: 'text-warning',
+  wholesale: 'text-success',
+  promotion: 'text-danger',
 }
 
 // 当前要展示的价格：成交价、划线原价、优惠说明、强调色。取舍规则见 resolveDetailPrice

@@ -11,16 +11,16 @@
       <div class="flex items-center gap-3 px-4 py-3">
         <!-- Price -->
         <div class="flex-1 min-w-0">
-          <span v-if="showMemberPrice" class="theme-price-sm text-amber-600 dark:text-amber-300 truncate block">
+          <span v-if="showMemberPrice" class="theme-price-sm text-warning truncate block">
             {{ memberPriceDisplay }}
           </span>
-          <span v-else-if="showSkuPromotionPrice" class="theme-price-sm text-rose-600 dark:text-rose-300 truncate block">
+          <span v-else-if="showSkuPromotionPrice" class="theme-price-sm text-danger truncate block">
             {{ skuPromotionPriceDisplay }}
           </span>
           <span v-else-if="showSkuPrice" class="theme-price-sm text-primary truncate block">
             {{ skuPriceDisplay }}
           </span>
-          <span v-else-if="showProductPromotionPrice" class="theme-price-sm text-rose-600 dark:text-rose-300 truncate block">
+          <span v-else-if="showProductPromotionPrice" class="theme-price-sm text-danger truncate block">
             {{ productPromotionPriceDisplay }}
           </span>
           <span v-else class="theme-price-sm text-primary truncate block">

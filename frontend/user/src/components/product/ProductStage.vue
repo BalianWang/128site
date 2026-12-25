@@ -3,8 +3,7 @@
     <!-- 与商品卡同一套语言：同图虚化做底，原图浮在上面；无图时用首字母占位 -->
     <div
       class="relative flex aspect-[4/3] items-center justify-center overflow-hidden rounded-[6px] p-6 md:rounded-[6px] md:p-12"
-      :class="shownImage ? 'bg-muted' : 'bg-[hsl(var(--h)_62%_94%)] dark:bg-[hsl(var(--h)_32%_17%)]'"
-      :style="{ '--h': hue }"
+      :class="shownImage && 'bg-muted'"
       @touchstart.passive="onTouchStart"
       @touchend.passive="onTouchEnd"
     >
@@ -12,9 +11,7 @@
         <img :src="currentImage" alt="" aria-hidden="true" class="absolute inset-0 h-full w-full scale-150 object-cover opacity-50 blur-3xl saturate-150" />
         <img :src="currentImage" :alt="productTitle" @error="failedImage = currentImage" class="stage-tile relative max-h-full min-h-[55%] max-w-full rounded-2xl object-contain" />
       </template>
-      <span v-else class="select-none text-8xl font-black text-[hsl(var(--h)_55%_38%)] md:text-[160px] dark:text-[hsl(var(--h)_60%_76%)]" aria-hidden="true">
-        {{ Array.from(productTitle.trim())[0] }}
-      </span>
+      <CoverArt v-else :seed="String(productId ?? productTitle)" :label="productTitle" class="absolute inset-0" />
     </div>
 
     <div v-if="images.length > 1" class="mt-3 flex gap-2 overflow-x-auto p-1 scrollbar-hide">
@@ -36,7 +33,7 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { placeholderHue } from '../../utils/image'
+import CoverArt from '../CoverArt.vue'
 
 const props = defineProps<{
   images: string[]
@@ -48,8 +45,6 @@ const props = defineProps<{
 const emit = defineEmits<{
   'update:currentImage': [value: string]
 }>()
-
-const hue = computed(() => placeholderHue(props.productId))
 
 // 图片加载失败时退回首字母占位，与商品卡一致
 const failedImage = ref('')

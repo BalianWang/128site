@@ -68,7 +68,7 @@
     <p v-if="channelLoading" class="mt-3 text-xs text-muted-foreground">
       {{ t('common.loading') }}
     </p>
-    <p v-else-if="!hasChannels" class="mt-3 text-xs text-amber-600">
+    <p v-else-if="!hasChannels" class="mt-3 text-xs text-warning">
       {{ t('payment.channelEmpty') }}
     </p>
   </div>

@@ -201,9 +201,9 @@
 
           <div v-if="showThirdPartyLogin" class="space-y-4 pt-1">
             <div class="flex items-center gap-3 text-xs text-muted-foreground">
-              <span class="h-px flex-1 border-t border-gray-200/80 dark:border-white/10"></span>
+              <span class="h-px flex-1 border-t border-hairline dark:border-white/10"></span>
               <span>{{ t('auth.login.socialOr') }}</span>
-              <span class="h-px flex-1 border-t border-gray-200/80 dark:border-white/10"></span>
+              <span class="h-px flex-1 border-t border-hairline dark:border-white/10"></span>
             </div>
             <div class="space-y-3">
               <div v-if="showTelegramWidget" class="space-y-2">

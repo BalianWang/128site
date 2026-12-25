@@ -112,8 +112,8 @@
             <div v-if="password && !formValidation.hasError('password')" class="mt-2 flex items-center gap-2">
               <div class="flex flex-1 gap-1">
                 <div class="h-1 flex-1 rounded-full transition-colors" :class="passwordStrength === 'weak' ? 'bg-danger' : passwordStrength === 'medium' ? 'bg-warning' : 'bg-success'" />
-                <div class="h-1 flex-1 rounded-full transition-colors" :class="passwordStrength === 'medium' ? 'bg-warning' : passwordStrength === 'strong' ? 'bg-success' : 'bg-gray-200 dark:bg-gray-700'" />
-                <div class="h-1 flex-1 rounded-full transition-colors" :class="passwordStrength === 'strong' ? 'bg-success' : 'bg-gray-200 dark:bg-gray-700'" />
+                <div class="h-1 flex-1 rounded-full transition-colors" :class="passwordStrength === 'medium' ? 'bg-warning' : passwordStrength === 'strong' ? 'bg-success' : 'bg-muted'" />
+                <div class="h-1 flex-1 rounded-full transition-colors" :class="passwordStrength === 'strong' ? 'bg-success' : 'bg-muted'" />
               </div>
               <span class="text-[11px] font-medium" :class="passwordStrength === 'weak' ? 'text-danger' : passwordStrength === 'medium' ? 'text-warning' : 'text-success'">
                 {{ t(`formValidation.passwordStrength.${passwordStrength}`) }}

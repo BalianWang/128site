@@ -42,7 +42,7 @@
                   <div class="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                     <span class="inline-flex items-center gap-1 rounded-full bg-secondary px-2 py-0.5 font-medium text-foreground">
                       <Zap v-if="item.fulfillmentType === 'auto'" class="h-3 w-3 shrink-0 fill-current text-info" aria-hidden="true" />
-                      <Clock v-else class="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-300" aria-hidden="true" />
+                      <Clock v-else class="h-3 w-3 shrink-0 text-warning" aria-hidden="true" />
                       {{ item.fulfillmentType === 'auto' ? t('products.fulfillmentType.auto') : t('products.fulfillmentType.manual') }}
                     </span>
                     <span class="rounded-full bg-secondary px-2 py-0.5 font-medium text-foreground">

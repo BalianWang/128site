@@ -6,7 +6,7 @@
         <div v-if="bannerLoading" class="theme-skeleton" :class="[bannerSizeClass, showNewsPanel ? 'lg:col-span-8' : 'lg:col-span-12']"></div>
         <div
           v-else
-          class="relative isolate flex flex-col justify-end overflow-hidden bg-neutral-900 p-5 md:p-9"
+          class="relative isolate flex flex-col justify-end overflow-hidden bg-black p-5 md:p-9"
           :class="[bannerSizeClass, showNewsPanel ? 'lg:col-span-8' : 'lg:col-span-12']"
           @touchstart="onBannerTouchStart"
           @touchend="onBannerTouchEnd"
@@ -21,7 +21,7 @@
           <p class="t-body-lg mt-2.5 hidden max-w-xl truncate text-white/80 md:block">{{ heroSubtitle }}</p>
           <button
             type="button"
-            class="mt-3.5 h-9 w-fit rounded-full bg-neutral-50 px-4 text-sm font-semibold text-neutral-900 transition-colors hover:bg-neutral-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white md:mt-5 md:h-10 md:px-5"
+            class="mt-3.5 h-9 w-fit rounded-full bg-white px-4 text-sm font-semibold text-black transition-colors hover:bg-white/85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white md:mt-5 md:h-10 md:px-5"
             @click="goToHeroLink"
           >
             {{ heroPrimaryButtonText }}
@@ -40,9 +40,9 @@
             >
               <span
                 class="block h-1.5 overflow-hidden rounded-full transition-all"
-                :class="index === currentBannerIndex ? 'w-8 bg-neutral-50/35' : 'w-1.5 bg-neutral-50/50 group-hover/dot:bg-neutral-50/80'"
+                :class="index === currentBannerIndex ? 'w-8 bg-white/35' : 'w-1.5 bg-white/50 group-hover/dot:bg-white/80'"
               >
-                <span v-if="index === currentBannerIndex" :key="currentBannerIndex" class="hero-progress block h-full rounded-full bg-neutral-50"></span>
+                <span v-if="index === currentBannerIndex" :key="currentBannerIndex" class="hero-progress block h-full rounded-full bg-white"></span>
               </span>
             </button>
           </div>

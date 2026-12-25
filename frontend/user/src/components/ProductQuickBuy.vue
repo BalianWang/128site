@@ -44,8 +44,7 @@
             rounded-t-2xl md:rounded-2xl
             bg-card/95 backdrop-blur-xl text-card-foreground border-t md:border
             shadow-2xl
-            md:max-w-md md:max-h-[75vh]
-          "
+            md:max-w-md md:max-h-[75vh] "
           @click.stop
         >
           <!-- Mobile drag handle -->
@@ -84,7 +83,7 @@
               <!-- Info -->
               <div class="flex-1 min-w-0 flex flex-col">
                 <h3
-                  class="text-sm md:text-[15px] font-semibold text-foreground line-clamp-2 leading-snug cursor-pointer hover:underline decoration-gray-300 dark:decoration-gray-600 underline-offset-2"
+                  class="text-sm md:text-[15px] font-semibold text-foreground line-clamp-2 leading-snug cursor-pointer hover:underline decoration-muted-foreground dark:decoration-muted-foreground underline-offset-2"
                   @click="goToDetail"
                 >
                   {{ productTitle }}
@@ -350,8 +349,7 @@ const props = defineProps<{
   visible: boolean
 }>()
 
-const emit = defineEmits<{
-  'update:visible': [value: boolean]
+const emit = defineEmits<{ 'update:visible': [value: boolean]
 }>()
 
 const router = useRouter()

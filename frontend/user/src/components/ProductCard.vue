@@ -30,7 +30,7 @@
         <p class="mt-1 flex items-center gap-1.5 truncate text-xs text-muted-foreground empty:hidden">
           <span class="inline-flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap md:hidden">
             <Zap v-if="product.fulfillment_type === 'auto'" class="h-3 w-3 shrink-0 fill-current text-info" aria-hidden="true" />
-            <Clock v-else class="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-300" aria-hidden="true" />
+            <Clock v-else class="h-3 w-3 shrink-0 text-warning" aria-hidden="true" />
             {{ getFulfillmentTypeLabel(product.fulfillment_type) }}
           </span>
           <span class="shrink-0 md:hidden" :class="stock.text">{{ getStockStatusLabel(product) }}</span>
@@ -46,7 +46,7 @@
         class="inline-flex h-6 items-center gap-1 rounded-full bg-card px-2.5 text-xs font-medium text-foreground"
       >
         <Zap v-if="product.fulfillment_type === 'auto'" class="h-3 w-3 shrink-0 fill-current text-info" aria-hidden="true" />
-        <Clock v-else class="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-300" aria-hidden="true" />
+        <Clock v-else class="h-3 w-3 shrink-0 text-warning" aria-hidden="true" />
         {{ getFulfillmentTypeLabel(product.fulfillment_type) }}
       </span>
     </span>
@@ -125,7 +125,7 @@
       <div class="mt-1 flex flex-wrap items-center justify-between gap-x-2 text-xs text-muted-foreground">
         <span class="inline-flex min-w-0 items-center gap-1">
           <Zap v-if="product.fulfillment_type === 'auto'" class="h-3 w-3 shrink-0 fill-current text-info" aria-hidden="true" />
-          <Clock v-else class="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-300" aria-hidden="true" />
+          <Clock v-else class="h-3 w-3 shrink-0 text-warning" aria-hidden="true" />
           <span class="shrink-0">{{ getFulfillmentTypeLabel(product.fulfillment_type) }}</span>
           <span v-for="(tag, tagIndex) in (product.tags ?? []).slice(0, maxTags)" :key="tagIndex"
             class="min-w-0 truncate rounded bg-secondary px-1.5 leading-5">
@@ -217,7 +217,7 @@ const description = computed(() => getLocalizedText(props.product.description))
 const price = computed(() => {
   const p = props.product
   if (exclusivePrice.value !== null) {
-    return { amount: exclusivePrice.value, discounted: true, class: 'text-amber-600 dark:text-amber-300', aria: undefined }
+    return { amount: exclusivePrice.value, discounted: true, class: 'text-warning', aria: undefined }
   }
   if (hasPromotionPrice(p)) {
     const amount = getPromotionPriceAmount(p)
@@ -229,10 +229,10 @@ const price = computed(() => {
 // 封面左上角只放一个最重要的优惠标记
 const deal = computed(() => {
   const p = props.product
-  if (exclusivePrice.value !== null) return { label: t('products.memberPriceTag'), class: 'bg-amber-400 text-black' }
+  if (exclusivePrice.value !== null) return { label: t('products.memberPriceTag'), class: 'bg-warning text-black' }
   if (hasPromotionPrice(p)) return { label: t('products.promotionTag'), class: 'bg-danger text-white' }
-  if (hasWholesalePrices(p)) return { label: t('products.wholesaleTag'), class: 'bg-success text-white dark:bg-emerald-950 dark:text-emerald-200' }
-  if (hasPromotionRules(p)) return { label: t('products.promotionBadge'), class: 'bg-warm text-white dark:bg-amber-900 dark:text-amber-200' }
+  if (hasWholesalePrices(p)) return { label: t('products.wholesaleTag'), class: 'bg-success text-white dark:bg-success/10 dark:text-success' }
+  if (hasPromotionRules(p)) return { label: t('products.promotionBadge'), class: 'bg-warm text-white dark:bg-warning/10 dark:text-warning' }
   return null
 })
 

@@ -145,7 +145,7 @@
                         {{ t('orderDetail.memberDiscountLabel') }}：{{ formatDiscountMoney(item.member_discount_amount,
                         order.currency) }}
                       </div>
-                      <div v-if="hasItemDiscount(item)" class="font-medium text-rose-600 dark:text-rose-300">
+                      <div v-if="hasItemDiscount(item)" class="font-medium text-danger">
                         {{ t('orderDetail.itemDiscountTotalLabel') }}：{{ formatItemDiscountTotal(item, order.currency) }}
                       </div>
                       <div class="font-medium text-foreground">
@@ -182,7 +182,7 @@
                         {{ fulfillmentDownloading ? t('orderDetail.fulfillmentDownloading') : t('orderDetail.fulfillmentDownload') }}
                       </Button>
                     </div>
-                    <div class="mb-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
+                    <div class="mb-2 rounded-lg bg-warning/10 border border-warning/40 px-3 py-2 text-xs text-warning">
                       {{ t('orderDetail.fulfillmentTruncatedHint') }}
                     </div>
                     <div class="rounded-2xl bg-secondary/60 p-4 text-sm text-muted-foreground whitespace-pre-wrap break-all overflow-hidden max-h-48 overflow-y-auto">{{ child.fulfillment.payload }}</div>
@@ -238,7 +238,7 @@
             fulfillmentStatusLabelText(order.fulfillment.status) }}</div>
           <div v-if="isFulfillmentTruncated(order.fulfillment)" class="mt-4">
             <div class="text-sm text-muted-foreground mb-2">{{ t('orderDetail.fulfillmentTotalLines', { count: order.fulfillment.payload_line_count }) }}</div>
-            <div class="mb-2 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
+            <div class="mb-2 rounded-lg bg-warning/10 border border-warning/40 px-3 py-2 text-xs text-warning">
               {{ t('orderDetail.fulfillmentTruncatedHint') }}
             </div>
             <div class="rounded-2xl bg-secondary/60 p-4 text-sm text-muted-foreground whitespace-pre-wrap break-all overflow-hidden max-h-64 overflow-y-auto">{{ order.fulfillment.payload }}</div>
@@ -315,7 +315,7 @@
                   {{ t('orderDetail.memberDiscountLabel') }}：{{ formatDiscountMoney(item.member_discount_amount,
                   order.currency) }}
                 </div>
-                <div v-if="hasItemDiscount(item)" class="font-medium text-rose-600 dark:text-rose-300">
+                <div v-if="hasItemDiscount(item)" class="font-medium text-danger">
                   {{ t('orderDetail.itemDiscountTotalLabel') }}：{{ formatItemDiscountTotal(item, order.currency) }}
                 </div>
                 <div class="font-medium text-foreground">
@@ -339,7 +339,7 @@
               <div class="text-xs text-muted-foreground">{{ t('orderDetail.amountDiscount') }}</div>
               <div
                 class="tabular-nums mt-1"
-                :class="hasDiscountAmount(order.discount_amount) ? 'text-rose-600 dark:text-rose-300' : 'text-foreground'"
+                :class="hasDiscountAmount(order.discount_amount) ? 'text-danger' : 'text-foreground'"
               >
                 {{ formatDiscountMoney(order.discount_amount, order.currency) }}
               </div>
@@ -364,14 +364,14 @@
               <div class="text-foreground tabular-nums mt-1">{{ formatMoney(order.refunded_amount,
                 order.currency) }}</div>
             </div>
-            <div v-if="hasDiscountAmount(order.member_discount_amount)" class="border border-amber-200 bg-amber-50/50 dark:border-amber-800 dark:bg-amber-950/30 rounded-xl p-4">
-              <div class="text-xs text-amber-700 dark:text-amber-400">{{ t('orderDetail.amountMemberDiscount') }}</div>
-              <div class="text-amber-700 dark:text-amber-400 tabular-nums mt-1">{{ formatDiscountMoney(order.member_discount_amount,
+            <div v-if="hasDiscountAmount(order.member_discount_amount)" class="border border-warning/40 bg-warning/10 dark:border-warning/40 dark:bg-warning/10 rounded-xl p-4">
+              <div class="text-xs text-warning">{{ t('orderDetail.amountMemberDiscount') }}</div>
+              <div class="text-warning tabular-nums mt-1">{{ formatDiscountMoney(order.member_discount_amount,
                 order.currency) }}</div>
             </div>
-            <div v-if="hasDiscountAmount(order.wholesale_discount_amount)" class="border border-emerald-200 bg-emerald-50/50 dark:border-emerald-800 dark:bg-emerald-950/30 rounded-xl p-4">
-              <div class="text-xs text-emerald-700 dark:text-emerald-400">{{ t('orderDetail.amountWholesaleDiscount') }}</div>
-              <div class="text-emerald-700 dark:text-emerald-400 tabular-nums mt-1">{{ formatDiscountMoney(order.wholesale_discount_amount,
+            <div v-if="hasDiscountAmount(order.wholesale_discount_amount)" class="border border-success/40 bg-success/10 dark:border-success/40 dark:bg-success/10 rounded-xl p-4">
+              <div class="text-xs text-success">{{ t('orderDetail.amountWholesaleDiscount') }}</div>
+              <div class="text-success tabular-nums mt-1">{{ formatDiscountMoney(order.wholesale_discount_amount,
                 order.currency) }}</div>
             </div>
           </div>
