@@ -437,6 +437,25 @@ func (s *Service) applyReceiptInTx(
 				}
 			}
 			if !hasAttributed {
+				// 补归属与正常归属同一套资格检查：已被替代的尝试、金额不等于本笔应付
+				// 快照、原交易号被改成另一条流水，一律只留异常证据、不推进任务。
+				if lockedPayment.SupersededAt != nil {
+					return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
+						evidence, amount, currency, constants.PaymentExceptionSupersededSucceeded, false, false, existing)
+				}
+				if !amount.Equal(lockedPayment.Amount.Decimal) {
+					code := constants.PaymentExceptionRechargeAmountMismatch
+					if amount.LessThan(lockedPayment.Amount.Decimal) {
+						code = constants.PaymentExceptionUnderpaidSucceeded
+					}
+					return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
+						evidence, amount, currency, code, true, false, nil)
+				}
+				if ref := strings.TrimSpace(lockedPayment.ProviderRef); ref != "" &&
+					ref != strings.TrimSpace(evidence.TradeNo) {
+					return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
+						evidence, amount, currency, constants.PaymentExceptionRechargeFrozen, true, false, nil)
+				}
 				return s.recordAttributed(tx, rechargeStore, lockedPayment, parent, lockedChild, task,
 					evidence, amount, currency)
 			}
@@ -496,6 +515,16 @@ func (s *Service) recordAttributed(
 ) (*paymentdomain.Payment, error) {
 	now := time.Now().UTC()
 
+	// 归属是不可逆的账务动作，这里是唯一写入 attributed 收款行的地方：金额必须等于
+	// 本笔支付的应付快照，原交易号只补空。任何调用方漏做前置检查都在此 fail-closed。
+	if !amount.Equal(lockedPayment.Amount.Decimal) {
+		return nil, ErrRechargeAmountMismatch
+	}
+	if ref := strings.TrimSpace(lockedPayment.ProviderRef); ref != "" &&
+		ref != strings.TrimSpace(evidence.TradeNo) {
+		return nil, ErrRechargeReceiptInvalid
+	}
+
 	claimed, err := rechargeStore.Claim(
 		task.ID, task.Version, gptdomain.StatusPendingPayment, gptdomain.StatusAwaitingAuth, now)
 	if err != nil {
@@ -510,7 +539,9 @@ func (s *Service) recordAttributed(
 
 	lockedPayment.Status = constants.PaymentStatusSuccess
 	lockedPayment.PaidAt = &now
-	lockedPayment.ProviderRef = strings.TrimSpace(evidence.TradeNo)
+	if strings.TrimSpace(lockedPayment.ProviderRef) == "" {
+		lockedPayment.ProviderRef = strings.TrimSpace(evidence.TradeNo)
+	}
 	lockedPayment.ExceptionCode = ""
 	lockedPayment.UpdatedAt = now
 	lockedPayment.ProviderPayload = mergeEvidenceSnapshot(lockedPayment.ProviderPayload, evidence)
