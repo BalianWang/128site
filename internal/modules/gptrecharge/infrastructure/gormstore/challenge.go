@@ -53,11 +53,17 @@ func (s *Store) BindGrantPreview(id uint, expectedVersion uint64, challengeDiges
 	}
 	// 挑战摘要参与 CAS：预览只能绑定到"发起它的那个挑战"，重签后旧挑战的迟到预览
 	// 命中 0 行被拒，不会写进新挑战上下文（缺陷 20）。
+	//
+	// 同一挑战内目标只锁定一次（缺陷 N05）：条件里要求目标尚未绑定，或已绑定的就是
+	// 本次同一目标（重复预览幂等）；异目标覆盖命中 0 行被拒。写入同时推进版本，
+	// 让并发读到旧版本的第二次预览也落空——只靠应用层读后比较挡不住两个请求都读到空。
 	result := s.db.Model(&gptdomain.Task{}).
 		Where("id = ? AND version = ? AND status = ? AND frozen_reason = ? AND challenge_digest = ? "+
-			"AND challenge_expires_at IS NOT NULL AND challenge_expires_at > ? AND deleted_at IS NULL",
-			id, expectedVersion, string(gptdomain.StatusAwaitingAuth), "", challengeDigest, now).
+			"AND challenge_expires_at IS NOT NULL AND challenge_expires_at > ? AND deleted_at IS NULL "+
+			"AND (target_digest IS NULL OR target_digest = '' OR target_digest = ?)",
+			id, expectedVersion, string(gptdomain.StatusAwaitingAuth), "", challengeDigest, now, targetDigest).
 		Updates(map[string]any{
+			"version":                 expectedVersion + 1,
 			"grant_ref_ciphertext":    grantCiphertext,
 			"target_digest":           targetDigest,
 			"target_account_id":       targetAccountID,

@@ -128,3 +128,71 @@ func TestReviewBindGrantPreviewRequiresChallengeDigest(t *testing.T) {
 		t.Fatalf("expected bound target account, got %+v", bound.TargetAccountID)
 	}
 }
+
+// TestReviewBindGrantPreviewLocksTargetOnce 守住缺陷 N05：同一挑战内目标只锁定一次。
+// 首次预览写目标并推进版本；同目标重复预览幂等；异目标（无论先后顺序）命中 0 行被拒，
+// 不得让买家看到 A 的预览却用 B 的目标确认。
+func TestReviewBindGrantPreviewLocksTargetOnce(t *testing.T) {
+	for _, order := range []struct {
+		name      string
+		first     string
+		second    string
+		secondErr bool
+	}{
+		{name: "a_then_b", first: "digest-A", second: "digest-B", secondErr: true},
+		{name: "b_then_a", first: "digest-B", second: "digest-A", secondErr: true},
+		{name: "same_target_replay", first: "digest-A", second: "digest-A", secondErr: false},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			db := setupChallengeDB(t)
+			task := seedChallengeTask(t, db)
+			store := gptgormstore.New(db, "challenge-secret")
+			now := time.Now().UTC()
+			if err := store.IssueChallenge(task.ID, 0, "digest-ch-1", now.Add(5*time.Minute), now); err != nil {
+				t.Fatalf("issue failed: %v", err)
+			}
+			var issued gptdomain.Task
+			if err := db.First(&issued, task.ID).Error; err != nil {
+				t.Fatalf("reload: %v", err)
+			}
+			if err := store.BindGrantPreview(issued.ID, issued.Version, "digest-ch-1",
+				"grant-ct-1", order.first, "acct-1", "email-ct-1", now.Add(time.Hour), now); err != nil {
+				t.Fatalf("first preview failed: %v", err)
+			}
+			var bound gptdomain.Task
+			if err := db.First(&bound, task.ID).Error; err != nil {
+				t.Fatalf("reload: %v", err)
+			}
+			if bound.Version != issued.Version+1 {
+				t.Fatalf("version=%d, want %d：首次绑定必须推进版本", bound.Version, issued.Version+1)
+			}
+			if bound.TargetDigest == nil || *bound.TargetDigest != order.first {
+				t.Fatalf("target digest=%v, want %q", bound.TargetDigest, order.first)
+			}
+
+			// 关键点：第二次预览用库里的最新版本（模拟客户端重读后重试），
+			// 只靠版本 CAS 挡不住它，必须由"目标已锁定"条件拒绝异目标。
+			err := store.BindGrantPreview(bound.ID, bound.Version, "digest-ch-1",
+				"grant-ct-2", order.second, "acct-2", "email-ct-2", now.Add(time.Hour), now)
+			if order.secondErr {
+				if err == nil {
+					t.Fatalf("second preview with different target must be rejected")
+				}
+				var after gptdomain.Task
+				if err := db.First(&after, task.ID).Error; err != nil {
+					t.Fatalf("reload: %v", err)
+				}
+				if after.TargetDigest == nil || *after.TargetDigest != order.first {
+					t.Fatalf("target digest=%v, want first target preserved", after.TargetDigest)
+				}
+				if after.TargetAccountID == nil || *after.TargetAccountID != "acct-1" {
+					t.Fatalf("account=%v, want acct-1 preserved", after.TargetAccountID)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("idempotent replay of same target must pass: %v", err)
+			}
+		})
+	}
+}
