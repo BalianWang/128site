@@ -12,6 +12,22 @@ import (
 // 不得按最新记录或商城订单号认领，须冻结人工核查。
 var ErrRechargeAttemptAmbiguous = errors.New("recharge payment attempt ambiguous")
 
+// 充值支付尝试的建单适配器错误：应用层要据此区分"明确失败"与"结果不明"，
+// 因此必须放在契约层，而不是只存在于基础设施实现里（缺陷 N19）。
+var (
+	// ErrRechargeAttemptInvalid 入参与持久化尝试不一致（订单 / 渠道 / 网关单号 / 渠道快照）。
+	ErrRechargeAttemptInvalid = errors.New("recharge payment attempt invalid")
+	// ErrRechargeAttemptSettled 尝试已成功 / 已替代，不得再外呼或改写。
+	ErrRechargeAttemptSettled = errors.New("recharge payment attempt already settled")
+	// ErrRechargeChannelUnavailable 渠道缺失或网关未注册。
+	ErrRechargeChannelUnavailable = errors.New("recharge payment channel unavailable")
+	// ErrRechargeAttemptUpdateFailed 条件回写失败（非"已被接管"类）。
+	ErrRechargeAttemptUpdateFailed = errors.New("recharge payment attempt update failed")
+	// ErrRechargeCreateRejected 网关明确没受理建单请求（配置 / 鉴权 / 签名 / 渠道不支持）：
+	// 这类失败不可能在网关侧建过单，尝试已被置为失败，属"明确失败"而非"结果不明"。
+	ErrRechargeCreateRejected = errors.New("recharge payment create rejected by gateway")
+)
+
 // Store 是支付记录持久化与事务边界。
 type Store interface {
 	Create(payment *paymentdomain.Payment) error

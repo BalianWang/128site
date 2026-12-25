@@ -64,6 +64,9 @@ type fakeCreator struct {
 	lastClientIP  string
 	lastPaymentID uint
 	lastGatewayNo string
+	// duringCreate 在返回前调用，用来模拟"外呼这段时间里发生了别的事"
+	// （回调抢先成功、真实适配器把尝试置失败等）。
+	duringCreate func(paymentID uint)
 }
 
 func (f *fakeCreator) CreateRechargePayment(_ context.Context, input paymentcontract.RechargeCreateInput) (paymentcontract.PaymentStart, error) {
@@ -75,6 +78,9 @@ func (f *fakeCreator) CreateRechargePayment(_ context.Context, input paymentcont
 	f.lastClientIP = input.ClientIP
 	f.lastPaymentID = input.PaymentID
 	f.lastGatewayNo = input.GatewayOrderNo
+	if f.duringCreate != nil {
+		f.duringCreate(input.PaymentID)
+	}
 	return paymentcontract.PaymentStart{
 		PaymentID:      input.PaymentID,
 		GatewayOrderNo: input.GatewayOrderNo,
@@ -920,5 +926,249 @@ func TestRechargeStartBindsOriginalAttemptToCreator(t *testing.T) {
 	}
 	if creator.calls != 1 {
 		t.Fatalf("creator calls after double click = %d, want 1", creator.calls)
+	}
+}
+
+// TestRechargeStartPrefersPersistedTerminalState 缺陷 N19：外呼期间回调抢先成功时，
+// 返回值必须以库里的终态为准——不把已成功的尝试退回 pending，也不再发一条已失效的链接。
+func TestRechargeStartPrefersPersistedTerminalState(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+	creator := &fakeCreator{payURL: "https://epay.example.com/pay/late"}
+	creator.duringCreate = func(paymentID uint) {
+		if err := db.Model(&paymentdomain.Payment{}).Where("id = ?", paymentID).
+			Update("status", constants.PaymentStatusSuccess).Error; err != nil {
+			t.Errorf("simulate early callback failed: %v", err)
+		}
+	}
+	svc := newTestService(db, defaultConfig(channelID), creator, nil)
+
+	start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
+	if err != nil {
+		t.Fatalf("start failed: %v", err)
+	}
+	if creator.calls != 1 {
+		t.Fatalf("creator calls=%d, want 1", creator.calls)
+	}
+	if start.Status != constants.PaymentStatusSuccess {
+		t.Fatalf("status=%q, want the persisted terminal state %q", start.Status, constants.PaymentStatusSuccess)
+	}
+	if start.PayURL != "" || start.QRCode != "" {
+		t.Fatalf("settled attempt must not hand out a payment link: pay=%q qr=%q", start.PayURL, start.QRCode)
+	}
+	if start.Processing {
+		t.Fatal("settled attempt must not be reported as processing")
+	}
+}
+
+// TestRechargeStartSeparatesRejectedFromUnknown 缺陷 N19：网关明确没受理属"明确失败"，
+// 直接上报且不回落到查单；买家再点会新建一条尝试拿到新链接，已失败的尝试不留任何链接。
+func TestRechargeStartSeparatesRejectedFromUnknown(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+	verifier := &fakeVerifier{}
+	creator := &fakeCreator{err: paymentcontract.ErrRechargeCreateRejected}
+	creator.duringCreate = func(paymentID uint) {
+		// 真实建单适配器在明确失败时会把尝试 CAS 成失败并标注受控异常码。
+		if err := db.Model(&paymentdomain.Payment{}).Where("id = ?", paymentID).
+			Updates(map[string]any{
+				"status":         constants.PaymentStatusFailed,
+				"exception_code": "create_rejected_by_gateway",
+			}).Error; err != nil {
+			t.Errorf("mark attempt rejected failed: %v", err)
+		}
+	}
+	svc := newTestService(db, defaultConfig(channelID), creator, verifier)
+
+	_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
+	if !errors.Is(err, paymentcontract.ErrRechargeCreateRejected) {
+		t.Fatalf("err=%v, want ErrRechargeCreateRejected (definite failure)", err)
+	}
+	if len(verifier.queried) != 0 {
+		t.Fatalf("definite failure must not fall back to query, queried=%v", verifier.queried)
+	}
+
+	// 买家再点一次：失败尝试不再被复用，新建一条尝试拿到新链接。
+	creator.err = nil
+	// 真实建单适配器成功时会把链接与 pending 状态条件回写到这条尝试上。
+	creator.duringCreate = func(paymentID uint) {
+		if err := db.Model(&paymentdomain.Payment{}).Where("id = ?", paymentID).
+			Updates(map[string]any{
+				"status":  constants.PaymentStatusPending,
+				"pay_url": "https://epay.example.com/pay/fresh",
+			}).Error; err != nil {
+			t.Errorf("persist created link failed: %v", err)
+		}
+	}
+	start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
+	if err != nil {
+		t.Fatalf("retry after rejection failed: %v", err)
+	}
+	if creator.calls != 2 {
+		t.Fatalf("creator calls=%d, want 2 (retry must create a fresh attempt)", creator.calls)
+	}
+	if start.Status != constants.PaymentStatusPending || start.PayURL == "" {
+		t.Fatalf("retry must hand out a fresh link: status=%q pay=%q", start.Status, start.PayURL)
+	}
+	var attempts []paymentdomain.Payment
+	if err := db.Where("order_id = ?", orderID).Find(&attempts).Error; err != nil {
+		t.Fatalf("load attempts failed: %v", err)
+	}
+	if len(attempts) != 2 {
+		t.Fatalf("attempts=%d, want 2 (rejected one + fresh one)", len(attempts))
+	}
+	for _, attempt := range attempts {
+		if attempt.Status == constants.PaymentStatusFailed && (attempt.PayURL != "" || attempt.QRCode != "") {
+			t.Fatalf("failed attempt must stay link-less: %+v", attempt)
+		}
+	}
+}
+
+// TestRechargeStartSettledDuringCreateReturnsStoredState 缺陷 N19：外呼期间尝试被
+// 回调 / 钱包支付接管时，回执取库里的事实，不把本次拿到的链接当成库里的链接。
+func TestRechargeStartSettledDuringCreateReturnsStoredState(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+	creator := &fakeCreator{err: paymentcontract.ErrRechargeAttemptSettled, payURL: "https://epay.example.com/pay/stale"}
+	creator.duringCreate = func(paymentID uint) {
+		// 回调抢先落库：库里已有自己那条链接与 pending 状态。
+		if err := db.Model(&paymentdomain.Payment{}).Where("id = ?", paymentID).
+			Updates(map[string]any{
+				"status":  constants.PaymentStatusPending,
+				"pay_url": "https://epay.example.com/pay/from-callback",
+			}).Error; err != nil {
+			t.Errorf("simulate concurrent takeover failed: %v", err)
+		}
+	}
+	svc := newTestService(db, defaultConfig(channelID), creator, nil)
+
+	start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
+	if err != nil {
+		t.Fatalf("start failed: %v", err)
+	}
+	if start.Status != constants.PaymentStatusPending {
+		t.Fatalf("status=%q, want the stored pending state", start.Status)
+	}
+	if start.PayURL != "https://epay.example.com/pay/from-callback" {
+		t.Fatalf("pay url=%q, want the persisted one (not the stale outbound link)", start.PayURL)
+	}
+	if start.Processing {
+		t.Fatal("attempt with a stored link must not be reported as processing")
+	}
+}
+
+// TestRechargeStartDefiniteFailuresDoNotQuery 缺陷 N19：明确的建单失败直接上报，
+// 绝不回落到查单（查单只服务于"结果不明"）。
+func TestRechargeStartDefiniteFailuresDoNotQuery(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{name: "attempt_invalid", err: paymentcontract.ErrRechargeAttemptInvalid},
+		{name: "channel_unavailable", err: paymentcontract.ErrRechargeChannelUnavailable},
+		{name: "create_rejected", err: paymentcontract.ErrRechargeCreateRejected},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupRechargePaymentDB(t)
+			channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+			orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+			verifier := &fakeVerifier{}
+			creator := &fakeCreator{err: tc.err}
+			svc := newTestService(db, defaultConfig(channelID), creator, verifier)
+
+			_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("err=%v, want %v", err, tc.err)
+			}
+			if len(verifier.queried) != 0 {
+				t.Fatalf("definite failure must not query the gateway, queried=%v", verifier.queried)
+			}
+		})
+	}
+
+	t.Run("unknown_still_queries_original_attempt", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+		verifier := &fakeVerifier{}
+		creator := &fakeCreator{err: paymentcontract.ErrGatewayRequestFailed}
+		svc := newTestService(db, defaultConfig(channelID), creator, verifier)
+
+		start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
+		if err != nil {
+			t.Fatalf("unknown outcome must not surface as an error: %v", err)
+		}
+		if len(verifier.queried) != 1 {
+			t.Fatalf("unknown outcome must query exactly the original attempt, queried=%v", verifier.queried)
+		}
+		if verifier.queried[0] != creator.lastGatewayNo {
+			t.Fatalf("queried=%q, want the original gateway order no %q", verifier.queried[0], creator.lastGatewayNo)
+		}
+		if !start.Processing {
+			t.Fatalf("unconfirmed outcome must stay processing, got status=%q", start.Status)
+		}
+	})
+}
+
+// TestRechargeStartReuseRejectsGatewayDrift 缺陷 N19 复审 O1：复用未决尝试时同样要绑定
+// 原网关——渠道被改指到另一个网关后，这条尝试的链接已经不属于当前配置。
+func TestRechargeStartReuseRejectsGatewayDrift(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+	now := time.Now().UTC().Truncate(time.Second)
+	old := &paymentdomain.Payment{
+		OrderID:         orderID,
+		ChannelID:       channelID,
+		ProviderType:    constants.PaymentProviderEpay,
+		ChannelType:     constants.PaymentChannelTypeAlipay,
+		InteractionMode: constants.PaymentInteractionRedirect,
+		Amount:          money.FromDecimal(decimal.NewFromInt(100)),
+		Currency:        "CNY",
+		Status:          constants.PaymentStatusPending,
+		GatewayOrderNo:  "RGP-GW-OLD",
+		PayURL:          "https://old-gw.example.net/pay/RGP-GW-OLD",
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		ProviderPayload: jsonmap.JSON{
+			"merchant_id":  testRechargeMerchant,
+			"epay_version": "v1",
+			"gateway_url":  "https://old-gw.example.net",
+			"biz_type":     constants.FulfillmentTypeGPTRecharge,
+		},
+	}
+	key := old.GatewayOrderNo
+	old.PaymentAttemptKey = &key
+	if err := db.Create(old).Error; err != nil {
+		t.Fatalf("seed old attempt failed: %v", err)
+	}
+	// 当前渠道已改指到另一个网关（商户与版本未变）。
+	if err := db.Model(&paymentdomain.PaymentChannel{}).Where("id = ?", channelID).
+		Update("config_json", jsonmap.JSON{
+			"merchant_id":  testRechargeMerchant,
+			"epay_version": "v1",
+			"gateway_url":  "https://epay.example.com",
+		}).Error; err != nil {
+		t.Fatalf("drift channel gateway failed: %v", err)
+	}
+
+	creator := &fakeCreator{}
+	svc := newTestService(db, defaultConfig(channelID), creator, nil)
+	_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
+	if !errors.Is(err, ErrRechargeChannel) {
+		t.Fatalf("err=%v, want ErrRechargeChannel (gateway drifted)", err)
+	}
+	if creator.calls != 0 {
+		t.Fatalf("creator calls=%d, want 0 (reuse must not go outbound)", creator.calls)
 	}
 }

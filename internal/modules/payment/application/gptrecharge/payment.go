@@ -252,6 +252,9 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 		}
 		merchantID, _ := channel.ConfigJSON["merchant_id"].(string)
 		channelVersion, _ := channel.ConfigJSON["epay_version"].(string)
+		// 网关地址同样要快照：同一个商户与版本仍可能被改指到另一个网关，
+		// 查单必须问"当初下发的那个网关"，否则问到的证据不属于本尝试（缺陷 N19）。
+		gatewayURL, _ := channel.ConfigJSON["gateway_url"].(string)
 		attempt = &paymentdomain.Payment{
 			OrderID:         orderID,
 			ChannelID:       channel.ID,
@@ -268,6 +271,7 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 			ProviderPayload: jsonmap.JSON{
 				"merchant_id":  strings.TrimSpace(merchantID),
 				"epay_version": strings.TrimSpace(channelVersion),
+				"gateway_url":  strings.TrimSpace(gatewayURL),
 				"biz_type":     constants.FulfillmentTypeGPTRecharge,
 			},
 		}
@@ -283,7 +287,11 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 	}
 
 	if reused {
-		return toPaymentStart(attempt, attempt.PayURL == "" && attempt.QRCode == ""), nil
+		// 复用未决尝试时不再重新外呼（缺陷 N19）：响应丢失的尝试可能在网关侧已经有单，
+		// 再外呼一次就是第二个可支付入口。买家要靠"明确失败置失败 / 查证原尝试"两条
+		// 通道脱困，而不是靠重复建单。只有仍可能成单（未终态且无链接）才标记处理中。
+		return toPaymentStart(attempt, isUndecidedStatus(attempt.Status) &&
+			strings.TrimSpace(attempt.PayURL) == "" && strings.TrimSpace(attempt.QRCode) == ""), nil
 	}
 
 	created, err := s.creator.CreateRechargePayment(ctx, paymentcontract.RechargeCreateInput{
@@ -294,31 +302,67 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 		ClientIP:       strings.TrimSpace(lockedOrder.ClientIP),
 	})
 	if err != nil {
-		// 建单结果不明：先按持久化单号查 G1，不生成第二条链接。
-		return s.recoverAmbiguous(ctx, attempt)
+		switch {
+		case errors.Is(err, paymentcontract.ErrRechargeAttemptInvalid),
+			errors.Is(err, paymentcontract.ErrRechargeChannelUnavailable):
+			// 本地前置校验就没过：根本没外呼，属明确失败，直接上报，不再查单。
+			return paymentcontract.PaymentStart{}, err
+		case errors.Is(err, paymentcontract.ErrRechargeCreateRejected):
+			// 网关明确没受理，尝试已被置失败：属明确失败，直接上报，买家重试会拿到新尝试。
+			return paymentcontract.PaymentStart{}, err
+		case errors.Is(err, paymentcontract.ErrRechargeAttemptSettled):
+			// 外呼期间已被回调 / 钱包支付接管：以库里的终态为准，本次链接不回填。
+			return s.settledStart(attempt.ID)
+		default:
+			// 建单结果不明：先按持久化单号查原网关，不生成第二条链接。
+			return s.recoverAmbiguous(ctx, attempt)
+		}
 	}
 
 	reloaded, err := s.paymentStore.GetByIDForUpdate(attempt.ID)
 	if err != nil || reloaded == nil {
 		return paymentcontract.PaymentStart{}, ErrRechargeInvalid
 	}
-	start := toPaymentStart(reloaded, reloaded.PayURL == "" && reloaded.QRCode == "")
-	if created.PayURL != "" {
-		start.PayURL = created.PayURL
-	}
-	if created.QRCode != "" {
-		start.QRCode = created.QRCode
-	}
-	if created.Status != "" {
-		start.Status = created.Status
+	// 再读一次库：外呼这段时间里回调可能已经把这笔款记账成功。返回值必须以
+	// **持久化事实**为准——终态优先，既不把已成功的尝试退回 pending，也不把
+	// 已经失效的链接再发给买家（缺陷 N19）。
+	start := toPaymentStart(reloaded, isUndecidedStatus(reloaded.Status) &&
+		strings.TrimSpace(reloaded.PayURL) == "" && strings.TrimSpace(reloaded.QRCode) == "")
+	if isUndecidedStatus(reloaded.Status) {
+		// 只有仍未终态时，才用本次外呼的结果补齐库里还缺的链接。
+		if start.PayURL == "" {
+			start.PayURL = strings.TrimSpace(created.PayURL)
+		}
+		if start.QRCode == "" {
+			start.QRCode = strings.TrimSpace(created.QRCode)
+		}
 	}
 	return start, nil
+}
+
+// isUndecidedStatus 尝试是否仍未终态（还能给出可支付入口的状态）。
+func isUndecidedStatus(status string) bool {
+	return status == constants.PaymentStatusInitiated || status == constants.PaymentStatusPending
+}
+
+// settledStart 在尝试已被别人接管时按库里的终态回执；读不到就保持处理中，
+// 既不猜终态、也不生成第二个链接。
+func (s *Service) settledStart(paymentID uint) (paymentcontract.PaymentStart, error) {
+	latest, err := s.paymentStore.GetByID(paymentID)
+	if err != nil || latest == nil {
+		return paymentcontract.PaymentStart{}, ErrRechargeInvalid
+	}
+	return toPaymentStart(latest, isUndecidedStatus(latest.Status) &&
+		strings.TrimSpace(latest.PayURL) == "" && strings.TrimSpace(latest.QRCode) == ""), nil
 }
 
 // validateBoundChannel 核对既有尝试绑定的商户/版本/渠道与当前配置一致；
 // 配置变化不改付、不切商户。
 func validateBoundChannel(p *paymentdomain.Payment, channel *paymentdomain.PaymentChannel) error {
-	if p.ChannelID != channel.ID || p.ProviderType != channel.ProviderType || p.ChannelType != channel.ChannelType {
+	// 渠道类型大小写口径与建单适配器一致（缺陷 N19 复审 O1）。
+	if p.ChannelID != channel.ID ||
+		!strings.EqualFold(p.ProviderType, channel.ProviderType) ||
+		!strings.EqualFold(p.ChannelType, channel.ChannelType) {
 		return ErrRechargeChannel
 	}
 	if p.PaymentAttemptKey == nil || *p.PaymentAttemptKey != p.GatewayOrderNo {
@@ -332,6 +376,13 @@ func validateBoundChannel(p *paymentdomain.Payment, channel *paymentdomain.Payme
 	snapshotVersion, _ := p.ProviderPayload["epay_version"].(string)
 	currentVersion, _ := channel.ConfigJSON["epay_version"].(string)
 	if snapshotVersion == "" || snapshotVersion != currentVersion {
+		return ErrRechargeChannel
+	}
+	// 复用同样要绑定原网关：同商户同版本被改指到另一个网关后，这条链接已经不属于
+	// 该尝试（缺陷 N19 复审 O1）。历史尝试没有网关快照时按既有口径不比对。
+	currentGateway, _ := channel.ConfigJSON["gateway_url"].(string)
+	if snapshotGateway := snapshotString(p, "gateway_url"); snapshotGateway != "" &&
+		snapshotGateway != strings.TrimSpace(currentGateway) {
 		return ErrRechargeChannel
 	}
 	return nil
@@ -365,6 +416,11 @@ func (s *Service) resolveChannel(tx paymentcontract.Transaction, onlineAmount de
 	}
 	merchantID, _ := channel.ConfigJSON["merchant_id"].(string)
 	if strings.TrimSpace(merchantID) == "" {
+		return nil, ErrRechargeChannel
+	}
+	// 网关地址缺失时建单必然发不出去；在这里提前失败，而不是等 create 适配器报错
+	// （缺陷 N19 复审 O6）。
+	if gatewayURL, _ := channel.ConfigJSON["gateway_url"].(string); strings.TrimSpace(gatewayURL) == "" {
 		return nil, ErrRechargeChannel
 	}
 	// 充值尝试固定 FeePolicyNone（金额即上游应付），带手续费的渠道会让"收款额 ≠ 应付额"，

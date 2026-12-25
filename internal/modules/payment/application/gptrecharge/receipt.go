@@ -371,9 +371,16 @@ func (s *Service) channelQueryConfig(attempt *paymentdomain.Payment) (jsonmap.JS
 	if snapshot := snapshotString(attempt, "epay_version"); snapshot != "" && snapshot != channelVersion {
 		return nil, ErrRechargeChannelMismatch
 	}
-	if channelConfigString(channel.ConfigJSON, "gateway_url") == "" {
+	gatewayURL := channelConfigString(channel.ConfigJSON, "gateway_url")
+	if gatewayURL == "" {
 		// 网关地址缺失时不能回退到充值商户地址：那是上游供货地址，不是支付网关。
 		return nil, ErrRechargeChannel
+	}
+	// 查单必须问"当初下发的那个网关"（缺陷 N19）：同商户同版本仍可能被改指到另一个
+	// 网关，问到别处的证据不属于本尝试。历史尝试没有网关快照时按既有商户 / 版本口径处理
+	// （缺快照不比对），新尝试一律带快照。
+	if snapshot := snapshotString(attempt, "gateway_url"); snapshot != "" && snapshot != gatewayURL {
+		return nil, ErrRechargeChannelMismatch
 	}
 	raw := make(jsonmap.JSON, len(channel.ConfigJSON))
 	for key, value := range channel.ConfigJSON {

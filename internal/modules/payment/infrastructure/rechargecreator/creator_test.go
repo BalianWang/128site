@@ -106,7 +106,7 @@ func seedAttempt(t *testing.T, db *gorm.DB, gatewayNo string) seed {
 		ProviderType:    constants.PaymentProviderEpay,
 		ChannelType:     constants.PaymentChannelTypeAlipay,
 		InteractionMode: constants.PaymentInteractionRedirect,
-		ConfigJSON:      jsonmap.JSON{"merchant_id": "merchant-001", "epay_version": "v1"},
+		ConfigJSON:      jsonmap.JSON{"merchant_id": "merchant-001", "epay_version": "v1", "gateway_url": "https://epay.example.com"},
 		IsActive:        true,
 		CreatedAt:       now,
 		UpdatedAt:       now,
@@ -139,8 +139,14 @@ func seedAttempt(t *testing.T, db *gorm.DB, gatewayNo string) seed {
 		FeePolicy:      constants.PaymentFeePolicyNone,
 		Status:         constants.PaymentStatusInitiated,
 		GatewayOrderNo: gatewayNo,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ProviderPayload: jsonmap.JSON{
+			"merchant_id":  "merchant-001",
+			"epay_version": "v1",
+			"gateway_url":  "https://epay.example.com",
+			"biz_type":     constants.FulfillmentTypeGPTRecharge,
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
 	}
 	attempt.PaymentAttemptKey = &attempt.GatewayOrderNo
 	if err := db.Create(attempt).Error; err != nil {
@@ -313,4 +319,175 @@ func TestNewRequiresAllDependencies(t *testing.T) {
 	}); err == nil {
 		t.Fatal("missing orders port must be rejected at construction")
 	}
+}
+
+// TestRechargeCreateRejectsChannelSnapshotDrift 缺陷 N19：建单前必须复核渠道身份。
+// 渠道被改指到另一个商户 / 版本 / 网关后，用当前配置外呼等于把钱发给错的商户。
+func TestRechargeCreateRejectsChannelSnapshotDrift(t *testing.T) {
+	drifted := func(overrides jsonmap.JSON) jsonmap.JSON {
+		config := jsonmap.JSON{
+			"merchant_id":  "merchant-001",
+			"epay_version": "v1",
+			"gateway_url":  "https://epay.example.com",
+		}
+		for key, value := range overrides {
+			config[key] = value
+		}
+		return config
+	}
+	cases := []struct {
+		name   string
+		config jsonmap.JSON
+		want   error
+	}{
+		{name: "merchant_changed", config: drifted(jsonmap.JSON{"merchant_id": "merchant-999"}), want: rechargecreator.ErrRechargeAttemptInvalid},
+		{name: "version_changed", config: drifted(jsonmap.JSON{"epay_version": "v2"}), want: rechargecreator.ErrRechargeAttemptInvalid},
+		{name: "gateway_changed", config: drifted(jsonmap.JSON{"gateway_url": "https://other-gw.example.net"}), want: rechargecreator.ErrRechargeAttemptInvalid},
+		{name: "gateway_url_missing", config: jsonmap.JSON{"merchant_id": "merchant-001", "epay_version": "v1"}, want: rechargecreator.ErrRechargeChannelUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupDB(t)
+			gateway := &recordingGateway{}
+			creator := newCreator(t, db, gateway)
+			s := seedAttempt(t, db, "RGP-DRIFT")
+			if err := db.Model(&paymentdomain.PaymentChannel{}).Where("id = ?", s.channelID).
+				Update("config_json", tc.config).Error; err != nil {
+				t.Fatalf("drift channel config failed: %v", err)
+			}
+
+			_, err := creator.CreateRechargePayment(context.Background(), paymentcontract.RechargeCreateInput{
+				OrderID: s.orderID, PaymentID: s.paymentID, ChannelID: s.channelID, GatewayOrderNo: s.gatewayNo,
+			})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("err=%v, want %v", err, tc.want)
+			}
+			if gateway.calls != 0 {
+				t.Fatalf("gateway calls=%d, want 0 (drifted identity must not go outbound)", gateway.calls)
+			}
+		})
+	}
+}
+
+// TestRechargeCreateRejectedMarksAttemptFailed 缺陷 N19：网关明确没受理时把尝试 CAS 成
+// 失败并标注受控异常码，买家下次点击就会走新尝试；网络类错误则绝不置失败；已被回调
+// 接管的记录绝不被翻成失败。
+func TestRechargeCreateRejectedMarksAttemptFailed(t *testing.T) {
+	rejections := []struct {
+		name string
+		err  error
+	}{
+		{name: "config_invalid", err: paymentcontract.ErrGatewayConfigInvalid},
+		{name: "auth_failed", err: paymentcontract.ErrGatewayAuthFailed},
+		{name: "signature_invalid", err: paymentcontract.ErrGatewaySignatureInvalid},
+		{name: "unsupported_channel", err: paymentcontract.ErrGatewayUnsupportedChannel},
+		{name: "provider_not_found", err: paymentcontract.ErrGatewayProviderNotFound},
+	}
+	for _, rejection := range rejections {
+		t.Run("rejected_"+rejection.name, func(t *testing.T) {
+			db := setupDB(t)
+			gateway := &recordingGateway{err: rejection.err}
+			creator := newCreator(t, db, gateway)
+			s := seedAttempt(t, db, "RGP-REJ")
+
+			_, err := creator.CreateRechargePayment(context.Background(), paymentcontract.RechargeCreateInput{
+				OrderID: s.orderID, PaymentID: s.paymentID, ChannelID: s.channelID, GatewayOrderNo: s.gatewayNo,
+			})
+			if !errors.Is(err, paymentcontract.ErrRechargeCreateRejected) {
+				t.Fatalf("err=%v, want ErrRechargeCreateRejected", err)
+			}
+			var after paymentdomain.Payment
+			if err := db.First(&after, s.paymentID).Error; err != nil {
+				t.Fatalf("reload attempt failed: %v", err)
+			}
+			if after.Status != constants.PaymentStatusFailed {
+				t.Fatalf("status=%q, want failed", after.Status)
+			}
+			if after.ExceptionCode != "create_rejected_by_gateway" {
+				t.Fatalf("exception_code=%q, want controlled code", after.ExceptionCode)
+			}
+			if after.PayURL != "" || after.QRCode != "" {
+				t.Fatalf("rejected attempt must stay link-less: pay=%q qr=%q", after.PayURL, after.QRCode)
+			}
+		})
+	}
+
+	t.Run("network_failure_stays_undecided", func(t *testing.T) {
+		db := setupDB(t)
+		gateway := &recordingGateway{err: paymentcontract.ErrGatewayRequestFailed}
+		creator := newCreator(t, db, gateway)
+		s := seedAttempt(t, db, "RGP-NET")
+
+		_, err := creator.CreateRechargePayment(context.Background(), paymentcontract.RechargeCreateInput{
+			OrderID: s.orderID, PaymentID: s.paymentID, ChannelID: s.channelID, GatewayOrderNo: s.gatewayNo,
+		})
+		if !errors.Is(err, paymentcontract.ErrGatewayRequestFailed) {
+			t.Fatalf("err=%v, want the raw gateway error", err)
+		}
+		if errors.Is(err, paymentcontract.ErrRechargeCreateRejected) {
+			t.Fatal("network failure must not be reported as a definite rejection")
+		}
+		var after paymentdomain.Payment
+		if err := db.First(&after, s.paymentID).Error; err != nil {
+			t.Fatalf("reload attempt failed: %v", err)
+		}
+		if after.Status != constants.PaymentStatusInitiated || after.ExceptionCode != "" {
+			t.Fatalf("undecided attempt must stay initiated: status=%q code=%q", after.Status, after.ExceptionCode)
+		}
+	})
+
+	t.Run("parse_failure_stays_undecided", func(t *testing.T) {
+		db := setupDB(t)
+		gateway := &recordingGateway{err: paymentcontract.ErrGatewayResponseInvalid}
+		creator := newCreator(t, db, gateway)
+		s := seedAttempt(t, db, "RGP-PARSE")
+
+		_, err := creator.CreateRechargePayment(context.Background(), paymentcontract.RechargeCreateInput{
+			OrderID: s.orderID, PaymentID: s.paymentID, ChannelID: s.channelID, GatewayOrderNo: s.gatewayNo,
+		})
+		if !errors.Is(err, paymentcontract.ErrGatewayResponseInvalid) {
+			t.Fatalf("err=%v, want the raw gateway error", err)
+		}
+		var after paymentdomain.Payment
+		if err := db.First(&after, s.paymentID).Error; err != nil {
+			t.Fatalf("reload attempt failed: %v", err)
+		}
+		if after.Status != constants.PaymentStatusInitiated {
+			t.Fatalf("parse failure must stay undecided, got status=%q", after.Status)
+		}
+	})
+
+	// 外呼期间尝试已被回调接管：失败写入的 CAS 不得覆盖已经落库的事实。
+	t.Run("concurrent_takeover_is_not_overwritten", func(t *testing.T) {
+		db := setupDB(t)
+		gateway := &recordingGateway{err: paymentcontract.ErrGatewayAuthFailed}
+		gateway.onCreate = func(paymentID uint) {
+			if err := db.Model(&paymentdomain.Payment{}).Where("id = ?", paymentID).
+				Updates(map[string]any{
+					"status":  constants.PaymentStatusPending,
+					"pay_url": "https://epay.example.com/pay/taken-over",
+				}).Error; err != nil {
+				t.Errorf("simulate takeover failed: %v", err)
+			}
+		}
+		creator := newCreator(t, db, gateway)
+		s := seedAttempt(t, db, "RGP-CAS")
+
+		_, err := creator.CreateRechargePayment(context.Background(), paymentcontract.RechargeCreateInput{
+			OrderID: s.orderID, PaymentID: s.paymentID, ChannelID: s.channelID, GatewayOrderNo: s.gatewayNo,
+		})
+		if !errors.Is(err, paymentcontract.ErrRechargeCreateRejected) {
+			t.Fatalf("err=%v, want ErrRechargeCreateRejected", err)
+		}
+		var after paymentdomain.Payment
+		if err := db.First(&after, s.paymentID).Error; err != nil {
+			t.Fatalf("reload attempt failed: %v", err)
+		}
+		if after.Status != constants.PaymentStatusPending || after.ExceptionCode != "" {
+			t.Fatalf("taken-over attempt must not be flipped to failed: status=%q code=%q", after.Status, after.ExceptionCode)
+		}
+		if after.PayURL != "https://epay.example.com/pay/taken-over" {
+			t.Fatalf("taken-over link must not be cleared: pay=%q", after.PayURL)
+		}
+	})
 }

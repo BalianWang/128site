@@ -3,6 +3,7 @@ package rechargecreator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -17,15 +18,18 @@ import (
 // defaultOutboundTimeout 单次建单外呼上限；与通用支付外呼同量级。
 const defaultOutboundTimeout = 20 * time.Second
 
+// 建单适配器错误定义在契约层（缺陷 N19）：应用层必须能区分"明确失败"与
+// "结果不明"，所以这些哨兵不能只留在基础设施实现里。这里保留同名别名，
+// 既有调用点与测试无需改动。
 var (
-	// ErrRechargeAttemptInvalid 入参与持久化尝试不一致（订单 / 渠道 / 网关单号）。
-	ErrRechargeAttemptInvalid = errors.New("recharge payment attempt invalid")
+	// ErrRechargeAttemptInvalid 入参与持久化尝试不一致（订单 / 渠道 / 网关单号 / 渠道快照）。
+	ErrRechargeAttemptInvalid = paymentcontract.ErrRechargeAttemptInvalid
 	// ErrRechargeAttemptSettled 尝试已成功 / 已替代，不得再外呼或改写。
-	ErrRechargeAttemptSettled = errors.New("recharge payment attempt already settled")
+	ErrRechargeAttemptSettled = paymentcontract.ErrRechargeAttemptSettled
 	// ErrRechargeChannelUnavailable 渠道缺失或网关未注册。
-	ErrRechargeChannelUnavailable = errors.New("recharge payment channel unavailable")
+	ErrRechargeChannelUnavailable = paymentcontract.ErrRechargeChannelUnavailable
 	// ErrRechargeAttemptUpdateFailed 条件回写失败（非"已被接管"类）。
-	ErrRechargeAttemptUpdateFailed = errors.New("recharge payment attempt update failed")
+	ErrRechargeAttemptUpdateFailed = paymentcontract.ErrRechargeAttemptUpdateFailed
 )
 
 // Options 建单适配器依赖：全部为窄端口，装配层注入。
@@ -63,6 +67,48 @@ func New(opts Options) (*Creator, error) {
 	}, nil
 }
 
+// rechargeCreateRejectedCode 网关明确未受理建单时写入的受控异常码（不含上游原文）。
+const rechargeCreateRejectedCode = "create_rejected_by_gateway"
+
+// rejectedBeforeAcceptance 判断错误是否属于"请求已被网关明确拒绝、不可能建单"。
+// 只收这类语义明确的错误；网络与响应解析类错误一律当结果不明，避免把"可能已建单"
+// 误判成失败后重复建单（缺陷 N19）。
+func rejectedBeforeAcceptance(err error) bool {
+	return errors.Is(err, paymentcontract.ErrGatewayConfigInvalid) ||
+		errors.Is(err, paymentcontract.ErrGatewayAuthFailed) ||
+		errors.Is(err, paymentcontract.ErrGatewaySignatureInvalid) ||
+		errors.Is(err, paymentcontract.ErrGatewayUnsupportedChannel) ||
+		errors.Is(err, paymentcontract.ErrGatewayProviderNotFound)
+}
+
+// markAttemptRejected 把"网关明确未受理"的尝试 CAS 成失败；已被回调接管或网关单号
+// 已变的记录绝不覆盖（失败写入是尽力而为，失败不影响把错误上报给调用方）。
+func (c *Creator) markAttemptRejected(paymentID uint, gatewayNo string) {
+	_ = c.payments.WithinTransaction(func(tx paymentcontract.Transaction) error {
+		current, err := tx.Payments().GetByIDForUpdate(paymentID)
+		if err != nil || current == nil {
+			return ErrRechargeAttemptUpdateFailed
+		}
+		if current.Status != constants.PaymentStatusInitiated ||
+			strings.TrimSpace(current.GatewayOrderNo) != gatewayNo {
+			return ErrRechargeAttemptSettled
+		}
+		current.Status = constants.PaymentStatusFailed
+		current.ExceptionCode = rechargeCreateRejectedCode
+		current.UpdatedAt = time.Now()
+		return tx.Payments().Update(current)
+	})
+}
+
+// configString 读取配置 / 快照里的字符串字段（去首尾空白）。
+func configString(config jsonmap.JSON, key string) string {
+	if config == nil {
+		return ""
+	}
+	value, _ := config[key].(string)
+	return strings.TrimSpace(value)
+}
+
 // CreateRechargePayment 以原网关单号建单并条件回写原尝试。
 func (c *Creator) CreateRechargePayment(ctx context.Context, input paymentcontract.RechargeCreateInput) (paymentcontract.PaymentStart, error) {
 	gatewayNo := strings.TrimSpace(input.GatewayOrderNo)
@@ -88,6 +134,29 @@ func (c *Creator) CreateRechargePayment(ctx context.Context, input paymentcontra
 	channel, err := c.channels.GetByID(payment.ChannelID)
 	if err != nil || channel == nil {
 		return paymentcontract.PaymentStart{}, ErrRechargeChannelUnavailable
+	}
+	// 建单前复核渠道身份（缺陷 N19）：渠道记录可能与尝试快照已经分叉——渠道被改指到
+	// 另一个商户 / 版本 / 网关后，用当前配置外呼就等于把"旧身份签发的尝试"发给新商户
+	// 建单，回调和查单都会对不上，钱也会落到错的商户。
+	if channel.ID != payment.ChannelID ||
+		!strings.EqualFold(channel.ProviderType, payment.ProviderType) ||
+		!strings.EqualFold(channel.ChannelType, payment.ChannelType) {
+		return paymentcontract.PaymentStart{}, ErrRechargeAttemptInvalid
+	}
+	if payment.PaymentAttemptKey == nil || strings.TrimSpace(*payment.PaymentAttemptKey) != gatewayNo {
+		return paymentcontract.PaymentStart{}, ErrRechargeAttemptInvalid
+	}
+	currentMerchant := configString(channel.ConfigJSON, "merchant_id")
+	currentVersion := configString(channel.ConfigJSON, "epay_version")
+	currentGateway := configString(channel.ConfigJSON, "gateway_url")
+	if currentMerchant == "" || currentVersion == "" || currentGateway == "" {
+		// 身份信息不全就不外呼：宁可失败，也不要拿残缺身份去发一笔真钱。
+		return paymentcontract.PaymentStart{}, ErrRechargeChannelUnavailable
+	}
+	if configString(payment.ProviderPayload, "merchant_id") != currentMerchant ||
+		configString(payment.ProviderPayload, "epay_version") != currentVersion ||
+		configString(payment.ProviderPayload, "gateway_url") != currentGateway {
+		return paymentcontract.PaymentStart{}, ErrRechargeAttemptInvalid
 	}
 	order, err := c.orders.GetByID(input.OrderID)
 	if err != nil || order == nil {
@@ -126,6 +195,15 @@ func (c *Creator) CreateRechargePayment(ctx context.Context, input paymentcontra
 		ReturnURLQuery: rechargeReturnQuery(order.OrderNo),
 	})
 	if err != nil {
+		if rejectedBeforeAcceptance(err) {
+			// 网关明确没受理（配置 / 鉴权 / 签名 / 渠道不支持）：这类失败不可能在网关侧
+			// 建过单，把尝试 CAS 成失败并标注受控异常码。买家下次点击就不会再复用这条
+			// 尝试，而会新建一条拿到新链接——否则只会永远停在"处理中"（缺陷 N19）。
+			c.markAttemptRejected(payment.ID, gatewayNo)
+			return paymentcontract.PaymentStart{}, fmt.Errorf("%w: %w", paymentcontract.ErrRechargeCreateRejected, err)
+		}
+		// 网络中断 / 响应不可解析：网关可能已经建过单，属"结果不明"，
+		// 由调用方按原网关单号查证，绝不在这里下"失败"结论。
 		return paymentcontract.PaymentStart{}, err
 	}
 	if result == nil {

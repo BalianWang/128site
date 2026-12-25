@@ -307,3 +307,56 @@ func TestRecoverOrphanReceiptsQueriesWithChannelConfig(t *testing.T) {
 		t.Fatalf("orphan query gateway_url=%q, want %q", gatewayURL, testGatewayURL)
 	}
 }
+
+// TestChannelQueryConfigBindsOriginalGateway 缺陷 N19：查单必须问"当初下发的那个网关"。
+// 同商户同版本但网关地址被改指时，查到的证据不属于本尝试，必须拒查。
+func TestChannelQueryConfigBindsOriginalGateway(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedGatewayChannel(t, db, fullGatewayConfig())
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+	attemptID := seedAttemptWithSnapshot(t, db, orderID, channelID, "RGP-GW", testRechargeMerchant, epay.VersionV1)
+	svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+
+	snapshot := func(gatewayURL string) {
+		t.Helper()
+		payload := jsonmap.JSON{
+			"biz_type":     constants.FulfillmentTypeGPTRecharge,
+			"merchant_id":  testRechargeMerchant,
+			"epay_version": epay.VersionV1,
+		}
+		if gatewayURL != "" {
+			payload["gateway_url"] = gatewayURL
+		}
+		if err := db.Model(&paymentdomain.Payment{}).Where("id = ?", attemptID).
+			Update("provider_payload", payload).Error; err != nil {
+			t.Fatalf("update attempt snapshot failed: %v", err)
+		}
+	}
+	query := func() error {
+		t.Helper()
+		attempt, err := svc.paymentStore.GetByID(attemptID)
+		if err != nil || attempt == nil {
+			t.Fatalf("load attempt failed: %v", err)
+		}
+		_, err = svc.channelQueryConfig(attempt)
+		return err
+	}
+
+	// 快照与当前网关一致：放行。
+	snapshot(testGatewayURL)
+	if err := query(); err != nil {
+		t.Fatalf("same gateway must be queryable: %v", err)
+	}
+
+	// 快照指向另一个网关：拒查，不能问到别处的证据。
+	snapshot("https://old-gw.example.net")
+	if err := query(); !errors.Is(err, ErrRechargeChannelMismatch) {
+		t.Fatalf("err=%v, want ErrRechargeChannelMismatch (gateway drifted)", err)
+	}
+
+	// 历史尝试没有网关快照：按既有商户 / 版本口径放行（不因缺快照整体拒查）。
+	snapshot("")
+	if err := query(); err != nil {
+		t.Fatalf("legacy attempt without gateway snapshot must stay queryable: %v", err)
+	}
+}
