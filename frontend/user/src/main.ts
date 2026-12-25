@@ -29,6 +29,15 @@ app.use(head)
 app.use(router)
 app.use(i18n)
 
+// 设计令牌目录页：只在 DEV 注册，不进生产包（见 docs/superpowers/specs 设计文档 §7.3）
+if (import.meta.env.DEV) {
+  router.addRoute({
+    path: '/design',
+    name: 'design',
+    component: () => import('./views/_design.vue'),
+  })
+}
+
 // 非默认语言的语言包为懒加载 chunk，挂载前并行加载，避免首屏文案闪现兜底语言
 Promise.all([
   useTelegramMiniAppStore(pinia).init(),
