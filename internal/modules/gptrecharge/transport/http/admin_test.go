@@ -1,6 +1,7 @@
 package gpthttp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -399,5 +400,82 @@ func TestAdminListReceiptsFiltersAndPaginates(t *testing.T) {
 	}
 	if body.Pagination.Total != 1 || len(body.Data) != 1 {
 		t.Fatalf("body=%s", rec.Body.String())
+	}
+}
+
+// fakeQueryService 记录后台补查走了哪条通道（Poll 推进状态 / Requery 只取证）。
+type fakeQueryService struct {
+	polled    bool
+	requeried bool
+	taskID    uint
+	attempt   uint64
+	err       error
+}
+
+func (f *fakeQueryService) Poll(_ context.Context, taskID uint, attempt uint64) error {
+	f.polled = true
+	f.taskID = taskID
+	f.attempt = attempt
+	return f.err
+}
+
+func (f *fakeQueryService) Requery(_ context.Context, taskID uint, attempt uint64) error {
+	f.requeried = true
+	f.taskID = taskID
+	f.attempt = attempt
+	return f.err
+}
+
+func doAdminQueryRequest(handler *AdminHandler, taskID string) *httptest.ResponseRecorder {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/gpt-recharge/orders/:id/query", handler.Query)
+	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/"+taskID+"/query", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestAdminQueryRoutesManualReviewToRequery 缺陷 22：已冻结 / 转人工的任务只能走
+// 只读取证补查（Requery），在途任务仍走会推进状态的 Poll。
+func TestAdminQueryRoutesManualReviewToRequery(t *testing.T) {
+	cases := []struct {
+		name        string
+		task        *gptdomain.Task
+		wantPoll    bool
+		wantRequery bool
+	}{
+		{
+			name:     "in_flight_uses_poll",
+			task:     &gptdomain.Task{ID: 51, AttemptNo: 2, Status: gptdomain.StatusProcessing},
+			wantPoll: true,
+		},
+		{
+			name:        "manual_review_uses_requery",
+			task:        &gptdomain.Task{ID: 52, AttemptNo: 3, Status: gptdomain.StatusManualReview, FrozenReason: "result_conflict"},
+			wantRequery: true,
+		},
+		{
+			name:        "frozen_in_flight_uses_requery",
+			task:        &gptdomain.Task{ID: 53, AttemptNo: 1, Status: gptdomain.StatusVerification, FrozenReason: "card_key_mismatch"},
+			wantRequery: true,
+		},
+	}
+	for _, tc := range cases {
+		store := &fakeAdminReadStore{task: tc.task}
+		query := &fakeQueryService{}
+		handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, &fakeRefundService{}, query, &fakeReviewService{})
+
+		rec := doAdminQueryRequest(handler, fmt.Sprintf("%d", tc.task.ID))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: http code=%d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		if query.polled != tc.wantPoll || query.requeried != tc.wantRequery {
+			t.Fatalf("%s: polled=%v requeried=%v, want polled=%v requeried=%v",
+				tc.name, query.polled, query.requeried, tc.wantPoll, tc.wantRequery)
+		}
+		if query.taskID != tc.task.ID || query.attempt != uint64(tc.task.AttemptNo) {
+			t.Fatalf("%s: routed task=%d attempt=%d", tc.name, query.taskID, query.attempt)
+		}
 	}
 }

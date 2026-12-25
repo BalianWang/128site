@@ -425,3 +425,291 @@ func TestReviewSinglePollConflictingDuplicates(t *testing.T) {
 		}
 	})
 }
+
+// TestReviewRequeryManualReviewOnlyCollectsEvidence 转人工 / 冻结任务的补查只查原请求、
+// 只留证据：不落账、不换卡、不退款、不放卡，状态与版本保持不变（缺陷 22）。
+func TestReviewRequeryManualReviewOnlyCollectsEvidence(t *testing.T) {
+	build := func(t *testing.T, results []gptcontract.Result) (*gorm.DB, gptdomain.Task, *fakePollMerchant) {
+		t.Helper()
+		db := setupPollDB(t)
+		uuid := "UP-MR"
+		task := &gptdomain.Task{
+			TenantID:      "test",
+			RequestKey:    "RK-REQUERY-1",
+			ChildOrderID:  9101,
+			Status:        gptdomain.StatusManualReview,
+			FrozenReason:  "result_conflict",
+			AttemptNo:     2,
+			Version:       7,
+			BrowserDigest: "digest-1",
+			UpstreamUUID:  &uuid,
+		}
+		if err := db.Create(task).Error; err != nil {
+			t.Fatalf("seed manual review task failed: %v", err)
+		}
+		return db, *task, &fakePollMerchant{results: results}
+	}
+
+	t.Run("success_is_evidence_only", func(t *testing.T) {
+		db, task, merchant := build(t, []gptcontract.Result{{
+			UpstreamUUID:     "UP-MR",
+			Status:           gptcontract.MerchantStatusSuccess,
+			PaymentConfirmed: true,
+			CardKey:          "PLUS-CDK-1",
+			OrderType:        "plus",
+			PlanType:         "plus",
+			Email:            "buyer@example.com",
+		}})
+		svc := newPollService(db, merchant, &fakePollCards{})
+
+		if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
+			t.Fatalf("requery returned error: %v", err)
+		}
+		if len(merchant.queried) != 1 || merchant.queried[0] != "UP-MR" {
+			t.Fatalf("requery must query only the original request, got %v", merchant.queried)
+		}
+		after := reloadPollTask(t, db, task.ID)
+		if after.Status != gptdomain.StatusManualReview || after.FrozenReason != "result_conflict" ||
+			after.Version != task.Version || after.AttemptNo != task.AttemptNo {
+			t.Fatalf("requery must not change task facts, got %+v", after)
+		}
+		var event gptdomain.Event
+		if err := db.Where("task_id = ? AND event = ?", task.ID, "manual_requery").First(&event).Error; err != nil {
+			t.Fatalf("requery evidence missing: %v", err)
+		}
+		if event.EvidenceRef != "manual_requery:success:deliverable" {
+			t.Fatalf("evidence ref=%q, want manual_requery:success:deliverable", event.EvidenceRef)
+		}
+	})
+
+	t.Run("conflict_is_recorded", func(t *testing.T) {
+		db, task, merchant := build(t, []gptcontract.Result{
+			{UpstreamUUID: "UP-MR", Status: gptcontract.MerchantStatusFailed, FailureReason: "boom"},
+			{UpstreamUUID: "UP-MR", Status: gptcontract.MerchantStatusPendingVerification},
+		})
+		svc := newPollService(db, merchant, &fakePollCards{})
+
+		if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
+			t.Fatalf("requery returned error: %v", err)
+		}
+		var event gptdomain.Event
+		if err := db.Where("task_id = ? AND event = ?", task.ID, "manual_requery").First(&event).Error; err != nil {
+			t.Fatalf("requery evidence missing: %v", err)
+		}
+		if event.EvidenceRef != "manual_requery:conflict" {
+			t.Fatalf("evidence ref=%q, want manual_requery:conflict", event.EvidenceRef)
+		}
+		after := reloadPollTask(t, db, task.ID)
+		if after.Status != gptdomain.StatusManualReview {
+			t.Fatalf("conflict requery must keep manual_review, got %s", after.Status)
+		}
+	})
+
+	t.Run("missing_result_recorded", func(t *testing.T) {
+		db, task, merchant := build(t, nil)
+		svc := newPollService(db, merchant, &fakePollCards{})
+
+		if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
+			t.Fatalf("requery returned error: %v", err)
+		}
+		var event gptdomain.Event
+		if err := db.Where("task_id = ? AND event = ?", task.ID, "manual_requery").First(&event).Error; err != nil {
+			t.Fatalf("requery evidence missing: %v", err)
+		}
+		if event.EvidenceRef != "manual_requery:missing" {
+			t.Fatalf("evidence ref=%q, want manual_requery:missing", event.EvidenceRef)
+		}
+	})
+
+	t.Run("attempt_mismatch_rejected", func(t *testing.T) {
+		db, task, merchant := build(t, nil)
+		svc := newPollService(db, merchant, &fakePollCards{})
+
+		if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)+1); !errors.Is(err, gptapplication.ErrStaleAttempt) {
+			t.Fatalf("err=%v, want ErrStaleAttempt", err)
+		}
+		if len(merchant.queried) != 0 {
+			t.Fatalf("stale attempt must not query, got %v", merchant.queried)
+		}
+	})
+
+	// 冻结的在途任务（processing / verification）也必须可补查：后台拿"上游到底建没建单"
+	// 的证据只能来自这里，冻结不能被当成拒绝理由（缺陷 22 验收）。
+	t.Run("frozen_in_progress_is_evidence_only", func(t *testing.T) {
+		for _, status := range []gptdomain.Status{gptdomain.StatusProcessing, gptdomain.StatusVerification} {
+			db, task, merchant := build(t, []gptcontract.Result{{
+				UpstreamUUID:     "UP-MR",
+				Status:           gptcontract.MerchantStatusSuccess,
+				PaymentConfirmed: true,
+				CardKey:          "PLUS-CDK-1",
+				OrderType:        "plus",
+				PlanType:         "plus",
+				Email:            "buyer@example.com",
+			}})
+			if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+				Updates(map[string]any{"status": string(status), "frozen_reason": "late_evidence"}).Error; err != nil {
+				t.Fatalf("seed %s failed: %v", status, err)
+			}
+			svc := newPollService(db, merchant, &fakePollCards{})
+
+			if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
+				t.Fatalf("%s requery returned error: %v", status, err)
+			}
+			if len(merchant.queried) != 1 || merchant.queried[0] != "UP-MR" {
+				t.Fatalf("%s requery must query only the original request, got %v", status, merchant.queried)
+			}
+			after := reloadPollTask(t, db, task.ID)
+			if after.Status != status || after.FrozenReason != "late_evidence" ||
+				after.Version != task.Version || after.AttemptNo != task.AttemptNo {
+				t.Fatalf("%s requery must not change task facts, got %+v", status, after)
+			}
+			var event gptdomain.Event
+			if err := db.Where("task_id = ? AND event = ?", task.ID, "manual_requery").First(&event).Error; err != nil {
+				t.Fatalf("%s requery evidence missing: %v", status, err)
+			}
+			if event.EvidenceRef != "manual_requery:success:deliverable" {
+				t.Fatalf("%s evidence ref=%q, want manual_requery:success:deliverable", status, event.EvidenceRef)
+			}
+		}
+	})
+
+	t.Run("no_upstream_uuid_rejected", func(t *testing.T) {
+		db := setupPollDB(t)
+		task := &gptdomain.Task{
+			TenantID:      "test",
+			RequestKey:    "RK-REQUERY-2",
+			ChildOrderID:  9102,
+			Status:        gptdomain.StatusManualReview,
+			FrozenReason:  "result_conflict",
+			Version:       1,
+			BrowserDigest: "digest-1",
+		}
+		if err := db.Create(task).Error; err != nil {
+			t.Fatalf("seed task failed: %v", err)
+		}
+		merchant := &fakePollMerchant{}
+		svc := newPollService(db, merchant, &fakePollCards{})
+
+		if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); !errors.Is(err, gptapplication.ErrRequeryNotAllowed) {
+			t.Fatalf("err=%v, want ErrRequeryNotAllowed", err)
+		}
+		if len(merchant.queried) != 0 {
+			t.Fatalf("unexported task must not query, got %v", merchant.queried)
+		}
+	})
+}
+
+// fakeReconcileCoordinator 补偿扫描用的共享协调器替身：额度恒可用、心跳恒新鲜。
+type fakeReconcileCoordinator struct {
+	submitted []uint
+}
+
+func (f *fakeReconcileCoordinator) EnqueueSubmit(id uint, _ int, _ time.Duration) error {
+	f.submitted = append(f.submitted, id)
+	return nil
+}
+func (f *fakeReconcileCoordinator) EnqueueQuery(uint, int, time.Duration) error { return nil }
+func (f *fakeReconcileCoordinator) EnqueueReconcile() error                     { return nil }
+func (f *fakeReconcileCoordinator) SubmissionAllowed() bool                     { return true }
+func (f *fakeReconcileCoordinator) TakeMerchantSlot(context.Context, string) (bool, error) {
+	return true, nil
+}
+func (f *fakeReconcileCoordinator) ReleaseMerchantSlot(context.Context) {}
+func (f *fakeReconcileCoordinator) MarkAlive(context.Context) error     { return nil }
+func (f *fakeReconcileCoordinator) LastAlive(context.Context) (time.Time, error) {
+	return time.Now().UTC(), nil
+}
+func (f *fakeReconcileCoordinator) QueueEnabled() bool { return true }
+func (f *fakeReconcileCoordinator) RateLimiterAvailable(context.Context) (bool, error) {
+	return true, nil
+}
+
+// fakeReconcileSubmitter 建单编排替身：本用例不应发生建单。
+type fakeReconcileSubmitter struct{ submitted int }
+
+func (f *fakeReconcileSubmitter) Submit(context.Context, uint, uint64) error {
+	f.submitted++
+	return nil
+}
+func (f *fakeReconcileSubmitter) ResolveUnknown(context.Context, uint, uint64, string) error {
+	return nil
+}
+
+// fakeReconcilePoller 查询编排替身：本用例不应发生落账。
+type fakeReconcilePoller struct{ applied int }
+
+func (f *fakeReconcilePoller) Poll(context.Context, uint, uint64) error { return nil }
+func (f *fakeReconcilePoller) ApplyResults(context.Context, []gptcontract.QueryExpectation, []gptcontract.Result) error {
+	f.applied++
+	return nil
+}
+
+// fakeReconcileVersions 商户版本解析替身。
+type fakeReconcileVersions struct{}
+
+func (fakeReconcileVersions) RechargeMerchantVersion(uint) (string, error) {
+	return gptcontract.RechargeVersionV1, nil
+}
+
+// TestReviewReconcileReleasesExpiredQueued 缺陷 22：授权过期且未外发的排队单在补偿扫描里
+// 被原子回收为 awaiting_auth（可重新授权），不会永久卡住、也不会被当新单重发。
+func TestReviewReconcileReleasesExpiredQueued(t *testing.T) {
+	db := setupPollDB(t)
+	now := time.Now().UTC()
+	expired := now.Add(-time.Minute)
+	parentID := uint(8801)
+	grantRef := "grant-ct"
+	targetDigest := "target-digest"
+	targetAccount := "acct-1"
+	task := &gptdomain.Task{
+		TenantID:              "test",
+		ParentOrderID:         &parentID,
+		ChildOrderID:          8801,
+		RequestKey:            "RK-REL-8801",
+		Status:                gptdomain.StatusQueued,
+		AttemptNo:             1,
+		Version:               4,
+		BrowserDigest:         "digest-1",
+		TargetDigest:          &targetDigest,
+		TargetAccountID:       &targetAccount,
+		TargetEmailCiphertext: "email-ct",
+		GrantRefCiphertext:    grantRef,
+		GrantExpiresAt:        &expired,
+	}
+	if err := db.Create(task).Error; err != nil {
+		t.Fatalf("seed queued task failed: %v", err)
+	}
+
+	coordinator := &fakeReconcileCoordinator{}
+	submitter := &fakeReconcileSubmitter{}
+	poller := &fakeReconcilePoller{}
+	svc := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+		Store:       gptgormstore.New(db, testSubmitSecret),
+		Submitter:   submitter,
+		Poller:      poller,
+		Merchant:    &fakePollMerchant{},
+		Coordinator: coordinator,
+		Versions:    fakeReconcileVersions{},
+		Alerts:      &fakePollAlerts{},
+	})
+	if err := svc.Reconcile(context.Background(), now); err != nil {
+		t.Fatalf("reconcile returned error: %v", err)
+	}
+
+	after := reloadPollTask(t, db, task.ID)
+	if after.Status != gptdomain.StatusAwaitingAuth {
+		t.Fatalf("expired queued must be released to awaiting_auth, got %s", after.Status)
+	}
+	if after.AttemptNo != task.AttemptNo+1 || after.Version != task.Version+1 {
+		t.Fatalf("release must advance attempt/version, got attempt=%d version=%d", after.AttemptNo, after.Version)
+	}
+	if after.GrantRefCiphertext != "" || after.GrantExpiresAt != nil || after.TargetAccountID != nil {
+		t.Fatalf("release must clear grant/target, got %+v", after)
+	}
+	if submitter.submitted != 0 || poller.applied != 0 {
+		t.Fatalf("release must not submit or settle, got submit=%d apply=%d", submitter.submitted, poller.applied)
+	}
+	if len(coordinator.submitted) != 0 {
+		t.Fatalf("released task must not be enqueued for submit, got %v", coordinator.submitted)
+	}
+}

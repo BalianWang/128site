@@ -76,8 +76,10 @@ type RechargeRefundService interface {
 }
 
 // RechargeQueryService 后台主动补查窄端口；按任务 ID 触发单次上游查询。
+// 在途任务走 Poll（可推进状态）；转人工 / 冻结任务只能走 Requery（只查原请求、只留证据）。
 type RechargeQueryService interface {
 	Poll(ctx context.Context, taskID uint, attempt uint64) error
+	Requery(ctx context.Context, taskID uint, attempt uint64) error
 }
 
 // followUpThreshold 付款后超过该时长仍等待授权即标为待跟进；按 paid_at 实时计算。
@@ -277,7 +279,15 @@ func (h *AdminHandler) Query(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if err := h.query.Poll(c.Request.Context(), task.ID, uint64(task.AttemptNo)); err != nil {
+	// 已冻结 / 转人工的任务没有可推进的状态，只能补查原请求取证（缺陷 22）：
+	// 补查不落账、不换卡、不退款、不放卡，证据交人工复核裁决。
+	var err error
+	if task.FrozenReason != "" || task.Status == gptdomain.StatusManualReview {
+		err = h.query.Requery(c.Request.Context(), task.ID, uint64(task.AttemptNo))
+	} else {
+		err = h.query.Poll(c.Request.Context(), task.ID, uint64(task.AttemptNo))
+	}
+	if err != nil {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_query_failed", err)
 		return
 	}

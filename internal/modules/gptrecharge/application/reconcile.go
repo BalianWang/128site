@@ -182,6 +182,26 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 		}
 	}
 
+	// 过期授权回收：queued 且未外发的任务授权过期后既不会再进排队（ListDueQueued 过滤
+	// 过期授权），也不会进在途查询，必须原子撤销授权并退回 awaiting_auth，否则永久卡住
+	// 且占着预留卡（缺陷 22）。CAS 未命中说明已并发领取 / 状态变化，交给那一轮。
+	afterID = 0
+	for {
+		page, err := s.store.ListExpiredQueued(now, afterID, reconcilePageSize)
+		if err != nil {
+			return err
+		}
+		for _, task := range page {
+			if _, err := s.store.ReleaseExpiredQueued(task.ID, task.Version, now); err != nil {
+				s.alert("release_expired_queued_failed", task, err)
+			}
+			afterID = task.ID
+		}
+		if len(page) < reconcilePageSize {
+			break
+		}
+	}
+
 	// 到期排队任务补发建单任务；领取前取额由 Submit 闸门负责，耗尽保持 queued。
 	afterID = 0
 	for {

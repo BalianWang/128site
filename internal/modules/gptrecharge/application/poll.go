@@ -401,6 +401,76 @@ func (s *PollService) dispatch(task *gptdomain.Task, result gptcontract.Result, 
 	}
 }
 
+// ErrRequeryNotAllowed 该任务没有可补查的原请求（未外发 / 无 UUID），只能走授权或回收流程。
+var ErrRequeryNotAllowed = errors.New("recharge requery not allowed")
+
+// Requery 后台人工补查：只查**原请求**（同一上游 UUID），只留证据，绝不落账（缺陷 22）。
+//
+// 转人工 / 冻结的任务此前完全查不了，拿不到"上游是否建单"的关键事实；这里放开
+// 只读补查，但不推进任何状态：成功结果不自动结算（人工复核仍需裁决），失败 / 未知
+// 结果只记证据。未外发（无上游 UUID）的任务一律拒绝——那种任务应走授权回收，
+// 补查无意义且会凭空造外呼。未证实未建单且未耗卡前，换号 / 退款 / 放卡仍由各自
+// 端口的前置条件拒绝，不靠这里放行。
+func (s *PollService) Requery(ctx context.Context, taskID uint, attempt uint64) error {
+	now := s.now().UTC()
+	task, err := s.store.GetTaskByID(taskID)
+	if err != nil {
+		return err
+	}
+	if task == nil {
+		return ErrPollNotReady
+	}
+	if uint64(task.AttemptNo) != attempt {
+		return ErrStaleAttempt
+	}
+	if task.UpstreamUUID == nil || strings.TrimSpace(*task.UpstreamUUID) == "" {
+		return ErrRequeryNotAllowed
+	}
+	if task.Status != gptdomain.StatusProcessing && task.Status != gptdomain.StatusVerification &&
+		task.Status != gptdomain.StatusManualReview {
+		return ErrPollNotReady
+	}
+	uuid := strings.TrimSpace(*task.UpstreamUUID)
+	// 额度闸门与单笔查询同口径：缺失 / 不足一律不外呼。
+	if s.gate == nil {
+		return ErrPollNotReady
+	}
+	slot, err := s.gate.TakeMerchantSlot(ctx, pollEgress(task))
+	if err != nil || !slot {
+		return ErrRequeryNotAllowed
+	}
+	results, err := s.merchant.Query(ctx, []string{uuid})
+	if err != nil {
+		s.alert("requery_failed", task, err.Error())
+		return err
+	}
+	matched := make([]gptcontract.Result, 0, len(results))
+	for i := range results {
+		if strings.TrimSpace(results[i].UpstreamUUID) == uuid {
+			matched = append(matched, results[i])
+		}
+	}
+	detail := "manual_requery:missing"
+	if len(matched) > 0 {
+		result, conflict := pickConsistentResult(matched)
+		if conflict {
+			detail = "manual_requery:conflict"
+			s.alert("requery_conflict", task, uuid)
+		} else {
+			detail = "manual_requery:" + strings.ToLower(strings.TrimSpace(result.Status))
+			if result.IsDeliverable() {
+				// 明确标记"上游称成功但未落账"，供人工复核裁决。
+				detail += ":deliverable"
+			}
+		}
+	}
+	if err := s.store.RecordRequeryEvidence(task.ID, task.AttemptNo, detail, now); err != nil {
+		return err
+	}
+	s.alert("manual_requery", task, detail)
+	return nil
+}
+
 // RecordReview 登记后台人工复核结论；任务不存在、已终态或原因为空时拒绝。
 func (s *PollService) RecordReview(taskID uint, reason, evidenceRef, operator string) error {
 	reason = strings.TrimSpace(reason)

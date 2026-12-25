@@ -1,10 +1,112 @@
 package gormstore
 
 import (
+	"fmt"
 	"time"
 
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+
+	"gorm.io/gorm"
 )
+
+// ListExpiredQueued 列出授权已过期且尚未外发（无上游 UUID）的排队任务。
+// 这类任务既进不了 ListDueQueued（授权过期被过滤），也进不了在途查询，必须单独扫出来
+// 回收，否则会永久卡在 queued 并占着预留卡（缺陷 22）。
+func (s *Store) ListExpiredQueued(now time.Time, afterID uint, limit int) ([]*gptdomain.Task, error) {
+	var tasks []*gptdomain.Task
+	err := s.db.Where("deleted_at IS NULL AND id > ? AND status = ? AND frozen_reason = ? "+
+		"AND upstream_uuid IS NULL AND grant_expires_at IS NOT NULL AND grant_expires_at <= ?",
+		afterID, string(gptdomain.StatusQueued), "", now, now).
+		Order("id ASC").Limit(limit).Find(&tasks).Error
+	return tasks, err
+}
+
+// ReleaseExpiredQueued 原子撤销过期授权：queued 且未外发的任务回到 awaiting_auth，
+// 清挑战 / 授权 / 目标并推进版本与代次，让买家可重新授权。
+// 条件复核版本 / 状态 / 冻结 / 未外发；未命中返回 (false, nil)，由并发的那一轮负责。
+func (s *Store) ReleaseExpiredQueued(id uint, expectedVersion uint64, now time.Time) (bool, error) {
+	if id == 0 {
+		return false, nil
+	}
+	now = now.UTC()
+	released := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var task gptdomain.Task
+		if err := tx.Where("deleted_at IS NULL").First(&task, id).Error; err != nil {
+			if err == gorm.ErrRecordNotFound {
+				return nil
+			}
+			return err
+		}
+		if !gptdomain.CanTransition(task.Status, gptdomain.StatusAwaitingAuth) {
+			return nil
+		}
+		result := tx.Model(&gptdomain.Task{}).
+			Where("id = ? AND version = ? AND attempt_no = ? AND status = ? AND frozen_reason = ? "+
+				"AND upstream_uuid IS NULL AND grant_expires_at IS NOT NULL AND grant_expires_at <= ? AND deleted_at IS NULL",
+				id, expectedVersion, task.AttemptNo, string(gptdomain.StatusQueued), "", now).
+			Updates(map[string]any{
+				"status":                  string(gptdomain.StatusAwaitingAuth),
+				"version":                 expectedVersion + 1,
+				"attempt_no":              task.AttemptNo + 1,
+				"challenge_digest":        nil,
+				"challenge_expires_at":    nil,
+				"target_digest":           nil,
+				"target_account_id":       nil,
+				"target_email_ciphertext": "",
+				"grant_ref_ciphertext":    "",
+				"grant_expires_at":        nil,
+				"next_action_at":          nil,
+				"reason":                  "grant_expired",
+				"updated_at":              now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return nil
+		}
+		dedup := dedupKeyFor(fmt.Sprintf("grant_expired:%d:%d", id, task.AttemptNo))
+		event := gptdomain.Event{
+			TaskID:     id,
+			AttemptNo:  task.AttemptNo,
+			Event:      "grant_expired_release",
+			FromStatus: gptdomain.StatusQueued,
+			ToStatus:   gptdomain.StatusAwaitingAuth,
+			Operator:   "reconcile",
+			DedupKey:   &dedup,
+			At:         now,
+		}
+		if err := tx.Create(&event).Error; err != nil {
+			return err
+		}
+		released = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return released, nil
+}
+
+// RecordRequeryEvidence 只追加一条人工补查证据事件：不改状态、版本、代次与卡片事实，
+// 保证"已外发只允许查原请求"的补查不会顺手推进任务（缺陷 22）。
+// 事件不设去重键：每次点击补查都是独立人工动作，按次留证；带时间戳的去重键在
+// 固定时钟或同秒重试下会撞唯一索引，把真证据丢成 500（复审 N1）。
+func (s *Store) RecordRequeryEvidence(id uint, attemptNo int, detail string, now time.Time) error {
+	if id == 0 {
+		return nil
+	}
+	now = now.UTC()
+	return s.db.Create(&gptdomain.Event{
+		TaskID:      id,
+		AttemptNo:   attemptNo,
+		Event:       "manual_requery",
+		Operator:    "admin",
+		EvidenceRef: detail,
+		At:          now,
+	}).Error
+}
 
 // ListDueQueued 列出到期可提交的排队任务（next_action_at 为空或已到期），按主键升序、afterID 之后分页。
 // 授权已过期或已冻结的任务不参与排队，减少无效扫描。

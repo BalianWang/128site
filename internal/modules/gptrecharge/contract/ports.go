@@ -125,6 +125,16 @@ type Store interface {
 	// 明文不落库、不进日志。密钥缺失或密文损坏返回错误。
 	DecryptContactCiphertext(ciphertext string) (string, error)
 
+	// RecordRequeryEvidence 只追加一条人工补查证据事件（不改状态、版本、代次与卡片事实）；
+	// 供"已外发只允许查原请求"的补查留痕使用（缺陷 22）。
+	RecordRequeryEvidence(id uint, attemptNo int, detail string, now time.Time) error
+	// ReleaseExpiredQueued 原子撤销过期授权：queued 且未外发（无上游 UUID）的任务回到
+	// awaiting_auth，清挑战 / 授权 / 目标，推进版本与代次，写事件 grant_expired_release。
+	// 条件复核版本 / 状态 / 冻结 / 未外发；未命中返回 (false, nil)。
+	ReleaseExpiredQueued(id uint, expectedVersion uint64, now time.Time) (bool, error)
+	// ListExpiredQueued 列出授权已过期且未外发的排队任务，按主键升序、afterID 之后分页。
+	ListExpiredQueued(now time.Time, afterID uint, limit int) ([]*domain.Task, error)
+
 	// ListDueQueued 列出到期可提交的排队任务（next_action_at 为空或已到期），按主键升序、afterID 之后分页。
 	ListDueQueued(now time.Time, afterID uint, limit int) ([]*domain.Task, error)
 	// ListDueInProgress 列出到期待查询的在途任务（processing / verification，已绑定 UUID），按主键升序、afterID 之后分页。
