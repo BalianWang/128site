@@ -69,3 +69,20 @@ export const parseInteger = (value: unknown): number | null => {
   if (!Number.isSafeInteger(num)) return null
   return num
 }
+
+/** 展示层金额格式化：locale 决定符号与千分位；非法输入原样带币种返回，不吞成 NaN。 */
+export const formatMoney = (amount: string, currency: string, locale: string): string => {
+  const cur = currency.trim().toUpperCase()
+  if (!cur) return amount
+  const value = Number(amount)
+  if (!Number.isFinite(value)) return `${amount} ${cur}`
+  try {
+    return new Intl.NumberFormat(locale, {
+      style: 'currency',
+      currency: cur,
+      currencyDisplay: 'narrowSymbol',
+    }).format(value)
+  } catch {
+    return `${amount} ${cur}`
+  }
+}

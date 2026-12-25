@@ -41,3 +41,13 @@ test('no dead section-heading class left behind', () => {
   assert.doesNotMatch(css, /\.theme-section-heading/)
   assert.doesNotMatch(read(new URL('../src/views/Home.vue', import.meta.url)), /theme-section-heading/)
 })
+
+test('product pages use editorial type roles and a visible list heading', () => {
+  const products = read(new URL('../src/views/Products.vue', import.meta.url))
+  assert.match(products, /t-display/)
+  const detail = read(new URL('../src/views/ProductDetail.vue', import.meta.url))
+  assert.match(detail, /t-(display|heading-l)/)
+  for (const src of [products, detail]) {
+    assert.doesNotMatch(src, /text-(4xl|5xl)/)
+  }
+})

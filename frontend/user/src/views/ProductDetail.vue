@@ -41,7 +41,7 @@
           <div class="buy-panel theme-float rounded-[6px] bg-card p-5 md:rounded-[6px] md:p-8 lg:sticky lg:top-24 lg:col-span-5 lg:row-span-2 lg:self-start lg:overflow-y-auto">
             <div v-if="categoryName" class="mb-2 line-clamp-1 text-[13px] text-muted-foreground">{{ categoryName }}</div>
 
-            <h1 class="text-balance text-2xl font-bold leading-snug tracking-tight md:text-[28px]">
+            <h1 class="t-heading-l text-balance">
               {{ getLocalizedText(product.title) }}
             </h1>
 
@@ -69,7 +69,7 @@
             <!-- 价格：数字大、币种小；有优惠时原价划线跟在后面，下面一行说明省了多少 -->
             <div class="mt-6" :class="price.tone">
               <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
-                <span class="text-[40px] font-bold leading-none tracking-tight tabular-nums" :class="!price.tone && 'text-foreground'">
+                <span class="t-heading-l t-num" :class="!price.tone && 'text-foreground'">
                   {{ formatPrice(price.final, '') }}<span class="ml-1.5 text-sm font-medium text-muted-foreground">{{ siteCurrency }}</span>
                 </span>
                 <span v-if="price.original" class="theme-price-original">{{ formatPrice(price.original, siteCurrency) }}</span>
@@ -174,15 +174,15 @@
                 <AlertDescription class="font-semibold text-warning">{{ purchaseWarning }}</AlertDescription>
               </Alert>
 
-              <Button v-if="requiresLogin" :class="[inkButton, 'w-full']" @click="goLogin">
+              <Button v-if="requiresLogin" size="xl" class="w-full" @click="goLogin">
                 {{ t('productDetail.loginToBuy') }}
               </Button>
               <div v-else class="grid grid-cols-2 gap-3">
-                <Button variant="secondary" class="h-12 rounded-full font-semibold" :disabled="!canPurchase" @click="addToCart">
+                <Button variant="outline" size="xl" :disabled="!canPurchase" @click="addToCart">
                   <ShoppingCart />
                   {{ t('productDetail.addToCart') }}
                 </Button>
-                <Button :class="inkButton" :disabled="!canPurchase" @click="buyNow">
+                <Button size="xl" :disabled="!canPurchase" @click="buyNow">
                   {{ t('productDetail.buyNow') }}
                 </Button>
               </div>
@@ -342,9 +342,6 @@ const {
   mobileBarShowSkuPrice, mobileBarSkuPriceDisplay,
   mobileBarShowProductPromotionPrice, mobileBarProductPromotionPriceDisplay, mobileBarProductPriceDisplay,
 } = useProductDetail({ onLoaded: () => setupMobileBarObserver() })
-
-// 主操作用墨色，与首页一致；蓝色只留给链接
-const inkButton = 'h-12 rounded-full bg-foreground font-semibold text-background hover:bg-foreground/85'
 
 const TONE = {
   member: 'text-amber-600 dark:text-amber-300',
