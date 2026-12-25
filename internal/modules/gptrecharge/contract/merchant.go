@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -48,6 +49,67 @@ var (
 	ErrMerchantRejected           = errors.New("recharge merchant rejected request")
 	ErrMerchantProtocol           = errors.New("recharge merchant protocol error")
 )
+
+// 上游失败的安全描述标签。只允许本文件定义的常量，绝不拼接上游原文。
+const (
+	// MerchantReasonInvalidJSON 响应体不是合法 JSON 信封。
+	MerchantReasonInvalidJSON = "invalid_json"
+	// MerchantReasonMissingCode 信封缺少 code 字段（缺字段不等于成功）。
+	MerchantReasonMissingCode = "missing_code"
+	// MerchantReasonEmptyData code=0 但 data 缺失或为 null。
+	MerchantReasonEmptyData = "empty_data"
+	// MerchantReasonNon2xx 非 2xx 状态码。
+	MerchantReasonNon2xx = "non_2xx"
+	// MerchantReasonRejected 上游返回非成功业务码。
+	MerchantReasonRejected = "rejected"
+)
+
+// MerchantFailure 是上游失败的可安全外发描述：只含类别、白名单标签、数值业务码与
+// 关联号，不携带上游 message 原文——原文可能回显卡密或目标邮箱（缺陷 28）。
+type MerchantFailure struct {
+	Kind        error  // ErrMerchantProtocol 或 ErrMerchantRejected
+	Reason      string // 上面定义的 MerchantReason* 之一
+	Code        int    // 上游业务码；未取得时为 0
+	Correlation string // 上游关联号（已按字符白名单与长度约束）
+}
+
+// Error 只输出安全字段：类别、标签、数值码、关联号。
+func (f *MerchantFailure) Error() string {
+	if f == nil {
+		return ErrMerchantProtocol.Error()
+	}
+	if f.Correlation != "" {
+		return fmt.Sprintf("%s: %s code=%d correlation=%s", f.Kind.Error(), f.Reason, f.Code, f.Correlation)
+	}
+	return fmt.Sprintf("%s: %s code=%d", f.Kind.Error(), f.Reason, f.Code)
+}
+
+// Unwrap 让 errors.Is(err, ErrMerchantRejected/ErrMerchantProtocol) 继续成立。
+func (f *MerchantFailure) Unwrap() error {
+	if f == nil {
+		return nil
+	}
+	return f.Kind
+}
+
+// SafeErrorDetail 返回可写入事件、人工核查记录与告警的错误描述。上游商户失败只保留
+// 类别、白名单标签、数值码与关联号；其它错误原样返回，由调用方自行截断。
+func SafeErrorDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	var failure *MerchantFailure
+	if errors.As(err, &failure) {
+		return failure.Error()
+	}
+	if errors.Is(err, ErrMerchantRejected) {
+		return ErrMerchantRejected.Error()
+	}
+	if errors.Is(err, ErrMerchantProtocol) {
+		return ErrMerchantProtocol.Error()
+	}
+	return err.Error()
+}
 
 // 授权核验分类错误，便于排障与分流。
 var (

@@ -204,9 +204,11 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 
 	accepted, err := s.merchant.Create(ctx, input)
 	if err != nil {
-		// 结果不确定：不重放，按原请求留证转人工。
-		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "submit_upstream_error", truncate(err.Error(), 250), now)
-		s.alert("submit_unknown", task.ID, task.AttemptNo, truncate(err.Error(), 200))
+		// 结果不确定：不重放，按原请求留证转人工。留证与告警只写安全描述——上游原文可能
+		// 回显卡密或目标邮箱，绝不落库、不落日志（缺陷 28）。
+		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "submit_upstream_error",
+			truncate(gptcontract.SafeErrorDetail(err), 250), now)
+		s.alert("submit_unknown", task.ID, task.AttemptNo, truncate(gptcontract.SafeErrorDetail(err), 200))
 		return err
 	}
 	if accepted.UpstreamUUID == "" {

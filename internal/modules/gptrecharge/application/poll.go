@@ -111,7 +111,7 @@ func (s *PollService) Poll(ctx context.Context, taskID uint, attempt uint64) err
 
 	results, err := s.merchant.Query(ctx, []string{strings.TrimSpace(*task.UpstreamUUID)})
 	if err != nil {
-		s.alert("query_failed", task, err.Error())
+		s.alert("query_failed", task, gptcontract.SafeErrorDetail(err))
 		return err
 	}
 
@@ -179,7 +179,7 @@ func (s *PollService) ApplyResults(_ context.Context, expected []gptcontract.Que
 		}
 		task, err := s.store.GetTaskByID(exp.TaskID)
 		if err != nil {
-			s.alert("apply_lookup_failed", nil, err.Error())
+			s.alert("apply_lookup_failed", nil, gptcontract.SafeErrorDetail(err))
 			continue
 		}
 		if !batchResultAppliesToTask(task, exp, uuid) {
@@ -187,7 +187,7 @@ func (s *PollService) ApplyResults(_ context.Context, expected []gptcontract.Que
 			continue
 		}
 		if err := s.dispatch(task, result, now); err != nil {
-			s.alert("apply_dispatch_failed", task, err.Error())
+			s.alert("apply_dispatch_failed", task, gptcontract.SafeErrorDetail(err))
 		}
 	}
 	return nil
@@ -280,7 +280,7 @@ func (s *PollService) Settle(taskID uint, attempt uint64, result gptcontract.Res
 	// 持卡事实复核：预留卡与受理快照卡密钥必须一致；证据不足 / 不符转人工，不放卡。
 	card, err := s.cards.ReservedRechargeCard(task.ChildOrderID)
 	if err != nil {
-		s.alert("card_lookup_failed", task, err.Error())
+		s.alert("card_lookup_failed", task, gptcontract.SafeErrorDetail(err))
 		return err
 	}
 	if card.CardID == 0 {
@@ -318,10 +318,10 @@ func (s *PollService) Settle(taskID uint, attempt uint64, result gptcontract.Res
 	if err != nil {
 		if errors.Is(err, gptcontract.ErrSettleConflict) {
 			// 事务已整体回滚（卡未核销、无交付、父子单未推进）：按可重查的冲突上报。
-			s.alert("settle_conflict", task, err.Error())
+			s.alert("settle_conflict", task, gptcontract.SafeErrorDetail(err))
 			return ErrSettleConflict
 		}
-		s.alert("settle_failed", task, err.Error())
+		s.alert("settle_failed", task, gptcontract.SafeErrorDetail(err))
 		return err
 	}
 	if !ok {
@@ -441,7 +441,7 @@ func (s *PollService) Requery(ctx context.Context, taskID uint, attempt uint64) 
 	}
 	results, err := s.merchant.Query(ctx, []string{uuid})
 	if err != nil {
-		s.alert("requery_failed", task, err.Error())
+		s.alert("requery_failed", task, gptcontract.SafeErrorDetail(err))
 		return err
 	}
 	matched := make([]gptcontract.Result, 0, len(results))

@@ -454,9 +454,11 @@ func (s *ReconcileService) alert(kind string, task *gptdomain.Task, detail error
 		attempt = task.AttemptNo
 		id = task.ID
 	}
+	// 与 submit/poll 同口径：上游商户错误只写安全描述（类别 + 白名单标签 + 数值码 +
+	// 关联号），绝不把上游 message 原文带进告警（缺陷 28）。
 	detailText := ""
 	if detail != nil {
-		detailText = detail.Error()
+		detailText = truncate(gptcontract.SafeErrorDetail(detail), 200)
 	}
 	s.alerts.AlertRecharge(kind, id, attempt, detailText)
 }

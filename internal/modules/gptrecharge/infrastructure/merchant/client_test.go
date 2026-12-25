@@ -27,6 +27,11 @@ import (
 )
 
 // newTestMerchantClient 用 TLS 自签测试服务构造客户端；生产配置必须是真实 HTTPS。
+// secretLookingValue 返回带非法字符的关联号候选，用来验证关联号白名单。
+func secretLookingValue() string {
+	return "tok/PLUS-SECRET-CARDKEY buyer@example.com"
+}
+
 func newTestMerchantClient(t *testing.T, base string) *gptmerchant.Client {
 	t.Helper()
 	tr := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
@@ -254,6 +259,103 @@ func TestMerchantEvidence(t *testing.T) {
 		_, err := client.Create(ctx, gptcontract.CreateInput{CardKey: "PLUS-EXAMPLE", Email: "buyer@example.com"})
 		if !errors.Is(err, gptcontract.ErrMerchantRejected) {
 			t.Fatalf("nonzero code must be rejected as ErrMerchantRejected, got %v", err)
+		}
+	})
+
+	t.Run("create_rejects_missing_or_null_code", func(t *testing.T) {
+		cases := map[string]string{
+			"missing_code": `{"message":"success","data":{"order_no":"u-1","card_key":"PLUS-X","order_type":"card_key","status":"pending"}}`,
+			"null_code":    `{"code":null,"message":"success","data":{"order_no":"u-1","card_key":"PLUS-X","order_type":"card_key","status":"pending"}}`,
+		}
+		for name, body := range cases {
+			t.Run(name, func(t *testing.T) {
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(body))
+				}))
+				defer srv.Close()
+
+				client := newTestMerchantClient(t, srv.URL)
+				accepted, err := client.Create(ctx, gptcontract.CreateInput{CardKey: "PLUS-X", Email: "buyer@example.com"})
+				if !errors.Is(err, gptcontract.ErrMerchantProtocol) {
+					t.Fatalf("%s must be a protocol error, got %v (accepted=%+v)", name, err, accepted)
+				}
+				if accepted.UpstreamUUID != "" {
+					t.Fatalf("%s must not yield an accepted result, got %+v", name, accepted)
+				}
+				if !strings.Contains(err.Error(), gptcontract.MerchantReasonMissingCode) {
+					t.Fatalf("%s must report %s, got %v", name, gptcontract.MerchantReasonMissingCode, err)
+				}
+			})
+		}
+	})
+
+	t.Run("create_rejects_success_code_with_null_or_missing_data", func(t *testing.T) {
+		for _, body := range []string{`{"code":0,"message":"success","data":null}`, `{"code":0,"message":"success"}`} {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(body))
+			}))
+			client := newTestMerchantClient(t, srv.URL)
+			if _, err := client.Create(ctx, gptcontract.CreateInput{CardKey: "PLUS-X", Email: "buyer@example.com"}); !errors.Is(err, gptcontract.ErrMerchantProtocol) {
+				t.Fatalf("body %s must be a protocol error, got %v", body, err)
+			} else if !strings.Contains(err.Error(), gptcontract.MerchantReasonEmptyData) {
+				t.Fatalf("body %s must report %s, got %v", body, gptcontract.MerchantReasonEmptyData, err)
+			}
+			srv.Close()
+		}
+	})
+
+	t.Run("rejected_error_never_echoes_upstream_message", func(t *testing.T) {
+		const secret = "PLUS-SECRET-CARDKEY"
+		const email = "buyer@example.com"
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Request-Id", "trace-abc123")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"code":40020,"message":"ChatGPT Token 无效或已过期：` + secret + ` / ` + email + `","data":null}`))
+		}))
+		defer srv.Close()
+
+		client := newTestMerchantClient(t, srv.URL)
+		_, err := client.Create(ctx, gptcontract.CreateInput{CardKey: secret, Email: email})
+		if !errors.Is(err, gptcontract.ErrMerchantRejected) {
+			t.Fatalf("nonzero code must be ErrMerchantRejected, got %v", err)
+		}
+		text := err.Error()
+		for _, forbidden := range []string{secret, email, "ChatGPT", "无效或已过期"} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("error text must not echo upstream content %q, got %q", forbidden, text)
+			}
+		}
+		if !strings.Contains(text, "40020") {
+			t.Fatalf("error text must keep the numeric code, got %q", text)
+		}
+		if !strings.Contains(text, "correlation=trace-abc123") {
+			t.Fatalf("error text must keep the whitelisted correlation id, got %q", text)
+		}
+	})
+
+	t.Run("correlation_rejects_unsafe_values", func(t *testing.T) {
+		for _, unsafe := range []string{secretLookingValue(), strings.Repeat("a", 65)} {
+			value := unsafe
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Request-Id", value)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"code":40020,"message":"rejected","data":null}`))
+			}))
+			client := newTestMerchantClient(t, srv.URL)
+			_, err := client.Create(ctx, gptcontract.CreateInput{CardKey: "PLUS-X", Email: "buyer@example.com"})
+			srv.Close()
+			if err == nil {
+				t.Fatalf("unsafe correlation %q must still be rejected", value)
+			}
+			if strings.Contains(err.Error(), "correlation=") {
+				t.Fatalf("unsafe correlation %q must be dropped, got %q", value, err.Error())
+			}
 		}
 	})
 

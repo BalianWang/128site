@@ -123,14 +123,23 @@ func (c *fakeSubmitCards) ReservedRechargeCard(_ uint) (gptcontract.ReservedCard
 }
 
 type fakeSubmitAlerts struct {
-	mu    sync.Mutex
-	items []string
+	mu      sync.Mutex
+	items   []string
+	details []string
 }
 
-func (a *fakeSubmitAlerts) AlertRecharge(kind string, _ uint, _ int, _ string) {
+func (a *fakeSubmitAlerts) AlertRecharge(kind string, _ uint, _ int, detail string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.items = append(a.items, kind)
+	a.details = append(a.details, detail)
+}
+
+// detailTexts 返回全部告警详情，用于断言敏感原文没有流入告警。
+func (a *fakeSubmitAlerts) detailTexts() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]string(nil), a.details...)
 }
 
 func (a *fakeSubmitAlerts) kinds() []string {
@@ -416,6 +425,57 @@ func TestRechargeSubmit(t *testing.T) {
 		}
 		if len(alerts.kinds()) == 0 {
 			t.Fatalf("unknown submit must raise an alert")
+		}
+	})
+
+	t.Run("upstream_error_detail_is_sanitized", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		const secret = "PLUS-SECRET-CARDKEY"
+		const email = "buyer@example.com"
+		// 适配器即使把上游原文包进错误，落库留证与告警也只能拿到安全描述。
+		merchant := &fakeSubmitMerchant{err: fmt.Errorf("%w: upstream echo %s / %s", gptcontract.ErrMerchantRejected, secret, email)}
+		gate := &fakeSubmitGate{enabled: true, slot: true}
+		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: secret}}
+		alerts := &fakeSubmitAlerts{}
+		svc := newSubmitService(db, merchant, gate, cards, alerts)
+
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1009, childID: 2009, grant: true, target: true})
+
+		if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptcontract.ErrMerchantRejected) {
+			t.Fatalf("upstream error must surface, got %v", err)
+		}
+		details := alerts.detailTexts()
+		if len(details) == 0 {
+			t.Fatal("unknown submit must raise an alert")
+		}
+		for _, detail := range details {
+			for _, forbidden := range []string{secret, email, "upstream echo"} {
+				if strings.Contains(detail, forbidden) {
+					t.Fatalf("alert detail must not echo upstream content %q, got %q", forbidden, detail)
+				}
+			}
+		}
+		// 事件留证同样不得带原文。
+		var events []gptdomain.Event
+		if err := db.Where("task_id = ?", task.ID).Find(&events).Error; err != nil {
+			t.Fatalf("load events failed: %v", err)
+		}
+		if len(events) == 0 {
+			t.Fatal("manual review must append an event")
+		}
+		for _, event := range events {
+			for _, forbidden := range []string{secret, email, "upstream echo"} {
+				if strings.Contains(event.EvidenceRef, forbidden) {
+					t.Fatalf("event evidence must not echo upstream content %q, got %q", forbidden, event.EvidenceRef)
+				}
+			}
 		}
 	})
 

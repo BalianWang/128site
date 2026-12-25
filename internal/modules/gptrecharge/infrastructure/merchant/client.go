@@ -239,24 +239,76 @@ func (c *Client) post(ctx context.Context, path string, payload any, headers map
 		return nil, fmt.Errorf("%w: %v", gptcontract.ErrMerchantProtocol, err)
 	}
 
+	// code 用指针：缺字段与 null 都不能解码成"成功"。message 故意不解析——上游原文
+	// 可能回显卡密或目标邮箱，任何外发描述只允许类别、数值码与关联号（缺陷 28）。
 	var envelope struct {
-		Code    int             `json:"code"`
-		Message string          `json:"message"`
-		Data    json.RawMessage `json:"data"`
+		Code *int            `json:"code"`
+		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
-		return nil, fmt.Errorf("%w: %v", gptcontract.ErrMerchantProtocol, err)
+		return nil, &gptcontract.MerchantFailure{
+			Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonInvalidJSON,
+			Correlation: merchantCorrelation(resp.Header),
+		}
 	}
 	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+	correlation := merchantCorrelation(resp.Header)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, withRetryAfter(retryAfter,
-			fmt.Errorf("%w: http %d: %s", gptcontract.ErrMerchantProtocol, resp.StatusCode, envelope.Message))
+		code := 0
+		if envelope.Code != nil {
+			code = *envelope.Code
+		}
+		return nil, withRetryAfter(retryAfter, &gptcontract.MerchantFailure{
+			Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonNon2xx,
+			Code: code, Correlation: correlation,
+		})
 	}
-	if envelope.Code != 0 {
-		return nil, withRetryAfter(retryAfter,
-			fmt.Errorf("%w: code %d: %s", gptcontract.ErrMerchantRejected, envelope.Code, envelope.Message))
+	if envelope.Code == nil {
+		return nil, withRetryAfter(retryAfter, &gptcontract.MerchantFailure{
+			Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonMissingCode,
+			Correlation: correlation,
+		})
+	}
+	if *envelope.Code != 0 {
+		return nil, withRetryAfter(retryAfter, &gptcontract.MerchantFailure{
+			Kind: gptcontract.ErrMerchantRejected, Reason: gptcontract.MerchantReasonRejected,
+			Code: *envelope.Code, Correlation: correlation,
+		})
+	}
+	if len(bytes.TrimSpace(envelope.Data)) == 0 || string(bytes.TrimSpace(envelope.Data)) == "null" {
+		return nil, withRetryAfter(retryAfter, &gptcontract.MerchantFailure{
+			Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonEmptyData,
+			Correlation: correlation,
+		})
 	}
 	return envelope.Data, nil
+}
+
+// merchantCorrelation 从上游响应头提取关联号：只接受白名单头部，且值必须落在
+// [A-Za-z0-9._:-] 与 1..64 长度内，否则丢弃，避免把任意回显内容带进日志。
+func merchantCorrelation(header http.Header) string {
+	for _, name := range []string{"X-Request-Id", "X-Trace-Id", "X-Correlation-Id", "Request-Id"} {
+		value := strings.TrimSpace(header.Get(name))
+		if value == "" || len(value) > 64 {
+			continue
+		}
+		safe := true
+		for _, r := range value {
+			switch {
+			case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			case r == '.', r == '_', r == '-', r == ':':
+			default:
+				safe = false
+			}
+			if !safe {
+				break
+			}
+		}
+		if safe {
+			return value
+		}
+	}
+	return ""
 }
 
 // parseRetryAfter 解析 Retry-After 头：支持秒数整数与 HTTP 日期；无法解析返回 0。

@@ -5,7 +5,9 @@ package application
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +33,7 @@ func (f *fakeBatchPoller) ApplyResults(_ context.Context, expected []gptcontract
 type fakeBatchMerchant struct {
 	results []gptcontract.Result
 	queried []string
+	err     error
 }
 
 func (f *fakeBatchMerchant) VerifyGrant(context.Context, string) (gptcontract.Grant, error) {
@@ -43,6 +46,9 @@ func (f *fakeBatchMerchant) Create(context.Context, gptcontract.CreateInput) (gp
 
 func (f *fakeBatchMerchant) Query(_ context.Context, ids []string) ([]gptcontract.Result, error) {
 	f.queried = append(f.queried, ids...)
+	if f.err != nil {
+		return nil, f.err
+	}
 	return f.results, nil
 }
 
@@ -59,10 +65,14 @@ func (f *batchQueryStore) ScheduleNextAction(id uint, _ uint64, _, _ time.Time) 
 }
 
 // fakeReconcileAlerts 记录编排层告警。
-type fakeReconcileAlerts struct{ kinds []string }
+type fakeReconcileAlerts struct {
+	kinds   []string
+	details []string
+}
 
-func (f *fakeReconcileAlerts) AlertRecharge(kind string, _ uint, _ int, _ string) {
+func (f *fakeReconcileAlerts) AlertRecharge(kind string, _ uint, _ int, detail string) {
 	f.kinds = append(f.kinds, kind)
+	f.details = append(f.details, detail)
 }
 
 // fakeBatchCoordinator 额度恒可用。
@@ -132,5 +142,49 @@ func TestReviewQueryChunkPassesRequestWhitelist(t *testing.T) {
 	}
 	if len(poller.results) != 1 || len(poller.results[0]) != 1 || poller.results[0][0].UpstreamUUID != "uuid-foreign" {
 		t.Fatalf("results must be forwarded verbatim for whitelist filtering, got %+v", poller.results)
+	}
+}
+
+// TestReviewReconcileAlertDetailIsSanitized 编排层查询失败的告警只能带上游安全描述
+// （类别 + 白名单标签 + 数值码 + 关联号），绝不带上游 message 原文（缺陷 28）。
+func TestReviewReconcileAlertDetailIsSanitized(t *testing.T) {
+	const secret = "PLUS-SECRET-CARDKEY"
+	const email = "buyer@example.com"
+	merchant := &fakeBatchMerchant{err: fmt.Errorf("%w: upstream echo %s / %s", gptcontract.ErrMerchantRejected, secret, email)}
+	alerts := &fakeReconcileAlerts{}
+	svc := &ReconcileService{
+		store:       &batchQueryStore{},
+		coordinator: fakeBatchCoordinator{},
+		merchant:    merchant,
+		poller:      &fakeBatchPoller{},
+		alerts:      alerts,
+		now:         utcNow,
+		rng:         rand.New(rand.NewSource(1)),
+	}
+
+	merchantID := uint(7)
+	uuid := "uuid-A"
+	task := &gptdomain.Task{
+		ID:            43,
+		MerchantID:    &merchantID,
+		UpstreamUUID:  &uuid,
+		Status:        gptdomain.StatusProcessing,
+		AttemptNo:     1,
+		Version:       2,
+		BrowserDigest: "digest-A",
+	}
+	svc.queryChunk(context.Background(), []*gptdomain.Task{task}, time.Now().UTC())
+
+	if len(alerts.kinds) != 1 || alerts.kinds[0] != "reconcile_query_failed" {
+		t.Fatalf("query failure must raise reconcile_query_failed, got %v", alerts.kinds)
+	}
+	detail := alerts.details[0]
+	for _, forbidden := range []string{secret, email, "upstream echo"} {
+		if strings.Contains(detail, forbidden) {
+			t.Fatalf("alert detail must not echo upstream content %q, got %q", forbidden, detail)
+		}
+	}
+	if !strings.Contains(detail, gptcontract.ErrMerchantRejected.Error()) {
+		t.Fatalf("alert detail must keep the safe classification, got %q", detail)
 	}
 }
