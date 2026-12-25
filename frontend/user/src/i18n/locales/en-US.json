@@ -172,6 +172,7 @@
         "description": "Billed monthly, cancel anytime. All three plans share the same delivery and support.",
         "priceTbd": "Price on product page",
         "cta": "Subscribe",
+        "select": "Choose this plan",
         "popular": "Most popular",
         "plus": {
           "name": "PLUS",

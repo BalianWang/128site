@@ -172,6 +172,7 @@
         "description": "按月订阅，随时可停；三档方案共用同一套交付与售后。",
         "priceTbd": "价格见商品页",
         "cta": "订阅",
+        "select": "选择此方案",
         "popular": "最受欢迎",
         "plus": {
           "name": "PLUS",

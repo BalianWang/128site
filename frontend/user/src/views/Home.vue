@@ -137,6 +137,8 @@
           :tagline="plan.tagline"
           :benefits="plan.benefits"
           :popular="plan.popular"
+          :selected="plan.key === selectedPlan"
+          @select="selectedPlan = plan.key"
         />
       </div>
     </section>
@@ -237,6 +239,9 @@ const benefitsOf = (key: string): string[] => {
   const list = tm(key) as unknown
   return Array.isArray(list) ? list.map((_, index) => t(`${key}.${index}`)) : []
 }
+
+/** 订阅方案单选：默认落在「最受欢迎」那一档，点哪张卡就切到哪一档 */
+const selectedPlan = ref('pro20')
 
 const plans = computed(() => [
   { key: 'plus', name: t('home.plans.plus.name'), tagline: t('home.plans.plus.tagline'), benefits: benefitsOf('home.plans.plus.benefits'), popular: false },
