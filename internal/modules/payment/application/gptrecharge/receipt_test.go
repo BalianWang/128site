@@ -349,6 +349,88 @@ func TestEpayRechargeReceipt(t *testing.T) {
 		}
 	})
 
+	t.Run("orphan_child_canceled_parent_pending", func(t *testing.T) {
+		// 存量不一致：子单已取消、父单与任务仍待付。缺收款行不能当成补归属的理由。
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+		attemptID := seedRechargeAttempt(t, db, orderID, channelID, "RGP-CHILD-OFF", constants.PaymentStatusSuccess, nil)
+		if err := db.Model(&orderdomain.Order{}).Where("parent_id = ?", orderID).Update("status", constants.OrderStatusCanceled).Error; err != nil {
+			t.Fatal(err)
+		}
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		if _, err := svc.ApplyRechargeReceipt(context.Background(), receiptEvidence("TP-CHILD-OFF", "RGP-CHILD-OFF", "100.00",
+			paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)); err != nil {
+			t.Fatalf("inconsistent legacy state must be recorded, not error: %v", err)
+		}
+		if got := countTestReceipts(t, db, gptdomain.ReceiptDispositionAttributed); got != 0 {
+			t.Fatalf("attributed receipts=%d, want 0 for canceled child", got)
+		}
+		if task := loadTestTaskByParent(t, db, orderID); task.Status != gptdomain.StatusPendingPayment {
+			t.Fatalf("task status=%q, want untouched pending_payment", task.Status)
+		}
+		var parent orderdomain.Order
+		if err := db.First(&parent, orderID).Error; err != nil {
+			t.Fatal(err)
+		}
+		if parent.Status != constants.OrderStatusPendingPayment {
+			t.Fatalf("parent status=%q, want untouched pending_payment", parent.Status)
+		}
+		// 子单取消属"存量不一致"，落冻结待核而不是闭单已付。
+		assertPaymentException(t, db, attemptID, constants.PaymentExceptionRechargeFrozen)
+	})
+
+	t.Run("orphan_parent_paid_is_not_replayed", func(t *testing.T) {
+		// 父子单已付、任务已推进，但收款行缺失：只留待核，不得二次推进/二次履约。
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+		paidAttempt := seedRechargeAttempt(t, db, orderID, channelID, "RGP-PAID", constants.PaymentStatusSuccess, nil)
+		paidAt := time.Now().Add(-time.Minute).UTC()
+		if err := db.Model(&orderdomain.Order{}).Where("id = ?", orderID).
+			Updates(map[string]any{"status": constants.OrderStatusPaid, "paid_at": paidAt}).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Model(&gptdomain.Task{}).Where("parent_order_id = ?", orderID).
+			Update("status", gptdomain.StatusAwaitingAuth).Error; err != nil {
+			t.Fatal(err)
+		}
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		if _, err := svc.ApplyRechargeReceipt(context.Background(), receiptEvidence("TP-PAID", "RGP-PAID", "100.00",
+			paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)); err != nil {
+			t.Fatalf("paid parent must be recorded, not error: %v", err)
+		}
+		if got := countTestReceipts(t, db, gptdomain.ReceiptDispositionAttributed); got != 0 {
+			t.Fatalf("attributed receipts=%d, want 0 for already paid parent", got)
+		}
+		if task := loadTestTaskByParent(t, db, orderID); task.Status != gptdomain.StatusAwaitingAuth {
+			t.Fatalf("task status=%q, want awaiting_auth preserved", task.Status)
+		}
+		assertPaymentException(t, db, paidAttempt, constants.PaymentExceptionRechargeDuplicate)
+	})
+
+	t.Run("orphan_after_other_trade_attributed", func(t *testing.T) {
+		// 另一条流水已完成归属并推进任务，本笔第二笔成功尝试只能留待核。
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+		seedRechargeAttempt(t, db, orderID, channelID, "RGP-A1", constants.PaymentStatusPending, nil)
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, nil)
+		if _, err := svc.ApplyRechargeReceipt(context.Background(), receiptEvidence("TP-A1", "RGP-A1", "100.00",
+			paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)); err != nil {
+			t.Fatalf("first trade failed: %v", err)
+		}
+		second := seedRechargeAttempt(t, db, orderID, channelID, "RGP-A2", constants.PaymentStatusSuccess, nil)
+		if _, err := svc.ApplyRechargeReceipt(context.Background(), receiptEvidence("TP-A2", "RGP-A2", "100.00",
+			paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)); err != nil {
+			t.Fatalf("second trade must be recorded: %v", err)
+		}
+		if got := countTestReceipts(t, db, gptdomain.ReceiptDispositionAttributed); got != 1 {
+			t.Fatalf("attributed receipts=%d, want exactly the first trade", got)
+		}
+		assertPaymentException(t, db, second, constants.PaymentExceptionRechargeDuplicate)
+	})
+
 	t.Run("second_trade_no_independent_exception", func(t *testing.T) {
 		db := setupRechargePaymentDB(t)
 		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})

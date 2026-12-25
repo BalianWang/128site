@@ -560,6 +560,22 @@ func (s *Service) applyReceiptInTx(
 				}
 			}
 			if !hasAttributed {
+				// 补归属也必须核父子单与任务的当前资格（缺陷 N02）：父单已取消 / 已付、
+				// 子单或任务不在待付，都是不一致的存量状态，只能留待核证据，不能借
+				// "缺收款行"把已关闭的订单改回已付、再把任务推进到待授权。
+				switch {
+				case parent.Status == constants.OrderStatusCanceled || task.Status == gptdomain.StatusClosed:
+					return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
+						evidence, amount, currency, constants.PaymentExceptionClosedOrderSucceeded, true, false, existing)
+				case parent.Status == constants.OrderStatusPaid || parent.PaidAt != nil:
+					return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
+						evidence, amount, currency, constants.PaymentExceptionRechargeDuplicate, true, false, existing)
+				case parent.Status != constants.OrderStatusPendingPayment ||
+					lockedChild.Status != constants.OrderStatusPendingPayment ||
+					task.Status != gptdomain.StatusPendingPayment:
+					return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
+						evidence, amount, currency, constants.PaymentExceptionRechargeFrozen, false, false, existing)
+				}
 				// 补归属与正常归属同一套资格检查：已被替代的尝试、金额不等于本笔应付
 				// 快照、原交易号被改成另一条流水，一律只留异常证据、不推进任务。
 				if lockedPayment.SupersededAt != nil {
