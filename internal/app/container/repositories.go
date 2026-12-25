@@ -48,6 +48,10 @@ func (c *Container) initRepositories() error {
 	if _, err := orderStore.BackfillGuestCredentialHashes(); err != nil {
 		return fmt.Errorf("backfill guest order credentials: %w", err)
 	}
+	// 订单事务内创建充值任务时改用充值密钥，与读取侧（找回/后台解密）保持一致（缺陷 09）。
+	if factory := c.RechargeTxStoreFactory(); factory != nil {
+		orderStore = orderStore.WithRechargeTxStore(factory)
+	}
 	c.OrderStore = orderStore
 	c.PaymentStore = paymentgormstore.New(db, c.Config.App.SecretKey)
 	c.PaymentChannelStore = paymentgormstore.NewChannelStore(db)

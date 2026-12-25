@@ -119,6 +119,11 @@ func setupRechargeContainerCompliance(t *testing.T, acknowledgeCompliance bool) 
 	// 构造卡密策略，晚于构造再改配置不会回溯（生产同理，配置在启动前完整加载）。
 	cfg.GptRecharge.CardSecretKey = "card-encrypt-key-30356"
 	cfg.GptRecharge.CardSecretFingerprintKey = "card-fingerprint-key-30356"
+	// 联系方式加密/索引密钥同理必须在容器构造前就位：订单存储在 initRepositories 时
+	// 就绑定充值事务仓储工厂，晚于构造再改配置会让事务内写侧退回访客凭据密钥（缺陷 09）。
+	cfg.GptRecharge.AESSecret = "integration-aes-secret-0123456789abcdef01234567"
+	cfg.GptRecharge.ContactIndexSecret = "integration-index-secret-0123456789abcdef01"
+	cfg.GptRecharge.RecoveryCodeSecret = "integration-recovery-secret-0123456789abcdef"
 	c, err := container.NewContainer(cfg)
 	require.NoError(t, err)
 
@@ -129,9 +134,6 @@ func setupRechargeContainerCompliance(t *testing.T, acknowledgeCompliance bool) 
 	c.Config.GptRecharge.MerchantBaseURL = "https://pay.example.com"
 	c.Config.GptRecharge.MerchantAPIKey = "test-merchant-key"
 	c.Config.GptRecharge.EpayVersion = "v1"
-	c.Config.GptRecharge.AESSecret = "integration-aes-secret-0123456789abcdef01234567"
-	c.Config.GptRecharge.ContactIndexSecret = "integration-index-secret-0123456789abcdef01"
-	c.Config.GptRecharge.RecoveryCodeSecret = "integration-recovery-secret-0123456789abcdef"
 	c.PaymentProviderRegistry.Register(constants.PaymentProviderEpay, "", fakeRechargeVerifier{})
 	require.NoError(t, gptrechargebootstrap.Assemble(c))
 

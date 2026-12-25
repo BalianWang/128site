@@ -63,10 +63,8 @@ func Assemble(c *container.Container) error {
 		return blocker
 	}
 	// 验款器已在 assemblyBlocker 内做非空断言；装配处不再持有额外引用。
-	store := gptgormstore.NewWithKeys(gormdb.DB, gptgormstore.Keys{
-		AESSecret:   cfg.AESSecret,
-		IndexSecret: cfg.ContactIndexSecret,
-	})
+	// 密钥只从容器取一次：写侧（订单事务）与读侧必须是同一组（缺陷 09）。
+	store := gptgormstore.NewWithKeys(gormdb.DB, c.GptRechargeStoreKeys())
 
 	coordinator := gptqueue.NewCoordinator(gptqueue.CoordinatorConfig{
 		Client:       c.QueueClient,

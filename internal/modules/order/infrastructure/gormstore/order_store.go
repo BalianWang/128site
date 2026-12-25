@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	userdomain "github.com/dujiao-next/internal/modules/identity/user/domain"
 	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
@@ -25,6 +26,10 @@ import (
 type Store struct {
 	db                    *gorm.DB
 	guestCredentialSecret []byte
+	// rechargeTxStore 是充值任务仓储的事务内工厂。充值任务落了需要跨域找回/解密的
+	// 密文字段（联系方式密文与索引），必须与读取侧使用同一组密钥；留空时按访客凭据
+	// 密钥构造，仅用于没有充值配置的测试装配。
+	rechargeTxStore func(*gorm.DB) gptcontract.Store
 }
 
 var _ ordercontract.Store = (*Store)(nil)
@@ -38,6 +43,14 @@ func New(db *gorm.DB, guestCredentialSecret string) *Store {
 		panic("order store: guest credential secret is required")
 	}
 	return &Store{db: db, guestCredentialSecret: []byte(secret)}
+}
+
+// WithRechargeTxStore 绑定充值任务仓储的事务内工厂，使订单事务内写入的充值任务
+// 与读取侧（找回、后台解密）共用同一组密钥。返回副本，可安全链式使用。
+func (r *Store) WithRechargeTxStore(factory func(*gorm.DB) gptcontract.Store) *Store {
+	clone := *r
+	clone.rechargeTxStore = factory
+	return &clone
 }
 
 func (r *Store) withChildren(query *gorm.DB) *gorm.DB {

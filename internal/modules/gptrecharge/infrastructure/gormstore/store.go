@@ -23,6 +23,12 @@ type Keys struct {
 	IndexSecret string
 }
 
+// Configured 报告两把密钥是否都已配置。缺任一把时仓储无法写入联系方式字段，
+// 装配方据此决定是否把充值仓储接入订单事务（缺陷 09）。
+func (k Keys) Configured() bool {
+	return strings.TrimSpace(k.AESSecret) != "" && strings.TrimSpace(k.IndexSecret) != ""
+}
+
 // Store 是充值领域持久化端口的 GORM 实现。
 type Store struct {
 	db       *gorm.DB

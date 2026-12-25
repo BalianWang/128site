@@ -32,6 +32,7 @@ import (
 type transaction struct {
 	db                    *gorm.DB
 	guestCredentialSecret []byte
+	rechargeTxStore       func(*gorm.DB) gptcontract.Store
 }
 
 var _ ordercontract.Transaction = transaction{}
@@ -57,7 +58,7 @@ func useTransaction(tx *gorm.DB, guestCredentialSecret []byte) ordercontract.Tra
 }
 
 func (tx transaction) Orders() ordercontract.Store {
-	return &Store{db: tx.db, guestCredentialSecret: tx.guestCredentialSecret}
+	return &Store{db: tx.db, guestCredentialSecret: tx.guestCredentialSecret, rechargeTxStore: tx.rechargeTxStore}
 }
 
 func (tx transaction) Products() productcontract.Repository {
@@ -78,7 +79,12 @@ func (tx transaction) RechargeSecrets() cardsecretcontract.RechargeRepository {
 }
 
 // Recharge 返回绑定同一事务的充值任务仓储。
+// 装配了工厂时使用读取侧同一组密钥，避免"写用访客凭据密钥、读用充值密钥"导致
+// 联系方式索引与密文在找回/后台解密时全部失配（缺陷 09）。
 func (tx transaction) Recharge() gptcontract.Store {
+	if tx.rechargeTxStore != nil {
+		return tx.rechargeTxStore(tx.db)
+	}
 	return gptgormstore.New(tx.db, string(tx.guestCredentialSecret))
 }
 
@@ -129,6 +135,6 @@ func (s *Store) WithinTransaction(fn func(ordercontract.Transaction) error) erro
 		return nil
 	}
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		return fn(useTransaction(tx, s.guestCredentialSecret))
+		return fn(transaction{db: tx, guestCredentialSecret: s.guestCredentialSecret, rechargeTxStore: s.rechargeTxStore})
 	})
 }
