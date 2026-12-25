@@ -54,7 +54,7 @@ func NewService(opts Options) *Service {
 	requireNonNil(opts.Store, "store")
 	now := opts.Now
 	if now == nil {
-		now = time.Now().UTC
+		now = utcNow
 	}
 	aesSecret := strings.TrimSpace(firstNonEmpty(opts.AESSecret, opts.Secret))
 	indexSecret := strings.TrimSpace(firstNonEmpty(opts.IndexSecret, opts.Secret))
@@ -317,3 +317,7 @@ func (s *Service) contactIndex(contact string) string {
 func hmacEqual(a, b string) bool {
 	return hmac.Equal([]byte(a), []byte(b))
 }
+
+// utcNow 每次调用都重新取当前 UTC 时间。`time.Now().UTC` 是**方法值**，绑定在求值时
+// 的那一刻：把它当默认时钟注入，会让长时间运行的进程一直用"构造瞬间"的时间。
+func utcNow() time.Time { return time.Now().UTC() }

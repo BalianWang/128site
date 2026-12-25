@@ -71,7 +71,7 @@ func NewSubmitService(opts SubmitOptions) *SubmitService {
 	requireNonNil(opts.Merchant, "merchant")
 	now := opts.Now
 	if now == nil {
-		now = time.Now().UTC
+		now = utcNow
 	}
 	aesSecret := strings.TrimSpace(firstNonEmpty(opts.AESSecret, opts.Secret))
 	indexSecret := strings.TrimSpace(firstNonEmpty(opts.IndexSecret, opts.Secret))

@@ -60,7 +60,7 @@ func NewAuthorizeService(opts AuthorizeOptions) *AuthorizeService {
 	requireNonNil(opts.Merchant, "merchant")
 	now := opts.Now
 	if now == nil {
-		now = time.Now().UTC
+		now = utcNow
 	}
 	ttl := opts.ChallengeTTL
 	if ttl <= 0 {

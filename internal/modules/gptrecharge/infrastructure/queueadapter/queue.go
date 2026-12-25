@@ -89,7 +89,7 @@ func NewCoordinator(cfg CoordinatorConfig) *Coordinator {
 		queueName:         queueName,
 		budget:            budget,
 		window:            window,
-		now:               time.Now().UTC,
+		now:               utcNow,
 	}
 }
 
@@ -222,3 +222,7 @@ func (c *Coordinator) rateKey(egress string) string {
 func (c *Coordinator) heartbeatKey() string {
 	return fmt.Sprintf("gpt:heartbeat:%s:%s", c.env, c.queueName)
 }
+
+// utcNow 每次调用都重新取当前 UTC 时间。`time.Now().UTC` 是**方法值**，绑定在求值时
+// 的那一刻：把它当默认时钟注入，会让长时间运行的进程一直用"构造瞬间"的时间。
+func utcNow() time.Time { return time.Now().UTC() }

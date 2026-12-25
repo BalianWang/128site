@@ -90,7 +90,7 @@ func NewReconcileService(opts ReconcileOptions) *ReconcileService {
 	requireNonNil(opts.Coordinator, "coordinator")
 	now := opts.Now
 	if now == nil {
-		now = time.Now().UTC
+		now = utcNow
 	}
 	return &ReconcileService{
 		store:       opts.Store,

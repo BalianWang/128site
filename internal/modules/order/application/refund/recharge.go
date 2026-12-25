@@ -61,7 +61,7 @@ type RechargeRefundService struct {
 func NewRechargeRefundService(opts RechargeRefundOptions) *RechargeRefundService {
 	now := opts.Now
 	if now == nil {
-		now = time.Now().UTC
+		now = utcNow
 	}
 	return &RechargeRefundService{
 		orderStore: opts.OrderStore,
@@ -820,3 +820,7 @@ func sameChannelRefundNo(receipt *gptdomain.Receipt, proof gptcontract.RefundPro
 	}
 	return strings.TrimSpace(*proof.ChannelRefundNo) == strings.TrimSpace(*receipt.ChannelRefundNo)
 }
+
+// utcNow 每次调用都重新取当前 UTC 时间。`time.Now().UTC` 是**方法值**，绑定在求值时
+// 的那一刻：把它当默认时钟注入，会让长时间运行的进程一直用"构造瞬间"的时间。
+func utcNow() time.Time { return time.Now().UTC() }

@@ -62,7 +62,7 @@ func NewPollService(opts PollOptions) *PollService {
 	requireNonNil(opts.Merchant, "merchant")
 	now := opts.Now
 	if now == nil {
-		now = time.Now
+		now = utcNow
 	}
 	return &PollService{
 		store:    opts.Store,
