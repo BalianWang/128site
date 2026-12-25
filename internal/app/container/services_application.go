@@ -16,6 +16,7 @@ import (
 	adproxyapp "github.com/dujiao-next/internal/modules/adproxy/application"
 	adproxygateway "github.com/dujiao-next/internal/modules/adproxy/infrastructure/adgateway"
 	cardsecretapp "github.com/dujiao-next/internal/modules/cardsecret/application"
+	cardsecretrecharge "github.com/dujiao-next/internal/modules/cardsecret/application/recharge"
 	cartapp "github.com/dujiao-next/internal/modules/cart/application"
 	categoryapp "github.com/dujiao-next/internal/modules/catalog/category/application"
 	contentapp "github.com/dujiao-next/internal/modules/content/application"
@@ -139,12 +140,15 @@ func (c *Container) initApplicationServices() {
 		DefaultEmailConfig:    c.Config.Email,
 		ExternalIdentityStore: c.ExternalIdentityStore,
 	})
+	// 内部卡密策略（缺陷 08）：加密密钥与指纹密钥独立于联系方式密钥，密钥缺失时
+	// 不构造策略——导入内部卡一律拒绝，装配层据此拒绝开售，不静默存明文。
 	c.CardSecretService = cardsecretapp.NewService(cardsecretapp.ServiceOptions{
-		Secrets:      c.CardSecretRepo,
-		Batches:      c.CardSecretBatchRepo,
-		Transactions: c.CardSecretRepo,
-		Products:     c.ProductRepo,
-		ProductSKUs:  c.ProductSKURepo,
+		Secrets:        c.CardSecretRepo,
+		Batches:        c.CardSecretBatchRepo,
+		Transactions:   c.CardSecretRepo,
+		Products:       c.ProductRepo,
+		ProductSKUs:    c.ProductSKURepo,
+		RechargePolicy: c.rechargeCardSecretPolicy(),
 	})
 	c.GiftCardService = giftcardapp.NewService(giftcardapp.Options{
 		Repo:     c.GiftCardRepo,
@@ -157,6 +161,29 @@ func (c *Container) initApplicationServices() {
 	c.ContentBannerService = contentapp.NewBannerService(
 		gormstore.NewBannerStore(gormdb.DB),
 		contentapp.SystemClock{},
+	)
+}
+
+// CardSecretPolicy 暴露给装配层的内部卡密策略；未配置密钥时为 nil。
+func (c *Container) CardSecretPolicy() *cardsecretrecharge.Policy {
+	return c.rechargeCardSecretPolicy()
+}
+
+// rechargeCardSecretPolicy 由 gpt_recharge 的专用密钥构造内部卡密策略。
+// 注入时机早于总开关生效（容器构造先于装配判定），因此只看密钥本身；密钥缺失或
+// 与联系方式密钥同源时返回 nil，调用方必须按"不可用"处理，不得回落到明文。
+func (c *Container) rechargeCardSecretPolicy() *cardsecretrecharge.Policy {
+	if c == nil || c.Config == nil {
+		return nil
+	}
+	if msg := c.Config.GptRecharge.ValidateCardSecretKeys(); msg != "" {
+		logger.Errorw("provider_init_card_secret_policy_unavailable", "reason", msg)
+		return nil
+	}
+	return cardsecretrecharge.NewPolicy(
+		c.Config.GptRecharge.CardSecretKey,
+		c.Config.GptRecharge.CardSecretFingerprintKey,
+		c.Config.GptRecharge.CardSecretKeyVersion,
 	)
 }
 

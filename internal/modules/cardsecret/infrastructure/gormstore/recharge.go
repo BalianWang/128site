@@ -114,7 +114,8 @@ func (r *RechargeStore) ListReservedByChildOrderID(childID uint) ([]cardsecretdo
 		return nil, nil
 	}
 	var items []cardsecretdomain.Secret
-	err := r.db.Where("order_id = ? AND purpose = ? AND status = ? AND deleted_at IS NULL",
+	// 隔离卡一律不得分配：即使曾被占用到某个子单，读取预留卡时也必须排除（缺陷 08）。
+	err := r.db.Where("order_id = ? AND purpose = ? AND status = ? AND quarantined_at IS NULL AND deleted_at IS NULL",
 		childID, cardsecretdomain.PurposeRecharge, cardsecretdomain.StatusReserved).
 		Order("id asc").Find(&items).Error
 	return items, err

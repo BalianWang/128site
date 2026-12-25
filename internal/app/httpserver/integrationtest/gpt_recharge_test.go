@@ -20,6 +20,7 @@ import (
 	"github.com/dujiao-next/internal/config"
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
+	cardsecretapp "github.com/dujiao-next/internal/modules/cardsecret/application"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	complianceapp "github.com/dujiao-next/internal/modules/compliance/application"
@@ -114,6 +115,10 @@ func setupRechargeContainerCompliance(t *testing.T, acknowledgeCompliance bool) 
 	cfg.App.SecretKey = "integration-test-secret-key-with-32-bytes-long"
 	cfg.JWT.SecretKey = "integration-test-jwt-secret-key-with-32-bytes-long"
 	cfg.Web.AdminPath = "/admin"
+	// 内部卡密密钥必须在容器构造前就位：CardSecretService 在 initServices 时按配置
+	// 构造卡密策略，晚于构造再改配置不会回溯（生产同理，配置在启动前完整加载）。
+	cfg.GptRecharge.CardSecretKey = "card-encrypt-key-30356"
+	cfg.GptRecharge.CardSecretFingerprintKey = "card-fingerprint-key-30356"
 	c, err := container.NewContainer(cfg)
 	require.NoError(t, err)
 
@@ -392,6 +397,8 @@ func TestRechargeStartupValidation(t *testing.T) {
 	base.Config.GptRecharge.AESSecret = "aes-secret-0123456789abcdef0123456789"
 	base.Config.GptRecharge.ContactIndexSecret = "index-secret-0123456789abcdef0123456789"
 	base.Config.GptRecharge.RecoveryCodeSecret = "recovery-secret-0123456789abcdef0123"
+	base.Config.GptRecharge.CardSecretKey = "card-encrypt-key-35578"
+	base.Config.GptRecharge.CardSecretFingerprintKey = "card-fingerprint-key-35578"
 
 	// 未启用：直接返回，不做校验
 	disabled := &container.Container{Config: &config.Config{}}
@@ -403,6 +410,8 @@ func TestRechargeStartupValidation(t *testing.T) {
 	shared.Config.GptRecharge.AESSecret = "same-secret-0123456789abcdef01234567"
 	shared.Config.GptRecharge.ContactIndexSecret = "same-secret-0123456789abcdef01234567"
 	shared.Config.GptRecharge.RecoveryCodeSecret = "same-secret-0123456789abcdef01234567"
+	shared.Config.GptRecharge.CardSecretKey = "card-encrypt-key-54503"
+	shared.Config.GptRecharge.CardSecretFingerprintKey = "card-fingerprint-key-54503"
 	require.Error(t, gptrechargebootstrap.Assemble(shared))
 
 	// 缺商户标识：拒绝
@@ -607,6 +616,8 @@ func TestRechargeCheckoutThroughRealContainer(t *testing.T) {
 	cfg.GptRecharge.AESSecret = "integration-aes-secret-0123456789abcdef01234567"
 	cfg.GptRecharge.ContactIndexSecret = "integration-index-secret-0123456789abcdef01"
 	cfg.GptRecharge.RecoveryCodeSecret = "integration-recovery-secret-0123456789abcdef"
+	cfg.GptRecharge.CardSecretKey = "card-encrypt-key-49063"
+	cfg.GptRecharge.CardSecretFingerprintKey = "card-fingerprint-key-49063"
 
 	c, err := container.NewContainer(cfg)
 	require.NoError(t, err)
@@ -736,6 +747,8 @@ func TestRechargeSaleOffKeepsExistingCapability(t *testing.T) {
 	cfg.GptRecharge.AESSecret = "recharge-aes-secret-value"
 	cfg.GptRecharge.ContactIndexSecret = "recharge-index-secret-value"
 	cfg.GptRecharge.RecoveryCodeSecret = "recharge-recovery-secret-value"
+	cfg.GptRecharge.CardSecretKey = "card-encrypt-key-09205"
+	cfg.GptRecharge.CardSecretFingerprintKey = "card-fingerprint-key-09205"
 	cfg.GptRecharge.MerchantBaseURL = "https://merchant.example.com"
 	cfg.GptRecharge.MerchantAPIKey = "merchant-api-key"
 	cfg.GptRecharge.EpayVersion = "v1"
@@ -785,6 +798,8 @@ func TestRechargeRealAssemblyBlocksSaleWithoutAuthorizationContract(t *testing.T
 	cfg.GptRecharge.AESSecret = "recharge-aes-secret-value"
 	cfg.GptRecharge.ContactIndexSecret = "recharge-index-secret-value"
 	cfg.GptRecharge.RecoveryCodeSecret = "recharge-recovery-secret-value"
+	cfg.GptRecharge.CardSecretKey = "card-encrypt-key-09205"
+	cfg.GptRecharge.CardSecretFingerprintKey = "card-fingerprint-key-09205"
 	cfg.GptRecharge.MerchantBaseURL = "https://merchant.example.com"
 	cfg.GptRecharge.MerchantAPIKey = "merchant-api-key"
 	cfg.GptRecharge.EpayVersion = "v1"
@@ -915,6 +930,8 @@ func TestRechargePayThroughRealContainerUsesSingleAttempt(t *testing.T) {
 	cfg.GptRecharge.AESSecret = "integration-aes-secret-0123456789abcdef01234567"
 	cfg.GptRecharge.ContactIndexSecret = "integration-index-secret-0123456789abcdef01"
 	cfg.GptRecharge.RecoveryCodeSecret = "integration-recovery-secret-0123456789abcdef"
+	cfg.GptRecharge.CardSecretKey = "card-encrypt-key-49063"
+	cfg.GptRecharge.CardSecretFingerprintKey = "card-fingerprint-key-49063"
 
 	c, err := container.NewContainer(cfg)
 	require.NoError(t, err)
@@ -1143,6 +1160,8 @@ func TestRechargeRecheckUsesChannelGatewayConfig(t *testing.T) {
 	cfg.GptRecharge.AESSecret = "integration-aes-secret-0123456789abcdef01234567"
 	cfg.GptRecharge.ContactIndexSecret = "integration-index-secret-0123456789abcdef01"
 	cfg.GptRecharge.RecoveryCodeSecret = "integration-recovery-secret-0123456789abcdef"
+	cfg.GptRecharge.CardSecretKey = "card-encrypt-key-49063"
+	cfg.GptRecharge.CardSecretFingerprintKey = "card-fingerprint-key-49063"
 
 	c, err := container.NewContainer(cfg)
 	require.NoError(t, err)
@@ -1250,4 +1269,50 @@ func TestRechargeRecheckUsesChannelGatewayConfig(t *testing.T) {
 		_, has := reloaded.ProviderPayload[key]
 		require.False(t, has, "支付尝试快照不得保存 %s", key)
 	}
+}
+
+// TestRechargeCardSecretImportThroughRealContainer 守住缺陷 08 的装配侧：
+// 真实容器必须把 gpt_recharge 的专用加密/指纹密钥注入卡密服务，
+// 内部卡才能按策略加密入库；否则导入一律被拒（原先连卡都进不来）。
+func TestRechargeCardSecretImportThroughRealContainer(t *testing.T) {
+	c := setupRechargeContainer(t)
+
+	product := productdomain.Product{
+		ID:              1001,
+		Slug:            "gpt-recharge-card-import",
+		TitleJSON:       jsonmap.JSON{"zh": "PLUS"},
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		IsActive:        true,
+	}
+	require.NoError(t, gormdb.DB.Create(&product).Error)
+	sku := productdomain.ProductSKU{
+		ProductID:   1001,
+		SKUCode:     "PLUS",
+		PriceAmount: money.FromDecimal(decimal.NewFromInt(100)),
+		IsActive:    true,
+	}
+	require.NoError(t, gormdb.DB.Create(&sku).Error)
+
+	const plaintext = "PLUS-CONTAINER-0001"
+	batch, created, err := c.CardSecretService.CreateCardSecretBatch(cardsecretapp.CreateCardSecretBatchInput{
+		ProductID: product.ID,
+		SKUID:     sku.ID,
+		Secrets:   []string{plaintext},
+	})
+	require.NoError(t, err, "容器已注入卡密策略，内部卡必须能入库（缺陷 08）")
+	require.NotNil(t, batch)
+	require.Equal(t, 1, created)
+
+	var row cardsecretdomain.Secret
+	require.NoError(t, gormdb.DB.First(&row).Error)
+	require.NotEqual(t, plaintext, row.Secret, "库内必须是密文")
+	require.Equal(t, cardsecretdomain.PurposeRecharge, row.Purpose)
+	require.NotNil(t, row.Fingerprint)
+	require.NotNil(t, row.KeyVersion)
+
+	policy := c.CardSecretPolicy()
+	require.NotNil(t, policy)
+	opened, err := policy.Open(row.Secret)
+	require.NoError(t, err)
+	require.Equal(t, plaintext, opened, "用容器策略必须能解回原码体")
 }

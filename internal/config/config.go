@@ -41,18 +41,24 @@ type Config struct {
 // 三把密钥相互独立、可分别轮换：AES 主密钥加密联系方式密文，联系索引 HMAC 派生
 // 检索索引，找回码 HMAC 派生找回码摘要；三者同源或缺失时启动期拒绝开启充值。
 type GptRechargeConfig struct {
-	Enabled             bool   `mapstructure:"enabled"`
-	ProductID           string `mapstructure:"product_id"`
-	EpayChannelID       uint   `mapstructure:"epay_channel_id"`
-	EpayVersion         string `mapstructure:"epay_version"`
-	MerchantBaseURL     string `mapstructure:"merchant_base_url"`
-	MerchantAPIKey      string `mapstructure:"merchant_api_key"`
-	AESSecret           string `mapstructure:"aes_secret"`
-	ContactIndexSecret  string `mapstructure:"contact_index_secret"`
-	RecoveryCodeSecret  string `mapstructure:"recovery_code_secret"`
-	CSRFSecret          string `mapstructure:"csrf_secret"`
-	ChallengeTTLMinutes int    `mapstructure:"challenge_ttl_minutes"`
-	SubmitAllowed       bool   `mapstructure:"submit_allowed"`
+	Enabled            bool   `mapstructure:"enabled"`
+	ProductID          string `mapstructure:"product_id"`
+	EpayChannelID      uint   `mapstructure:"epay_channel_id"`
+	EpayVersion        string `mapstructure:"epay_version"`
+	MerchantBaseURL    string `mapstructure:"merchant_base_url"`
+	MerchantAPIKey     string `mapstructure:"merchant_api_key"`
+	AESSecret          string `mapstructure:"aes_secret"`
+	ContactIndexSecret string `mapstructure:"contact_index_secret"`
+	RecoveryCodeSecret string `mapstructure:"recovery_code_secret"`
+	// CardSecretKey / CardSecretFingerprintKey 是内部卡密专用的加密密钥与指纹密钥，
+	// 与联系方式、找回码密钥以及卡密库分离：加密密钥随密文版本落库，指纹密钥独立轮换
+	// 不破坏既有去重（设计 §卡密）。缺失时充值装配拒绝开售，导入内部卡一律拒绝。
+	CardSecretKey            string `mapstructure:"card_secret_key"`
+	CardSecretFingerprintKey string `mapstructure:"card_secret_fingerprint_key"`
+	CardSecretKeyVersion     string `mapstructure:"card_secret_key_version"`
+	CSRFSecret               string `mapstructure:"csrf_secret"`
+	ChallengeTTLMinutes      int    `mapstructure:"challenge_ttl_minutes"`
+	SubmitAllowed            bool   `mapstructure:"submit_allowed"`
 }
 
 // CSRFTokenSecret 返回 CSRF 令牌签名密钥；未独立配置时回落到通用应用密钥。
@@ -303,6 +309,10 @@ func (c CORSConfig) WildcardWithCredentials() bool {
 const (
 	ErrGptRechargeKeyMissing = "gpt_recharge: aes_secret / contact_index_secret / recovery_code_secret 均不得为空"
 	ErrGptRechargeKeyShared  = "gpt_recharge: 三把密钥必须相互独立，不得同源复用"
+	// ErrGptRechargeCardSecretKeyMissing 内部卡密密钥缺失。
+	ErrGptRechargeCardSecretKeyMissing = "gpt_recharge: card_secret_key / card_secret_fingerprint_key 均不得为空"
+	// ErrGptRechargeCardSecretKeyShared 内部卡密密钥与指纹密钥或联系方式密钥同源。
+	ErrGptRechargeCardSecretKeyShared = "gpt_recharge: 内部卡密密钥必须与指纹密钥、联系方式密钥相互独立"
 )
 
 // ValidateRechargeSecrets 校验三把充值密钥非空且互不相同；同源或缺失返回错误。
@@ -315,6 +325,33 @@ func (c GptRechargeConfig) ValidateRechargeSecrets() string {
 	}
 	if aes == index || aes == recovery || index == recovery {
 		return ErrGptRechargeKeyShared
+	}
+	return ""
+}
+
+// ValidateCardSecretKeys 校验内部卡密两把密钥非空且互不相同；返回错误文案，空表示通过。
+func (c GptRechargeConfig) ValidateCardSecretKeys() string {
+	encrypt := strings.TrimSpace(c.CardSecretKey)
+	fingerprint := strings.TrimSpace(c.CardSecretFingerprintKey)
+	if encrypt == "" || fingerprint == "" {
+		return ErrGptRechargeCardSecretKeyMissing
+	}
+	if encrypt == fingerprint {
+		return ErrGptRechargeCardSecretKeyShared
+	}
+	// 与联系方式、索引、找回码三把密钥逐一比对：任一复用都会让"分钥部署"名存实亡。
+	others := []string{
+		strings.TrimSpace(c.AESSecret),
+		strings.TrimSpace(c.ContactIndexSecret),
+		strings.TrimSpace(c.RecoveryCodeSecret),
+	}
+	for _, other := range others {
+		if other == "" {
+			continue
+		}
+		if encrypt == other || fingerprint == other {
+			return ErrGptRechargeCardSecretKeyShared
+		}
 	}
 	return ""
 }

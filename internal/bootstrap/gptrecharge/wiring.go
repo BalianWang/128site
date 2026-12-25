@@ -12,6 +12,7 @@ import (
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
 	auditlogapp "github.com/dujiao-next/internal/modules/auditlog/application"
+	cardsecretrecharge "github.com/dujiao-next/internal/modules/cardsecret/application/recharge"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	cardsecretgormstore "github.com/dujiao-next/internal/modules/cardsecret/infrastructure/gormstore"
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
@@ -90,7 +91,11 @@ func Assemble(c *container.Container) error {
 	}
 
 	reader := &orderSnapshotReader{orders: c.OrderStore}
-	cards := &rechargeCards{secrets: cardsecretgormstore.NewRechargeStore(gormdb.DB)}
+	cards := &rechargeCards{
+		secrets: cardsecretgormstore.NewRechargeStore(gormdb.DB),
+		policy:  c.CardSecretPolicy(),
+		orders:  c.OrderStore,
+	}
 	alerts := &alertSink{store: store, orders: c.OrderStore}
 
 	access := gptapplication.NewService(gptapplication.Options{
@@ -205,6 +210,11 @@ func assemblyBlocker(c *container.Container) error {
 		// 验款能力断言：启动期拒绝 nil 且未实现主动查单能力的验款器。
 		return errWiringVerifier
 	}
+	if c.CardSecretPolicy() == nil {
+		// 卡密策略缺失：内部卡无法安全入库（导入一律拒绝），已入库的卡也无法解密外发，
+		// 开售只会在提交边界卡死，因此装配期直接拒绝（缺陷 08）。
+		return errWiringCardSecretPolicy
+	}
 	if c.GptRechargeService == nil || !c.GptRechargeService.PaymentCreatorReady() {
 		// 建单能力断言：没有建单器的收款链路只会在落库 initiated 尝试之后才失败，
 		// 重试也只会返回 processing。开售前必须拒绝装配（缺陷 03）。
@@ -212,6 +222,9 @@ func assemblyBlocker(c *container.Container) error {
 	}
 	return nil
 }
+
+// errWiringCardSecretPolicy 内部卡密策略缺失：加密/指纹密钥未配置或同源。
+var errWiringCardSecretPolicy = errors.New("gpt recharge: card secret policy (encrypt + fingerprint keys) not assembled")
 
 // errWiringPaymentCreator 建单器缺失：充值收款无法生成支付链接。
 var errWiringPaymentCreator = errors.New("gpt recharge: payment creator (recharge creation path) not assembled")
@@ -444,15 +457,41 @@ func catalogCurrency(svc *settingsapp.Service) string {
 }
 
 // rechargeCards 把内部卡密仓储适配为提交边界预留卡读取端口。
+//
+// 内部卡在库里只有密文（缺陷 08）：外发前必须在本边界解密，并用指纹复核解密结果，
+// 同时校验唯一预留、密钥版本与套餐归属；任何一项不成立都拒发，绝不把密文当卡密钥
+// 发给商户（那样正常上游明文回包也永远匹配不上）。
 type rechargeCards struct {
 	secrets interface {
 		ListReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error)
 	}
+	policy *cardsecretrecharge.Policy
+	orders rechargeChildOrderReader
 }
 
+// rechargeChildOrderReader 只读子单（含明细）：套餐归属比对只需要这一条能力。
+type rechargeChildOrderReader interface {
+	GetByID(id uint) (*orderdomain.Order, error)
+}
+
+var (
+	// ErrCardSourceUnavailable 卡密来源或密钥策略未装配。
+	ErrCardSourceUnavailable = errors.New("gpt recharge: card source unavailable")
+	// ErrCardReservationAmbiguous 同一子单存在多张预留卡，无法确定外发哪一张。
+	ErrCardReservationAmbiguous = errors.New("gpt recharge: reserved card is not unique")
+	// ErrCardKeyVersionUnsupported 卡密密钥版本与当前策略不一致（需先轮换旧版本密钥）。
+	ErrCardKeyVersionUnsupported = errors.New("gpt recharge: card secret key version unsupported")
+	// ErrCardKeyUnreadable 卡密密文无法用当前密钥解开。
+	ErrCardKeyUnreadable = errors.New("gpt recharge: card secret cannot be opened")
+	// ErrCardFingerprintMismatch 解密结果与库内指纹不一致（密钥错误或数据被改写）。
+	ErrCardFingerprintMismatch = errors.New("gpt recharge: card secret fingerprint mismatch")
+	// ErrCardPlanMismatch 预留卡的套餐与子单套餐不一致。
+	ErrCardPlanMismatch = errors.New("gpt recharge: reserved card does not belong to the ordered plan")
+)
+
 func (r *rechargeCards) ReservedRechargeCard(childID uint) (gptcontract.ReservedCard, error) {
-	if r == nil || r.secrets == nil {
-		return gptcontract.ReservedCard{}, errors.New("card source unavailable")
+	if r == nil || r.secrets == nil || r.policy == nil || r.orders == nil {
+		return gptcontract.ReservedCard{}, ErrCardSourceUnavailable
 	}
 	secrets, err := r.secrets.ListReservedByChildOrderID(childID)
 	if err != nil {
@@ -461,11 +500,36 @@ func (r *rechargeCards) ReservedRechargeCard(childID uint) (gptcontract.Reserved
 	if len(secrets) == 0 {
 		return gptcontract.ReservedCard{}, nil
 	}
-	first := secrets[0]
+	if len(secrets) > 1 {
+		// 同一子单两张预留卡：无法判定外发哪一张，宁可拒发转人工。
+		return gptcontract.ReservedCard{}, ErrCardReservationAmbiguous
+	}
+	card := secrets[0]
+	if card.Purpose != cardsecretrecharge.Purpose {
+		return gptcontract.ReservedCard{}, ErrCardSourceUnavailable
+	}
+	if card.KeyVersion == nil || strings.TrimSpace(*card.KeyVersion) != r.policy.KeyVersion() {
+		return gptcontract.ReservedCard{}, ErrCardKeyVersionUnsupported
+	}
+	plain, err := r.policy.Open(card.Secret)
+	if err != nil {
+		return gptcontract.ReservedCard{}, ErrCardKeyUnreadable
+	}
+	if card.Fingerprint == nil || r.policy.Fingerprint(plain) != *card.Fingerprint {
+		return gptcontract.ReservedCard{}, ErrCardFingerprintMismatch
+	}
+	// 套餐归属：子单唯一明细的 SKU 必须与预留卡 SKU 一致，跨套餐发卡等于错发。
+	order, err := r.orders.GetByID(childID)
+	if err != nil {
+		return gptcontract.ReservedCard{}, err
+	}
+	if order == nil || len(order.Items) != 1 || order.Items[0].SKUID != card.SKUID {
+		return gptcontract.ReservedCard{}, ErrCardPlanMismatch
+	}
 	return gptcontract.ReservedCard{
-		CardID:  first.ID,
-		SKUID:   first.SKUID,
-		CardKey: first.Secret,
+		CardID:  card.ID,
+		SKUID:   card.SKUID,
+		CardKey: plain,
 	}, nil
 }
 

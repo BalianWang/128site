@@ -52,6 +52,8 @@ func completeRechargeConfig() config.GptRechargeConfig {
 	cfg.AESSecret = "aes-secret-value"
 	cfg.ContactIndexSecret = "index-secret-value"
 	cfg.RecoveryCodeSecret = "recovery-secret-value"
+	cfg.CardSecretKey = "card-encrypt-key-98140"
+	cfg.CardSecretFingerprintKey = "card-fingerprint-key-98140"
 	return cfg
 }
 

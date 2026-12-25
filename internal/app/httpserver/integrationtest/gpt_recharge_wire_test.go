@@ -109,6 +109,8 @@ func wireSetup(t *testing.T) *wireFixture {
 	cfg.GptRecharge.AESSecret = "integration-aes-secret-0123456789abcdef01234567"
 	cfg.GptRecharge.ContactIndexSecret = "integration-index-secret-0123456789abcdef01"
 	cfg.GptRecharge.RecoveryCodeSecret = "integration-recovery-secret-0123456789abcdef"
+	cfg.GptRecharge.CardSecretKey = "card-encrypt-key-49063"
+	cfg.GptRecharge.CardSecretFingerprintKey = "card-fingerprint-key-49063"
 
 	c, err := container.NewContainer(cfg)
 	require.NoError(t, err)
