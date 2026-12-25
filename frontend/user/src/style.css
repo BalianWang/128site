@@ -91,9 +91,13 @@
   --ui-text-primary: #1d1d1f;
   --ui-text-secondary: #424245;
   --ui-text-muted: #6e6e73;
+  /* 缺省disabled 文本色：与今天 disabled 按钮的观感一致（新增令牌，不改既有值） */
+  --ui-text-disabled: #8e8e93;
   --ui-text-on-accent: #ffffff;
   --ui-border: rgba(0, 0, 0, 0.12);
   --ui-border-strong: rgba(0, 0, 0, 0.2);
+  /* 控件描边：输入框 / outline 按钮需要 3:1 对比度的边框色（新增令牌） */
+  --ui-border-control: rgba(0, 0, 0, 0.12);
   --ui-accent: #0071e3;
   --ui-accent-hover: #0067d2;
   --ui-accent-soft: rgba(0, 113, 227, 0.14);
@@ -172,9 +176,11 @@
   --ui-text-primary: #f5f5f7;
   --ui-text-secondary: #d2d2d7;
   --ui-text-muted: #8e8e93;
+  --ui-text-disabled: #6e6e73;
   --ui-text-on-accent: #f5f5f7;
   --ui-border: rgba(255, 255, 255, 0.14);
   --ui-border-strong: rgba(255, 255, 255, 0.24);
+  --ui-border-control: rgba(255, 255, 255, 0.14);
   --ui-accent: #0a84ff;
   --ui-accent-hover: #409cff;
   --ui-accent-soft: rgba(10, 132, 255, 0.24);
@@ -203,6 +209,124 @@
   --ui-price-promotion: #f87171;
   --ui-price-original: #8e8e93;
 }
+
+/* === editorial:light:begin ===
+   classic「Editorial」皮肤 · 亮色。只在此块内定义新值，:root 不动。
+   vault / atelier 生效时 body 带 .vault-tokens / .atelier-tokens，本块自动失效。 */
+body:not(.vault-tokens):not(.atelier-tokens) {
+  --ui-bg-page: #ffffff;
+  --ui-bg-elevated: #ffffff;
+  --ui-bg-soft: #f1f1f1;
+  --ui-bg-muted: #e9e9ea;
+  --ui-bg-overlay: rgba(255, 255, 255, 0.8);
+  --ui-bg-overlay-strong: rgba(255, 255, 255, 0.92);
+  --ui-text-primary: #111114;
+  --ui-text-secondary: #333333;
+  --ui-text-muted: #6b6b73;
+  --ui-text-disabled: #a1a1aa;
+  --ui-text-on-accent: #ffffff;
+  --ui-border: #e5e7eb;
+  --ui-border-strong: #d4d4d8;
+  --ui-border-control: #8e8e96;
+  --ui-accent: #111114;
+  --ui-accent-hover: #2b2b30;
+  --ui-accent-soft: #f1f1f1;
+  --ui-focus-ring: #3b82f6;
+  --ui-success: #067647;
+  --ui-success-soft: rgba(6, 118, 71, 0.1);
+  --ui-warning: #b54708;
+  --ui-warning-soft: rgba(181, 71, 8, 0.1);
+  --ui-danger: #b42318;
+  --ui-danger-soft: rgba(180, 35, 24, 0.1);
+  --ui-info: #175cd3;
+  --ui-info-soft: rgba(23, 92, 211, 0.1);
+  --ui-accent-warm: #c93b00;
+  --ui-accent-warm-hover: #a83200;
+  --ui-accent-warm-soft: rgba(201, 59, 0, 0.12);
+  --ui-price-primary: #111114;
+  --ui-price-promotion: #c93b00;
+  --ui-price-original: #6b6b73;
+  --ui-art-marigold: #ffea8f;
+  --ui-art-honey: #ffe15b;
+  --ui-art-coral: #ff9365;
+  --ui-art-ember: #c93b00;
+  --ui-art-plum: #8a3a6f;
+
+  /* 几何：卡片 6px、浮层 28px、阴影压平（弹窗/抽屉在 unlayered 段重建 28px） */
+  --ui-radius-sm: 6px;
+  --ui-radius-md: 6px;
+  --ui-radius-lg: 6px;
+  --ui-radius-xl: 28px;
+  --ui-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --ui-shadow-2: 0 4px 6px rgba(0, 0, 0, 0.02), 0 0 2px rgba(0, 0, 0, 0.05);
+  --ui-shadow-3: 0 12px 28px -12px rgba(0, 0, 0, 0.18);
+  --ui-shadow-soft: 0 4px 6px rgba(0, 0, 0, 0.02), 0 0 2px rgba(0, 0, 0, 0.05);
+  --ui-shadow-card: 0 12px 28px -12px rgba(0, 0, 0, 0.18);
+  --ui-leading-display: 1.08;
+  --ui-leading-title: 1.2;
+  --ui-leading-body: 1.65;
+  --ui-section-gap: 5rem;
+
+  font-family: "Inter Variable", Inter, ui-sans-serif, system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-optical-sizing: auto;
+  -webkit-font-smoothing: antialiased;
+}
+/* === editorial:light:end === */
+
+/* atelier 自身没有 font-family，靠继承 :root。Inter 一旦真打包会把它顶掉，
+   这里钉死它今天实际渲染的系统栈，保证「vault / atelier 零差异」。 */
+body.atelier-tokens {
+  font-family: system-ui, Avenir, Helvetica, Arial, sans-serif;
+}
+
+/* === editorial:dark:begin ===
+   classic「Editorial」皮肤 · 暗色（派生，不是 DESIGN.md 原文）。 */
+html.dark body:not(.vault-tokens):not(.atelier-tokens) {
+  --ui-bg-page: #0a0a0b;
+  --ui-bg-elevated: #141416;
+  --ui-bg-soft: #1f1f22;
+  --ui-bg-muted: #26262a;
+  --ui-bg-overlay: rgba(20, 20, 22, 0.78);
+  --ui-bg-overlay-strong: rgba(20, 20, 22, 0.9);
+  --ui-text-primary: #f4f4f5;
+  --ui-text-secondary: #c9c9cf;
+  --ui-text-muted: #8f8f98;
+  --ui-text-disabled: #5f5f68;
+  --ui-text-on-accent: #0a0a0b;
+  --ui-border: rgba(255, 255, 255, 0.1);
+  --ui-border-strong: rgba(255, 255, 255, 0.18);
+  --ui-border-control: #6b6b73;
+  --ui-accent: #f5f5f7;
+  --ui-accent-hover: #e4e4e7;
+  --ui-accent-soft: #222226;
+  --ui-focus-ring: #60a5fa;
+  --ui-success: #3ccb7f;
+  --ui-success-soft: rgba(60, 203, 127, 0.16);
+  --ui-warning: #f5a524;
+  --ui-warning-soft: rgba(245, 165, 36, 0.16);
+  --ui-danger: #ff6b5e;
+  --ui-danger-soft: rgba(255, 107, 94, 0.16);
+  --ui-info: #84adff;
+  --ui-info-soft: rgba(132, 173, 255, 0.16);
+  --ui-accent-warm: #ff8a65;
+  --ui-accent-warm-hover: #ffab91;
+  --ui-accent-warm-soft: rgba(255, 138, 101, 0.18);
+  --ui-price-primary: #f4f4f5;
+  --ui-price-promotion: #ff8a65;
+  --ui-price-original: #8f8f98;
+  --ui-art-marigold: #ffe9a3;
+  --ui-art-honey: #ffe98a;
+  --ui-art-coral: #ffab8c;
+  --ui-art-ember: #ff8a65;
+  --ui-art-plum: #c07aa6;
+
+  --ui-shadow-1: 0 1px 2px rgba(0, 0, 0, 0.5);
+  --ui-shadow-2: 0 6px 14px rgba(0, 0, 0, 0.45);
+  --ui-shadow-3: 0 18px 40px -14px rgba(0, 0, 0, 0.7);
+  --ui-shadow-soft: 0 6px 14px rgba(0, 0, 0, 0.45);
+  --ui-shadow-card: 0 18px 40px -14px rgba(0, 0, 0, 0.7);
+}
+/* === editorial:dark:end === */
 
 html {
   overflow-y: scroll;

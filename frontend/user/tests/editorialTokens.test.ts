@@ -1,0 +1,93 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { readSource as read } from './helpers/fsWalk.ts'
+
+const css = read(new URL('../src/style.css', import.meta.url))
+
+function block(mode: 'light' | 'dark'): string {
+  const from = css.indexOf(`/* === editorial:${mode}:begin ===`)
+  const to = css.indexOf(`/* === editorial:${mode}:end ===`)
+  assert.ok(from >= 0 && to > from, `missing editorial:${mode} block markers`)
+  return css.slice(from, to)
+}
+
+test('classic light block paints paper white', () => {
+  const light = block('light')
+  for (const [token, value] of Object.entries({
+    '--ui-bg-page': '#ffffff',
+    '--ui-bg-elevated': '#ffffff',
+    '--ui-bg-soft': '#f1f1f1',
+    '--ui-bg-muted': '#e9e9ea',
+    '--ui-text-primary': '#111114',
+    '--ui-text-secondary': '#333333',
+    '--ui-text-muted': '#6b6b73',
+    '--ui-border': '#e5e7eb',
+    '--ui-border-control': '#8e8e96',
+    '--ui-accent': '#111114',
+    '--ui-accent-hover': '#2b2b30',
+    '--ui-focus-ring': '#3b82f6',
+    '--ui-price-promotion': '#c93b00',
+  })) {
+    assert.match(light, new RegExp(`${token}:\\s*${value};`), `${token} missing in light block`)
+  }
+  assert.match(light, /body:not\(\.vault-tokens\):not\(\.atelier-tokens\)\s*\{/)
+})
+
+test('root palette stays untouched', () => {
+  const root = css.slice(css.indexOf(':root {'), css.indexOf('\n.dark {'))
+  assert.match(root, /--ui-bg-page:\s*#f5f5f7;/)
+  assert.match(root, /--ui-accent:\s*#0071e3;/)
+  assert.doesNotMatch(root, /#111114/)
+})
+
+test('base dark palette stays untouched', () => {
+  // 只切到亮色块起点：新暗色块就插在 .dark{} 与 html{} 之间，不能被算进基线
+  const dark = css.slice(css.indexOf('.dark {'), css.indexOf('/* === editorial:light:begin'))
+  assert.match(dark, /--ui-bg-page:\s*#000000;/)
+  assert.match(dark, /--ui-accent:\s*#0a84ff;/)
+  assert.doesNotMatch(dark, /#0a0a0b/)
+})
+
+test('new tokens have neutral global defaults', () => {
+  const root = css.slice(css.indexOf(':root {'), css.indexOf('\n.dark {'))
+  assert.match(root, /--ui-border-control:\s*rgba\(0, 0, 0, 0\.12\);/)
+  assert.match(root, /--ui-text-disabled:\s*#8e8e93;/)
+})
+
+test('document starts in the default locale, not english', () => {
+  const html = read(new URL('../index.html', import.meta.url))
+  assert.match(html, /<html lang="zh-CN">/)
+})
+
+function luminance(hex: string): number {
+  const n = Number.parseInt(hex.replace('#', ''), 16)
+  const channel = (v: number) => {
+    const s = v / 255
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+  }
+  return 0.2126 * channel((n >> 16) & 255) + 0.7152 * channel((n >> 8) & 255) + 0.0722 * channel(n & 255)
+}
+function contrast(a: string, b: string): number {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x)
+  return (hi + 0.05) / (lo + 0.05)
+}
+
+test('classic dark block is a true inversion', () => {
+  const dark = block('dark')
+  assert.match(dark, /--ui-bg-page:\s*#0a0a0b;/)
+  assert.match(dark, /--ui-accent:\s*#f5f5f7;/)
+  assert.match(dark, /--ui-text-on-accent:\s*#0a0a0b;/)
+  assert.match(dark, /html\.dark body:not\(\.vault-tokens\):not\(\.atelier-tokens\)\s*\{/)
+})
+
+test('text pairs meet WCAG AA on both themes', () => {
+  assert.ok(contrast('#111114', '#ffffff') >= 12)
+  assert.ok(contrast('#6b6b73', '#ffffff') >= 4.5)
+  assert.ok(contrast('#6b6b73', '#f1f1f1') >= 4.5)
+  assert.ok(contrast('#c93b00', '#ffffff') >= 4.5)
+  assert.ok(contrast('#8f8f98', '#0a0a0b') >= 4.5)
+  assert.ok(contrast('#8e8e96', '#ffffff') >= 3)
+  assert.ok(contrast('#6b6b73', '#0a0a0b') >= 3)
+  assert.ok(contrast('#3b82f6', '#ffffff') >= 3)
+  assert.ok(contrast('#60a5fa', '#0a0a0b') >= 3)
+})
