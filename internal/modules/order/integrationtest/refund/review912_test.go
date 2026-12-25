@@ -5,9 +5,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dujiao-next/internal/constants"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	g "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
@@ -220,4 +222,97 @@ func loadHold(t *testing.T, db *gorm.DB, cardID uint) cardsecretdomain.Secret {
 		t.Fatalf("reload card %d failed: %v", cardID, err)
 	}
 	return card
+}
+
+// TestReAuditRefundVerifiesOriginalMerchantAndAttempt 缺陷 N15 验收：异常实收退款必须核到
+// "同一笔钱"——同父单只是必要条件，还要核原商户（provider）与支付尝试（网关单号 / 尝试
+// 键）。任何一项不符都必须拒绝，否则另一渠道 / 另一次尝试的支付单可以冒充本收款行的
+// 退款对象，钱会退到错误的商户通道上。
+func TestReAuditRefundVerifiesOriginalMerchantAndAttempt(t *testing.T) {
+	type mutate func(t *testing.T, db *gorm.DB)
+	cases := []struct {
+		name    string
+		prepare mutate
+		wantErr bool
+	}{
+		{
+			name:    "matching_identity_is_allowed",
+			prepare: func(t *testing.T, db *gorm.DB) {},
+		},
+		{
+			name: "foreign_provider_rejected",
+			prepare: func(t *testing.T, db *gorm.DB) {
+				if err := db.Model(&paymentdomain.Payment{}).
+					Where("gateway_order_no = ?", "RGP-GW-001").
+					Update("provider_type", constants.PaymentProviderEpay+"-shadow").Error; err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "other_gateway_order_rejected",
+			prepare: func(t *testing.T, db *gorm.DB) {
+				if err := db.Model(&paymentdomain.Payment{}).
+					Where("gateway_order_no = ?", "RGP-GW-001").
+					Update("gateway_order_no", "RGP-GW-999").Error; err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "other_attempt_key_rejected",
+			prepare: func(t *testing.T, db *gorm.DB) {
+				other := "RGP-GW-OTHER"
+				if err := db.Model(&paymentdomain.Payment{}).
+					Where("gateway_order_no = ?", "RGP-GW-001").
+					Update("payment_attempt_key", &other).Error; err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: true,
+		},
+		{
+			name: "missing_attempt_key_rejected",
+			prepare: func(t *testing.T, db *gorm.DB) {
+				if err := db.Model(&paymentdomain.Payment{}).
+					Where("gateway_order_no = ?", "RGP-GW-001").
+					Update("payment_attempt_key", nil).Error; err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupRechargeRefundDB(t)
+			fx := newRechargeRefundFixture(t, db)
+			_, r, _ := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+				TaskStatus:    g.StatusAwaitingAuth,
+				PaymentAmount: decimal.NewFromInt(100),
+				ReceiptAmount: decimal.NewFromInt(100),
+				Disposition:   g.ReceiptDispositionException,
+				ExceptionCode: "duplicate_paid",
+			})
+			tc.prepare(t, db)
+			_, err := fx.svc.BeginRefund(r.ID, 7)
+			if tc.wantErr {
+				if !errors.Is(err, gptcontract.ErrRefundProofInvalid) {
+					t.Fatalf("begin refund with foreign payment identity = %v, want ErrRefundProofInvalid", err)
+				}
+				if got := loadReceipt(t, db, r.ID); got.RefundRequestNo != nil {
+					t.Fatalf("refused claim still wrote request no: %v", *got.RefundRequestNo)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("begin refund on matching identity failed: %v", err)
+			}
+			if got := loadReceipt(t, db, r.ID); got.RefundRequestNo == nil {
+				t.Fatal("matching identity must be claimable")
+			}
+		})
+	}
 }

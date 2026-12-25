@@ -101,9 +101,22 @@ describe('gpt refund / reversal eligibility', () => {
     expect(isSettleEligible('succeeded')).toBe(false)
   })
 
-  it('resolves unpaid only from refund_pending state', () => {
-    expect(canResolveUnpaid({ status: 'refund_pending' } as any)).toBe(true)
-    expect(canResolveUnpaid({ status: 'awaiting_auth' } as any)).toBe(false)
+  // 判定口径由"任务状态"改为"收款行自身"（缺陷 N15）：异常款独立认领，任务状态不下沉到
+  // refund_pending，只看任务会让这类钱永远缺解冻入口。业务断言保持等效——只有"处置落在
+  // 可认领范围、且已经有在途请求号"的收款行，才能解冻。
+  it('resolves unpaid per receipt row, independent of task status', () => {
+    expect(
+      canResolveUnpaid({ disposition: 'attributed', refund_request_no: 'RF-1', task: { status: 'processing' } } as any),
+    ).toBe(true)
+    expect(
+      canResolveUnpaid({ disposition: 'exception', refund_request_no: 'RF-2', task: { status: 'manual_review' } } as any),
+    ).toBe(true)
+    // 没有在途请求号：无可解冻
+    expect(canResolveUnpaid({ disposition: 'attributed', refund_request_no: null } as any)).toBe(false)
+    // 处置不在可认领范围（已退款 / 已冲正）：只读
+    expect(canResolveUnpaid({ disposition: 'refunded', refund_request_no: 'RF-3' } as any)).toBe(false)
+    expect(canResolveUnpaid({ disposition: 'reversed', refund_request_no: 'RF-4' } as any)).toBe(false)
+    expect(canResolveUnpaid(null)).toBe(false)
   })
 })
 
@@ -686,14 +699,27 @@ describe('gpt recharge admin page', () => {
     await nextTick()
 
     const frozenPendingRow = rowFor('T-FRZ-PEND')
-    // 冲正在本地退款在途时不给入口（退款与冲正互斥），其余资金动作必须禁用且点击无效。
+    // 冲正在本地退款在途时不给入口（退款与冲正互斥）；落账与冲正改变资金归属，冻结期间
+    // 仍必须关闭。解冻是异常款唯一出口，按收款行给入口、不随任务冻结禁用（缺陷 N15）。
     expect(buttonIn(frozenPendingRow, 'admin.gptRecharge.actions.reversal')).toBeUndefined()
-    for (const label of ['confirmRefund', 'resolve'] as const) {
-      const btn = buttonIn(frozenPendingRow, `admin.gptRecharge.actions.${label}`)!
-      expect(btn.disabled).toBe(true)
-      btn.click()
-    }
-    await nextTick()
+    const confirmBtn = buttonIn(frozenPendingRow, 'admin.gptRecharge.actions.confirmRefund')!
+    expect(confirmBtn.disabled).toBe(true)
+    confirmBtn.click()
+    const resolveBtn = buttonIn(frozenPendingRow, 'admin.gptRecharge.actions.resolve')!
+    expect(resolveBtn.disabled).toBe(false)
+    // 仍然受"先确认再填终止证据"的双重拦截，点击不会直接发请求。
+    resolveBtn.click()
+    await flush()
+    // 确认通过后必须真的打开解冻弹窗：只断言"按钮可点"守不住"守卫是否放行 resolve"，
+    // 去掉 mode==='resolve' 例外时这里会因没弹窗而失败（缺陷 N15 的入口守卫）。
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement | null
+    expect(dialog).not.toBeNull()
+    expect(dialog!.querySelector('#gpt-proof-termination-ref')).not.toBeNull()
+    expect(api.post).not.toHaveBeenCalledWith(
+      '/admin/gpt-recharge/receipts/205/resolve-unpaid-refund',
+      expect.anything(),
+    )
+    document.body.querySelectorAll('[role="dialog"]').forEach((node) => node.remove())
     expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/204/begin-refund', expect.anything())
     expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/205/confirm-refund', expect.anything())
     expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/205/reversal', expect.anything())

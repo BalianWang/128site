@@ -220,7 +220,10 @@ const resetProofForm = (receipt: RechargeReceiptItem, mode: ProofMode) => {
 }
 
 const openProofWithConfirm = async (receipt: RechargeReceiptItem, mode: ProofMode) => {
-  if (busyAction.value || receiptFrozen(receipt)) return
+  // 解冻是异常款唯一的出口：任务被冻结（往往正是这条钱引起的）时仍要能进去处理这条
+  // 收款行；落账与冲正直接改变资金归属，冻结期间继续关闭（缺陷 N15）。
+  if (busyAction.value) return
+  if (mode !== 'resolve' && receiptFrozen(receipt)) return
   busyAction.value = `proof:${mode}:${receipt.id}`
   actionError.value = ''
   const title =
@@ -710,10 +713,10 @@ onMounted(() => {
                     {{ t('admin.gptRecharge.actions.reversal') }}
                   </Button>
                   <Button
-                    v-if="can(permissionKeys.resolveUnpaid) && canResolveUnpaid(receipt.task)"
+                    v-if="can(permissionKeys.resolveUnpaid) && canResolveUnpaid(receipt)"
                     size="xs"
                     variant="outline"
-                    :disabled="receiptFrozen(receipt)"
+                    :disabled="busyAction !== null"
                     @click="openResolve(receipt)"
                   >
                     {{ t('admin.gptRecharge.actions.resolve') }}

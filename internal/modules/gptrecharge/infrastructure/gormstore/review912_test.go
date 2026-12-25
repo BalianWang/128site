@@ -1,7 +1,9 @@
 package gormstore_test
 
 import (
+	"encoding/json"
 	"fmt"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gs "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
 	"github.com/dujiao-next/internal/shared/money"
@@ -219,5 +221,169 @@ func TestReAuditRecordReceiptAmountConflictRequiresExistingRow(t *testing.T) {
 	}
 	if err := s.RecordReceiptAmountConflict(4242, money.FromDecimal(decimal.RequireFromString("99.00")), "callback/ref", time.Now().UTC()); err == nil {
 		t.Fatal("missing receipt row must fail instead of silently succeeding")
+	}
+}
+
+// seedRefundHistoryReceipt 造一条可认领的异常款收款行，供 N15 历史流水用例复用。
+func seedRefundHistoryReceipt(t *testing.T, db *gorm.DB, store *gs.Store, tradeNo string) *gptdomain.Receipt {
+	t.Helper()
+	now := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+	rec := &gptdomain.Receipt{
+		Provider:        "epay",
+		MerchantAccount: "merchant-001",
+		ChannelTradeNo:  tradeNo,
+		GatewayOrderNo:  "RGP-GW-" + tradeNo,
+		Amount:          money.FromDecimal(decimal.RequireFromString("50.00")),
+		Currency:        "CNY",
+		Disposition:     gptdomain.ReceiptDispositionException,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if err := store.CreateReceipt(rec); err != nil {
+		t.Fatal(err)
+	}
+	return rec
+}
+
+// TestReAuditRefundHistoryKeepsTerminationAfterReclaim 缺陷 N15 存储层验收：终止核实后
+// 再次认领，只追加新请求，**不得**抹掉上一次的终止标记 / 终止依据 / 核验证据；历史累计
+// 三段事实（claim → resolve_unpaid → claim），任何一段都不能被后一次覆盖。
+func TestReAuditRefundHistoryKeepsTerminationAfterReclaim(t *testing.T) {
+	db := setupRechargeSchemaDB(t)
+	store := gs.New(db, "test")
+	rec := seedRefundHistoryReceipt(t, db, store, "T-HIST-1")
+
+	t1 := time.Date(2026, 12, 25, 9, 1, 0, 0, time.UTC)
+	ok, err := store.ClaimReceiptRefund(rec, "RF-1", "alice", 11, t1)
+	if err != nil || !ok {
+		t.Fatalf("first claim failed: ok=%v err=%v", ok, err)
+	}
+	var claimed gptdomain.Receipt
+	if err := db.First(&claimed, rec.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	proof := gptcontract.RefundProof{
+		RefundRequestNo:   "RF-1",
+		OperatorID:        11,
+		OriginalTradeNo:   claimed.ChannelTradeNo,
+		Amount:            claimed.Amount,
+		Currency:          claimed.Currency,
+		VerifiedAt:        time.Date(2026, 12, 25, 9, 2, 0, 0, time.UTC),
+		EvidenceRef:       "receipt:bank/2026-12-25/01",
+		ChannelTerminated: true,
+		TerminationRef:    "epay/close/7788",
+	}
+	if err := store.ResolveUnpaidReceiptRefund(&claimed, proof, proof.VerifiedAt); err != nil {
+		t.Fatalf("resolve unpaid failed: %v", err)
+	}
+
+	// 第二次认领：换一名财务接手。
+	var resolved gptdomain.Receipt
+	if err := db.First(&resolved, rec.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	t3 := time.Date(2026, 12, 25, 9, 5, 0, 0, time.UTC)
+	ok, err = store.ClaimReceiptRefund(&resolved, "RF-2", "bob", 22, t3)
+	if err != nil || !ok {
+		t.Fatalf("reclaim failed: ok=%v err=%v", ok, err)
+	}
+	var reclaimed gptdomain.Receipt
+	if err := db.First(&reclaimed, rec.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !reclaimed.RefundChannelTerminated {
+		t.Fatal("reclaim cleared refund_channel_terminated: last termination fact lost")
+	}
+	if reclaimed.RefundTerminationRef != "epay/close/7788" {
+		t.Fatalf("reclaim cleared termination ref: %q", reclaimed.RefundTerminationRef)
+	}
+	if reclaimed.RefundEvidenceRef != "receipt:bank/2026-12-25/01" {
+		t.Fatalf("reclaim cleared evidence ref: %q", reclaimed.RefundEvidenceRef)
+	}
+	if reclaimed.RefundVerifiedAt == nil || !reclaimed.RefundVerifiedAt.Equal(proof.VerifiedAt) {
+		t.Fatalf("reclaim cleared verified_at: %v", reclaimed.RefundVerifiedAt)
+	}
+	if reclaimed.RefundRequestNo == nil || *reclaimed.RefundRequestNo != "RF-2" {
+		t.Fatalf("new request not recorded: %v", reclaimed.RefundRequestNo)
+	}
+
+	var facts []map[string]any
+	if err := json.Unmarshal([]byte(reclaimed.RefundHistory), &facts); err != nil {
+		t.Fatalf("history is not valid json: %v (%s)", err, reclaimed.RefundHistory)
+	}
+	if len(facts) != 3 {
+		t.Fatalf("want 3 appended facts, got %d: %s", len(facts), reclaimed.RefundHistory)
+	}
+	wantActions := []string{"claim", "resolve_unpaid", "claim"}
+	for i, want := range wantActions {
+		if got := facts[i]["action"]; got != want {
+			t.Fatalf("fact[%d].action = %v, want %s", i, got, want)
+		}
+	}
+	if facts[2]["request_no"] != "RF-2" || facts[0]["request_no"] != "RF-1" {
+		t.Fatalf("history lost request identity: %s", reclaimed.RefundHistory)
+	}
+	if facts[1]["termination_ref"] != "epay/close/7788" || facts[1]["channel_terminated"] != true {
+		t.Fatalf("history lost termination evidence: %s", reclaimed.RefundHistory)
+	}
+}
+
+// TestReAuditRefundHistoryRecordsHandoff 缺陷 N15 存储层验收：两名财务交接——A 认领、
+// B 核验落账时，历史必须同时留下"认领人 A"和"核验人 B"，不能只剩最后一次经办人。
+func TestReAuditRefundHistoryRecordsHandoff(t *testing.T) {
+	db := setupRechargeSchemaDB(t)
+	store := gs.New(db, "test")
+	rec := seedRefundHistoryReceipt(t, db, store, "T-HIST-2")
+
+	claimAt := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	ok, err := store.ClaimReceiptRefund(rec, "RF-HANDOFF", "alice", 11, claimAt)
+	if err != nil || !ok {
+		t.Fatalf("claim failed: ok=%v err=%v", ok, err)
+	}
+	var claimed gptdomain.Receipt
+	if err := db.First(&claimed, rec.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	refundNo := "EPAY-RF-9001"
+	proof := gptcontract.RefundProof{
+		RefundRequestNo: "RF-HANDOFF",
+		OperatorID:      22, // bob 核验
+		OriginalTradeNo: claimed.ChannelTradeNo,
+		Amount:          claimed.Amount,
+		Currency:        claimed.Currency,
+		VerifiedAt:      time.Date(2026, 12, 25, 10, 3, 0, 0, time.UTC),
+		ChannelRefundNo: &refundNo,
+		EvidenceRef:     "receipt:bank/2026-12-25/02",
+	}
+	if err := store.ConfirmReceiptRefund(&claimed, proof, proof.VerifiedAt); err != nil {
+		t.Fatalf("confirm failed: %v", err)
+	}
+	var settled gptdomain.Receipt
+	if err := db.First(&settled, rec.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if settled.Disposition != gptcontract.ReceiptDispositionRefunded {
+		t.Fatalf("disposition = %s, want refunded", settled.Disposition)
+	}
+	var facts []struct {
+		Action       string `json:"action"`
+		OperatorID   uint   `json:"operator_id"`
+		VerifiedBy   uint   `json:"verified_by"`
+		ChannelNoRef string `json:"channel_refund_no"`
+	}
+	if err := json.Unmarshal([]byte(settled.RefundHistory), &facts); err != nil {
+		t.Fatalf("history is not valid json: %v (%s)", err, settled.RefundHistory)
+	}
+	if len(facts) != 2 {
+		t.Fatalf("want 2 facts (claim+confirm), got %d: %s", len(facts), settled.RefundHistory)
+	}
+	if facts[0].Action != "claim" || facts[0].OperatorID != 11 {
+		t.Fatalf("claim fact lost operator: %+v", facts[0])
+	}
+	if facts[1].Action != "confirm" || facts[1].OperatorID != 11 || facts[1].VerifiedBy != 22 {
+		t.Fatalf("confirm fact lost handoff (claimer=%d verifier=%d): %+v", facts[1].OperatorID, facts[1].VerifiedBy, facts[1])
+	}
+	if facts[1].ChannelNoRef != refundNo {
+		t.Fatalf("confirm fact lost channel refund no: %+v", facts[1])
 	}
 }

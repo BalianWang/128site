@@ -1,6 +1,7 @@
 package gormstore
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -44,18 +45,22 @@ func (s *Store) ClaimReceiptRefund(receipt *gptdomain.Receipt, requestNo, operat
 		return false, nil
 	}
 	claimedAt := now.UTC()
+	// 重新认领只追加新请求事实：上一次的终止依据、核验证据与终止标记必须原样保留，
+	// 否则"上次凭什么终止"在重领后无从追溯（缺陷 N15）。
 	result := s.db.Model(&gptdomain.Receipt{}).
 		Where("id = ? AND deleted_at IS NULL AND refund_request_no IS NULL AND disposition IN ?",
 			receipt.ID, refundClaimableDispositions).
 		Updates(map[string]any{
-			"refund_request_no":         requestNo,
-			"refund_operator_id":        operatorID,
-			"refund_claimed_at":         claimedAt,
-			"refund_evidence_ref":       "",
-			"refund_verified_at":        nil,
-			"refund_channel_terminated": false,
-			"refund_termination_ref":    "",
-			"updated_at":                now,
+			"refund_request_no":  requestNo,
+			"refund_operator_id": operatorID,
+			"refund_claimed_at":  claimedAt,
+			"refund_history": appendRefundFact(s.loadRefundHistory(receipt.ID), refundFact{
+				Action:     "claim",
+				RequestNo:  requestNo,
+				OperatorID: operatorID,
+				At:         claimedAt,
+			}),
+			"updated_at": now,
 		})
 	if result.Error != nil {
 		return false, result.Error
@@ -80,9 +85,23 @@ func (s *Store) ConfirmReceiptRefund(receipt *gptdomain.Receipt, proof gptcontra
 		"refund_evidence_ref": strings.TrimSpace(proof.EvidenceRef),
 		"refund_verified_by":  proof.OperatorID,
 	}
+	channelRefundNo := ""
 	if proof.ChannelRefundNo != nil {
-		updates["channel_refund_no"] = strings.TrimSpace(*proof.ChannelRefundNo)
+		channelRefundNo = strings.TrimSpace(*proof.ChannelRefundNo)
+		updates["channel_refund_no"] = channelRefundNo
 	}
+	// 落账事实同样追加：认领人、核验人、证据与渠道退款号各留一条，便于两名财务交接时
+	// 一眼看清谁认领、谁核验（缺陷 N15）。
+	updates["refund_history"] = appendRefundFact(s.loadRefundHistory(receipt.ID), refundFact{
+		Action:          "confirm",
+		RequestNo:       receiptRefundRequestNo(receipt),
+		OperatorID:      receiptRefundOperatorID(receipt),
+		VerifiedBy:      proof.OperatorID,
+		EvidenceRef:     strings.TrimSpace(proof.EvidenceRef),
+		ChannelRefundNo: channelRefundNo,
+		Amount:          proof.Amount.String(),
+		At:              proof.VerifiedAt.UTC(),
+	})
 	result := s.db.Model(&gptdomain.Receipt{}).
 		Where("id = ? AND deleted_at IS NULL AND disposition IN ? AND refund_request_no IS NOT NULL",
 			receipt.ID, refundClaimableDispositions).
@@ -187,8 +206,18 @@ func (s *Store) ResolveUnpaidReceiptRefund(receipt *gptdomain.Receipt, proof gpt
 			"refund_evidence_ref":       strings.TrimSpace(proof.EvidenceRef),
 			"refund_channel_terminated": proof.ChannelTerminated,
 			"refund_termination_ref":    strings.TrimSpace(proof.TerminationRef),
-			"audit_reason":              auditReasonFor("unpaid_refund_resolved:" + receipt.Disposition),
-			"updated_at":                now,
+			"refund_history": appendRefundFact(s.loadRefundHistory(receipt.ID), refundFact{
+				Action:            "resolve_unpaid",
+				RequestNo:         receiptRefundRequestNo(receipt),
+				OperatorID:        proof.OperatorID,
+				VerifiedBy:        proof.OperatorID,
+				EvidenceRef:       strings.TrimSpace(proof.EvidenceRef),
+				TerminationRef:    strings.TrimSpace(proof.TerminationRef),
+				ChannelTerminated: proof.ChannelTerminated,
+				At:                proof.VerifiedAt.UTC(),
+			}),
+			"audit_reason": auditReasonFor("unpaid_refund_resolved:" + receipt.Disposition),
+			"updated_at":   now,
 		})
 	if result.Error != nil {
 		return result.Error
@@ -320,4 +349,78 @@ func operatorForFreeze(reason string) string {
 		return "payment"
 	}
 	return "reversal"
+}
+
+// refundFact 是一条追加式退款事实；Action 取值 claim / resolve_unpaid / confirm /
+// partial_reversal / reversed，够回答"谁在什么时候凭哪份依据做了哪一步"。
+type refundFact struct {
+	Action            string    `json:"action"`
+	RequestNo         string    `json:"request_no,omitempty"`
+	OperatorID        uint      `json:"operator_id,omitempty"`
+	VerifiedBy        uint      `json:"verified_by,omitempty"`
+	EvidenceRef       string    `json:"evidence_ref,omitempty"`
+	TerminationRef    string    `json:"termination_ref,omitempty"`
+	ChannelTerminated bool      `json:"channel_terminated,omitempty"`
+	ChannelRefundNo   string    `json:"channel_refund_no,omitempty"`
+	Amount            string    `json:"amount,omitempty"`
+	At                time.Time `json:"at"`
+}
+
+// appendRefundFact 把一条事实追加到收款行历史（JSON 数组）。历史解析失败时从空数组重来
+// 并保留一条 history_reset 说明，绝不让脏历史阻断资金操作（缺陷 N15）。
+func appendRefundFact(history string, fact refundFact) string {
+	facts := make([]refundFact, 0, 4)
+	trimmed := strings.TrimSpace(history)
+	if trimmed != "" {
+		if err := json.Unmarshal([]byte(trimmed), &facts); err != nil {
+			facts = []refundFact{{Action: "history_reset", At: fact.At,
+				EvidenceRef: truncateRef(trimmed)}}
+		}
+	}
+	facts = append(facts, fact)
+	encoded, err := json.Marshal(facts)
+	if err != nil {
+		return history
+	}
+	return string(encoded)
+}
+
+// truncateRef 给脏历史留一个可追溯的痕迹，避免整段丢弃后完全无从追查。
+func truncateRef(raw string) string {
+	const limit = 120
+	if len(raw) <= limit {
+		return raw
+	}
+	return raw[:limit]
+}
+
+// receiptRefundRequestNo 安全取出在途请求号，供历史事实留痕。
+func receiptRefundRequestNo(receipt *gptdomain.Receipt) string {
+	if receipt == nil || receipt.RefundRequestNo == nil {
+		return ""
+	}
+	return *receipt.RefundRequestNo
+}
+
+// receiptRefundOperatorID 安全取出认领人，供历史事实区分"认领人"与"核验人"。
+func receiptRefundOperatorID(receipt *gptdomain.Receipt) uint {
+	if receipt == nil || receipt.RefundOperatorID == nil {
+		return 0
+	}
+	return *receipt.RefundOperatorID
+}
+
+// loadRefundHistory 读库里最新的历史，而不是用调用方手上可能过期的快照：一次认领、
+// 一次解冻、一次落账各自追加，任何一步都不能把前一步的事实覆盖掉（缺陷 N15）。
+func (s *Store) loadRefundHistory(receiptID uint) string {
+	if s == nil || receiptID == 0 {
+		return ""
+	}
+	var history string
+	if err := s.db.Model(&gptdomain.Receipt{}).
+		Where("id = ? AND deleted_at IS NULL", receiptID).
+		Pluck("refund_history", &history).Error; err != nil {
+		return ""
+	}
+	return history
 }

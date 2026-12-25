@@ -112,9 +112,13 @@ type Receipt struct {
 	RefundEvidenceRef       string     `gorm:"type:varchar(255);not null;default:''" json:"refund_evidence_ref,omitempty"`
 	RefundTerminationRef    string     `gorm:"type:varchar(255);not null;default:''" json:"refund_termination_ref,omitempty"`
 	RefundChannelTerminated bool       `gorm:"not null;default:false" json:"refund_channel_terminated"`
-	CreatedAt               time.Time  `gorm:"index" json:"created_at"`
-	UpdatedAt               time.Time  `gorm:"index" json:"updated_at"`
-	DeletedAt               *time.Time `gorm:"index" json:"-"`
+	// RefundHistory 是追加式的退款事实流水（JSON 数组）：每次认领、终止核实、落账、
+	// 冲正都追加一条，绝不清空。重领只追加新请求，不复用也不抹掉上一次的终止依据，
+	// 否则"谁在什么依据下终止过"在第二次认领后无从追溯（缺陷 N15）。
+	RefundHistory string     `gorm:"type:text;not null;default:''" json:"refund_history,omitempty"`
+	CreatedAt     time.Time  `gorm:"index" json:"created_at"`
+	UpdatedAt     time.Time  `gorm:"index" json:"updated_at"`
+	DeletedAt     *time.Time `gorm:"index" json:"-"`
 }
 
 // TableName 指定表名。

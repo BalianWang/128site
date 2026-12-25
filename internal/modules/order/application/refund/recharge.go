@@ -646,12 +646,8 @@ func (s *RechargeRefundService) boundPayment(receipt *gptdomain.Receipt) (*payme
 	if payment == nil || payment.Status != constants.PaymentStatusSuccess {
 		return nil, gptcontract.ErrRefundNotEligible
 	}
-	orderID := safeUint(receipt.OrderID)
-	if orderID == 0 {
-		orderID = safeUint(receipt.FulfillmentOrderID)
-	}
-	if orderID == 0 || payment.OrderID != orderID {
-		return nil, gptcontract.ErrRefundProofInvalid
+	if err := verifyReceiptPaymentIdentity(receipt, payment); err != nil {
+		return nil, err
 	}
 	return payment, nil
 }
@@ -688,8 +684,9 @@ func (s *RechargeRefundService) refundAmountsFor(receipt *gptdomain.Receipt) (mo
 	return principal, gross, feeRefunded, feeRefundAmount, nil
 }
 
-// boundPaymentIdentity 只核支付单存在、与收款行同单，不要求支付状态已成功：异常实收的
-// "钱确实到账"由收款行本身证明，用支付状态把它们挡在退款之外会让异常款永远退不掉。
+// boundPaymentIdentity 核支付单存在且与收款行是同一笔钱（同父单 + 原商户 + 支付尝试），
+// 但不要求支付状态已成功：异常实收的"钱确实到账"由收款行本身证明，用支付状态把它们挡在
+// 退款之外会让异常款永远退不掉；身份核对则必须做，否则会退到别的渠道 / 别的尝试上。
 func (s *RechargeRefundService) boundPaymentIdentity(receipt *gptdomain.Receipt) error {
 	if s.payments == nil || receipt == nil || receipt.PaymentID == nil {
 		return gptcontract.ErrRefundNotEligible
@@ -701,14 +698,7 @@ func (s *RechargeRefundService) boundPaymentIdentity(receipt *gptdomain.Receipt)
 	if payment == nil {
 		return gptcontract.ErrRefundNotEligible
 	}
-	orderID := safeUint(receipt.OrderID)
-	if orderID == 0 {
-		orderID = safeUint(receipt.FulfillmentOrderID)
-	}
-	if orderID == 0 || payment.OrderID != orderID {
-		return gptcontract.ErrRefundProofInvalid
-	}
-	return nil
+	return verifyReceiptPaymentIdentity(receipt, payment)
 }
 
 // receiptGrossOfOrder 汇总父单全部收款行（正常 + 异常）的实收合计，作为"整单总退款
@@ -862,3 +852,32 @@ func reversalAmountText(receipt *gptdomain.Receipt) string {
 // utcNow 每次调用都重新取当前 UTC 时间。`time.Now().UTC` 是**方法值**，绑定在求值时
 // 的那一刻：把它当默认时钟注入，会让长时间运行的进程一直用"构造瞬间"的时间。
 func utcNow() time.Time { return time.Now().UTC() }
+
+// verifyReceiptPaymentIdentity 核对支付单与收款行快照是同一笔钱：同单之外还要核原商户
+// （渠道 provider）与支付尝试（本地网关单号 / 尝试键）。只看"同父单"会让另一渠道、
+// 另一次尝试的支付单冒充本收款行的退款对象（缺陷 N15）。
+func verifyReceiptPaymentIdentity(receipt *gptdomain.Receipt, payment *paymentdomain.Payment) error {
+	if receipt == nil || payment == nil {
+		return gptcontract.ErrRefundNotEligible
+	}
+	orderID := safeUint(receipt.OrderID)
+	if orderID == 0 {
+		orderID = safeUint(receipt.FulfillmentOrderID)
+	}
+	if orderID == 0 || payment.OrderID != orderID {
+		return gptcontract.ErrRefundProofInvalid
+	}
+	provider := strings.TrimSpace(receipt.Provider)
+	if provider == "" || !strings.EqualFold(strings.TrimSpace(payment.ProviderType), provider) {
+		// 原商户不明确或与支付单渠道不符：不知道该退给哪个渠道，拒绝落账。
+		return gptcontract.ErrRefundProofInvalid
+	}
+	attempt := strings.TrimSpace(receipt.GatewayOrderNo)
+	if attempt == "" || strings.TrimSpace(payment.GatewayOrderNo) != attempt {
+		return gptcontract.ErrRefundProofInvalid
+	}
+	if payment.PaymentAttemptKey == nil || strings.TrimSpace(*payment.PaymentAttemptKey) != attempt {
+		return gptcontract.ErrRefundProofInvalid
+	}
+	return nil
+}

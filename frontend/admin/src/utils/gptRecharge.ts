@@ -114,9 +114,17 @@ export function validateReversalAmount(input: {
   return { ok: invalid.length === 0, invalid, full }
 }
 
-/** 未决退款解冻仅允许在 refund_pending 状态提交。 */
-export function canResolveUnpaid(task: { status?: string | null } | null | undefined): boolean {
-  return task?.status === 'refund_pending'
+/**
+ * 未决退款解冻入口按**收款行**判断，而不是看任务状态：异常款由独立认领，任务可以
+ * 还在 processing/manual_review，甚至因别的收款行问题被冻结。只要这条收款行本身处于
+ * 可认领处置且已经有在途请求号，就必须能在这里解冻（缺陷 N15）。
+ */
+export function canResolveUnpaid(receipt: GptReceiptLike | null | undefined): boolean {
+  if (!receipt) return false
+  if (!RECEIPT_DISPOSITIONS.includes(receipt.disposition as (typeof RECEIPT_DISPOSITIONS)[number])) {
+    return false
+  }
+  return Boolean(receipt.refund_request_no)
 }
 
 export interface UnpaidResolutionInput {
