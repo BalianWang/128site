@@ -324,6 +324,25 @@ func TestReAuditOrphanScanIgnoresEmptyProviderRef(t *testing.T) {
 	}
 }
 
+// 后台换过充值商品后，历史单的实收到账仍必须能入账：当前可售配置只限制新售，
+// 验款只用订单明细与支付快照核对（缺陷 N12）。
+func TestReAuditReceiptIgnoresCurrentProductConfig(t *testing.T) {
+	db, ch, id := localOrder(t)
+	seedRechargeAttempt(t, db, id, ch, "RGP-N12", constants.PaymentStatusPending, nil)
+	cfg := defaultConfig(ch)
+	cfg.ProductID = "999"
+	s := newTestService(db, cfg, &fakeCreator{}, nil)
+	if _, err := s.ApplyRechargeReceipt(context.Background(), localReceipt("RGP-N12", "TN12", "100.00")); err != nil {
+		t.Fatalf("late receipt must be attributed despite product switch: %v", err)
+	}
+	if n := countTestReceipts(t, db, g.ReceiptDispositionAttributed); n != 1 {
+		t.Fatalf("attributed rows = %d, want 1", n)
+	}
+	if state := loadTestTaskByParent(t, db, id).Status; state != g.StatusAwaitingAuth {
+		t.Fatalf("task status = %s, want awaiting_auth", state)
+	}
+}
+
 func TestReAuditOrphanSecondAttempt(t *testing.T) {
 	db, ch, id := localOrder(t)
 	seedRechargeAttempt(t, db, id, ch, "RGP-A", constants.PaymentStatusPending, nil)

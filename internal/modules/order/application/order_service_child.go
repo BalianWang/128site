@@ -177,7 +177,10 @@ func (s *OrderService) cancelRechargeOrderInTx(tx ordercontract.Transaction, par
 	if parent.BizType != constants.FulfillmentTypeGPTRecharge || lockedChild.BizType != constants.FulfillmentTypeGPTRecharge {
 		return ErrRechargeFrozen
 	}
-	if len(items) != 1 || items[0].ProductID != s.rechargeProductID || items[0].SKUID == 0 || items[0].Quantity != 1 {
+	// 关单是存量核对：只用订单自己的明细快照（单品、已选 SKU、数量 1、用途一致）
+	// 判断资格。当前可售配置（是否上架、后台是否换了充值商品）只限制新售，不能把
+	// 历史单永久卡在待付、让预占卡释放不了（缺陷 N12）。
+	if len(items) != 1 || items[0].SKUID == 0 || items[0].Quantity != 1 {
 		return ErrRechargeFrozen
 	}
 	if items[0].FulfillmentType != constants.FulfillmentTypeGPTRecharge {

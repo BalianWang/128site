@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -472,9 +471,8 @@ func (s *Service) applyReceiptInTx(
 	if item.FulfillmentType != constants.FulfillmentTypeGPTRecharge || item.Quantity != 1 {
 		return nil, ErrRechargeInvalid
 	}
-	if s.cfg.ProductID != "" && strconv.FormatUint(uint64(item.ProductID), 10) != s.cfg.ProductID {
-		return nil, ErrRechargeInvalid
-	}
+	// 验款只用订单明细快照与支付快照核对：商品下架或后台换了充值商品只影响新售，
+	// 历史单的钱已经到账就必须能入账（缺陷 N12）。当前配置只在下单与发起支付时生效。
 
 	task, err := rechargeStore.GetTaskByChildOrderID(lockedChild.ID)
 	if err != nil || task == nil {
