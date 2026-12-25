@@ -970,3 +970,139 @@ func TestRechargeRefundConfirmRejectsReversedReceipt(t *testing.T) {
 		t.Fatalf("refund request no changed: %+v", after.RefundRequestNo)
 	}
 }
+
+// seedRechargeHold 在子单上造一条订单项与一张充值内部卡，复现建单时的预占形态。
+func seedRechargeHold(t *testing.T, db *gorm.DB, childID uint, status string) *cardsecretdomain.Secret {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+	item := &orderdomain.OrderItem{
+		OrderID:         childID,
+		ProductID:       11,
+		SKUID:           22,
+		TitleJSON:       jsonmap.JSON{"zh-CN": "ChatGPT Plus 充值"},
+		Quantity:        1,
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if err := db.Create(item).Error; err != nil {
+		t.Fatalf("create order item failed: %v", err)
+	}
+	orderID := childID
+	card := &cardsecretdomain.Secret{
+		ProductID:  11,
+		SKUID:      22,
+		Secret:     "internal-card-ciphertext",
+		Status:     status,
+		OrderID:    &orderID,
+		ReservedAt: &now,
+		Purpose:    cardsecretdomain.PurposeRecharge,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	if err := db.Create(card).Error; err != nil {
+		t.Fatalf("create reserved card failed: %v", err)
+	}
+	return card
+}
+
+// TestRechargeRefundReleasesUnusedHold 锁定设计 §4「退款完成且确认未耗卡才允许回池」：
+// 退款落账后预留卡必须回池，已核销卡与已交付订单的占用一律不动（绝不误放已耗卡）。
+func TestRechargeRefundReleasesUnusedHold(t *testing.T) {
+	t.Run("reserved_hold_returns_to_pool", func(t *testing.T) {
+		db := setupRechargeRefundDB(t)
+		fx := newRechargeRefundFixture(t, db)
+		_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+			PaymentAmount: decimal.NewFromInt(100),
+			ReceiptAmount: decimal.NewFromInt(100),
+		})
+		card := seedRechargeHold(t, db, task.ChildOrderID, cardsecretdomain.StatusReserved)
+
+		if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+			t.Fatalf("begin refund failed: %v", err)
+		}
+		proof := refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "RF-POOL-1")
+		if err := fx.svc.ConfirmRefund(receipt.ID, 7, proof); err != nil {
+			t.Fatalf("confirm refund failed: %v", err)
+		}
+
+		var after cardsecretdomain.Secret
+		if err := db.First(&after, card.ID).Error; err != nil {
+			t.Fatalf("reload card failed: %v", err)
+		}
+		if after.Status != cardsecretdomain.StatusAvailable {
+			t.Fatalf("card status=%s, want available（退款确认后未耗卡应回池）", after.Status)
+		}
+		if after.OrderID != nil || after.ReservedAt != nil {
+			t.Fatalf("card hold not cleared: order_id=%v reserved_at=%v", after.OrderID, after.ReservedAt)
+		}
+	})
+
+	t.Run("used_card_never_released", func(t *testing.T) {
+		db := setupRechargeRefundDB(t)
+		fx := newRechargeRefundFixture(t, db)
+		_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+			PaymentAmount: decimal.NewFromInt(100),
+			ReceiptAmount: decimal.NewFromInt(100),
+		})
+		card := seedRechargeHold(t, db, task.ChildOrderID, cardsecretdomain.StatusUsed)
+
+		if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+			t.Fatalf("begin refund failed: %v", err)
+		}
+		proof := refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "RF-POOL-2")
+		if err := fx.svc.ConfirmRefund(receipt.ID, 7, proof); err != nil {
+			t.Fatalf("confirm refund failed: %v", err)
+		}
+
+		var after cardsecretdomain.Secret
+		if err := db.First(&after, card.ID).Error; err != nil {
+			t.Fatalf("reload card failed: %v", err)
+		}
+		if after.Status != cardsecretdomain.StatusUsed {
+			t.Fatalf("card status=%s, want used（已核销卡禁止回池）", after.Status)
+		}
+		if after.OrderID == nil || *after.OrderID != task.ChildOrderID {
+			t.Fatalf("used card hold changed: %+v", after.OrderID)
+		}
+	})
+
+	t.Run("delivered_order_hold_kept", func(t *testing.T) {
+		db := setupRechargeRefundDB(t)
+		fx := newRechargeRefundFixture(t, db)
+		_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+			PaymentAmount: decimal.NewFromInt(100),
+			ReceiptAmount: decimal.NewFromInt(100),
+		})
+		card := seedRechargeHold(t, db, task.ChildOrderID, cardsecretdomain.StatusReserved)
+		now := time.Now().UTC().Truncate(time.Second)
+		delivery := &fulfillmentdomain.Fulfillment{
+			OrderID:     task.ChildOrderID,
+			Type:        constants.FulfillmentTypeGPTRecharge,
+			Status:      constants.FulfillmentStatusDelivered,
+			Payload:     "上游订阅已确认（订单 uuid-test）",
+			DeliveredAt: &now,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		if err := db.Create(delivery).Error; err != nil {
+			t.Fatalf("create fulfillment failed: %v", err)
+		}
+
+		if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+			t.Fatalf("begin refund failed: %v", err)
+		}
+		proof := refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "RF-POOL-3")
+		if err := fx.svc.ConfirmRefund(receipt.ID, 7, proof); err != nil {
+			t.Fatalf("confirm refund failed: %v", err)
+		}
+
+		var after cardsecretdomain.Secret
+		if err := db.First(&after, card.ID).Error; err != nil {
+			t.Fatalf("reload card failed: %v", err)
+		}
+		if after.Status != cardsecretdomain.StatusReserved {
+			t.Fatalf("card status=%s, want reserved（已有交付事实时不得释放）", after.Status)
+		}
+	})
+}

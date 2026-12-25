@@ -15,6 +15,10 @@ var ErrProtectedRechargeSecret = errors.New("recharge secret is protected")
 // ErrDuplicateFingerprint 表示录入的内部卡指纹与既有卡（含已用、软删行）重复。
 var ErrDuplicateFingerprint = errors.New("recharge fingerprint duplicate")
 
+// ErrRechargeHoldNotFound 表示核销/释放没有匹配到本单预留的内部卡（卡已核销、
+// 已被其他路径释放，或本就不持有）。调用方据此区分"正常竞争落空"与真实故障。
+var ErrRechargeHoldNotFound = errors.New("recharge hold not found")
+
 // Repository 持久化卡密库存并提供订单占用所需的原子状态迁移。
 type Repository interface {
 	CreateBatch(items []cardsecretdomain.Secret) error

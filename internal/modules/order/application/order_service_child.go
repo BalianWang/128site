@@ -230,6 +230,18 @@ func (s *OrderService) cancelRechargeOrderInTx(tx ordercontract.Transaction, par
 	if err := orderStore.UpdateStatus(lockedChild.ID, constants.OrderStatusCanceled, updates); err != nil {
 		return ErrOrderUpdateFailed
 	}
+	// 驱动对"更新命中 0 行"的回报不一致（同值更新可能计 0 行），故不用影响行数判定，
+	// 改为锁内重读后置状态：父子单必须都已 canceled，否则整笔回滚，避免留下
+	// "任务已关、订单仍可支付"的错位。
+	for _, orderID := range []uint{parent.ID, lockedChild.ID} {
+		reloaded, err := orderStore.GetByIDForUpdate(orderID)
+		if err != nil {
+			return ErrOrderUpdateFailed
+		}
+		if reloaded == nil || reloaded.Status != constants.OrderStatusCanceled {
+			return ErrOrderUpdateFailed
+		}
+	}
 	orderIDs := []uint{parent.ID, lockedChild.ID}
 	if _, err := tx.ExpirePendingPaymentsByOrderIDs(orderIDs, now); err != nil {
 		return err

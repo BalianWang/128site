@@ -285,6 +285,75 @@ func ensurePaymentAttemptKeyMigration() error {
 	return gormdb.DB.AutoMigrate(&paymentdomain.Payment{})
 }
 
+// 充值资金不变量的 DB 级唯一索引。这三条把"一笔支付只在唯一尝试上入账""一个父单
+// 至多一条有效实收""一条收款行只被一次退款认领"从应用层约定升级为数据库强制：
+// 应用层 if 无法覆盖并发与未来改动，索引可以。三条都是部分唯一索引，SQLite 与
+// PostgreSQL 均支持；若历史数据已违反，迁移直接失败并给出排查 SQL，不做静默放宽。
+const (
+	rechargeReceiptAttributedOrderIndex = "uk_gpt_receipts_attributed_order"
+	rechargeReceiptRefundRequestIndex   = "uk_gpt_receipts_refund_request"
+	rechargePaymentGatewayOrderIndex    = "uk_payments_gateway_order_attempt"
+)
+
+func ensureRechargeMoneyInvariantIndexesMigration() error {
+	if gormdb.DB == nil {
+		return errors.New("database is not initialized")
+	}
+	db := gormdb.DB
+
+	type duplicateRow struct {
+		Key   uint
+		Count int64
+	}
+	checks := []struct {
+		query string
+		label string
+		hint  string
+	}{
+		{
+			query: "SELECT order_id AS key, COUNT(*) AS count FROM gpt_recharge_receipts " +
+				"WHERE disposition = 'attributed' AND deleted_at IS NULL AND order_id IS NOT NULL " +
+				"GROUP BY order_id HAVING COUNT(*) > 1",
+			label: "父单存在多条 attributed 实收行",
+			hint:  "inspect with SELECT id,order_id,channel_trade_no,amount,created_at FROM gpt_recharge_receipts WHERE order_id IN (SELECT order_id FROM gpt_recharge_receipts WHERE disposition='attributed' AND deleted_at IS NULL GROUP BY order_id HAVING COUNT(*)>1)",
+		},
+		{
+			query: "SELECT COUNT(*) AS count FROM gpt_recharge_receipts WHERE refund_request_no IS NOT NULL AND deleted_at IS NULL GROUP BY refund_request_no HAVING COUNT(*) > 1",
+			label: "退款请求号被多条收款行共用",
+			hint:  "inspect with SELECT refund_request_no,COUNT(*) FROM gpt_recharge_receipts WHERE refund_request_no IS NOT NULL GROUP BY refund_request_no HAVING COUNT(*)>1",
+		},
+		{
+			query: "SELECT COUNT(*) AS count FROM payments WHERE payment_attempt_key IS NOT NULL AND deleted_at IS NULL GROUP BY gateway_order_no HAVING COUNT(*) > 1",
+			label: "充值尝试共享同一 gateway_order_no",
+			hint:  "inspect with SELECT gateway_order_no,COUNT(*) FROM payments WHERE payment_attempt_key IS NOT NULL GROUP BY gateway_order_no HAVING COUNT(*)>1",
+		},
+	}
+	for _, check := range checks {
+		var duplicates []duplicateRow
+		if err := db.Raw(check.query).Scan(&duplicates).Error; err != nil {
+			return err
+		}
+		if len(duplicates) > 0 {
+			return fmt.Errorf("cannot enforce recharge money invariant indexes: %s (%d group(s)); %s", check.label, len(duplicates), check.hint)
+		}
+	}
+
+	statements := []string{
+		"CREATE UNIQUE INDEX IF NOT EXISTS " + rechargeReceiptAttributedOrderIndex +
+			" ON gpt_recharge_receipts(order_id) WHERE disposition = 'attributed' AND deleted_at IS NULL",
+		"CREATE UNIQUE INDEX IF NOT EXISTS " + rechargeReceiptRefundRequestIndex +
+			" ON gpt_recharge_receipts(refund_request_no) WHERE refund_request_no IS NOT NULL AND deleted_at IS NULL",
+		"CREATE UNIQUE INDEX IF NOT EXISTS " + rechargePaymentGatewayOrderIndex +
+			" ON payments(gateway_order_no) WHERE payment_attempt_key IS NOT NULL AND deleted_at IS NULL",
+	}
+	for _, statement := range statements {
+		if err := db.Exec(statement).Error; err != nil {
+			return fmt.Errorf("create recharge money invariant index failed: %w (statement: %s)", err, statement)
+		}
+	}
+	return nil
+}
+
 // ensureOrderRefundPaymentFeeMigration backfills manual refunds created before
 // the per-refund accounting flag existed. Only merchant-absorbed fee snapshots
 // are considered; legacy customer surcharges remain outside merchant costs.

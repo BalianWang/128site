@@ -199,6 +199,8 @@ type AlertSink interface {
 
 // TaskListFilter 后台任务列表过滤与分页条件。空字段不过滤；时间为闭区间。
 type TaskListFilter struct {
+	// TenantID 站点租户；非空时强制按租户隔离，后台列表不得跨站点读取。
+	TenantID    string
 	Status      string
 	Contact     string
 	CreatedFrom *time.Time

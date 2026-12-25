@@ -110,6 +110,10 @@ func TestAdminRefundRejectsInvalidAmount(t *testing.T) {
 		{"zero amount", `{"original_trade_no":"t-1","amount":"0","currency":"CNY"}`},
 		{"negative amount", `{"original_trade_no":"t-1","amount":"-10.00","currency":"CNY"}`},
 		{"non-numeric amount", `{"original_trade_no":"t-1","amount":"abc","currency":"CNY"}`},
+		// 1e2 数值上等于 100，但指数写法不属定点口径：金额入参一律拒绝，不静默换算。
+		{"exponent amount", `{"original_trade_no":"t-1","amount":"1e2","currency":"CNY"}`},
+		{"three fraction digits", `{"original_trade_no":"t-1","amount":"100.001","currency":"CNY"}`},
+		{"thousands separator", `{"original_trade_no":"t-1","amount":"1,000.00","currency":"CNY"}`},
 		{"empty currency", `{"original_trade_no":"t-1","amount":"100.00"}`},
 	}
 	for _, ep := range endpoints {

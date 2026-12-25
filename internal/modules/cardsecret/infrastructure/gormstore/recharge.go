@@ -11,8 +11,9 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// ErrRechargeHoldNotFound 核销/释放未匹配到本单预留的内部卡。
-var ErrRechargeHoldNotFound = errors.New("recharge hold not found")
+// ErrRechargeHoldNotFound 核销/释放未匹配到本单预留的内部卡。以契约层单点为唯一
+// 定义，应用层只导入契约即可用 errors.Is 判定，不必依赖本实现包。
+var ErrRechargeHoldNotFound = cardsecretcontract.ErrRechargeHoldNotFound
 
 // RechargeStore 是充值专用卡密操作端口的 GORM 实现，独立于普通 Store。
 type RechargeStore struct {

@@ -140,6 +140,9 @@ func AutoMigrate() error {
 	if err := ensurePaymentAttemptKeyMigration(); err != nil {
 		return err
 	}
+	if err := ensureRechargeMoneyInvariantIndexesMigration(); err != nil {
+		return err
+	}
 	if err := ensureOrderRefundPaymentFeeMigration(); err != nil {
 		return err
 	}

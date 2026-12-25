@@ -47,6 +47,9 @@ func (s *Store) ListTasksByContactIndex(tenantID, contactIndex string) ([]*gptdo
 // ListTasksFiltered 按过滤条件分页列出任务，供后台复核；返回当前页任务与满足条件的总数。
 func (s *Store) ListTasksFiltered(filter gptcontract.TaskListFilter) ([]*gptdomain.Task, int64, error) {
 	q := s.db.Model(&gptdomain.Task{}).Where("deleted_at IS NULL")
+	if tenant := strings.TrimSpace(filter.TenantID); tenant != "" {
+		q = q.Where("tenant_id = ?", tenant)
+	}
 	if status := strings.TrimSpace(filter.Status); status != "" {
 		q = q.Where("status = ?", status)
 	}

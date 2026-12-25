@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	"github.com/dujiao-next/internal/logger"
 	cardsecretgormstore "github.com/dujiao-next/internal/modules/cardsecret/infrastructure/gormstore"
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
@@ -39,6 +40,10 @@ func (s *Store) Settle(taskID uint, expectedVersion uint64, attemptNo int, resul
 	}
 	now = now.UTC()
 	settled := false
+	// 落账事实只从成功路径带出，供事务提交后打结构化日志（事务回滚时保持零值，
+	// 不产生误导性的成功记录）。
+	var settledOrderNo string
+	var settledReceiptID, settledCardID, settledFulfillmentID uint
 
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		var task gptdomain.Task
@@ -157,6 +162,10 @@ func (s *Store) Settle(taskID uint, expectedVersion uint64, attemptNo int, resul
 		if err := tx.Create(record).Error; err != nil {
 			return err
 		}
+		settledOrderNo = strings.TrimSpace(parent.OrderNo)
+		settledReceiptID = receipt.ID
+		settledCardID = card.ID
+		settledFulfillmentID = record.ID
 
 		// 父子单同步：子单完成，父单按子单汇总（复用既有状态汇总语义）。
 		if err := tx.Model(&orderdomain.Order{}).Where("id = ?", child.ID).
@@ -213,6 +222,17 @@ func (s *Store) Settle(taskID uint, expectedVersion uint64, attemptNo int, resul
 	})
 	if err != nil {
 		return false, err
+	}
+	if settled {
+		logger.Infow("gpt_recharge_settled",
+			"order_no", settledOrderNo,
+			"task_id", taskID,
+			"attempt_no", attemptNo,
+			"receipt_id", settledReceiptID,
+			"card_id", settledCardID,
+			"fulfillment_id", settledFulfillmentID,
+			"upstream_uuid", strings.TrimSpace(result.UpstreamUUID),
+		)
 	}
 	return settled, nil
 }

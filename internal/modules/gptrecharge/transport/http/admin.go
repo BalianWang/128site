@@ -16,7 +16,6 @@ import (
 	"github.com/dujiao-next/internal/shared/money"
 
 	"github.com/gin-gonic/gin"
-	"github.com/shopspring/decimal"
 )
 
 // AdminReadStore 后台复核只读端口。
@@ -116,6 +115,7 @@ func (h *AdminHandler) ListTasks(c *gin.Context) {
 		return
 	}
 	filter := gptcontract.TaskListFilter{
+		TenantID:    defaultSiteID,
 		Status:      strings.TrimSpace(c.Query("status")),
 		Contact:     strings.TrimSpace(c.Query("contact")),
 		CreatedFrom: createdFrom,
@@ -426,9 +426,9 @@ func (h *AdminHandler) withRefundProof(c *gin.Context, fn func(receiptID, adminI
 	_ = c.ShouldBindJSON(&req)
 
 	currency := strings.ToUpper(strings.TrimSpace(req.Currency))
-	amountDec, err := decimal.NewFromString(strings.TrimSpace(req.Amount))
-	if strings.TrimSpace(req.Amount) == "" || err != nil ||
-		amountDec.IsZero() || amountDec.IsNegative() || currency == "" {
+	// 金额只接受定点两位小数文本（拒绝指数、负号、超长小数）；非零由业务层再校验。
+	amount, err := money.ParseFixed2(req.Amount)
+	if err != nil || amount.IsZero() || currency == "" {
 		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
 		return
 	}
@@ -446,7 +446,7 @@ func (h *AdminHandler) withRefundProof(c *gin.Context, fn func(receiptID, adminI
 		RefundRequestNo:   strings.TrimSpace(req.RefundRequestNo),
 		OperatorID:        c.GetUint("admin_id"),
 		OriginalTradeNo:   strings.TrimSpace(req.OriginalTradeNo),
-		Amount:            money.FromDecimal(amountDec),
+		Amount:            amount,
 		Currency:          currency,
 		VerifiedAt:        verifiedAt,
 		ChannelRefundNo:   req.ChannelRefundNo,

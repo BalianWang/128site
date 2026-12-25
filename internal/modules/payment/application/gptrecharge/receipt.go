@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -23,10 +22,6 @@ import (
 
 	"github.com/shopspring/decimal"
 )
-
-// receiptAmountPattern 限定实收金额原始十进制文本：非负整数或最多两位小数，
-// 不允许指数、负号或超长小数；与适配器侧正则语义一致，作为实收层纵深校验。
-var receiptAmountPattern = regexp.MustCompile(`^[0-9]+(?:\.[0-9]{1,2})?$`)
 
 var (
 	ErrRechargeAttemptNotFound  = errors.New("gpt recharge attempt not found")
@@ -114,7 +109,9 @@ func (s *Service) recordPendingEvidence(evidence paymentcontract.EpayEvidence, r
 		if existing != nil {
 			return nil
 		}
-		amount, err := decimal.NewFromString(strings.TrimSpace(evidence.AmountRaw))
+		// 金额统一走全站定点口径解析：validateRechargeReceiptFacts 已先校验，这里再
+		// 用同一入口取值，避免两处口径漂移或直接吃 exponent 写法。
+		amount, err := money.ParseFixed2(evidence.AmountRaw)
 		if err != nil {
 			return ErrRechargeReceiptInvalid
 		}
@@ -123,7 +120,7 @@ func (s *Service) recordPendingEvidence(evidence paymentcontract.EpayEvidence, r
 			MerchantAccount: strings.TrimSpace(evidence.MerchantID),
 			ChannelTradeNo:  channelTradeNo,
 			GatewayOrderNo:  strings.TrimSpace(evidence.GatewayOrderNo),
-			Amount:          money.FromDecimal(amount),
+			Amount:          amount,
 			Currency:        strings.TrimSpace(evidence.Currency),
 			EvidenceSource:  evidence.Source,
 			ProofKind:       evidence.ProofKind,
@@ -304,7 +301,7 @@ func validateRechargeReceiptFacts(evidence paymentcontract.EpayEvidence) error {
 	default:
 		return ErrRechargeReceiptInvalid
 	}
-	if !receiptAmountPattern.MatchString(strings.TrimSpace(evidence.AmountRaw)) {
+	if !money.IsValidFixed2(evidence.AmountRaw) {
 		return ErrRechargeReceiptInvalid
 	}
 	switch evidence.Status {
@@ -397,10 +394,12 @@ func (s *Service) applyReceiptInTx(
 		return nil, ErrRechargeChannelMismatch
 	}
 
-	amount, err := decimal.NewFromString(strings.TrimSpace(evidence.AmountRaw))
-	if err != nil || amount.LessThanOrEqual(decimal.Zero) {
+	// 与实收入口共用定点口径：拒绝指数 / 三位小数等"能解析但语义不合法"的写法。
+	parsedAmount, err := money.ParseFixed2(evidence.AmountRaw)
+	if err != nil || parsedAmount.IsZero() {
 		return nil, ErrRechargeReceiptInvalid
 	}
+	amount := parsedAmount.Decimal
 	currency := strings.ToUpper(strings.TrimSpace(evidence.Currency))
 	if currency != strings.ToUpper(lockedPayment.Currency) {
 		return nil, ErrRechargeCurrencyMismatch

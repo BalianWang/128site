@@ -7,6 +7,7 @@ import (
 
 	"github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	orderapplication "github.com/dujiao-next/internal/modules/order/application"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	"github.com/dujiao-next/internal/platform/http/ginutil"
@@ -349,21 +350,46 @@ func (h *StorefrontHandler) resolveOrder(c *gin.Context) (*orderdomain.Order, bo
 	return order, true
 }
 
-func (h *StorefrontHandler) mapOrderError(c *gin.Context, err error) {
+// rechargeCheckoutRejection 判断是否为买家可自行纠正的下单拒绝：只认白名单哨兵，
+// 其余（数据库 / 事务 / 装配故障）一律按服务端错误处理，避免"服务端炸了却回 400 且
+// 不留日志"。
+func rechargeCheckoutRejection(err error) (key string, ok bool) {
 	switch {
-	case errors.Is(err, application.ErrAccessDenied):
-		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", err)
-	case strings.Contains(err.Error(), "slot"), strings.Contains(err.Error(), "conflict"):
-		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_slot_conflict", err)
-	default:
-		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_checkout_invalid", err)
+	case errors.Is(err, orderapplication.ErrRechargeSlotConflict):
+		return "error.recharge_slot_conflict", true
+	case errors.Is(err, application.ErrCheckoutInvalid),
+		errors.Is(err, application.ErrCheckoutSKUUnsupported),
+		errors.Is(err, orderapplication.ErrRechargeCheckoutInvalid),
+		errors.Is(err, orderapplication.ErrRechargeSKUUnsupported),
+		// 跨商品 / 未知 SKU 与商品不可售都是买家换个套餐或稍后再试就能纠正的输入问题，
+		// 归 4xx；只有真正的持久化/装配故障才算服务端错误。
+		errors.Is(err, orderapplication.ErrProductSKUInvalid),
+		errors.Is(err, orderapplication.ErrProductNotAvailable),
+		errors.Is(err, orderapplication.ErrCardSecretInsufficient):
+		return "error.recharge_checkout_invalid", true
 	}
+	return "", false
 }
 
+// mapOrderError 把下单用例错误映射为稳定业务码：买家可纠正类回 4xx 且不带 err（不把
+// 预期拒绝记成 handler_error 噪音）；其余按服务端故障回 5xx 并保留 err 供定位。
+func (h *StorefrontHandler) mapOrderError(c *gin.Context, err error) {
+	if errors.Is(err, application.ErrAccessDenied) {
+		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)
+		return
+	}
+	if key, ok := rechargeCheckoutRejection(err); ok {
+		ginutil.RespondError(c, response.CodeBadRequest, key, nil)
+		return
+	}
+	ginutil.RespondError(c, response.CodeInternal, "error.recharge_checkout_failed", err)
+}
+
+// mapPaymentError 把支付发起错误映射为稳定业务码：预期 4xx 不带 err，服务端失败保留。
 func (h *StorefrontHandler) mapPaymentError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, application.ErrAccessDenied):
-		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", err)
+		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)
 	default:
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_payment_failed", err)
 	}

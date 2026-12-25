@@ -157,9 +157,11 @@ func (s *Store) FreezeReversal(task *gptdomain.Task, reason, evidenceRef string,
 	if task == nil || task.ID == 0 || strings.TrimSpace(reason) == "" {
 		return false, nil
 	}
+	// 冻结原因只补空：任务若已被人工复核或其他渠道事实冻结，保留首个原因作为
+	// 审计事实，冲正不得覆盖。原因字段用 CASE 原地保留，避免"读-改-写"竞态。
 	updates := map[string]any{
-		"frozen_reason": reason,
-		"reason":        reason,
+		"frozen_reason": gorm.Expr("CASE WHEN frozen_reason = '' THEN ? ELSE frozen_reason END", reason),
+		"reason":        gorm.Expr("CASE WHEN reason = '' THEN ? ELSE reason END", reason),
 		"updated_at":    now,
 	}
 	target := task.Status

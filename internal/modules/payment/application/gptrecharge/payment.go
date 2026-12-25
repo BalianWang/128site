@@ -380,8 +380,9 @@ func (s *Service) recoverAmbiguous(ctx context.Context, attempt *paymentdomain.P
 	if evidence.GatewayOrderNo != attempt.GatewayOrderNo || evidence.Status != constants.EpayTradeStatusSuccess {
 		return toPaymentStart(attempt, true), nil
 	}
-	evidenceAmount, err := decimal.NewFromString(strings.TrimSpace(evidence.AmountRaw))
-	if err != nil || !evidenceAmount.Equal(attempt.Amount.Decimal) {
+	// 金额比对同样走全站定点入口，指数 / 超长小数一律视为证据不成立。
+	evidenceAmount, err := money.ParseFixed2(evidence.AmountRaw)
+	if err != nil || !evidenceAmount.Decimal.Equal(attempt.Amount.Decimal) {
 		return toPaymentStart(attempt, true), nil
 	}
 	if evidenceCurrency := strings.TrimSpace(evidence.Currency); evidenceCurrency != "" && !strings.EqualFold(evidenceCurrency, attempt.Currency) {
