@@ -38,7 +38,7 @@ func seedTargetSubmitTask(t *testing.T, contact, targetEmail string) (*gptdomain
 		t.Fatalf("rewrite contact/target failed: %v", err)
 	}
 
-	merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-19", CardKey: "PLUS-19", OrderType: "card_key", PlanType: "plus"}}
+	merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-19", CardKey: "PLUS-cdk-19", OrderType: "card_key", PlanType: "plus"}}
 	alerts := &fakeSubmitAlerts{}
 	svc := newSubmitService(db, merchant, &fakeSubmitGate{enabled: true, slot: true},
 		&fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 19, SKUID: 29, CardKey: "PLUS-cdk-19"}}, alerts)

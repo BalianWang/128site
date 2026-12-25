@@ -76,7 +76,13 @@ func (f *fakeSubmitMerchant) Create(_ context.Context, input gptcontract.CreateI
 	defer f.mu.Unlock()
 	f.createN++
 	f.lastInput = input
-	return f.accepted, f.err
+	accepted := f.accepted
+	if accepted.CardKey == "" {
+		// 真实契约在 card_key 模式会原样回显本次使用的 CDK（merchant-api.md「下单」段）；
+		// 夹具默认照此回显，需要构造"回错卡"的用例再显式指定。
+		accepted.CardKey = input.CardKey
+	}
+	return accepted, f.err
 }
 
 func (f *fakeSubmitMerchant) Query(_ context.Context, _ []string) ([]gptcontract.Result, error) {
@@ -260,7 +266,7 @@ func TestRechargeSubmit(t *testing.T) {
 
 	t.Run("two_workers_same_generation_only_one_outbound", func(t *testing.T) {
 		db := setupSubmitDB(t)
-		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-1", CardKey: "PLUS-1", OrderType: "card_key", PlanType: "plus"}}
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-1", CardKey: "PLUS-cdk-1", OrderType: "card_key", PlanType: "plus"}}
 		gate := &fakeSubmitGate{enabled: true, slot: true}
 		cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 11, SKUID: 21, CardKey: "PLUS-cdk-1"}}
 		svc := newSubmitService(db, merchant, gate, cards, nil)

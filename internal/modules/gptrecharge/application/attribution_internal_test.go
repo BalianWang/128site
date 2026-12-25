@@ -10,7 +10,7 @@ import (
 // TestBuildAttributionRequiresProvableFacts 守住缺陷 15 的受理侧证据门槛：
 // 回执必须能证明卡、目标、套餐与代次，任何缺失或不一致都必须返回非空原因（冻结待核）。
 func TestBuildAttributionRequiresProvableFacts(t *testing.T) {
-	card := gptcontract.ReservedCard{CardID: 1, SKUID: 101, CardKey: "PLUS-CDK-1"}
+	card := gptcontract.ReservedCard{CardID: 1, SKUID: 101, CardKey: "PLUS-CDK-1", PlanCode: "plus"}
 	task := &gptdomain.Task{AttemptNo: 2}
 
 	cases := []struct {
@@ -21,31 +21,49 @@ func TestBuildAttributionRequiresProvableFacts(t *testing.T) {
 	}{
 		{
 			name:     "order_type_missing",
-			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "", PlanType: "plus"},
+			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "", PlanType: "plus", CardKey: "PLUS-CDK-1"},
 			email:    "buyer@example.com",
 			want:     "accepted_order_type_missing",
 		},
 		{
 			name:     "order_type_mismatch_direct",
-			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "direct", PlanType: "plus"},
+			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "direct", PlanType: "plus", CardKey: "PLUS-CDK-1"},
 			email:    "buyer@example.com",
 			want:     "accepted_order_type_mismatch:direct",
 		},
 		{
 			name:     "plan_type_missing",
-			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "card_key"},
+			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "card_key", CardKey: "PLUS-CDK-1"},
 			email:    "buyer@example.com",
 			want:     "accepted_plan_type_missing",
 		},
 		{
 			name:     "email_mismatch",
-			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "card_key", PlanType: "plus", Email: "other@example.com"},
+			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "card_key", PlanType: "plus", Email: "other@example.com", CardKey: "PLUS-CDK-1"},
 			email:    "buyer@example.com",
 			want:     "accepted_email_mismatch",
 		},
 		{
-			name:     "ok_without_reported_email",
+			name:     "accepted_card_missing",
 			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "card_key", PlanType: "plus"},
+			email:    "buyer@example.com",
+			want:     "accepted_card_missing",
+		},
+		{
+			name:     "accepted_card_mismatch",
+			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "card_key", PlanType: "plus", CardKey: "PLUS-CDK-OTHER"},
+			email:    "buyer@example.com",
+			want:     "accepted_card_mismatch",
+		},
+		{
+			name:     "accepted_plan_type_mismatch",
+			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "card_key", PlanType: "pro5", CardKey: "PLUS-CDK-1"},
+			email:    "buyer@example.com",
+			want:     "accepted_plan_type_mismatch:pro5",
+		},
+		{
+			name:     "ok_without_reported_email",
+			accepted: gptcontract.Accepted{UpstreamUUID: "UP", OrderType: "card_key", PlanType: "plus", CardKey: "PLUS-CDK-1"},
 			email:    "Buyer@Example.com",
 			want:     "",
 		},
@@ -187,5 +205,23 @@ func TestReAuditResultOrder(t *testing.T) {
 	y, c2 := pickConsistentResult([]gptcontract.Result{b, a})
 	if c1 != c2 || (!c1 && x.IsDeliverable() != y.IsDeliverable()) {
 		t.Error("delivery depends on response order")
+	}
+}
+
+// TestBuildAttributionDerivesPlanFromTrustedCardBody 守住套餐缺失时的可信回落：
+// 适配器会按订单快照填 PlanCode；缺失时只允许从"已解密 + 指纹已核 + 前缀已核"的卡体
+// 推导，认不出保留前缀就冻结，不把上游 plan_type 当唯一事实（缺陷 N04）。
+func TestBuildAttributionDerivesPlanFromTrustedCardBody(t *testing.T) {
+	if _, gap := buildAttribution(&gptdomain.Task{}, gptcontract.ReservedCard{CardKey: "PRO5-ABC-1"}, "buyer@example.test",
+		gptcontract.Accepted{OrderType: "card_key", PlanType: "pro5", CardKey: "PRO5-ABC-1"}); gap != "" {
+		t.Fatalf("derived pro5 plan must pass, gap=%q", gap)
+	}
+	if _, gap := buildAttribution(&gptdomain.Task{}, gptcontract.ReservedCard{CardKey: "UNPREFIXED-1"}, "buyer@example.test",
+		gptcontract.Accepted{OrderType: "card_key", PlanType: "pro5", CardKey: "UNPREFIXED-1"}); gap != "local_plan_missing" {
+		t.Fatalf("gap=%q, want local_plan_missing", gap)
+	}
+	if _, gap := buildAttribution(&gptdomain.Task{}, gptcontract.ReservedCard{CardKey: "PRO5-ABC-1"}, "buyer@example.test",
+		gptcontract.Accepted{OrderType: "card_key", PlanType: "plus", CardKey: "PRO5-ABC-1"}); gap != "accepted_plan_type_mismatch:plus" {
+		t.Fatalf("gap=%q, want plan mismatch against derived plan", gap)
 	}
 }

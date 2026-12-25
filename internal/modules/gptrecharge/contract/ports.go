@@ -248,6 +248,9 @@ type ReservedCard struct {
 	CardID  uint
 	SKUID   uint
 	CardKey string
+	// PlanCode 是订单不可变快照（子单 sku_code）对应的套餐编码（plus / pro5 / pro20 / pro50），
+	// 由卡来源适配器按保留前缀映射填入；用于受理时核对上游回执的 plan_type（缺陷 N04）。
+	PlanCode string
 }
 
 // RechargeCardSource 提交边界读取预留内部卡的窄端口；适配器位于卡密模块装配层。

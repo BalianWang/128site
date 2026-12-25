@@ -317,3 +317,31 @@ func CanChangeAccount(proof AttemptProof) bool {
 		proof.GrantTerminated &&
 		proof.NoPendingAttempt
 }
+
+// planPrefixes 是充值内部卡的保留前缀到套餐编码的固定映射，与卡密模块导入时的
+// 前缀策略同一口径（PLUS- / PRO5- / PRO20- / PRO50-）。归属校验用它从可信卡体
+// 推导本单套餐，避免把上游回执的 plan_type 当成唯一事实（缺陷 N04）。
+var planPrefixes = []struct {
+	prefix string
+	code   string
+}{
+	{"PLUS-", "plus"},
+	{"PRO5-", "pro5"},
+	{"PRO20-", "pro20"},
+	{"PRO50-", "pro50"},
+}
+
+// PlanCodeFromCardKey 从内部卡体（已解密的预留卡）推导套餐编码；非保留前缀返回空串。
+func PlanCodeFromCardKey(cardKey string) string {
+	normalized := strings.TrimSpace(cardKey)
+	if normalized == "" {
+		return ""
+	}
+	upper := strings.ToUpper(normalized)
+	for _, p := range planPrefixes {
+		if strings.HasPrefix(upper, p.prefix) {
+			return p.code
+		}
+	}
+	return ""
+}

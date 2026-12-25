@@ -389,11 +389,36 @@ func buildAttribution(
 	if planType == "" {
 		return gptcontract.Attribution{}, "accepted_plan_type_missing"
 	}
-	cardDigest := gptcontract.EvidenceFingerprint(card.CardKey)
-	emailDigest := gptcontract.EvidenceFingerprint(email)
-	if cardDigest == "" {
+	// 回执必须能证明"受理的是这张卡"：上游 card_key 模式下 data.card_key 会原样回显本次
+	// 使用的 CDK（merchant-api.md「下单」段）。不回显或回显别的卡，都说明上游受理的不是
+	// 本单预留卡，按证据不足冻结待核，不拿不可信受理当履约依据（缺陷 N04）。
+	localCard := gptcontract.EvidenceFingerprint(card.CardKey)
+	if localCard == "" {
+		return gptcontract.Attribution{}, "local_card_missing"
+	}
+	reportedCard := gptcontract.EvidenceFingerprint(accepted.CardKey)
+	if reportedCard == "" {
 		return gptcontract.Attribution{}, "accepted_card_missing"
 	}
+	if reportedCard != localCard {
+		return gptcontract.Attribution{}, "accepted_card_mismatch"
+	}
+	// 套餐：本单套餐来自订单不可变快照（子单 sku_code → 保留前缀），回执 plan_type 必须
+	// 与之一致，否则就是拿另一档套餐的受理结果给本单履约。
+	localPlan := strings.ToLower(strings.TrimSpace(card.PlanCode))
+	if localPlan == "" {
+		// 适配器会按订单不可变快照填 PlanCode；缺失时回落到可信卡体的保留前缀推导，
+		// 两者都证明不了套餐就冻结（不猜、不放行）。
+		localPlan = gptcontract.PlanCodeFromCardKey(card.CardKey)
+	}
+	if localPlan == "" {
+		return gptcontract.Attribution{}, "local_plan_missing"
+	}
+	if planType != localPlan {
+		return gptcontract.Attribution{}, "accepted_plan_type_mismatch:" + truncate(planType, 32)
+	}
+	cardDigest := localCard
+	emailDigest := gptcontract.EvidenceFingerprint(email)
 	if emailDigest == "" {
 		return gptcontract.Attribution{}, "accepted_email_missing"
 	}

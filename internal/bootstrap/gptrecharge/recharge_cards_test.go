@@ -116,8 +116,14 @@ type stubChildOrders struct {
 
 func (s stubChildOrders) GetByID(uint) (*orderdomain.Order, error) { return s.order, s.err }
 
+// childOrderWithSKU 模拟真实的专用下单子单：明细里带订单不可变快照 sku_code
+// （下单时写入，见 order/application 的 SKUSnapshotJSON），套餐归属与外发前缀
+// 校验都以它为唯一口径（缺陷 N04）。
 func childOrderWithSKU(skuID uint) *orderdomain.Order {
-	return &orderdomain.Order{Items: []orderdomain.OrderItem{{SKUID: skuID}}}
+	return &orderdomain.Order{Items: []orderdomain.OrderItem{{
+		SKUID:           skuID,
+		SKUSnapshotJSON: jsonmap.JSON{"sku_code": "PLUS"},
+	}}}
 }
 
 // TestRechargeCardsSealOnImportAndOpenAtSubmitBoundary 守住缺陷 08：
@@ -156,6 +162,9 @@ func TestRechargeCardsSealOnImportAndOpenAtSubmitBoundary(t *testing.T) {
 	}
 	if card.CardKey != plaintext {
 		t.Fatalf("outbound card key=%q, want decrypted plaintext（不得把密文发给商户）", card.CardKey)
+	}
+	if card.PlanCode != "plus" {
+		t.Fatalf("plan code=%q, want plus（订单快照 sku_code 推导）", card.PlanCode)
 	}
 	if card.CardID != stored.ID || card.SKUID != skuID {
 		t.Fatalf("reserved card identity mismatch: %+v", card)
@@ -227,6 +236,35 @@ func TestRechargeCardsRefuseUnsafeReservations(t *testing.T) {
 			secrets: stubCardSecrets{rows: []cardsecretdomain.Secret{seeded}},
 			policy:  policy,
 			orders:  stubChildOrders{order: childOrderWithSKU(skuID + 99)},
+		}
+		if _, err := cards.ReservedRechargeCard(1); !errors.Is(err, ErrCardPlanMismatch) {
+			t.Fatalf("err=%v, want ErrCardPlanMismatch", err)
+		}
+	})
+
+	t.Run("card_prefix_not_matching_ordered_plan", func(t *testing.T) {
+		// 订单套餐是 PLUS，预留卡却是 PRO5 卡体：跨套餐发卡等于错发，外发前必须拒（N04）。
+		pro := mustSeal(t, policy, "PRO5-EEEE-FFFF-3333")
+		fingerprint := policy.Fingerprint("PRO5-EEEE-FFFF-3333")
+		row := seeded
+		row.Secret = pro
+		row.Fingerprint = &fingerprint
+		cards := &rechargeCards{
+			secrets: stubCardSecrets{rows: []cardsecretdomain.Secret{row}},
+			policy:  policy,
+			orders:  stubChildOrders{order: childOrderWithSKU(skuID)},
+		}
+		if _, err := cards.ReservedRechargeCard(1); !errors.Is(err, ErrCardPlanMismatch) {
+			t.Fatalf("err=%v, want ErrCardPlanMismatch", err)
+		}
+	})
+
+	t.Run("order_snapshot_without_sku_code", func(t *testing.T) {
+		// 订单项缺 sku_code 快照就无法证明本单套餐，宁可拒发转人工也不猜。
+		cards := &rechargeCards{
+			secrets: stubCardSecrets{rows: []cardsecretdomain.Secret{seeded}},
+			policy:  policy,
+			orders:  stubChildOrders{order: &orderdomain.Order{Items: []orderdomain.OrderItem{{SKUID: skuID}}}},
 		}
 		if _, err := cards.ReservedRechargeCard(1); !errors.Is(err, ErrCardPlanMismatch) {
 			t.Fatalf("err=%v, want ErrCardPlanMismatch", err)

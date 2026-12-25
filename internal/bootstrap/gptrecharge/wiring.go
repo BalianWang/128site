@@ -620,10 +620,19 @@ func (r *rechargeCards) ReservedRechargeCard(childID uint) (gptcontract.Reserved
 	if order == nil || len(order.Items) != 1 || order.Items[0].SKUID != card.SKUID {
 		return gptcontract.ReservedCard{}, ErrCardPlanMismatch
 	}
+	// 卡体前缀必须与订单不可变套餐编码一致：快照里的 sku_code → 保留前缀是固定映射，
+	// 对不上说明预留卡不属于本单套餐（跨套餐发卡等于错发，缺陷 N04 外发前这道闸）。
+	// 该前缀同时给出本单套餐编码，供受理时核对上游回执的 plan_type。
+	skuCode := skuCodeOfItems(order.Items)
+	prefix, ok := cardsecretrecharge.PrefixForCode(skuCode)
+	if !ok || !strings.HasPrefix(plain, prefix) {
+		return gptcontract.ReservedCard{}, ErrCardPlanMismatch
+	}
 	return gptcontract.ReservedCard{
-		CardID:  card.ID,
-		SKUID:   card.SKUID,
-		CardKey: plain,
+		CardID:   card.ID,
+		SKUID:    card.SKUID,
+		CardKey:  plain,
+		PlanCode: strings.ToLower(strings.TrimSuffix(prefix, "-")),
 	}, nil
 }
 
