@@ -43,6 +43,12 @@ export interface RechargeOrderDeps {
     clearInterval: typeof clearInterval
   }
   openUrl?: (url: string) => void
+  /**
+   * 找回成功、公开单号拿到后把地址换成正式详情地址。
+   * 不换地址的话，买家刷新页面会退回找回表单，而一次性找回码此时已被消费，
+   * 再也进不去自己的单（缺陷 N17）。返回地址由视图注入，composable 不认识路由。
+   */
+  replaceUrl?: (orderNo: string) => void
 }
 
 /**
@@ -57,6 +63,7 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   const { api, t, query, params } = deps
   const timers = deps.timers ?? { setInterval, clearInterval }
   const openUrl = deps.openUrl ?? ((url: string) => window.open(url, '_blank', 'noopener'))
+  const replaceUrl = deps.replaceUrl
 
   const viewState = ref<RechargeViewState>('loading')
   const order = ref<RechargeOrderSummary | null>(null)
@@ -227,6 +234,12 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
         return
       }
       await loadOrder(orderNo)
+      if (!order.value) {
+        // 详情没拉到（视网络 / 服务端错误）：留住找回页，别把地址换成一个打不开的详情页。
+        return
+      }
+      // 单号已到手且详情已就绪：换到正式详情地址，刷新 / 分享都还能落在这一单上。
+      replaceUrl?.(orderNo)
     } catch (err: any) {
       const status = err?.status ?? err?.statusCode
       recoverError.value =

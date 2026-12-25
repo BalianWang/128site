@@ -1227,10 +1227,11 @@ export function usePayment() {
       return
     }
     if (isGptRechargeReturn.value) {
-      // gpt_recharge 充值单缺单号时也不回落通用游客/会员查询，进入充值找回入口
+      // gpt_recharge 充值单缺单号时进入找回入口本身（不是套餐页）：买家手里只有找回码，
+      // 落到套餐页会找不到输入表单（缺陷 N17）。
       const target = orderNoQuery.value
         ? `/recharge/orders/${encodeURIComponent(orderNoQuery.value)}`
-        : '/recharge'
+        : '/recharge/recover'
       void router.push(target)
       return
     }

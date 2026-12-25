@@ -45,12 +45,20 @@
 
       <div v-else-if="viewState === 'empty'" class="theme-float rounded-[22px] bg-card p-12 text-center">
         <p class="text-muted-foreground">{{ t('gptRecharge.notFound') }}</p>
+        <!-- 单号失效（换设备 / 旧链接）时同样要能回到找回入口。 -->
+        <Button class="mt-4 font-bold" variant="outline" @click="goRecover">
+          {{ t('gptRecharge.recoverTitle') }}
+        </Button>
       </div>
 
       <section v-else-if="viewState === 'error'" class="theme-float rounded-[22px] bg-card p-12 text-center">
         <Alert variant="destructive">
           <AlertDescription>{{ error }}</AlertDescription>
         </Alert>
+        <!-- 单号失效 / 换设备的买家在这里也得有出口：不然只有一个错误提示，没有找回入口。 -->
+        <Button class="mt-4 font-bold" variant="outline" @click="goRecover">
+          {{ t('gptRecharge.recoverTitle') }}
+        </Button>
       </section>
 
       <!-- 订单详情 -->
@@ -182,7 +190,7 @@
 
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -197,6 +205,7 @@ import QRCode from 'qrcode'
 
 const { t } = useI18n()
 const route = useRoute()
+const router = useRouter()
 
 usePageSeo({
   title: () => t('gptRecharge.title'),
@@ -239,6 +248,10 @@ const {
   t,
   query: route.query as Record<string, unknown>,
   params: route.params as Record<string, unknown>,
+  // 找回成功后换到正式详情地址（不换的话刷新会退回找回表单，而码已消费）。
+  replaceUrl: (orderNo: string) => {
+    void router.replace(`/recharge/orders/${encodeURIComponent(orderNo)}`)
+  },
 })
 
 // 二维码内容由网关给出，本地渲染成图片；无内容时 img 不渲染。
@@ -252,6 +265,10 @@ watch(payQRCode, async (value) => {
     payQRCodeImage.value = ''
   }
 }, { immediate: true })
+
+const goRecover = () => {
+  void router.replace('/recharge/recover')
+}
 
 const onCopyRecoveryCode = async () => {
   if (!recoveryCode.value) return

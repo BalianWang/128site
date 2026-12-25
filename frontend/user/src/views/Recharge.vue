@@ -45,6 +45,10 @@
               {{ submitting ? t('gptRecharge.buying') : t('gptRecharge.buyButton') }}
             </Button>
             <span v-if="saleClosed" class="text-sm text-muted-foreground">{{ t('gptRecharge.saleClosed') }}</span>
+            <!-- 找回入口：买家换了设备 / 丢了页面时，套餐页是它最可能落在的地方。 -->
+            <Button variant="outline" :disabled="submitting" @click="goRecover">
+              {{ t('gptRecharge.recoverTitle') }}
+            </Button>
           </div>
         </section>
       </template>
@@ -74,6 +78,10 @@ usePageSeo({
   title: () => t('gptRecharge.title'),
   noindex: () => true,
 })
+
+const goRecover = () => {
+  void router.push('/recharge/recover')
+}
 
 const plans = ref<RechargePlanItem[]>([])
 const loading = ref(true)

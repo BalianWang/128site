@@ -166,6 +166,8 @@ interface RecordedCall {
 
 interface FakeHttpOptions {
   orderData?: any
+  /** 订单详情 GET 的失败脚本：设置后该端点抛错，用于"找回成功但详情拉不到"。 */
+  orderError?: any
   recoverData?: any
   recoverError?: any
   /** 依次作用于写请求的失败脚本：每项为 undefined（成功）或待抛出的错误。 */
@@ -192,6 +194,9 @@ const makeFakeHttp = (opts: FakeHttpOptions = {}) => {
         headers: options?.headers || {},
         body: undefined,
       })
+      if (opts.orderError && path.startsWith('/gpt-recharge/orders/')) {
+        throw opts.orderError
+      }
       return { data: { data: opts.orderData ?? {} } }
     },
     async post(path, body, options) {
@@ -350,12 +355,14 @@ const makeOrderStore = (opts: {
   query?: Record<string, unknown>
   params?: Record<string, unknown>
   orderData?: any
+  orderError?: any
   recoverData?: any
   recoverError?: any
 } = {}) => {
   const intervalCalls: Array<{ ms: number }> = []
   const { api, calls } = makeFakeHttp({
     orderData: opts.orderData,
+    orderError: opts.orderError,
     recoverData: opts.recoverData,
     recoverError: opts.recoverError,
   })
@@ -366,14 +373,16 @@ const makeOrderStore = (opts: {
     },
     clearInterval: () => undefined,
   }
+  const replaced: string[] = []
   const store = useRechargeOrder({
     api,
     t: (key: string) => key,
     query: opts.query ?? {},
     params: opts.params ?? {},
     timers,
+    replaceUrl: (orderNo: string) => replaced.push(orderNo),
   })
-  return { store, calls, intervalCalls }
+  return { store, calls, intervalCalls, replaced }
 }
 
 test('回跳①：无参数落到找回入口，不发起无凭据的订单查询', async () => {
@@ -731,4 +740,55 @@ test('缺陷10：所有受保护写端点都带令牌（下单/支付/查单/找
   assert.equal(calls[calls.length - 1].headers['X-CSRF-Token'], undefined)
   await api.getOrder('R1')
   assert.equal(calls[calls.length - 1].headers['X-CSRF-Token'], undefined)
+})
+
+test('缺陷 N17：找回成功后地址换成正式详情地址，刷新不会退回找回表单', async () => {
+  const { store, replaced } = makeOrderStore({
+    recoverData: { order_no: 'R2026002' },
+    orderData: { ...SUMMARY, order_no: 'R2026002' },
+  })
+  store.init()
+  store.recoverForm.value.contact = 'buyer@example.com'
+  store.recoverForm.value.code = 'recovery-code-128'
+  await store.handleRecover()
+  assert.equal(store.viewState.value, 'detail')
+  // 不换地址的话，买家刷新会回到找回页，而一次性找回码此时已被消费，再也进不去。
+  assert.deepEqual(replaced, ['R2026002'])
+})
+
+test('缺陷 N17：找回成功但详情拉取失败时不换地址，留在找回页', async () => {
+  const { store, replaced } = makeOrderStore({
+    recoverData: { order_no: 'R2026009' },
+    orderError: { status: 500 },
+  })
+  store.init()
+  store.recoverForm.value.contact = 'buyer@example.com'
+  store.recoverForm.value.code = 'recovery-code-128'
+  await store.handleRecover()
+  // 详情没拉到：地址不能换成一个打不开的详情页。
+  assert.deepEqual(replaced, [])
+  assert.equal(store.order.value, null)
+})
+
+test('缺陷 N17：找回失败不换地址（失败仍停在找回表单）', async () => {
+  const { store, replaced } = makeOrderStore({ recoverError: { status: 403 } })
+  store.init()
+  store.recoverForm.value.contact = 'buyer@example.com'
+  store.recoverForm.value.code = 'bad-code'
+  await store.handleRecover()
+  assert.equal(store.viewState.value, 'recover')
+  assert.deepEqual(replaced, [])
+})
+
+test('缺陷 N17：响应只有内部 order_id 时既不查单也不换地址', async () => {
+  const { store, replaced } = makeOrderStore({
+    recoverData: { order_id: '77' },
+    orderData: { ...SUMMARY, order_no: 'R2026001' },
+  })
+  store.init()
+  store.recoverForm.value.contact = 'buyer@example.com'
+  store.recoverForm.value.code = 'recovery-code-128'
+  await store.handleRecover()
+  assert.deepEqual(replaced, [])
+  assert.equal(store.order.value, null)
 })

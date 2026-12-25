@@ -140,9 +140,24 @@ func (s *Service) RecoverBound(contact, code string, target gptcontract.Actor) (
 	codeDigest := s.digestCode(code)
 	now := s.now()
 
-	var matched *gptdomain.Task
+	// bound：本设备**已经**绑定到该单（cookie 指纹相同）。转移早已成功、只是上次响应
+	// 丢了（网络中断 / 页面被关）时，一次性找回码已被消费，买家再提交只会 403——钱付了、
+	// 单在，却拿不到单号（缺陷 N17）。这类请求不需要再转移：访问权本来就在本设备手里，
+	// 这里只把公开单号回给它；码仍然要求匹配，用于跨设备场景的 matched 分支一行未放宽。
+	var matched, bound *gptdomain.Task
 	for _, task := range candidates {
 		if task == nil || task.TenantID != target.TenantID {
+			continue
+		}
+		if !transferable(task) || task.FrozenReason != "" {
+			continue
+		}
+		if task.BrowserDigest == target.BrowserDigest {
+			// 已绑定本设备：不再要求未消费的码摘要（转移成功时它必然已被清空），
+			// 但仍要求联系方式命中且状态可找回、未冻结。取最近更新的一单。
+			if bound == nil || task.UpdatedAt.After(bound.UpdatedAt) {
+				bound = task
+			}
 			continue
 		}
 		if task.RecoveryDigest == nil || !hmacEqual(*task.RecoveryDigest, codeDigest) {
@@ -151,17 +166,21 @@ func (s *Service) RecoverBound(contact, code string, target gptcontract.Actor) (
 		if task.RecoveryExpiresAt != nil && !task.RecoveryExpiresAt.After(now) {
 			continue
 		}
-		if !transferable(task) || task.FrozenReason != "" {
-			continue
-		}
-		if task.BrowserDigest == target.BrowserDigest {
-			continue
-		}
 		matched = task
 		break
 	}
 	if matched == nil {
-		return failed, ErrRecoveryInvalid
+		if bound == nil {
+			return failed, ErrRecoveryInvalid
+		}
+		// 幂等恢复：不推进访问版本、不消费任何码，只回执该单的公开标识。
+		if bound.ParentOrderID == nil {
+			return failed, ErrRecoveryInvalid
+		}
+		return gptcontract.RecoveryResult{
+			OrderID:       *bound.ParentOrderID,
+			AccessVersion: bound.AccessVersion,
+		}, nil
 	}
 
 	// 摘要与版本都交给存储层在事务内复核：只在候选行上比对摘要，读与写之间重发过码

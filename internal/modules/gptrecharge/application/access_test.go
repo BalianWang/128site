@@ -826,3 +826,111 @@ func TestRechargeRecovery(t *testing.T) {
 		}
 	})
 }
+
+// TestReAuditRecoverIsIdempotentForBoundDevice 缺陷 N17 验收：找回响应丢失（网络中断 /
+// 页面被关）时，转移其实已经提交、一次性码已被消费。目标设备重试**不能** 403 —— 否则钱
+// 付了、单在，买家却永远拿不到单号。已绑定本设备的重复请求按幂等回执处理：返回同一单，
+// 不推进访问版本、不消费任何码；而其他设备拿同一码仍然必须被拒。
+func TestReAuditRecoverIsIdempotentForBoundDevice(t *testing.T) {
+	db := setupAccessDB(t)
+	reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{}}
+	svc := newAccessService(db, reader)
+
+	task := seedAccessTask(t, db, seedTaskSpec{
+		contact:  "buyer@example.com",
+		digest:   "digest-A",
+		status:   gptdomain.StatusAwaitingAuth,
+		parentID: 1021,
+		childID:  2021,
+	})
+	owner := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A"}
+	newDevice := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-B"}
+	thirdDevice := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-C"}
+
+	code, err := svc.IssueRecoveryCode(pid(task), owner)
+	if err != nil {
+		t.Fatalf("issue recovery code: %v", err)
+	}
+	first, err := svc.RecoverBound("buyer@example.com", code, newDevice)
+	if err != nil {
+		t.Fatalf("first recover must succeed: %v", err)
+	}
+	if first.OrderID != pid(task) || first.AccessVersion != 1 {
+		t.Fatalf("first recover result = %+v, want order %d version 1", first, pid(task))
+	}
+
+	// 转移后的完整快照：幂等重试必须一个字段都不动（不只是版本号）。
+	var afterTransfer gptdomain.Task
+	if err := db.First(&afterTransfer, task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// 响应丢失：新设备什么都没收到，用同一个码重试。
+	retry, err := svc.RecoverBound("buyer@example.com", code, newDevice)
+	if err != nil {
+		t.Fatalf("retry from the already-bound device must be idempotent, got %v", err)
+	}
+	if retry.OrderID != pid(task) {
+		t.Fatalf("retry returned order %d, want %d", retry.OrderID, pid(task))
+	}
+	if retry.AccessVersion != first.AccessVersion {
+		t.Fatalf("idempotent retry must not advance access version: %d -> %d", first.AccessVersion, retry.AccessVersion)
+	}
+	var reloaded gptdomain.Task
+	if err := db.First(&reloaded, task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.AccessVersion != 1 || reloaded.BrowserDigest != "digest-B" {
+		t.Fatalf("idempotent retry mutated access state: version=%d digest=%s", reloaded.AccessVersion, reloaded.BrowserDigest)
+	}
+	// 幂等回执是纯读路径：记录版本、状态、冻结原因、时间戳都不许变。
+	if reloaded.Version != afterTransfer.Version ||
+		reloaded.Status != afterTransfer.Status ||
+		reloaded.FrozenReason != afterTransfer.FrozenReason ||
+		!reloaded.UpdatedAt.Equal(afterTransfer.UpdatedAt) {
+		t.Fatalf("idempotent retry wrote the row: before=%+v after=%+v", afterTransfer, reloaded)
+	}
+
+	// 一次性语义不放宽：第三台设备拿同一个已消费的码仍然被拒。
+	if _, err := svc.RecoverBound("buyer@example.com", code, thirdDevice); !errors.Is(err, gptapplication.ErrRecoveryInvalid) {
+		t.Fatalf("third device with consumed code must be rejected, got %v", err)
+	}
+	// 已绑定设备的幂等回执也不能靠猜联系方式拿到：联系方式不符时没有任何候选。
+	if _, err := svc.RecoverBound("someone-else@example.com", code, newDevice); !errors.Is(err, gptapplication.ErrRecoveryInvalid) {
+		t.Fatalf("other contact must not recover, got %v", err)
+	}
+}
+
+// TestReAuditRecoverIdempotentRespectsFrozenAndTerminal 缺陷 N17：幂等回执不得绕过冻结与
+// 状态门槛——已绑定设备撞上被冻结或不可找回的任务时仍按无效处理，不泄露订单存在。
+func TestReAuditRecoverIdempotentRespectsFrozenAndTerminal(t *testing.T) {
+	db := setupAccessDB(t)
+	reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{}}
+	svc := newAccessService(db, reader)
+
+	frozen := seedAccessTask(t, db, seedTaskSpec{
+		contact:      "frozen@example.com",
+		digest:       "digest-A",
+		status:       gptdomain.StatusAwaitingAuth,
+		parentID:     1022,
+		childID:      2022,
+		frozenReason: "上游风控冻结",
+	})
+	actor := gptcontract.Actor{TenantID: frozen.TenantID, BrowserDigest: "digest-A"}
+	if _, err := svc.RecoverBound("frozen@example.com", "any-code-any-length-000000", actor); !errors.Is(err, gptapplication.ErrRecoveryInvalid) {
+		t.Fatalf("frozen task must stay unrecoverable for bound device, got %v", err)
+	}
+
+	done := seedAccessTask(t, db, seedTaskSpec{
+		contact:  "done@example.com",
+		digest:   "digest-A",
+		status:   gptdomain.StatusSucceeded,
+		parentID: 1023,
+		childID:  2023,
+	})
+	if _, err := svc.RecoverBound("done@example.com", "any-code-any-length-000000", gptcontract.Actor{
+		TenantID: done.TenantID, BrowserDigest: "digest-A",
+	}); !errors.Is(err, gptapplication.ErrRecoveryInvalid) {
+		t.Fatalf("succeeded task must stay unrecoverable for bound device, got %v", err)
+	}
+}
