@@ -9,7 +9,7 @@ const flat = (o: any, prefix = ''): string[] =>
 
 test('existing home copy survives and three locales agree on the new keys', () => {
   const zh = readJson('../src/i18n/locales/zh-CN.json')
-  for (const key of ['hero', 'stats', 'featured', 'cta', 'latest']) {
+  for (const key of ['hero', 'stats', 'featured', 'latest']) {
     assert.ok(zh.home[key], `home.${key} was dropped — a second top-level "home" key probably overwrote it`)
   }
   const locales = ['zh-CN', 'zh-TW', 'en-US'].map((l) => flat(readJson(`../src/i18n/locales/${l}.json`)))
@@ -21,12 +21,19 @@ test('existing home copy survives and three locales agree on the new keys', () =
   assert.ok(!pick(locales[0]).some((k) => k.startsWith('home.plans.items.')))
 })
 
-test('home renders hero → plans → catalog → evidence → faq → cta', () => {
+test('home ends at the FAQ and keeps no leftover closing CTA', () => {
   const home = read(new URL('../src/views/Home.vue', import.meta.url))
-  const order = ['home-hero', 'home-plans', 'home-catalog', 'home-evidence', 'home-faq', 'home-cta-band']
+  const order = ['home-hero', 'home-plans', 'home-catalog', 'home-evidence', 'home-faq']
     .map((id) => home.indexOf(`id="${id}"`))
   assert.ok(order.every((i) => i >= 0), 'missing a section id')
   assert.deepEqual([...order].sort((a, b) => a - b), order)
+  // 「准备好开始了吗」整段下线，文案键也一并删除，避免留下无人使用的死文案
+  assert.doesNotMatch(home, /home-cta-band|home\.cta\./)
+  const zh = readJson('../src/i18n/locales/zh-CN.json')
+  assert.equal(zh.home.cta, undefined, 'home.cta copy left behind')
+  for (const loc of ['zh-TW', 'en-US']) {
+    assert.equal(readJson(`../src/i18n/locales/${loc}.json`).home.cta, undefined, `${loc} still carries home.cta`)
+  }
 })
 
 test('plan cards render the price they are handed, never a literal', () => {

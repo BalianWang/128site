@@ -167,7 +167,7 @@
     </section>
 
     <!-- 常见问题 -->
-    <section id="home-faq" class="container mx-auto px-4 pb-16 md:pb-20">
+    <section id="home-faq" class="container mx-auto px-4 pb-20 md:pb-24">
       <SectionHeading :title="t('home.faq.title')" />
       <div class="mt-8 max-w-3xl divide-y divide-hairline border-y border-hairline">
         <details v-for="item in faq" :key="item.key" class="group py-4">
@@ -180,19 +180,6 @@
           </summary>
           <p class="t-body mt-2 text-muted-foreground">{{ item.a }}</p>
         </details>
-      </div>
-    </section>
-
-    <!-- 结尾 CTA -->
-    <section id="home-cta-band" class="container mx-auto px-4 pb-20">
-      <div class="flex flex-col items-start gap-6 rounded-[6px] border border-hairline p-8 md:flex-row md:items-center md:justify-between md:p-12">
-        <div>
-          <h2 class="t-heading-l">{{ t('home.cta.title') }}</h2>
-          <p class="t-body mt-2 max-w-xl text-muted-foreground">{{ t('home.cta.description') }}</p>
-        </div>
-        <Button size="2xl" as-child class="shrink-0">
-          <RouterLink to="/products">{{ t('home.cta.button') }}</RouterLink>
-        </Button>
       </div>
     </section>
 
@@ -235,7 +222,6 @@ import {
 import type { Component } from 'vue'
 import { postAPI } from '../api'
 import { Badge } from '../components/ui/badge'
-import { Button } from '../components/ui/button'
 import { getImageUrl } from '../utils/image'
 import { useLocalized } from '../composables/useProduct'
 import { useBannerCarousel } from '../composables/useBannerCarousel'

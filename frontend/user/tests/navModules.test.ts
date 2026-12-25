@@ -10,12 +10,15 @@ const navbar = src('components/Navbar.vue')
 const bottomNav = src('components/MobileBottomNav.vue')
 
 test('modules are switched off in one place, not scattered as template flags', () => {
-  assert.match(navConfig, /export const siteModules = \{[\s\S]*?products: false,[\s\S]*?cart: false,/)
+  assert.match(navConfig, /export const siteModules = \{[\s\S]*?cart: false,/)
 })
 
-test('top nav and footer read the module switch instead of hardcoding the entry', () => {
-  assert.match(navConfig, /if \(siteModules\.products && !isListMode\.value\)/)
-  assert.match(footerConfig, /if \(siteModules\.products && !isListMode\.value\)/)
+test('the product centre is gone from the top nav and the footer quick links', () => {
+  // 商品中心彻底下线：不再靠开关兜着，两条入口直接不生成
+  for (const [name, source] of [['useNavConfig', navConfig], ['useFooterConfig', footerConfig]] as const) {
+    assert.doesNotMatch(source, /siteModules\.products/, `${name} still gates a products entry`)
+    assert.doesNotMatch(source, /path: '\/products'/, `${name} still pushes the product centre`)
+  }
 })
 
 test('cart entry disappears from both navbar and bottom tabs', () => {
