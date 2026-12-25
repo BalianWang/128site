@@ -4,7 +4,6 @@
     v-if="row"
     class="prow group relative cursor-pointer items-center gap-x-4 rounded-2xl bg-secondary/60 p-2 md:pr-3 focus-visible:outline-2 focus-visible:outline-primary max-md:flex max-md:gap-3 md:px-3"
     :class="[rowColsClass, soldOut && 'opacity-55']"
-    :style="{ '--h': hue }"
     role="link"
     tabindex="0"
     @click="$emit('click', product.slug)"
@@ -12,14 +11,14 @@
   >
     <div class="flex min-w-0 items-center gap-3 max-md:flex-1">
       <div
-        class="relative grid h-14 w-14 shrink-0 place-items-center overflow-hidden rounded-xl md:h-16 md:w-16"
-        :class="[hasImage ? 'bg-muted' : 'bg-[hsl(var(--h)_62%_94%)] dark:bg-[hsl(var(--h)_32%_17%)]', soldOut && 'grayscale']"
+        class="relative grid h-14 w-14 shrink-0 place-items-center overflow-hidden rounded-[6px] md:h-16 md:w-16"
+        :class="[hasImage ? 'bg-muted' : '', soldOut && 'grayscale']"
       >
         <template v-if="hasImage">
           <img :src="displayImageSrc" alt="" aria-hidden="true" loading="lazy" decoding="async" class="absolute inset-0 h-full w-full scale-150 object-cover opacity-60 blur-lg saturate-150" />
           <img :src="displayImageSrc" :alt="title" loading="lazy" decoding="async" class="pcard-tile relative h-9 w-9 rounded-lg object-cover md:h-10 md:w-10" @error="handleImageError" />
         </template>
-        <span v-else aria-hidden="true" class="text-xl font-extrabold text-[hsl(var(--h)_55%_38%)] dark:text-[hsl(var(--h)_55%_76%)]">{{ monogram }}</span>
+        <CoverArt v-else :seed="seed" :label="title" class="h-full w-full" />
       </div>
       <div class="min-w-0">
         <h3 class="flex items-center gap-2 text-sm font-semibold leading-snug md:text-[15px]">
@@ -86,17 +85,16 @@
     v-else
     class="pcard theme-float group relative flex h-full cursor-pointer flex-col rounded-[6px] bg-card p-1.5 text-card-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
     :class="[lead && 'col-span-2 max-md:flex-row md:row-span-2 md:p-2', soldOut && 'opacity-60']"
-    :style="{ '--h': hue }"
     role="link"
     tabindex="0"
     @click="$emit('click', product.slug)"
     @keydown.enter="$emit('click', product.slug)"
   >
     <div
-      class="relative grid shrink-0 place-items-center overflow-hidden rounded-2xl"
+      class="relative grid shrink-0 place-items-center overflow-hidden rounded-[6px]"
       :class="[
-        lead ? 'max-md:aspect-square max-md:w-[42%] md:min-h-32 md:flex-1' : 'aspect-[16/10]',
-        hasImage ? 'bg-muted' : 'bg-[hsl(var(--h)_62%_94%)] dark:bg-[hsl(var(--h)_32%_17%)]',
+        lead ? 'max-md:aspect-square max-md:w-[42%] md:min-h-32 md:flex-1' : 'aspect-[4/3]',
+        hasImage ? 'bg-muted' : '',
         soldOut && 'grayscale',
       ]"
     >
@@ -112,17 +110,13 @@
             @error="handleImageError" />
         </div>
       </template>
-      <span v-else role="img" :aria-label="title"
-        class="font-extrabold tracking-tighter text-[hsl(var(--h)_55%_38%)] dark:text-[hsl(var(--h)_55%_76%)]"
-        :class="lead ? 'text-6xl md:text-8xl' : 'text-[44px]'">
-        {{ monogram }}
-      </span>
+      <CoverArt v-else :seed="seed" :label="title" class="h-full w-full" />
 
       <span v-if="flag" class="pcard-flag absolute left-2 top-2" :class="flag.class">{{ flag.label }}</span>
     </div>
 
     <div class="flex min-w-0 flex-1 flex-col px-2.5 pb-2 pt-3" :class="lead && 'md:flex-none md:px-3.5 md:pb-3 md:pt-4'">
-      <h3 class="line-clamp-2 text-sm font-semibold leading-snug" :class="lead && 'max-md:text-base md:line-clamp-1 md:text-xl md:tracking-tight'">
+      <h3 class="t-heading-s line-clamp-2" :class="lead && 'max-md:text-base md:line-clamp-1'">
         {{ title }}
       </h3>
       <p v-if="lead && description" class="mt-1 hidden truncate text-[13px] text-muted-foreground md:block">
@@ -189,8 +183,9 @@ export const rowColsClass = 'md:grid md:grid-cols-[minmax(0,1fr)_6.5rem_8.5rem_8
 import { useI18n } from 'vue-i18n'
 import { computed, ref, watch } from 'vue'
 import { Clock, ShoppingCart, Zap } from 'lucide-vue-next'
-import { getFirstImageUrl, getImageUrl, placeholderHue } from '../utils/image'
+import { getFirstImageUrl, getImageUrl } from '../utils/image'
 import { useLocalized, useProductLabels } from '../composables/useProduct'
+import CoverArt from './CoverArt.vue'
 
 const props = withDefaults(defineProps<{
   product: any
@@ -250,9 +245,8 @@ const stock = computed(() => ({
   out_of_stock: { text: 'text-muted-foreground', dot: 'bg-muted-foreground/50' },
 } as Record<string, { text: string; dot: string }>)[props.product?.stock_status] ?? { text: 'text-muted-foreground', dot: 'bg-success' })
 
-// 无图时用标题首字，托盘和字的色相由商品 id 派生
-const monogram = computed(() => Array.from(title.value.trim())[0] ?? '')
-const hue = computed(() => placeholderHue(props.product?.id))
+// 无图时用确定性封面艺术；seed 优先 slug，退回 id
+const seed = computed(() => props.product?.slug || String(props.product?.id ?? ''))
 
 const imageErrored = ref(false)
 const attemptIdx = ref(0)
