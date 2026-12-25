@@ -78,7 +78,9 @@ usePageSeo({
 const plans = ref<RechargePlanItem[]>([])
 const loading = ref(true)
 const submitting = ref(false)
-const selectedId = ref<string | number | null>(null)
+// 套餐身份线上契约固定为字符串（后端 sku_id 以 JSON 字符串下发），这里不再宽化类型，
+// 避免下单时把 string | number 混着传给 createOrder。
+const selectedId = ref<string | null>(null)
 const contact = ref('')
 const error = ref('')
 const requestKey = ref<RechargeCheckoutKey | null>(null)
