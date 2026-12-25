@@ -42,14 +42,15 @@ const PLANS_FIXTURE = {
   },
 }
 
-/** GET /gpt-recharge/orders/:order_no → data = { order_no, sku_code, sku, amount, currency, status, expires_at, allowed_actions, contact_masked?, target_masked? } */
+/** GET /gpt-recharge/orders/:order_no → data = { order_no, sku_code, sku, amount, currency, stage, payment_status, expires_at, allowed_actions, contact_masked?, target_masked? }（缺陷 25：阶段与支付态分离） */
 const ORDER_FIXTURE = {
   order_no: 'RGP-20260101-001',
   sku_code: 'PLUS_MONTHLY',
   sku: 'Plus 月卡',
   amount: '30.00',
   currency: 'CNY',
-  status: 'awaiting_auth',
+  stage: 'awaiting_auth',
+  payment_status: 'paid',
   expires_at: '2026-12-26T08:00:00Z',
   allowed_actions: ['issue_recovery_code', 'preview_grant', 'confirm_grant', 'change_account', 'recheck'],
   contact_masked: '138****0000',
@@ -231,7 +232,8 @@ test('订单摘要: 完整 snake_case 夹具逐字解析，缺省字段为 undef
   assert.equal(order?.sku, 'Plus 月卡')
   assert.equal(order?.amount, '30.00')
   assert.equal(order?.currency, 'CNY')
-  assert.equal(order?.status, 'awaiting_auth')
+  assert.equal(order?.stage, 'awaiting_auth')
+  assert.equal(order?.payment_status, 'paid')
   assert.equal(order?.expires_at, '2026-12-26T08:00:00Z')
   assert.equal(order?.contact_masked, '138****0000')
   assert.equal(order?.target_masked, 'acc***')
@@ -239,7 +241,7 @@ test('订单摘要: 完整 snake_case 夹具逐字解析，缺省字段为 undef
 
 test('订单摘要: 仅含必填字段时其余字段为 undefined，不抛错、不落到成功态', async () => {
   const { store } = makeOrderStore({
-    orderData: { order_no: 'RGP-9', status: 'pending_payment', allowed_actions: [] },
+    orderData: { order_no: 'RGP-9', stage: 'pending_payment', payment_status: 'unpaid', allowed_actions: [] },
   })
   store.init()
   await tick()

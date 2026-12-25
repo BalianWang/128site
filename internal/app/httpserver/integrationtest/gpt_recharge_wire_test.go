@@ -282,10 +282,15 @@ func TestRechargeWireThroughRealContainer(t *testing.T) {
 	require.Equal(t, http.StatusOK, summaryRec.outer)
 	require.Equal(t, 0, summaryRec.bizCode, "读取摘要应成功: %s", summaryRec.path)
 
-	for _, want := range []string{"order_no", "sku_code", "amount", "currency", "status", "expires_at", "allowed_actions"} {
+	// 缺陷 25：摘要显式给出买家阶段与独立支付态，且不再出现父单原始 status 键。
+	for _, want := range []string{"order_no", "sku_code", "amount", "currency", "stage", "payment_status", "expires_at", "allowed_actions"} {
 		_, ok := summaryData[want]
 		require.True(t, ok, "摘要响应缺少键 %q", want)
 	}
+	_, hasLegacyStatus := summaryData["status"]
+	require.False(t, hasLegacyStatus, "摘要不得再暴露父单原始 status 键: %v", summaryData)
+	require.Equal(t, "pending_payment", summaryData["stage"], "未付款单阶段必须是待付款: %v", summaryData)
+	require.Equal(t, "unpaid", summaryData["payment_status"], "未付款单支付态必须是 unpaid: %v", summaryData)
 	// 套餐编码必须取到真实值：专用下单把订单项挂在子单上，父单本身没有订单项，
 	// 只按父单取会静默返回空串（详情页看不到所购套餐）。
 	require.Equal(t, "PLUS", summaryData["sku_code"], "摘要 sku_code 必须回填真实套餐编码: %v", summaryData)
@@ -353,6 +358,14 @@ func TestRechargeWireThroughRealContainer(t *testing.T) {
 	challengeID, _ := challengeData["challenge_id"].(string)
 	require.NotEmpty(t, challengeID, "data.challenge_id 非空")
 	assertNoPascalCase(t, challengeData)
+
+	// 9.1) 阶段与支付态互相独立：夹具把任务推进到待授权（父单仍待付款），
+	//      摘要必须报 stage=awaiting_auth 且 payment_status=unpaid——旧实现把父单状态
+	//      直接当阶段下发，这里会退化成 status=pending_payment 而看不出真实进度（缺陷 25）。
+	stageRec, stageData := f.wireDo(t, &recs, owner, http.MethodGet, "/gpt-recharge/orders/"+orderNo, "", nil)
+	require.Equal(t, 0, stageRec.bizCode, "读取摘要应成功: %s", stageRec.path)
+	require.Equal(t, "awaiting_auth", stageData["stage"], "阶段应跟随任务态: %v", stageData)
+	require.Equal(t, "unpaid", stageData["payment_status"], "支付态不应被阶段污染: %v", stageData)
 
 	// 10) 收尾：整套交易无 5xx（外层与业务码均不得为 500）。
 	for _, r := range recs {

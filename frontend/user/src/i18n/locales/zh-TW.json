@@ -1850,6 +1850,13 @@
       "refunded": "已退款",
       "unknown": "狀態未知"
     },
+    "payment": {
+      "unpaid": "待付款",
+      "paid": "已付款",
+      "refunded": "已退款",
+      "canceled": "已取消",
+      "unknown": "支付狀態未知"
+    },
     "refLabel": "授權引用",
     "refPlaceholder": "在授權頁面獲得的授權引用，貼到這裡",
     "refRequired": "請填寫授權引用"

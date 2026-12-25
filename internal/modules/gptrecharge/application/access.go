@@ -210,12 +210,104 @@ func (s *Service) ReadOrder(orderID uint, actor gptcontract.Actor) (gptcontract.
 	summary.SKUCode = snapshot.SKUCode
 	summary.Amount = snapshot.Amount
 	summary.Currency = snapshot.Currency
-	summary.Status = snapshot.Status
+	summary.PaymentStatus = buyerPaymentStatus(snapshot.Status)
+	summary.Stage = buyerStage(task.Status, task.FrozenReason != "", summary.PaymentStatus)
 	summary.ExpiresAt = snapshot.ExpiresAt
 	summary.ContactMasked = s.maskedContact(task)
 	summary.TargetMasked = maskedLabel(task.TargetAccountID)
-	summary.AllowedActions = allowedActions(task.Status, task.FrozenReason != "")
+	summary.AllowedActions = allowedActions(task.Status, task.FrozenReason != "", summary.PaymentStatus)
 	return summary, nil
+}
+
+// 买家可读阶段键（与前端 i18n `gptRecharge.stage.*` 一一对应）。服务端是唯一聚合点：
+// 前端只按白名单归一，不再自行翻译父单状态，避免父单 paid/fulfilled 落进任务词表后
+// 被显示成"状态未知"（缺陷 25）。
+const (
+	buyerStagePendingPayment = "pending_payment"
+	buyerStageAwaitingAuth   = "awaiting_auth"
+	buyerStageQueued         = "queued"
+	buyerStageSubmitting     = "submitting"
+	buyerStageProcessing     = "processing"
+	buyerStageManualReview   = "manual_review"
+	buyerStageRefundPending  = "refund_pending"
+	buyerStageSuccess        = "success"
+	buyerStageClosed         = "closed"
+	buyerStageRefunded       = "refunded"
+	buyerStageUnknown        = "unknown"
+)
+
+// 买家可读支付态；与阶段正交，退款一经确认即独立可见。
+const (
+	buyerPaymentUnpaid   = "unpaid"
+	buyerPaymentPaid     = "paid"
+	buyerPaymentRefunded = "refunded"
+	buyerPaymentCanceled = "canceled"
+	buyerPaymentUnknown  = "unknown"
+)
+
+// buyerPaymentStatus 把父单状态归一为买家支付态。父单状态是支付侧事实，未知取值一律
+// unknown（fail-closed），绝不猜测成已付款。
+func buyerPaymentStatus(orderStatus string) string {
+	switch orderStatus {
+	case constants.OrderStatusPendingPayment:
+		return buyerPaymentUnpaid
+	case constants.OrderStatusPaid,
+		constants.OrderStatusFulfilling,
+		constants.OrderStatusPartiallyDelivered,
+		constants.OrderStatusPartiallyRefunded,
+		constants.OrderStatusDelivered,
+		constants.OrderStatusCompleted:
+		return buyerPaymentPaid
+	case constants.OrderStatusRefunded:
+		return buyerPaymentRefunded
+	case constants.OrderStatusCanceled:
+		return buyerPaymentCanceled
+	default:
+		return buyerPaymentUnknown
+	}
+}
+
+// buyerStage 把任务态 + 支付态聚合成买家可读阶段。优先级：
+//  1. 支付已退款 → refunded（钱已退回，比"已关闭"更贴近事实）；
+//  2. 任务终态 succeeded / closed；
+//  3. 冻结（frozen_reason 非空，即转人工核查）→ manual_review，避免"排队中"骗人；
+//  4. 其余按任务态映射；已付款但仍停在 pending_payment 的任务按待授权展示。
+//
+// 未知任务态一律 unknown，绝不落到 success。
+func buyerStage(status gptdomain.Status, frozen bool, paymentStatus string) string {
+	if paymentStatus == buyerPaymentRefunded {
+		return buyerStageRefunded
+	}
+	switch status {
+	case gptdomain.StatusSucceeded:
+		return buyerStageSuccess
+	case gptdomain.StatusClosed:
+		return buyerStageClosed
+	}
+	if frozen {
+		return buyerStageManualReview
+	}
+	switch status {
+	case gptdomain.StatusPendingPayment:
+		if paymentStatus == buyerPaymentPaid {
+			return buyerStageAwaitingAuth
+		}
+		return buyerStagePendingPayment
+	case gptdomain.StatusAwaitingAuth:
+		return buyerStageAwaitingAuth
+	case gptdomain.StatusQueued:
+		return buyerStageQueued
+	case gptdomain.StatusSubmitting:
+		return buyerStageSubmitting
+	case gptdomain.StatusProcessing, gptdomain.StatusVerification:
+		return buyerStageProcessing
+	case gptdomain.StatusManualReview:
+		return buyerStageManualReview
+	case gptdomain.StatusRefundPending:
+		return buyerStageRefundPending
+	default:
+		return buyerStageUnknown
+	}
 }
 
 // maskedContact 解密联系方式后返回脱敏串；密文为空、密钥缺失或解密失败一律回空串，
@@ -292,12 +384,17 @@ func recoveryIssuable(task *gptdomain.Task) bool {
 // allowedActions 按任务状态派生前端可用能力词表；冻结单不提供任何动作。
 // 词表与前端按钮门控一一对应：待付可发起支付 / 保存找回码 / 查单；等待授权可找回码、
 // 预览授权、确认授权、安全换号与查单；其余在途 / 人工 / 退款中状态仅可查单；终态为空。
-func allowedActions(status gptdomain.Status, frozen bool) []string {
+func allowedActions(status gptdomain.Status, frozen bool, paymentStatus string) []string {
 	if frozen {
 		return []string{}
 	}
 	switch status {
 	case gptdomain.StatusPendingPayment:
+		// 已付款但任务尚未推进（webhook 已落账、worker 未推进）时不得再暴露"去支付"：
+		// 按钮必须与真实可用动作一致（缺陷 25 验收"展示与允许操作一致"）。
+		if paymentStatus == buyerPaymentPaid {
+			return []string{"issue_recovery_code", "recheck"}
+		}
 		return []string{"pay", "issue_recovery_code", "recheck"}
 	case gptdomain.StatusAwaitingAuth:
 		return []string{"issue_recovery_code", "preview_grant", "confirm_grant", "change_account", "recheck"}

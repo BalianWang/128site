@@ -6,10 +6,12 @@ import type {
   RechargeOrderSummary,
 } from '../api'
 import {
+  buyerPayment,
   buyerStage,
   isTerminalRechargeStatus,
+  normalizeRechargePayment,
+  normalizeRechargeStage,
   resolveRechargeLookup,
-  resolveRechargeStage,
   type RechargeStageKey,
 } from '../utils/rechargeStage.ts'
 
@@ -84,10 +86,17 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   }
   let pollTimer: ReturnType<typeof setInterval> | null = null
 
-  const isPaid = computed(() => (order.value?.status ?? '') !== 'pending_payment')
-  const isClosed = computed(() => ['closed', 'refunded'].includes(order.value?.status ?? ''))
+  /**
+   * 买家阶段由服务端聚合后下发（stage），支付态独立（payment_status）——前端不再用
+   * "是不是 pending_payment"去猜付款，也不再自行翻译父单状态（缺陷 25）。
+   */
+  const stage = computed(() => normalizeRechargeStage(order.value?.stage ?? ''))
+  const isPaid = computed(() => normalizeRechargePayment(order.value?.payment_status ?? '') === 'paid')
+  const isClosed = computed(() => stage.value === 'closed' || stage.value === 'refunded')
 
-  const stageKey = computed(() => buyerStage(order.value?.status ?? '', isPaid.value))
+  const stageKey = computed(() => buyerStage(stage.value))
+  /** 支付态文案键（unpaid / paid / refunded / canceled / unknown），与阶段正交。 */
+  const paymentKey = computed(() => buyerPayment(order.value?.payment_status ?? ''))
   const stageVariant = computed(() => {
     const map: Record<RechargeStageKey, 'warning' | 'accent' | 'info' | 'success' | 'neutral'> = {
       pending_payment: 'warning',
@@ -102,7 +111,7 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
       refunded: 'neutral',
       unknown: 'neutral',
     }
-    return map[resolveRechargeStage(order.value?.status ?? '', isPaid.value)] || 'neutral'
+    return map[stage.value] || 'neutral'
   })
 
   /** 动作是否被后端允许；判定依据仅为 allowed_actions 词表，不复制状态白名单。 */
@@ -170,9 +179,9 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
         resetPayEntry()
       }
       order.value = data ?? null
-      if (order.value?.status !== 'pending_payment') resetPayEntry()
+      if (stage.value !== 'pending_payment') resetPayEntry()
       viewState.value = order.value ? 'detail' : 'empty'
-      if (order.value && !isTerminalRechargeStatus(order.value.status, isPaid.value)) {
+      if (order.value && !isTerminalRechargeStatus(stage.value)) {
         startPolling()
       } else {
         stopPolling()
@@ -382,6 +391,7 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     isClosed,
     stageKey,
     stageVariant,
+    paymentKey,
     can,
     formatMoney,
     formatDate,

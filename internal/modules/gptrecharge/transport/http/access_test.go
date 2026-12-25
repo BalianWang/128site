@@ -248,7 +248,11 @@ func TestRecoverHandlerNeverLeaksInternalOrderID(t *testing.T) {
 func TestGetRechargeOrderResolvesRealOrderNo(t *testing.T) {
 	const orderNo = "DJ20261225120000000001"
 	gin.SetMode(gin.TestMode)
-	svc := &fakeAccessService{readSummary: contract.SafeSummary{OrderNo: orderNo}}
+	svc := &fakeAccessService{readSummary: contract.SafeSummary{
+		OrderNo:       orderNo,
+		Stage:         "queued",
+		PaymentStatus: "paid",
+	}}
 	h := NewHandler(svc, &fakeOrderResolver{order: &orderdomain.Order{ID: 1002, OrderNo: orderNo}}, nil)
 	r := gin.New()
 	r.GET("/orders/:order_id", func(c *gin.Context) { h.GetRechargeOrder(c, "main.example.test") })
@@ -265,6 +269,19 @@ func TestGetRechargeOrderResolvesRealOrderNo(t *testing.T) {
 	}
 	if svc.readSeen.BrowserDigest != "digest-A" || svc.readSeen.AccessVersion != 0 {
 		t.Fatalf("actor=%+v", svc.readSeen)
+	}
+	// 缺陷 25：线协议必须显式给出买家阶段与支付态，且不再出现父单原始 status 字段。
+	var body struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body failed: %v (%s)", err, rec.Body.String())
+	}
+	if body.Data["stage"] != "queued" || body.Data["payment_status"] != "paid" {
+		t.Fatalf("stage/payment_status missing or wrong: %s", rec.Body.String())
+	}
+	if _, ok := body.Data["status"]; ok {
+		t.Fatalf("legacy status key must be gone: %s", rec.Body.String())
 	}
 }
 

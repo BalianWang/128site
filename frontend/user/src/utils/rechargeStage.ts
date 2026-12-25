@@ -1,10 +1,10 @@
 /**
- * 充值单买家侧阶段聚合与回跳解析。
+ * 充值单买家侧阶段归一与回跳解析。
  *
- * 后端任务状态见设计 §5（pending_payment / awaiting_auth / queued / submitting /
- * processing / verification / manual_review / refund_pending / succeeded / closed），
- * 前端不直出后端枚举，统一经这里聚合为买家可读阶段键，文案落在 i18n 的
- * `gptRecharge.stage.*`。
+ * 阶段由服务端聚合后以 `stage` 下发（任务态 + 冻结 + 支付态的唯一聚合点是
+ * `application.buyerStage`），前端只做白名单归一，不再自行把父单状态翻译成阶段
+ * ——那正是缺陷 25 的成因（父单 `paid` 落进任务态词表 → 买家看到"状态未知"）。
+ * 文案落在 i18n 的 `gptRecharge.stage.*`，支付态另用 `gptRecharge.payment.*`。
  */
 
 export const GPT_RECHARGE_BIZ_TYPE = 'gpt_recharge'
@@ -31,41 +31,52 @@ const normalize = (value: unknown): string => String(value ?? '').trim()
 export const isGptRechargeBizType = (value: unknown): boolean =>
   normalize(value) === GPT_RECHARGE_BIZ_TYPE
 
-/** 后端枚举 → 买家阶段键；未知状态归 unknown，绝不落到 success。 */
-export function resolveRechargeStage(status: string, paid: boolean): RechargeStageKey {
-  switch (normalize(status)) {
-    case 'pending_payment':
-      // 已付款但尚未进入授权/排队，仍按待授权展示
-      return paid ? 'awaiting_auth' : 'pending_payment'
-    case 'awaiting_auth':
-      return 'awaiting_auth'
-    case 'queued':
-      return 'queued'
-    case 'submitting':
-      return 'submitting'
-    case 'processing':
-    case 'verification':
-      return 'processing'
-    case 'manual_review':
-      return 'manual_review'
-    case 'refund_pending':
-      return 'refund_pending'
-    case 'succeeded':
-      return 'success'
-    case 'closed':
-      return 'closed'
-    case 'refunded':
-      return 'refunded'
-    default:
-      return 'unknown'
-  }
+const STAGE_KEYS: ReadonlySet<string> = new Set<RechargeStageKey>([
+  'pending_payment',
+  'awaiting_auth',
+  'queued',
+  'submitting',
+  'processing',
+  'manual_review',
+  'refund_pending',
+  'success',
+  'closed',
+  'refunded',
+  'unknown',
+])
+
+/** 服务端阶段键 → 买家阶段键：只认白名单，未知/缺失一律 unknown，绝不落到 success。 */
+export function normalizeRechargeStage(stage: string): RechargeStageKey {
+  const value = normalize(stage)
+  return (STAGE_KEYS.has(value) ? value : 'unknown') as RechargeStageKey
 }
 
-/**
- * 返回阶段对应的 i18n 消息键，视图经 `t(buyerStage(status, paid))` 取文案。
- */
-export function buyerStage(status: string, paid: boolean): string {
-  return STAGE_I18N_PREFIX + resolveRechargeStage(status, paid)
+/** 返回阶段对应的 i18n 消息键，视图经 `t(buyerStage(order.stage))` 取文案。 */
+export function buyerStage(stage: string): string {
+  return STAGE_I18N_PREFIX + normalizeRechargeStage(stage)
+}
+
+const PAYMENT_I18N_PREFIX = 'gptRecharge.payment.'
+
+export type RechargePaymentKey = 'unpaid' | 'paid' | 'refunded' | 'canceled' | 'unknown'
+
+const PAYMENT_KEYS: ReadonlySet<string> = new Set<RechargePaymentKey>([
+  'unpaid',
+  'paid',
+  'refunded',
+  'canceled',
+  'unknown',
+])
+
+/** 服务端支付态 → 买家支付文案键；未知取值一律 unknown。 */
+export function normalizeRechargePayment(payment: string): RechargePaymentKey {
+  const value = normalize(payment)
+  return (PAYMENT_KEYS.has(value) ? value : 'unknown') as RechargePaymentKey
+}
+
+/** 支付态文案键；与阶段正交，退款/取消独立可见。 */
+export function buyerPayment(payment: string): string {
+  return PAYMENT_I18N_PREFIX + normalizeRechargePayment(payment)
 }
 
 export interface RechargeLookup {
@@ -133,9 +144,7 @@ const TERMINAL_STAGES: ReadonlySet<RechargeStageKey> = new Set([
   'refunded',
 ])
 
-/** 判断订单是否已进入终态（成功 / 关闭 / 已退款 / 失败）。 */
-export function isTerminalRechargeStatus(status: string, paid: boolean): boolean {
-  const stage = resolveRechargeStage(status, paid)
-  if (TERMINAL_STAGES.has(stage)) return true
-  return normalize(status) === 'failed'
+/** 判断订单是否已进入终态（成功 / 关闭 / 已退款）；未知阶段按在途处理，继续轮询。 */
+export function isTerminalRechargeStatus(stage: string): boolean {
+  return TERMINAL_STAGES.has(normalizeRechargeStage(stage))
 }

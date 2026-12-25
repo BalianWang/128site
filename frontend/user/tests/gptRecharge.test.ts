@@ -5,8 +5,10 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
+  buyerPayment,
   buyerStage,
-  resolveRechargeStage,
+  normalizeRechargePayment,
+  normalizeRechargeStage,
   isGptRechargeBizType,
   resolveRechargeLookup,
   rechargeIntentFingerprint,
@@ -24,43 +26,46 @@ const srcRoot = fileURLToPath(new URL('../src', import.meta.url))
 // 纯函数：充值阶段聚合
 // ---------------------------------------------------------------------------
 
-const stageCases: Array<[string, boolean, string]> = [
-  ['pending_payment', false, 'pending_payment'],
-  ['awaiting_auth', true, 'awaiting_auth'],
-  ['queued', true, 'queued'],
-  ['submitting', true, 'submitting'],
-  ['processing', true, 'processing'],
-  ['verification', true, 'processing'],
-  ['manual_review', true, 'manual_review'],
-  ['refund_pending', true, 'refund_pending'],
-  ['succeeded', true, 'success'],
-  ['closed', true, 'closed'],
-  ['refunded', true, 'refunded'],
-  ['unknown_status', true, 'unknown'],
+const stageCases: Array<[string, string]> = [
+  ['pending_payment', 'pending_payment'],
+  ['awaiting_auth', 'awaiting_auth'],
+  ['queued', 'queued'],
+  ['submitting', 'submitting'],
+  ['processing', 'processing'],
+  ['manual_review', 'manual_review'],
+  ['refund_pending', 'refund_pending'],
+  ['success', 'success'],
+  ['closed', 'closed'],
+  ['refunded', 'refunded'],
+  ['unknown', 'unknown'],
 ]
 
-test('buyerStage: 后端枚举聚合为买家可读阶段，未知状态不得落到成功', () => {
-  for (const [status, paid, stage] of stageCases) {
-    assert.equal(
-      resolveRechargeStage(status, paid),
-      stage,
-      `stage mismatch for ${status}`,
-    )
-    assert.equal(
-      buyerStage(status, paid),
-      `gptRecharge.stage.${stage}`,
-      `i18n key mismatch for ${status}`,
-    )
+test('阶段归一：服务端 stage 原样落地，越界或缺失一律 unknown，绝不落到 success', () => {
+  for (const [stage, want] of stageCases) {
+    assert.equal(normalizeRechargeStage(stage), want, `stage mismatch for ${stage}`)
+    assert.equal(buyerStage(stage), `gptRecharge.stage.${want}`, `i18n key mismatch for ${stage}`)
   }
-  // 未知状态绝不展示成功
-  assert.notEqual(buyerStage('unknown_status', true), 'gptRecharge.stage.success')
-  assert.notEqual(buyerStage('', false), 'gptRecharge.stage.success')
+  // 服务端已经聚合过：父单原始状态（paid/completed）不是阶段键，必须降级为 unknown，
+  // 而不是被前端二次翻译（缺陷 25 的根因就是这层二次翻译）。
+  for (const notAStage of ['paid', 'completed', 'fulfilling', 'verification', 'succeeded', 'weird_status', '', '  ']) {
+    assert.equal(normalizeRechargeStage(notAStage), 'unknown', `${notAStage} is not a stage key`)
+    assert.notEqual(buyerStage(notAStage), 'gptRecharge.stage.success')
+  }
 })
 
-test('buyerStage: manual_review / closed / refunded 三类终局或人工阶段都有独立文案键', () => {
-  for (const stage of ['manual_review', 'closed', 'refunded']) {
-    const key = buyerStage(stage, true)
-    assert.equal(key, `gptRecharge.stage.${stage}`)
+test('支付态归一：unpaid / paid / refunded / canceled 独立表达，未知不猜已付', () => {
+  const cases: Array<[string, string]> = [
+    ['unpaid', 'unpaid'],
+    ['paid', 'paid'],
+    ['refunded', 'refunded'],
+    ['canceled', 'canceled'],
+    ['unknown', 'unknown'],
+    ['weird_status', 'unknown'],
+    ['', 'unknown'],
+  ]
+  for (const [raw, want] of cases) {
+    assert.equal(normalizeRechargePayment(raw), want, `payment mismatch for ${raw}`)
+    assert.equal(buyerPayment(raw), `gptRecharge.payment.${want}`)
   }
 })
 
@@ -307,12 +312,12 @@ test('API：查单 / 找回码 / 授权链的方法与路径；空体与 {ref}/{
   assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/change-account'].body, {})
 })
 
-test('终态判定：成功 / 关闭 / 已退款 / 失败停止轮询，在途阶段继续轮询', () => {
-  for (const status of ['succeeded', 'closed', 'refunded', 'failed']) {
-    assert.equal(isTerminalRechargeStatus(status, true), true, `${status} 应为终态`)
+test('终态判定：成功 / 关闭 / 已退款停止轮询，在途与未知阶段继续轮询', () => {
+  for (const stage of ['success', 'closed', 'refunded']) {
+    assert.equal(isTerminalRechargeStatus(stage), true, `${stage} 应为终态`)
   }
-  for (const status of ['queued', 'submitting', 'processing', 'manual_review', 'awaiting_auth']) {
-    assert.equal(isTerminalRechargeStatus(status, true), false, `${status} 不应为终态`)
+  for (const stage of ['pending_payment', 'awaiting_auth', 'queued', 'submitting', 'processing', 'manual_review', 'refund_pending', 'unknown', '']) {
+    assert.equal(isTerminalRechargeStatus(stage), false, `${stage} 不应为终态`)
   }
 })
 
@@ -327,7 +332,9 @@ const SUMMARY = {
   sku_code: 'PLUS',
   amount: '100.00',
   currency: 'CNY',
-  status: 'queued',
+  // 服务端聚合阶段 + 独立支付态（缺陷 25）；父单原始状态不再出现在契约里。
+  stage: 'queued',
+  payment_status: 'paid',
   expires_at: null,
   allowed_actions: ['recheck'],
 }
@@ -335,7 +342,7 @@ const SUMMARY = {
 /** 待授权态夹具：授权链动作全开。 */
 const AUTH_SUMMARY = {
   ...SUMMARY,
-  status: 'awaiting_auth',
+  stage: 'awaiting_auth',
   allowed_actions: ['issue_recovery_code', 'preview_grant', 'confirm_grant', 'change_account', 'recheck'],
 }
 
@@ -442,10 +449,56 @@ test('回跳④：找回失败（码过期/不存在）落到错误态，不展�
   assert.equal(calls.filter((c) => c.method === 'GET').length, 0)
 })
 
+test('缺陷 25：付款后未推进的订单显示"待授权"而非"状态未知"，支付态独立可见', async () => {
+  const { store } = makeOrderStore({
+    query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
+    orderData: { ...SUMMARY, stage: 'awaiting_auth', payment_status: 'paid' },
+  })
+  store.init()
+  await tick()
+  assert.equal(store.stageKey.value, 'gptRecharge.stage.awaiting_auth')
+  assert.equal(store.paymentKey.value, 'gptRecharge.payment.paid')
+  assert.equal(store.isPaid.value, true)
+})
+
+test('缺陷 25：冻结转人工与已退款各自成阶段，支付态不被阶段吞掉', async () => {
+  const frozen = makeOrderStore({
+    query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
+    orderData: { ...SUMMARY, stage: 'manual_review', payment_status: 'paid' },
+  })
+  frozen.store.init()
+  await tick()
+  assert.equal(frozen.store.stageKey.value, 'gptRecharge.stage.manual_review')
+  assert.equal(frozen.store.paymentKey.value, 'gptRecharge.payment.paid')
+
+  const refunded = makeOrderStore({
+    query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
+    orderData: { ...SUMMARY, stage: 'refunded', payment_status: 'refunded' },
+  })
+  refunded.store.init()
+  await tick()
+  assert.equal(refunded.store.stageKey.value, 'gptRecharge.stage.refunded')
+  assert.equal(refunded.store.paymentKey.value, 'gptRecharge.payment.refunded')
+  assert.equal(refunded.store.isClosed.value, true)
+})
+
+test('缺陷 25：载荷仍只带父单 status 时阶段降级为 unknown，绝不冒充成功', async () => {
+  const { store } = makeOrderStore({
+    query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
+    orderData: { order_no: 'R2026001', sku_code: 'PLUS', amount: '1.00', currency: 'CNY', status: 'paid', allowed_actions: [] },
+  })
+  store.init()
+  await tick()
+  assert.equal(store.stageKey.value, 'gptRecharge.stage.unknown')
+  assert.equal(store.paymentKey.value, 'gptRecharge.payment.unknown')
+  // 未知支付态不得被当成已付款
+  assert.equal(store.isPaid.value, false)
+})
+
 test('在途订单建立轮询；终态订单不建定时器、不再发请求', async () => {
   const ongoing = makeOrderStore({
     query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
-    orderData: { ...SUMMARY, status: 'queued' },
+    orderData: { ...SUMMARY, stage: 'queued' },
   })
   ongoing.store.init()
   await tick()
@@ -453,7 +506,7 @@ test('在途订单建立轮询；终态订单不建定时器、不再发请求',
 
   const terminal = makeOrderStore({
     query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
-    orderData: { ...SUMMARY, status: 'succeeded' },
+    orderData: { ...SUMMARY, stage: 'success' },
   })
   terminal.store.init()
   await tick()
@@ -581,6 +634,10 @@ test('三语：gptRecharge 命名空间在 zh-CN / zh-TW / en-US 中键集合一
     'unknown',
   ]) {
     assert.ok(zh.stage?.[stage], `缺少阶段文案 gptRecharge.stage.${stage}`)
+  }
+  // 支付态独立成键：三语都必须有，否则买家看到裸 key（缺陷 25）。
+  for (const payment of ['unpaid', 'paid', 'refunded', 'canceled', 'unknown']) {
+    assert.ok(zh.payment?.[payment], `缺少支付态文案 gptRecharge.payment.${payment}`)
   }
 })
 

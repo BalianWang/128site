@@ -26,7 +26,10 @@ export interface RechargeOrderSummary {
     sku?: string
     amount: string
     currency: string
-    status: string
+    /** 服务端聚合的买家阶段键（pending_payment / awaiting_auth / … / refunded / unknown） */
+    stage: string
+    /** 支付态，与阶段正交：unpaid / paid / refunded / canceled / unknown */
+    payment_status: string
     expires_at: string | null
     allowed_actions: string[]
     contact_masked?: string

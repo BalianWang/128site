@@ -11,12 +11,19 @@ type Actor struct {
 }
 
 // SafeSummary 是充值单对外只暴露的安全摘要；未验证访问权时不返回详情。
+//
+// Stage 与 PaymentStatus 分开表达：Stage 是服务端聚合后的买家可读履约阶段键
+// （pending_payment / awaiting_auth / queued / submitting / processing / manual_review /
+// refund_pending / success / closed / refunded / unknown），PaymentStatus 独立表达支付结果
+// （unpaid / paid / refunded / canceled / unknown）。二者都不直接暴露父单原始状态，
+// 避免父单的 paid/fulfilled 这类取值落进任务态词表后在前端被映射成"状态未知"（缺陷 25）。
 type SafeSummary struct {
 	OrderNo        string     `json:"order_no"`
 	SKUCode        string     `json:"sku_code"`
 	Amount         string     `json:"amount"`
 	Currency       string     `json:"currency"`
-	Status         string     `json:"status"`
+	Stage          string     `json:"stage"`
+	PaymentStatus  string     `json:"payment_status"`
 	ExpiresAt      *time.Time `json:"expires_at"`
 	AllowedActions []string   `json:"allowed_actions"`
 	ContactMasked  string     `json:"contact_masked,omitempty"`

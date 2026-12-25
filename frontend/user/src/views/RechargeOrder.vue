@@ -70,7 +70,11 @@
             <div class="flex flex-col items-start gap-2 md:items-end">
               <div class="text-xs text-muted-foreground">{{ t('gptRecharge.amount') }}</div>
               <div class="text-lg font-bold">{{ formatMoney(order.amount, order.currency) }}</div>
-              <Badge :variant="stageVariant" size="sm">{{ t(stageKey) }}</Badge>
+              <div class="flex flex-wrap items-center gap-2">
+                <Badge :variant="stageVariant" size="sm">{{ t(stageKey) }}</Badge>
+                <!-- 支付态独立展示：充值进度未知或停在待授权时，买家仍能确认钱是否已到账 -->
+                <Badge variant="neutral" size="sm">{{ t(paymentKey) }}</Badge>
+              </div>
             </div>
           </div>
         </div>
@@ -217,6 +221,7 @@ const {
   isClosed,
   stageKey,
   stageVariant,
+  paymentKey,
   can,
   formatMoney,
   formatDate,

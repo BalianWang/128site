@@ -13,7 +13,8 @@ func TestSafeSummaryJSONTags(t *testing.T) {
 		SKUCode:        "PLUS-1",
 		Amount:         "9.90",
 		Currency:       "CNY",
-		Status:         "awaiting_auth",
+		Stage:          "awaiting_auth",
+		PaymentStatus:  "paid",
 		ExpiresAt:      &expires,
 		AllowedActions: []string{"recheck"},
 		ContactMasked:  "b***@example.com",
@@ -27,7 +28,7 @@ func TestSafeSummaryJSONTags(t *testing.T) {
 	if err := json.Unmarshal(out, &m); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	for _, key := range []string{"order_no", "sku_code", "amount", "currency", "status", "expires_at", "allowed_actions", "contact_masked", "target_masked"} {
+	for _, key := range []string{"order_no", "sku_code", "amount", "currency", "stage", "payment_status", "expires_at", "allowed_actions", "contact_masked", "target_masked"} {
 		if _, ok := m[key]; !ok {
 			t.Fatalf("missing snake_case key %s in %s", key, out)
 		}
@@ -39,6 +40,13 @@ func TestSafeSummaryJSONTags(t *testing.T) {
 	}
 	if m["order_no"] != "DJ20261225120000000001" || m["amount"] != "9.90" {
 		t.Fatalf("values wrong: %s", out)
+	}
+	// 阶段与支付态必须分开表达：父单原始状态不得再以 status 字段出现（缺陷 25）。
+	if m["stage"] != "awaiting_auth" || m["payment_status"] != "paid" {
+		t.Fatalf("stage/payment_status wrong: %s", out)
+	}
+	if _, ok := m["status"]; ok {
+		t.Fatalf("legacy status key must be gone: %s", out)
 	}
 }
 

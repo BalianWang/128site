@@ -196,6 +196,65 @@ func TestRechargeRecovery(t *testing.T) {
 		}
 	})
 
+	// 缺陷 25：摘要必须显式给出买家阶段与支付态，且阶段来自任务而不是父单原始状态。
+	// 走完整状态链：待付款 → 已付款待授权 → 排队 → 冻结转人工 → 处理中 → 成功 → 退款。
+	t.Run("buyer_stage_and_payment_status_follow_the_whole_chain", func(t *testing.T) {
+		db := setupAccessDB(t)
+		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{
+			1003: {OrderNo: "RG-1003", SKUCode: "PLUS", Amount: "100.00", Currency: "CNY", Status: "pending_payment", BizType: "gpt_recharge"},
+		}}
+		svc := newAccessService(db, reader)
+
+		task := seedAccessTask(t, db, seedTaskSpec{
+			contact:  "buyer@example.com",
+			digest:   "digest-A",
+			status:   gptdomain.StatusPendingPayment,
+			parentID: 1003,
+			childID:  2003,
+		})
+		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+
+		step := func(name string, orderStatus string, status gptdomain.Status, frozenReason string, wantStage, wantPayment string) {
+			t.Helper()
+			reader.mu.Lock()
+			snap := reader.snapshots[1003]
+			snap.Status = orderStatus
+			reader.snapshots[1003] = snap
+			reader.mu.Unlock()
+			updates := map[string]any{"status": string(status), "frozen_reason": frozenReason}
+			if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).Updates(updates).Error; err != nil {
+				t.Fatalf("%s: update task failed: %v", name, err)
+			}
+			summary, err := svc.ReadOrder(1003, actor)
+			if err != nil {
+				t.Fatalf("%s: read order failed: %v", name, err)
+			}
+			if summary.Stage != wantStage || summary.PaymentStatus != wantPayment {
+				t.Fatalf("%s: stage/payment = %q/%q, want %q/%q", name, summary.Stage, summary.PaymentStatus, wantStage, wantPayment)
+			}
+		}
+
+		step("unpaid", "pending_payment", gptdomain.StatusPendingPayment, "", "pending_payment", "unpaid")
+		// 父单已付款但任务尚未推进：必须显示"待授权"，而不是父单的 paid 落成未知。
+		step("paid_but_not_advanced", "paid", gptdomain.StatusPendingPayment, "", "awaiting_auth", "paid")
+		// 展示与允许操作一致：已付款后不得再暴露"去支付"（缺陷 25 验收）。
+		paidPending, err := svc.ReadOrder(1003, actor)
+		if err != nil {
+			t.Fatalf("read order after payment failed: %v", err)
+		}
+		if len(paidPending.AllowedActions) != 2 || paidPending.AllowedActions[0] != "issue_recovery_code" || paidPending.AllowedActions[1] != "recheck" {
+			t.Fatalf("paid-but-not-advanced allowed actions = %v, want [issue_recovery_code recheck]", paidPending.AllowedActions)
+		}
+		step("awaiting_auth", "paid", gptdomain.StatusAwaitingAuth, "", "awaiting_auth", "paid")
+		step("queued", "paid", gptdomain.StatusQueued, "", "queued", "paid")
+		// 冻结（转人工核查）不能让买家继续看到"排队中"。
+		step("frozen_manual_review", "paid", gptdomain.StatusQueued, "upstream_risk", "manual_review", "paid")
+		step("processing", "fulfilling", gptdomain.StatusProcessing, "", "processing", "paid")
+		step("succeeded", "completed", gptdomain.StatusSucceeded, "", "success", "paid")
+		// 退款：任务关单 + 父单退款，买家看到"已退款"而不是"已关闭"。
+		step("refunded", "refunded", gptdomain.StatusClosed, "", "refunded", "refunded")
+	})
+
 	t.Run("stale_cookie_from_old_device_is_rejected_after_transfer", func(t *testing.T) {
 		db := setupAccessDB(t)
 		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{
