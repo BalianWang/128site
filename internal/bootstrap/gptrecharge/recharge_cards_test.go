@@ -13,10 +13,12 @@ import (
 	"github.com/dujiao-next/internal/constants"
 	cardsecretapp "github.com/dujiao-next/internal/modules/cardsecret/application"
 	cardsecretrecharge "github.com/dujiao-next/internal/modules/cardsecret/application/recharge"
+	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	cardsecretgormstore "github.com/dujiao-next/internal/modules/cardsecret/infrastructure/gormstore"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	productgormstore "github.com/dujiao-next/internal/modules/catalog/product/store/gormstore"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	"github.com/dujiao-next/internal/shared/jsonmap"
 	"github.com/dujiao-next/internal/shared/money"
@@ -313,4 +315,125 @@ func mustSeal(t *testing.T, policy *cardsecretrecharge.Policy, plain string) str
 		t.Fatalf("seal failed: %v", err)
 	}
 	return ciphertext
+}
+
+type fakeInventoryProducts struct {
+	product *productdomain.Product
+	err     error
+}
+
+func (f *fakeInventoryProducts) GetByID(string) (*productdomain.Product, error) {
+	return f.product, f.err
+}
+
+type fakeInventorySKUs struct {
+	skus []productdomain.ProductSKU
+	err  error
+}
+
+func (f *fakeInventorySKUs) ListByProduct(uint, bool) ([]productdomain.ProductSKU, error) {
+	return f.skus, f.err
+}
+
+type fakeInventoryStock struct {
+	counts []cardsecretcontract.RechargeStockCount
+	err    error
+}
+
+func (f *fakeInventoryStock) CountRechargeBySKU(uint) ([]cardsecretcontract.RechargeStockCount, error) {
+	return f.counts, f.err
+}
+
+func newTestInventory(products *fakeInventoryProducts, skus *fakeInventorySKUs, stock *fakeInventoryStock) *rechargeInventory {
+	return newRechargeInventory(products, skus, stock)
+}
+
+// 非充值用途商品（自动发货 / 人工发货）一律按非法请求拒绝，避免用普通商品探测内部卡。
+func TestRechargeInventoryRejectsNonRechargeProduct(t *testing.T) {
+	for _, fulfillment := range []string{constants.FulfillmentTypeAuto, constants.FulfillmentTypeManual, ""} {
+		inventory := newTestInventory(
+			&fakeInventoryProducts{product: &productdomain.Product{ID: 7, FulfillmentType: fulfillment}},
+			&fakeInventorySKUs{},
+			&fakeInventoryStock{},
+		)
+		if _, err := inventory.RechargeInventory(7); !errors.Is(err, gptcontract.ErrInventoryProductInvalid) {
+			t.Fatalf("fulfillment %q want ErrInventoryProductInvalid got %v", fulfillment, err)
+		}
+	}
+}
+
+// 商品不存在 / 读库出错同样按非法请求拒绝，不区分"不存在"与"非充值"，不泄露探测结果。
+func TestRechargeInventoryRejectsMissingProduct(t *testing.T) {
+	missing := newTestInventory(&fakeInventoryProducts{}, &fakeInventorySKUs{}, &fakeInventoryStock{})
+	if _, err := missing.RechargeInventory(7); !errors.Is(err, gptcontract.ErrInventoryProductInvalid) {
+		t.Fatalf("missing product want ErrInventoryProductInvalid got %v", err)
+	}
+	broken := newTestInventory(&fakeInventoryProducts{err: errors.New("db down")}, &fakeInventorySKUs{}, &fakeInventoryStock{})
+	if _, err := broken.RechargeInventory(7); !errors.Is(err, gptcontract.ErrInventoryProductInvalid) {
+		t.Fatalf("store error want ErrInventoryProductInvalid got %v", err)
+	}
+	if _, err := missing.RechargeInventory(0); !errors.Is(err, gptcontract.ErrInventoryProductInvalid) {
+		t.Fatalf("zero product id want ErrInventoryProductInvalid got %v", err)
+	}
+}
+
+// 正常汇总：四档 SKU 按商品顺序返回，隔离卡计入 quarantined 而不计 available。
+func TestRechargeInventoryAggregatesPerSKU(t *testing.T) {
+	products := &fakeInventoryProducts{product: &productdomain.Product{ID: 9, FulfillmentType: constants.FulfillmentTypeGPTRecharge}}
+	skus := &fakeInventorySKUs{skus: []productdomain.ProductSKU{
+		{ID: 31, SKUCode: "PLUS"},
+		{ID: 32, SKUCode: "pro5"},
+		{ID: 33, SKUCode: "PRO20"},
+		{ID: 34, SKUCode: "PRO50"},
+	}}
+	stock := &fakeInventoryStock{counts: []cardsecretcontract.RechargeStockCount{
+		{SKUID: 31, Status: cardsecretdomain.StatusAvailable, Total: 4},
+		{SKUID: 31, Status: cardsecretdomain.StatusAvailable, Quarantined: true, Total: 2},
+		{SKUID: 32, Status: cardsecretdomain.StatusReserved, Total: 1},
+		{SKUID: 33, Status: cardsecretdomain.StatusUsed, Total: 6},
+	}}
+	rows, err := newTestInventory(products, skus, stock).RechargeInventory(9)
+	if err != nil {
+		t.Fatalf("inventory failed: %v", err)
+	}
+	if len(rows) != 4 {
+		t.Fatalf("want 4 rows got %d (%+v)", len(rows), rows)
+	}
+	if rows[0] != (gptcontract.RechargeInventoryRow{SKUID: 31, SKUCode: "PLUS", Available: 4, Quarantined: 2}) {
+		t.Fatalf("PLUS row mismatch: %+v", rows[0])
+	}
+	if rows[1].SKUCode != "PRO5" || rows[1].Reserved != 1 {
+		t.Fatalf("lowercase code must normalize, row=%+v", rows[1])
+	}
+	if rows[2].Used != 6 {
+		t.Fatalf("PRO20 used want 6 got %+v", rows[2])
+	}
+	if rows[3].Available != 0 || rows[3].Used != 0 {
+		t.Fatalf("no stock SKU must stay zero: %+v", rows[3])
+	}
+}
+
+// 计数里出现不属于该商品的 SKU 视为数据越界，上抛错误而不是静默丢弃。
+func TestRechargeInventoryRejectsForeignSKU(t *testing.T) {
+	products := &fakeInventoryProducts{product: &productdomain.Product{ID: 9, FulfillmentType: constants.FulfillmentTypeGPTRecharge}}
+	skus := &fakeInventorySKUs{skus: []productdomain.ProductSKU{{ID: 31, SKUCode: "PLUS"}}}
+	stock := &fakeInventoryStock{counts: []cardsecretcontract.RechargeStockCount{
+		{SKUID: 99, Status: cardsecretdomain.StatusAvailable, Total: 1},
+	}}
+	if _, err := newTestInventory(products, skus, stock).RechargeInventory(9); !errors.Is(err, gptcontract.ErrInventoryProductInvalid) {
+		t.Fatalf("foreign sku want ErrInventoryProductInvalid got %v", err)
+	}
+}
+
+// 端口不全（未注入卡密仓储）时不构造汇总端口，路由层据此不注册入口。
+func TestNewRechargeInventoryRequiresAllPorts(t *testing.T) {
+	if newRechargeInventory(nil, &fakeInventorySKUs{}, &fakeInventoryStock{}) != nil {
+		t.Fatal("missing product reader must not build inventory")
+	}
+	if newRechargeInventory(&fakeInventoryProducts{}, nil, &fakeInventoryStock{}) != nil {
+		t.Fatal("missing sku reader must not build inventory")
+	}
+	if newRechargeInventory(&fakeInventoryProducts{}, &fakeInventorySKUs{}, nil) != nil {
+		t.Fatal("missing stock reader must not build inventory")
+	}
 }

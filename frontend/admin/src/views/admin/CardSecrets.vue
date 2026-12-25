@@ -2,6 +2,8 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { usesCardSecretStock } from '@/utils/fulfillment'
+
 import { useDebounceFn } from '@vueuse/core'
 import { adminAPI, type AdminCardSecretQueryPayload } from '@/api/admin'
 import type { AdminProduct, AdminProductSKU, AdminCardSecret, AdminCardSecretBatch } from '@/api/types'
@@ -304,14 +306,15 @@ const loadProductOptions = async () => {
     let page = 1
     let totalPage = 1
     do {
+      // 卡密来源商品：自动发货与充值内部卡都要能选（缺陷 29）。后端不再按单一类型过滤，
+      // 由前端按"会使用卡密库存的交付类型"收口，普通人工交付与上游对接商品仍被排除。
       const response = await adminAPI.getProducts({
         page,
         page_size: 100,
         search: keyword || undefined,
-        fulfillment_type: 'auto',
       })
       const list = Array.isArray(response.data.data) ? response.data.data : []
-      rows.push(...list.filter((item: AdminProduct) => String(item?.fulfillment_type || '').trim() === 'auto'))
+      rows.push(...list.filter((item: AdminProduct) => usesCardSecretStock(item?.fulfillment_type)))
       totalPage = Number(response.data?.pagination?.total_page || 1)
       page += 1
     } while (page <= totalPage && page <= 20)

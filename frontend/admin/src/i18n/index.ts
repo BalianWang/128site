@@ -581,6 +581,7 @@ export const messages = {
       fulfillmentTypes: {
         manual: '人工交付',
         auto: '自动交付',
+        gptRecharge: '充值内部卡',
       },
       fulfillmentStatuses: {
         pending: '待交付',
@@ -1023,6 +1024,20 @@ export const messages = {
         tabs: {
           orders: '充值任务',
           receipts: '收款行',
+          inventory: '内部卡库存',
+        },
+        inventory: {
+          productPlaceholder: '选择充值商品',
+          refresh: '刷新库存',
+          readonlyHint: '只读汇总：只显示内部卡各状态张数，不提供编辑、导出或下载入口；普通卡不计入。',
+          empty: '尚无充值用途商品，请先在商品管理中把交付类型设为订阅充值。',
+          available: '可发',
+          reserved: '占用中',
+          used: '已用',
+          quarantined: '已隔离',
+          sku: '套餐编码',
+          loading: '加载中…',
+          none: '该商品暂无内部卡',
         },
         empty: '暂无记录',
         filter: {
@@ -1192,6 +1207,7 @@ export const messages = {
         fulfillmentTypes: {
           manual: '人工交付',
           auto: '自动交付',
+          gptRecharge: '充值内部卡',
         },
         fulfillmentStatuses: {
           pending: '待交付',
@@ -1812,7 +1828,9 @@ export const messages = {
         fulfillmentType: {
           manual: '人工交付',
           auto: '自动交付',
+          gptRecharge: '充值内部卡',
         },
+        fulfillmentTypeGptRechargeTip: '充值内部卡：套餐编码限 PLUS/PRO5/PRO20/PRO50，卡密由后台导入并加密保存，不进普通导出',
         mappedProduct: '对接商品',
         mappedFulfillmentLocked: '对接商品交付类型由上游管理，不可修改',
         mappedFormSchemaLocked: '对接商品的表单配置由上游管理，不可修改',
@@ -1991,6 +2009,7 @@ export const messages = {
           uploadFailed: '图片上传失败',
           skuCodeRequired: '第 {index} 个 SKU 编码不能为空',
           skuCodeDuplicate: 'SKU 编码重复：{code}',
+          skuCodeUnsupported: '充值内部卡的套餐编码只支持 PLUS/PRO5/PRO20/PRO50，当前为 {code}',
           skuPriceInvalid: '第 {index} 个 SKU 价格必须大于 0',
           skuNeedActive: '至少需要启用一个 SKU',
           affiliateRateInvalid: '返利比例必须在 0-100 之间',
@@ -5459,6 +5478,7 @@ export const messages = {
       fulfillmentTypes: {
         manual: '人工交付',
         auto: '自動交付',
+        gptRecharge: '儲值內部卡',
       },
       fulfillmentStatuses: {
         pending: '待交付',
@@ -5901,6 +5921,20 @@ export const messages = {
         tabs: {
           orders: '充值任務',
           receipts: '收款行',
+          inventory: '內部卡庫存',
+        },
+        inventory: {
+          productPlaceholder: '選擇充值商品',
+          refresh: '刷新庫存',
+          readonlyHint: '唯讀彙總：只顯示內部卡各狀態張數，不提供編輯、匯出或下載入口；普通卡不計入。',
+          empty: '尚無充值用途商品，請先在商品管理中把交付類型設為訂閱儲值。',
+          available: '可發',
+          reserved: '佔用中',
+          used: '已用',
+          quarantined: '已隔離',
+          sku: '套餐編碼',
+          loading: '載入中…',
+          none: '該商品暫無內部卡',
         },
         empty: '暫無記錄',
         filter: {
@@ -6070,6 +6104,7 @@ export const messages = {
         fulfillmentTypes: {
           manual: '人工交付',
           auto: '自動交付',
+          gptRecharge: '儲值內部卡',
         },
         fulfillmentStatuses: {
           pending: '待交付',
@@ -6690,7 +6725,9 @@ export const messages = {
         fulfillmentType: {
           manual: '人工交付',
           auto: '自動交付',
+          gptRecharge: '儲值內部卡',
         },
+        fulfillmentTypeGptRechargeTip: '儲值內部卡：套餐編碼限 PLUS/PRO5/PRO20/PRO50，卡密由後台匯入並加密保存，不進普通匯出',
         mappedProduct: '對接商品',
         mappedFulfillmentLocked: '對接商品交付類型由上游管理，不可修改',
         mappedFormSchemaLocked: '對接商品的表單配置由上游管理，不可修改',
@@ -6869,6 +6906,7 @@ export const messages = {
           uploadFailed: '圖片上傳失敗',
           skuCodeRequired: '第 {index} 個 SKU 編碼不能為空',
           skuCodeDuplicate: 'SKU 編碼重複：{code}',
+          skuCodeUnsupported: '儲值內部卡的套餐編碼只支援 PLUS/PRO5/PRO20/PRO50，目前為 {code}',
           skuPriceInvalid: '第 {index} 個 SKU 價格必須大於 0',
           skuNeedActive: '至少需要啟用一個 SKU',
           affiliateRateInvalid: '返利比例必須在 0-100 之間',
@@ -10337,6 +10375,7 @@ export const messages = {
       fulfillmentTypes: {
         manual: 'Manual',
         auto: 'Auto',
+        gptRecharge: 'Internal recharge card',
       },
       fulfillmentStatuses: {
         pending: 'Pending',
@@ -10779,6 +10818,20 @@ export const messages = {
         tabs: {
           orders: 'Recharge Tasks',
           receipts: 'Receipts',
+          inventory: 'Internal Card Stock',
+        },
+        inventory: {
+          productPlaceholder: 'Select recharge product',
+          refresh: 'Refresh stock',
+          readonlyHint: 'Read-only summary: only per-status counts of internal cards, with no edit, export or download entry; ordinary cards are excluded.',
+          empty: 'No recharge product yet. Set a product fulfillment type to subscription recharge first.',
+          available: 'Available',
+          reserved: 'Reserved',
+          used: 'Used',
+          quarantined: 'Quarantined',
+          sku: 'Plan code',
+          loading: 'Loading…',
+          none: 'No internal cards for this product',
         },
         empty: 'No records',
         filter: {
@@ -10948,6 +11001,7 @@ export const messages = {
         fulfillmentTypes: {
           manual: 'Manual',
           auto: 'Auto',
+          gptRecharge: 'Internal recharge card',
         },
         fulfillmentStatuses: {
           pending: 'Pending',
@@ -11568,7 +11622,9 @@ export const messages = {
         fulfillmentType: {
           manual: 'Manual',
           auto: 'Auto',
+          gptRecharge: 'Internal recharge card',
         },
+        fulfillmentTypeGptRechargeTip: 'Internal recharge card: SKU codes are limited to PLUS/PRO5/PRO20/PRO50; cards are imported here, stored encrypted, and excluded from normal export',
         mappedProduct: 'Mapped',
         mappedFulfillmentLocked: 'Fulfillment type is managed by upstream and cannot be changed',
         mappedFormSchemaLocked: 'Form schema is managed by upstream and cannot be changed',
@@ -11747,6 +11803,7 @@ export const messages = {
           uploadFailed: 'Image upload failed',
           skuCodeRequired: 'SKU code is required for item #{index}',
           skuCodeDuplicate: 'Duplicate SKU code: {code}',
+          skuCodeUnsupported: 'Internal recharge SKU codes must be PLUS/PRO5/PRO20/PRO50, got {code}',
           skuPriceInvalid: 'SKU price must be greater than 0 for item #{index}',
           skuNeedActive: 'At least one SKU must be active',
           affiliateRateInvalid: 'Commission rate must be between 0 and 100',

@@ -31,6 +31,8 @@ export const permissionKeys = {
   orderQuery: 'POST:/admin/gpt-recharge/orders/:id/query',
   orderReview: 'POST:/admin/gpt-recharge/orders/:id/review',
   receiptsRead: 'GET:/admin/gpt-recharge/receipts',
+  /** 内部卡只读库存汇总（只有计数，无码体与导出）。 */
+  inventoryRead: 'GET:/admin/gpt-recharge/inventory',
   refundBegin: 'POST:/admin/gpt-recharge/receipts/:id/begin-refund',
   refundConfirm: 'POST:/admin/gpt-recharge/receipts/:id/confirm-refund',
   reversal: 'POST:/admin/gpt-recharge/receipts/:id/reversal',

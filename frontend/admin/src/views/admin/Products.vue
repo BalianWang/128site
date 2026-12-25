@@ -8,6 +8,8 @@ import type { AdminProduct, AdminCategory, AdminProductSKU } from '@/api/types'
 import IdCell from '@/components/IdCell.vue'
 import { getFirstImageUrl } from '@/utils/image'
 import { formatMoney, getLocalizedText } from '@/utils/format'
+import { RECHARGE_FULFILLMENT_TYPE, usesRechargeCardSecrets } from '@/utils/fulfillment'
+
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
@@ -211,9 +213,22 @@ const purchaseTypeBadgeClass = (product: AdminProduct) => {
 }
 
 const fulfillmentTypeBadgeClass = (product: AdminProduct) => {
+  if (usesRechargeCardSecrets(product?.fulfillment_type)) {
+    // 充值内部卡与普通卡密库存隔离，配色单列，避免和自动发货混淆。
+    return 'border-emerald-200 bg-emerald-50 text-emerald-700'
+  }
   return product?.fulfillment_type === 'auto'
     ? 'border-violet-200 bg-violet-50 text-violet-700'
     : 'border-amber-200 bg-amber-50 text-amber-700'
+}
+
+// 交付类型徽章文案：充值内部卡需要独立文案，不能落回"人工交付"。
+const fulfillmentTypeBadgeText = (product: AdminProduct) => {
+  const type = String(product?.fulfillment_type || '').trim()
+  if (type === RECHARGE_FULFILLMENT_TYPE) {
+    return t('admin.products.fulfillmentType.gptRecharge')
+  }
+  return type === 'auto' ? t('admin.products.fulfillmentType.auto') : t('admin.products.fulfillmentType.manual')
 }
 
 // 返利比例：null/缺省 = 继承全站，0 = 不参与，其余为商品级自定义比例。
@@ -694,7 +709,7 @@ watch(
                       {{ product.purchase_type === 'guest' ? t('admin.products.purchaseType.guest') : t('admin.products.purchaseType.member') }}
                     </span>
                     <span class="rounded-full border px-2 py-0.5 text-[11px]" :class="fulfillmentTypeBadgeClass(product)">
-                      {{ product.fulfillment_type === 'auto' ? t('admin.products.fulfillmentType.auto') : t('admin.products.fulfillmentType.manual') }}
+                      {{ fulfillmentTypeBadgeText(product) }}
                     </span>
                     <span
                       v-if="product.is_mapped"

@@ -93,3 +93,20 @@ type RechargeRepository interface {
 	// 不经过本端口。
 	ListReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error)
 }
+
+// RechargeStockCount 是按 SKU、状态与隔离标记统计的内部卡数量；只有计数，
+// 不含码体、指纹或任何卡片内容，供后台"只读安全汇总"入口使用（缺陷 29）。
+type RechargeStockCount struct {
+	SKUID       uint
+	Status      string
+	Quarantined bool
+	Total       int64
+}
+
+// RechargeStockReader 只读汇总内部充值卡库存。独立于普通 Repository，
+// 既有普通接口与测试替身不扩容；未实现该口的后端只影响汇总入口。
+type RechargeStockReader interface {
+	// CountRechargeBySKU 按 SKU / 状态 / 隔离标记分组统计该商品的内部卡张数，
+	// 只统计 purpose 为充值用途且未软删的行；普通卡一律不计入。
+	CountRechargeBySKU(productID uint) ([]RechargeStockCount, error)
+}

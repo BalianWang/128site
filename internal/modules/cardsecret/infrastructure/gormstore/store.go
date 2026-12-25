@@ -539,3 +539,37 @@ func (r *Store) MarkUsed(ids []uint, orderID uint, usedAt time.Time) (int64, err
 		})
 	return result.RowsAffected, result.Error
 }
+
+// CountRechargeBySKU 按 SKU / 状态 / 隔离标记分组统计内部充值卡张数。
+// 只读：只选计数列，不带出码体；普通卡（purpose 为空）与软删行一律排除，
+// 隔离标记用 "quarantined_at IS NOT NULL" 参与分组，避免把隔离卡算作可发。
+func (r *Store) CountRechargeBySKU(productID uint) ([]cardsecretcontract.RechargeStockCount, error) {
+	if productID == 0 {
+		return nil, errors.New("invalid product id")
+	}
+	type row struct {
+		SKUID       uint   `gorm:"column:sku_id"`
+		Status      string `gorm:"column:status"`
+		Quarantined bool   `gorm:"column:quarantined"`
+		Total       int64  `gorm:"column:total"`
+	}
+	var rows []row
+	err := r.db.Model(&cardsecretdomain.Secret{}).
+		Select("sku_id, status, (quarantined_at IS NOT NULL) AS quarantined, COUNT(*) AS total").
+		Where("product_id = ? AND deleted_at IS NULL AND purpose = ?", productID, cardsecretdomain.PurposeRecharge).
+		Group("sku_id, status, quarantined").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	counts := make([]cardsecretcontract.RechargeStockCount, 0, len(rows))
+	for _, item := range rows {
+		counts = append(counts, cardsecretcontract.RechargeStockCount{
+			SKUID:       item.SKUID,
+			Status:      item.Status,
+			Quarantined: item.Quarantined,
+			Total:       item.Total,
+		})
+	}
+	return counts, nil
+}

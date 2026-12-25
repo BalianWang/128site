@@ -52,3 +52,9 @@ func RegisterAdminFinanceWriteRoutes(admin gin.IRoutes, handler *AdminHandler) {
 	admin.POST("/gpt-recharge/receipts/:id/reversal", handler.RecordReversal)
 	admin.POST("/gpt-recharge/receipts/:id/resolve-unpaid-refund", handler.ResolveUnpaidRefund)
 }
+
+// RegisterAdminInventoryRoutes 注册内部卡库存只读汇总路由（缺陷 29）：只有 SKU
+// 与各状态计数，没有码体与导出入口，普通卡一律不计入。
+func RegisterAdminInventoryRoutes(admin gin.IRoutes, handler *InventoryHandler) {
+	admin.GET("/gpt-recharge/inventory", handler.RechargeInventory)
+}

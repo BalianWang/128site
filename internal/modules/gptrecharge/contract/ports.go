@@ -261,3 +261,24 @@ type ReceiptListFilter struct {
 	Page        int
 	PageSize    int
 }
+
+// ErrInventoryProductInvalid 表示库存汇总请求的商品不存在或不是充值用途；
+// 传输层映射为 400，避免用普通商品探测内部卡库存。
+var ErrInventoryProductInvalid = errors.New("recharge inventory: product is not a recharge product")
+
+// RechargeInventoryRow 是内部卡库存的只读汇总行：只有 SKU 标识与各状态计数，
+// 不含码体、指纹、批次号或任何可用于换取商品的字段。
+type RechargeInventoryRow struct {
+	SKUID       uint   `json:"sku_id"`
+	SKUCode     string `json:"sku_code"`
+	Available   int64  `json:"available"`
+	Reserved    int64  `json:"reserved"`
+	Used        int64  `json:"used"`
+	Quarantined int64  `json:"quarantined"`
+}
+
+// InventoryReader 汇总某充值商品的内部卡库存。商品不是充值用途时返回
+// ErrInventoryProductInvalid；未实现该口的装配不注册后台汇总入口。
+type InventoryReader interface {
+	RechargeInventory(productID uint) ([]RechargeInventoryRow, error)
+}

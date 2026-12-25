@@ -66,6 +66,8 @@ func BuiltinRoleSeeds() []RoleSeed {
 				{Object: "/admin/card-secrets/export-available", Action: "POST"},
 				{Object: "/admin/card-secrets/stats", Action: "GET"},
 				{Object: "/admin/card-secrets/batches", Action: "GET"},
+				// 订阅充值：运营看内部卡只读汇总（四档可发量），无码体与导出入口
+				{Object: "/admin/gpt-recharge/inventory", Action: "GET"},
 				{Object: "/admin/card-secrets/template", Action: "GET"},
 				{Object: "/admin/gift-cards", Action: "*"},
 				{Object: "/admin/gift-cards/:id", Action: "*"},

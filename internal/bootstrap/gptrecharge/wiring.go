@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,9 +14,11 @@ import (
 	"github.com/dujiao-next/internal/logger"
 	auditlogapp "github.com/dujiao-next/internal/modules/auditlog/application"
 	cardsecretrecharge "github.com/dujiao-next/internal/modules/cardsecret/application/recharge"
+	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	cardsecretgormstore "github.com/dujiao-next/internal/modules/cardsecret/infrastructure/gormstore"
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
+	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
@@ -248,6 +251,9 @@ type Handlers struct {
 	Storefront *gpthttp.StorefrontHandler
 	Access     *gpthttp.Handler
 	Admin      *gpthttp.AdminHandler
+	// Inventory 是内部卡库存只读汇总入口；卡密仓储与商品读端口齐备时才装配，
+	// 未装配时路由层不注册（后台建品/导入之外仍能看到四档可发量）。
+	Inventory *gpthttp.InventoryHandler
 }
 
 // New 装配充值 HTTP 处理器。路由按"是否已装配领域服务"注册，而不是按总开关：
@@ -289,7 +295,9 @@ func New(c *container.Container) Handlers {
 			c.GptRechargePoll,
 		)
 	}
-	return Handlers{Storefront: storefront, Access: accessHandler, Admin: admin}
+	inventory := newRechargeInventory(c.ProductRepo, c.ProductSKURepo, c.CardSecretRepo)
+	return Handlers{Storefront: storefront, Access: accessHandler, Admin: admin,
+		Inventory: gpthttp.NewInventoryHandler(inventory)}
 }
 
 // auditRevealSink 把权限审计服务适配为联系方式明文查看留痕端口；
@@ -566,3 +574,82 @@ var (
 	_ gptcontract.OrderSnapshotReader = (*orderSnapshotReader)(nil)
 	_ gptcontract.AlertSink           = (*alertSink)(nil)
 )
+
+// inventoryProductReader / inventorySKUReader / inventoryStockReader 是库存汇总
+// 只依赖的最小读端口：商品（判定充值用途）、SKU（编码映射）与内部卡计数。
+type inventoryProductReader interface {
+	GetByID(id string) (*productdomain.Product, error)
+}
+
+type inventorySKUReader interface {
+	ListByProduct(productID uint, onlyActive bool) ([]productdomain.ProductSKU, error)
+}
+
+// rechargeInventory 把商品读写端口与卡密库存计数拼成后台只读汇总端口。
+// 只有计数流出：不读码体、不写库，商品不是充值用途一律按非法请求拒绝。
+type rechargeInventory struct {
+	products inventoryProductReader
+	skus     inventorySKUReader
+	stock    cardsecretcontract.RechargeStockReader
+}
+
+func newRechargeInventory(products inventoryProductReader, skus inventorySKUReader, stock cardsecretcontract.RechargeStockReader) *rechargeInventory {
+	if products == nil || skus == nil || stock == nil {
+		return nil
+	}
+	return &rechargeInventory{products: products, skus: skus, stock: stock}
+}
+
+// RechargeInventory 汇总该商品各 SKU 的内部卡数量。商品不存在、已删除或不是
+// gpt_recharge 用途时返回 ErrInventoryProductInvalid，避免用普通商品探测内部卡。
+func (r *rechargeInventory) RechargeInventory(productID uint) ([]gptcontract.RechargeInventoryRow, error) {
+	if r == nil || productID == 0 {
+		return nil, gptcontract.ErrInventoryProductInvalid
+	}
+	product, err := r.products.GetByID(strconv.FormatUint(uint64(productID), 10))
+	if err != nil || product == nil {
+		return nil, gptcontract.ErrInventoryProductInvalid
+	}
+	if strings.TrimSpace(product.FulfillmentType) != constants.FulfillmentTypeGPTRecharge {
+		return nil, gptcontract.ErrInventoryProductInvalid
+	}
+	skus, err := r.skus.ListByProduct(productID, false)
+	if err != nil {
+		return nil, err
+	}
+	counts, err := r.stock.CountRechargeBySKU(productID)
+	if err != nil {
+		return nil, err
+	}
+
+	rows := make([]gptcontract.RechargeInventoryRow, 0, len(skus))
+	index := make(map[uint]int, len(skus))
+	for _, sku := range skus {
+		code := strings.ToUpper(strings.TrimSpace(sku.SKUCode))
+		if normalized, ok := gptcontract.NormalizeSKUCode(code); ok {
+			code = normalized
+		}
+		index[sku.ID] = len(rows)
+		rows = append(rows, gptcontract.RechargeInventoryRow{SKUID: sku.ID, SKUCode: code})
+	}
+	for _, count := range counts {
+		position, ok := index[count.SKUID]
+		if !ok {
+			// 计数里出现不属于该商品的 SKU 说明数据越界，按错误上抛而不是静默丢弃。
+			return nil, gptcontract.ErrInventoryProductInvalid
+		}
+		row := &rows[position]
+		switch {
+		case count.Quarantined:
+			// 隔离卡不解除占用，但仍不算可发；单独计数便于运营排查。
+			row.Quarantined += count.Total
+		case count.Status == cardsecretdomain.StatusAvailable:
+			row.Available += count.Total
+		case count.Status == cardsecretdomain.StatusReserved:
+			row.Reserved += count.Total
+		case count.Status == cardsecretdomain.StatusUsed:
+			row.Used += count.Total
+		}
+	}
+	return rows, nil
+}

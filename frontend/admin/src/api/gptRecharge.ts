@@ -96,10 +96,34 @@ export interface RechargeReviewPayload {
   evidence_ref?: string
 }
 
+/** 内部卡库存只读汇总行：只有 SKU 与计数，后端不返回任何码体字段。 */
+export interface RechargeInventoryRow {
+  sku_id: number
+  sku_code: string
+  available: number
+  reserved: number
+  used: number
+  quarantined: number
+}
+
+/** 内部卡库存只读汇总响应（缺陷 29：运营在专用标签页确认四档可发量）。 */
+export interface RechargeInventoryResponse {
+  product_id: number
+  rows: RechargeInventoryRow[]
+  totals: {
+    available: number
+    reserved: number
+    used: number
+    quarantined: number
+  }
+}
+
 export const gptRechargeAPI = {
   listOrders: (params?: RechargeOrderListParams) => api.get('/admin/gpt-recharge/orders', { params }),
   getOrder: (id: number) => api.get(`/admin/gpt-recharge/orders/${id}`),
   listReceipts: (params?: RechargeReceiptListParams) => api.get('/admin/gpt-recharge/receipts', { params }),
+  inventory: (productId: number) =>
+    api.get('/admin/gpt-recharge/inventory', { params: { product_id: productId } }),
   revealContact: (id: number) => api.post(`/admin/gpt-recharge/orders/${id}/contact`, {}),
   queryOrder: (id: number) => api.post(`/admin/gpt-recharge/orders/${id}/query`, {}),
   reviewOrder: (id: number, body: RechargeReviewPayload) =>

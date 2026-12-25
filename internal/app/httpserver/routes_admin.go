@@ -176,6 +176,9 @@ func registerAdminRoutes(
 		gpthttp.RegisterAdminRoutes(authorized, gptRecharge.Admin)
 		gpthttp.RegisterAdminFinanceWriteRoutes(paymentProtected, gptRecharge.Admin)
 	}
+	if gptRecharge.Inventory != nil {
+		gpthttp.RegisterAdminInventoryRoutes(authorized, gptRecharge.Inventory)
+	}
 	cardsecrettransport.RegisterAdminRoutes(authorized, adminCardSecretHandler)
 	giftcardtransport.RegisterAdminRoutes(authorized, adminGiftCardHandler)
 	invitecodetransport.RegisterAdminRoutes(authorized, invitecodetransport.NewAdminHandler(c.InviteCodeService, c.UserStore))

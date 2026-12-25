@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { gptRechargeAPI, type RechargeReceiptItem, type RechargeTaskItem } from '@/api/gptRecharge'
+import { gptRechargeAPI, type RechargeInventoryRow, type RechargeReceiptItem, type RechargeTaskItem } from '@/api/gptRecharge'
+import { adminAPI } from '@/api/admin'
+import type { AdminProduct } from '@/api/types'
 import { useAdminAuthStore } from '@/stores/auth'
 import { confirmAction } from '@/utils/confirm'
 import { formatDate, formatMoney } from '@/utils/format'
+import { RECHARGE_FULFILLMENT_TYPE, usesRechargeCardSecrets } from '@/utils/fulfillment'
 import {
   buildOrderListParams,
   buildReceiptListParams,
@@ -43,7 +46,7 @@ const orders = ref<RechargeTaskItem[]>([])
 const receipts = ref<RechargeReceiptItem[]>([])
 const ordersPagination = ref({ page: 1, page_size: 20, total: 0, total_page: 1 })
 const receiptsPagination = ref({ page: 1, page_size: 20, total: 0, total_page: 1 })
-const activeTab = ref<'orders' | 'receipts'>('orders')
+const activeTab = ref<'orders' | 'receipts' | 'inventory'>('orders')
 const pageError = ref('')
 
 const orderFilters = reactive({ status: '', contact: '', created_from: '', created_to: '' })
@@ -345,6 +348,96 @@ const handleBeginRefund = async (receipt: RechargeReceiptItem) => {
   }
 }
 
+// ── 内部卡只读库存汇总（缺陷 29：运营确认四档可发量）──────────────────────────
+// 只取计数：不提供编辑、导出、下载入口，普通卡由后端按用途隔离，前端也不展示。
+const inventoryProductId = ref<number>(0)
+const inventoryProductOptions = ref<AdminProduct[]>([])
+const inventoryProductLoading = ref(false)
+const inventoryRows = ref<RechargeInventoryRow[]>([])
+const inventoryTotals = ref({ available: 0, reserved: 0, used: 0, quarantined: 0 })
+const loadingInventory = ref(false)
+const inventoryError = ref('')
+
+const productTitle = (item: AdminProduct) => {
+  const title = item?.title as unknown
+  if (typeof title === 'string') return title
+  if (title && typeof title === 'object') {
+    const localized = title as Record<string, string>
+    return localized['zh-CN'] || localized['zh-TW'] || localized['en-US'] || `#${item.id}`
+  }
+  return `#${item.id}`
+}
+
+const loadInventoryProducts = async () => {
+  inventoryProductLoading.value = true
+  try {
+    const rows: AdminProduct[] = []
+    let page = 1
+    let totalPage = 1
+    do {
+      // 只列充值用途商品：与建品下拉、卡密导入选择器同一口径（usesRechargeCardSecrets）。
+      const response = await adminAPI.getProducts({
+        page,
+        page_size: 100,
+        fulfillment_type: RECHARGE_FULFILLMENT_TYPE,
+      })
+      const list = Array.isArray(response.data.data) ? response.data.data : []
+      rows.push(...list.filter((item: AdminProduct) => usesRechargeCardSecrets(item?.fulfillment_type)))
+      totalPage = Number(response.data?.pagination?.total_page || 1)
+      page += 1
+    } while (page <= totalPage && page <= 20)
+    inventoryProductOptions.value = rows
+    if (!inventoryProductId.value && rows.length > 0) {
+      inventoryProductId.value = Number(rows[0]?.id || 0)
+    }
+  } catch (error) {
+    inventoryProductOptions.value = []
+    inventoryError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    inventoryProductLoading.value = false
+  }
+}
+
+const loadInventory = async () => {
+  if (!inventoryProductId.value) {
+    inventoryRows.value = []
+    inventoryTotals.value = { available: 0, reserved: 0, used: 0, quarantined: 0 }
+    return
+  }
+  loadingInventory.value = true
+  inventoryError.value = ''
+  try {
+    const response = await gptRechargeAPI.inventory(inventoryProductId.value)
+    const data = response.data?.data
+    inventoryRows.value = Array.isArray(data?.rows) ? data.rows : []
+    inventoryTotals.value = {
+      available: Number(data?.totals?.available || 0),
+      reserved: Number(data?.totals?.reserved || 0),
+      used: Number(data?.totals?.used || 0),
+      quarantined: Number(data?.totals?.quarantined || 0),
+    }
+  } catch (error) {
+    inventoryRows.value = []
+    inventoryTotals.value = { available: 0, reserved: 0, used: 0, quarantined: 0 }
+    inventoryError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    loadingInventory.value = false
+  }
+}
+
+const handleInventoryProductChange = async (value: unknown) => {
+  inventoryProductId.value = Number(String(value ?? '') || 0)
+  await loadInventory()
+}
+
+const openInventoryTab = async () => {
+  activeTab.value = 'inventory'
+  if (inventoryProductOptions.value.length === 0) {
+    await loadInventoryProducts()
+  }
+  await loadInventory()
+}
+
 // ── 展示辅助 ────────────────────────────────────────────────────────────────
 
 const statusLabel = (status: string) =>
@@ -383,6 +476,15 @@ onMounted(() => {
         @click="activeTab = 'receipts'"
       >
         {{ t('admin.gptRecharge.tabs.receipts') }}
+      </button>
+      <button
+        v-if="can(permissionKeys.inventoryRead)"
+        type="button"
+        class="border-b-2 px-3 py-2 text-sm"
+        :class="activeTab === 'inventory' ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground'"
+        @click="openInventoryTab"
+      >
+        {{ t('admin.gptRecharge.tabs.inventory') }}
       </button>
     </div>
 
@@ -506,7 +608,7 @@ onMounted(() => {
     </div>
 
     <!-- 收款行列表 -->
-    <div v-else class="space-y-4">
+    <div v-else-if="activeTab === 'receipts'" class="space-y-4">
       <div class="rounded-xl border border-border bg-card p-4 shadow-sm">
         <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
           <div class="w-full md:w-48">
@@ -620,6 +722,95 @@ onMounted(() => {
           @change-page="changeReceiptPage"
         />
       </div>
+    </div>
+
+    <!-- 内部卡只读库存汇总（只有计数：无编辑、导出、下载入口） -->
+    <div v-else-if="activeTab === 'inventory'" class="space-y-4">
+      <div class="rounded-xl border border-border bg-card p-4 shadow-sm">
+        <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div class="w-full sm:w-72">
+            <Select
+              :model-value="String(inventoryProductId || '')"
+              :disabled="inventoryProductLoading"
+              @update:modelValue="handleInventoryProductChange"
+            >
+              <SelectTrigger class="h-9 w-full">
+                <SelectValue :placeholder="t('admin.gptRecharge.inventory.productPlaceholder')" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem
+                  v-for="item in inventoryProductOptions"
+                  :key="item.id"
+                  :value="String(item.id)"
+                >
+                  {{ productTitle(item) }}
+                </SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <Button variant="outline" size="sm" :disabled="loadingInventory || !inventoryProductId" @click="loadInventory">
+            {{ t('admin.gptRecharge.inventory.refresh') }}
+          </Button>
+        </div>
+        <p class="mt-3 text-xs text-muted-foreground">{{ t('admin.gptRecharge.inventory.readonlyHint') }}</p>
+      </div>
+
+      <div v-if="inventoryError" role="alert" class="rounded-xl border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">
+        {{ inventoryError }}
+      </div>
+
+      <div v-if="!inventoryProductLoading && inventoryProductOptions.length === 0" class="rounded-xl border border-border bg-card p-6 text-sm text-muted-foreground">
+        {{ t('admin.gptRecharge.inventory.empty') }}
+      </div>
+
+      <template v-else>
+        <div class="grid gap-3 sm:grid-cols-4">
+          <div class="rounded-xl border border-border bg-card p-4">
+            <p class="text-xs text-muted-foreground">{{ t('admin.gptRecharge.inventory.available') }}</p>
+            <p class="mt-1 text-2xl font-semibold">{{ inventoryTotals.available }}</p>
+          </div>
+          <div class="rounded-xl border border-border bg-card p-4">
+            <p class="text-xs text-muted-foreground">{{ t('admin.gptRecharge.inventory.reserved') }}</p>
+            <p class="mt-1 text-2xl font-semibold">{{ inventoryTotals.reserved }}</p>
+          </div>
+          <div class="rounded-xl border border-border bg-card p-4">
+            <p class="text-xs text-muted-foreground">{{ t('admin.gptRecharge.inventory.used') }}</p>
+            <p class="mt-1 text-2xl font-semibold">{{ inventoryTotals.used }}</p>
+          </div>
+          <div class="rounded-xl border border-border bg-card p-4">
+            <p class="text-xs text-muted-foreground">{{ t('admin.gptRecharge.inventory.quarantined') }}</p>
+            <p class="mt-1 text-2xl font-semibold">{{ inventoryTotals.quarantined }}</p>
+          </div>
+        </div>
+
+        <div class="overflow-hidden rounded-xl border border-border bg-card shadow-sm">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead class="px-4 py-3">{{ t('admin.gptRecharge.inventory.sku') }}</TableHead>
+                <TableHead class="px-4 py-3 text-right">{{ t('admin.gptRecharge.inventory.available') }}</TableHead>
+                <TableHead class="px-4 py-3 text-right">{{ t('admin.gptRecharge.inventory.reserved') }}</TableHead>
+                <TableHead class="px-4 py-3 text-right">{{ t('admin.gptRecharge.inventory.used') }}</TableHead>
+                <TableHead class="px-4 py-3 text-right">{{ t('admin.gptRecharge.inventory.quarantined') }}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <TableRow v-for="row in inventoryRows" :key="row.sku_id">
+                <TableCell class="px-4 py-3 font-mono text-xs">{{ row.sku_code }}</TableCell>
+                <TableCell class="px-4 py-3 text-right">{{ row.available }}</TableCell>
+                <TableCell class="px-4 py-3 text-right">{{ row.reserved }}</TableCell>
+                <TableCell class="px-4 py-3 text-right">{{ row.used }}</TableCell>
+                <TableCell class="px-4 py-3 text-right">{{ row.quarantined }}</TableCell>
+              </TableRow>
+              <TableRow v-if="inventoryRows.length === 0">
+                <TableCell colspan="5" class="px-4 py-6 text-center text-sm text-muted-foreground">
+                  {{ loadingInventory ? t('admin.gptRecharge.inventory.loading') : t('admin.gptRecharge.inventory.none') }}
+                </TableCell>
+              </TableRow>
+            </TableBody>
+          </Table>
+        </div>
+      </template>
     </div>
 
     <!-- 任务详情对话框 -->
