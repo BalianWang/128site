@@ -98,6 +98,22 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+// authorizationGap 判断任务是否缺少可用的授权链路；返回空串表示授权完整。
+// 领取前必须复核：授权属于"历史事实"，被转移 / 换号 / 过期后不得继续用于建单。
+func authorizationGap(task *gptdomain.Task, now time.Time) string {
+	switch {
+	case task.TargetAccountID == nil || strings.TrimSpace(*task.TargetAccountID) == "":
+		return "target_missing"
+	case task.GrantRefCiphertext == "":
+		return "grant_missing"
+	case task.GrantExpiresAt == nil:
+		return "grant_missing"
+	case !task.GrantExpiresAt.After(now):
+		return "grant_expired"
+	}
+	return ""
+}
+
 // Submit 领取一个排队任务并向上游建单。同代次仅一个 Worker 领取成功；
 // 外呼失败、无受理 UUID 或结果不确定一律转人工留证，绝不重放建单。
 func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64) error {
@@ -129,10 +145,22 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		return ErrSubmitBusy
 	}
 	defer s.gate.ReleaseMerchantSlot(ctx)
-	if task.ParentOrderID == nil || task.TargetAccountID == nil {
+	if task.ParentOrderID == nil {
 		return ErrSubmitInvalid
 	}
-	if task.GrantRefCiphertext == "" || task.GrantExpiresAt == nil || !task.GrantExpiresAt.After(now) {
+	// 授权链路不完整（目标被清空 / 授权引用被清空 / 授权过期）：多数来自找回转移或安全换号，
+	// 受控退回待授权并推进代次，让买家重新授权；否则任务会永远停在 queued 被反复重试，
+	// 自动推进彻底停摆（缺陷 07）。
+	if reason := authorizationGap(task, now); reason != "" {
+		requeued, err := s.store.RequeueForAuthorization(task.ID, task.Version, task.AttemptNo, reason, now)
+		if err != nil {
+			return ErrSubmitNotReady
+		}
+		if !requeued {
+			// 退回 CAS 未命中：任务已被别处推进（换号 / 冻结 / 状态变化），本次投递作废。
+			return ErrStaleAttempt
+		}
+		s.alert("requeue_authorization", task.ID, task.AttemptNo, reason)
 		return ErrSubmitInvalid
 	}
 	if err := s.requireAttributed(*task.ParentOrderID); err != nil {

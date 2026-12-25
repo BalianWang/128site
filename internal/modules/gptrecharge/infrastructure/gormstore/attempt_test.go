@@ -213,3 +213,183 @@ func TestClaimSubmitCASMatrix(t *testing.T) {
 		})
 	}
 }
+
+// seedRecoveryTask 造一张可转移的任务：带找回码摘要与（可选）已授权链路。
+func seedRecoveryTask(t *testing.T, db *gorm.DB, status gptdomain.Status, attemptNo int, version uint64, codeDigest string, withGrant bool) gptdomain.Task {
+	t.Helper()
+	now := time.Now().UTC()
+	expires := now.Add(time.Hour)
+	parent, child := uint(4001), uint(4101)
+	task := gptdomain.Task{
+		TenantID:          "main.example.test",
+		ParentOrderID:     &parent,
+		ChildOrderID:      child,
+		RequestKey:        "req-recovery-001",
+		Status:            status,
+		AttemptNo:         attemptNo,
+		Version:           version,
+		BrowserDigest:     "digest-A",
+		AccessVersion:     0,
+		Contact:           "buyer@example.com",
+		RecoveryDigest:    &codeDigest,
+		RecoveryExpiresAt: &expires,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if withGrant {
+		task.GrantRefCiphertext = "grant-ciphertext"
+		task.GrantExpiresAt = &expires
+		task.TargetAccountID = ptr("acct-1")
+		task.TargetDigest = ptr("target-digest")
+	}
+	if err := db.Create(&task).Error; err != nil {
+		t.Fatalf("seed recovery task failed: %v", err)
+	}
+	return task
+}
+
+// TestTransferOnRecoveryRejectsStaleCodeAndAdvancesGeneration 守住缺陷 07：
+// ①重发找回码后被覆盖的旧码不得再被消费（事务内比较原码摘要）；
+// ②转移要推进版本与提交代次，并把已排队任务退回待授权，旧代次不得再领取。
+func TestTransferOnRecoveryRejectsStaleCodeAndAdvancesGeneration(t *testing.T) {
+	now := time.Now().UTC()
+
+	t.Run("stale_digest_rejected_without_side_effect", func(t *testing.T) {
+		db := setupAttemptDB(t)
+		store := gptgormstore.New(db, attemptTestSecret)
+		task := seedRecoveryTask(t, db, gptdomain.StatusAwaitingAuth, 1, 0, "digest-current", false)
+
+		ok, err := store.TransferOnRecovery(task.ID, 0, "digest-superseded", "digest-B", now)
+		if err != nil {
+			t.Fatalf("transfer err=%v", err)
+		}
+		if ok {
+			t.Fatal("superseded code must not be consumed")
+		}
+		after := reloadAttemptTask(t, db, task.ID)
+		if after.BrowserDigest != "digest-A" || after.AccessVersion != 0 || after.Status != gptdomain.StatusAwaitingAuth {
+			t.Fatalf("stale attempt must not mutate task: %+v", after)
+		}
+
+		ok, err = store.TransferOnRecovery(task.ID, 0, "digest-current", "digest-B", now)
+		if err != nil || !ok {
+			t.Fatalf("current code must transfer, ok=%v err=%v", ok, err)
+		}
+		after = reloadAttemptTask(t, db, task.ID)
+		if after.BrowserDigest != "digest-B" || after.AccessVersion != 1 {
+			t.Fatalf("transfer must move digest and bump access version: %+v", after)
+		}
+	})
+
+	t.Run("queued_transfer_requeues_and_blocks_old_generation_claim", func(t *testing.T) {
+		db := setupAttemptDB(t)
+		store := gptgormstore.New(db, attemptTestSecret)
+		task := seedRecoveryTask(t, db, gptdomain.StatusQueued, 2, 4, "digest-current", true)
+
+		ok, err := store.TransferOnRecovery(task.ID, 0, "digest-current", "digest-B", now)
+		if err != nil || !ok {
+			t.Fatalf("transfer ok=%v err=%v", ok, err)
+		}
+
+		after := reloadAttemptTask(t, db, task.ID)
+		if after.Status != gptdomain.StatusAwaitingAuth {
+			t.Fatalf("status=%q, want awaiting_auth", after.Status)
+		}
+		if after.AttemptNo != 3 || after.Version != 5 || after.AccessVersion != 1 {
+			t.Fatalf("generation/version must advance: attempt=%d version=%d access=%d",
+				after.AttemptNo, after.Version, after.AccessVersion)
+		}
+		if after.GrantRefCiphertext != "" || after.GrantExpiresAt != nil ||
+			after.TargetAccountID != nil || after.TargetDigest != nil {
+			t.Fatalf("transfer must revoke grant/target: %+v", after)
+		}
+
+		// 旧代次（转移前读到的 version=4 / attempt=2）不得再领取。
+		claimed, err := store.ClaimSubmit(task.ID, 4, 2, "key-old", now.Add(time.Minute), now)
+		if err != nil {
+			t.Fatalf("claim err=%v", err)
+		}
+		if claimed {
+			t.Fatal("stale generation must not be claimed after transfer")
+		}
+	})
+
+	t.Run("concurrent_transfer_only_one_wins", func(t *testing.T) {
+		db := setupAttemptDB(t)
+		sqlDB, err := db.DB()
+		if err != nil {
+			t.Fatalf("get sqlDB failed: %v", err)
+		}
+		sqlDB.SetMaxOpenConns(1)
+		store := gptgormstore.New(db, attemptTestSecret)
+		task := seedRecoveryTask(t, db, gptdomain.StatusAwaitingAuth, 1, 0, "digest-current", false)
+
+		const workers = 6
+		barrier := make(chan struct{})
+		results := make(chan bool, workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				<-barrier
+				ok, err := store.TransferOnRecovery(task.ID, 0, "digest-current", "digest-B", now)
+				if err != nil {
+					results <- false
+					return
+				}
+				results <- ok
+			}()
+		}
+		close(barrier)
+		wins := 0
+		for i := 0; i < workers; i++ {
+			if <-results {
+				wins++
+			}
+		}
+		if wins != 1 {
+			t.Fatalf("wins=%d, want exactly 1 transfer", wins)
+		}
+		after := reloadAttemptTask(t, db, task.ID)
+		if after.AccessVersion != 1 {
+			t.Fatalf("access version=%d, want 1 (single transfer)", after.AccessVersion)
+		}
+	})
+}
+
+// TestTransferOnRecoveryKeepsDispatchedOrders 守住"已外发保留原单核查"：
+// 已提交上游（有 upstream_uuid）或处于外发后状态的任务不得被换绑浏览器。
+func TestTransferOnRecoveryKeepsDispatchedOrders(t *testing.T) {
+	now := time.Now().UTC()
+
+	cases := []struct {
+		name   string
+		status gptdomain.Status
+		uuid   string
+	}{
+		{name: "submitting_with_uuid", status: gptdomain.StatusSubmitting, uuid: "UP-9"},
+		{name: "manual_review_with_uuid", status: gptdomain.StatusManualReview, uuid: "UP-9"},
+		{name: "awaiting_auth_with_uuid", status: gptdomain.StatusAwaitingAuth, uuid: "UP-9"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupAttemptDB(t)
+			store := gptgormstore.New(db, attemptTestSecret)
+			task := seedRecoveryTask(t, db, tc.status, 2, 3, "digest-current", true)
+			if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+				Update("upstream_uuid", tc.uuid).Error; err != nil {
+				t.Fatalf("set upstream uuid failed: %v", err)
+			}
+
+			ok, err := store.TransferOnRecovery(task.ID, 0, "digest-current", "digest-B", now)
+			if err != nil {
+				t.Fatalf("transfer err=%v", err)
+			}
+			if ok {
+				t.Fatal("dispatched order must not be rebound to another browser")
+			}
+			after := reloadAttemptTask(t, db, task.ID)
+			if after.BrowserDigest != "digest-A" || after.AccessVersion != 0 || after.Status != tc.status {
+				t.Fatalf("dispatched order must stay untouched: %+v", after)
+			}
+		})
+	}
+}

@@ -31,9 +31,9 @@ type Store interface {
 	// IssueRecoveryDigest 条件写入找回码摘要与有效期；条件含访问版本、可转移状态与冻结判定，
 	// 版本 / 状态 / 冻结不匹配时影响行数为 0。调用方须先校验当前访问持有权。
 	IssueRecoveryDigest(id uint, expectedVersion uint64, digest string, expiresAt time.Time, now time.Time) error
-	// TransferOnRecovery 在事务内复核状态、冻结、有效期与访问版本后消费旧找回码、
-	// 绑定目标浏览器摘要并递增访问版本；条件不匹配时返回 (false, nil)。
-	TransferOnRecovery(id uint, expectedVersion uint64, targetDigest string, now time.Time) (bool, error)
+	// TransferOnRecovery 在事务内复核原码摘要、状态、冻结、有效期与访问版本后消费旧找回码、
+	// 绑定目标浏览器摘要、递增访问版本与代次并把排队任务退回待授权；条件不匹配时返回 (false, nil)。
+	TransferOnRecovery(id uint, expectedVersion uint64, codeDigest, targetDigest string, now time.Time) (bool, error)
 	// ClearPendingSlot 清空任务未付占位摘要，付款或关单后调用。
 	ClearPendingSlot(id uint, now time.Time) error
 
@@ -100,6 +100,9 @@ type Store interface {
 	// RevokeAndAdvanceAttempt 事务内撤销旧挑战与授权、推进提交代次、作废旧代次，
 	// 状态回到 awaiting_auth；供安全换号使用，条件复核版本 / 状态 / 冻结。
 	RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now time.Time) (bool, error)
+	// RequeueForAuthorization 事务内把"授权已失效"的排队任务退回 awaiting_auth 并推进代次，
+	// 作废旧代次的队列投递；供领取阶段发现授权过期 / 被清空时受控兜底，避免任务永远卡在 queued。
+	RequeueForAuthorization(id uint, expectedVersion uint64, attemptNo int, reason string, now time.Time) (bool, error)
 	// FreezeLateEvidence 登记旧代次迟到结果的脱敏证据并尽力冻结任务：证据事件按
 	// task+attempt 去重，无论冻结 CAS 是否命中都落库；冻结用重读后的当前版本/状态 CAS。
 	// 不覆盖当前代次、UUID 与状态事实；返回是否冻结成功。

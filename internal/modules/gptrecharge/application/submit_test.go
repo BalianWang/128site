@@ -846,3 +846,80 @@ func countLateEvents(t *testing.T, db *gorm.DB, taskID uint) int {
 	}
 	return int(count)
 }
+
+// TestRechargeSubmitRequiresFreshAuthorization 守住缺陷 07：queued 任务的授权失效
+// （过期 / 被找回转移或换号清空）时必须受控退回 awaiting_auth 并推进代次，不能永远卡在
+// queued 反复重试，也不能凭旧代次继续领取。
+func TestRechargeSubmitRequiresFreshAuthorization(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("expired_grant_requeues_authorization", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusQueued, attemptNo: 5, parentID: 5201, childID: 6201, grant: true, target: true})
+		expired := time.Now().UTC().Add(-time.Minute)
+		if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+			Update("grant_expires_at", expired).Error; err != nil {
+			t.Fatalf("expire grant failed: %v", err)
+		}
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-1", CardKey: "PLUS-1"}}
+		alerts := &fakeSubmitAlerts{}
+		svc := newSubmitService(db, merchant, &fakeSubmitGate{enabled: true, slot: true}, &fakeSubmitCards{}, alerts)
+
+		if err := svc.Submit(ctx, task.ID, 5); !errors.Is(err, gptapplication.ErrSubmitInvalid) {
+			t.Fatalf("err=%v, want ErrSubmitInvalid", err)
+		}
+		if merchant.calls() != 0 {
+			t.Fatalf("merchant calls=%d, must not reach upstream without fresh grant", merchant.calls())
+		}
+		after := reloadSubmitTask(t, db, task.ID)
+		if after.Status != gptdomain.StatusAwaitingAuth {
+			t.Fatalf("status=%q, want awaiting_auth", after.Status)
+		}
+		if after.AttemptNo != 6 {
+			t.Fatalf("attempt_no=%d, want 6 (generation advanced)", after.AttemptNo)
+		}
+		if after.GrantRefCiphertext != "" || after.GrantExpiresAt != nil {
+			t.Fatalf("requeue must clear grant, got %+v", after)
+		}
+		if kinds := alerts.kinds(); len(kinds) == 0 || kinds[0] != "requeue_authorization" {
+			t.Fatalf("alerts=%v, want requeue_authorization", kinds)
+		}
+
+		// 旧代次的迟到投递：代次复核拒绝，不会再动任务。
+		if err := svc.Submit(ctx, task.ID, 5); !errors.Is(err, gptapplication.ErrStaleAttempt) {
+			t.Fatalf("stale delivery err=%v, want ErrStaleAttempt", err)
+		}
+	})
+
+	t.Run("missing_grant_requeues_authorization", func(t *testing.T) {
+		db := setupSubmitDB(t)
+		task := seedSubmitTask(t, db, struct {
+			status    gptdomain.Status
+			attemptNo int
+			parentID  uint
+			childID   uint
+			grant     bool
+			target    bool
+		}{status: gptdomain.StatusQueued, attemptNo: 2, parentID: 5202, childID: 6202, grant: false, target: false})
+		merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-2", CardKey: "PLUS-2"}}
+		svc := newSubmitService(db, merchant, &fakeSubmitGate{enabled: true, slot: true}, &fakeSubmitCards{}, &fakeSubmitAlerts{})
+
+		if err := svc.Submit(ctx, task.ID, 2); !errors.Is(err, gptapplication.ErrSubmitInvalid) {
+			t.Fatalf("err=%v, want ErrSubmitInvalid", err)
+		}
+		if merchant.calls() != 0 {
+			t.Fatalf("merchant calls=%d, must not submit without grant", merchant.calls())
+		}
+		after := reloadSubmitTask(t, db, task.ID)
+		if after.Status != gptdomain.StatusAwaitingAuth || after.AttemptNo != 3 {
+			t.Fatalf("status=%q attempt=%d, want awaiting_auth/3", after.Status, after.AttemptNo)
+		}
+	})
+}

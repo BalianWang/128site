@@ -396,7 +396,9 @@ func TestRechargeRecovery(t *testing.T) {
 		}
 	})
 
-	t.Run("recovery_transfer_does_not_touch_submit_generation", func(t *testing.T) {
+	// 已排队任务被找回转移：必须退回待授权并推进提交代次（缺陷 07）。
+	// 否则旧 Worker 已读出的授权仍能领取，或清空授权后任务永远卡在 queued。
+	t.Run("recovery_transfer_on_queued_requeues_authorization", func(t *testing.T) {
 		db := setupAccessDB(t)
 		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{}}
 		svc := newAccessService(db, reader)
@@ -409,6 +411,17 @@ func TestRechargeRecovery(t *testing.T) {
 			parentID:  1010,
 			childID:   2010,
 		})
+		grantRef := "grant-ref-ciphertext"
+		grantExpires := time.Now().UTC().Add(time.Hour)
+		if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).Updates(map[string]any{
+			"grant_ref_ciphertext": grantRef,
+			"grant_expires_at":     grantExpires,
+			"target_account_id":    "acct-1",
+			"target_digest":        "target-digest",
+		}).Error; err != nil {
+			t.Fatalf("seed grant failed: %v", err)
+		}
+
 		code, err := svc.IssueRecoveryCode(pid(task), gptcontract.Actor{
 			TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0,
 		})
@@ -425,11 +438,70 @@ func TestRechargeRecovery(t *testing.T) {
 		if err := db.First(&reloaded, task.ID).Error; err != nil {
 			t.Fatalf("reload task failed: %v", err)
 		}
-		if reloaded.AttemptNo != 3 {
-			t.Fatalf("submit generation must be preserved, attemptNo=%d", reloaded.AttemptNo)
-		}
 		if reloaded.AccessVersion != 1 {
 			t.Fatalf("access version must be incremented, got %d", reloaded.AccessVersion)
+		}
+		if reloaded.BrowserDigest != "digest-B" {
+			t.Fatalf("browser digest must move to target, got %q", reloaded.BrowserDigest)
+		}
+		if reloaded.Status != gptdomain.StatusAwaitingAuth {
+			t.Fatalf("queued task must return to awaiting_auth, got %q", reloaded.Status)
+		}
+		if reloaded.AttemptNo != 4 {
+			t.Fatalf("submit generation must advance on transfer, attemptNo=%d", reloaded.AttemptNo)
+		}
+		if reloaded.GrantRefCiphertext != "" || reloaded.GrantExpiresAt != nil ||
+			reloaded.TargetAccountID != nil || reloaded.TargetDigest != nil {
+			t.Fatalf("transfer must revoke grant/target, got %+v", reloaded)
+		}
+	})
+
+	// 重发找回码后，先前签发的旧码不得再被消费（缺陷 07）。
+	t.Run("reissued_code_invalidates_previous_code", func(t *testing.T) {
+		db := setupAccessDB(t)
+		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{}}
+		svc := newAccessService(db, reader)
+
+		task := seedAccessTask(t, db, seedTaskSpec{
+			contact:  "buyer@example.com",
+			digest:   "digest-A",
+			status:   gptdomain.StatusAwaitingAuth,
+			parentID: 1011,
+			childID:  2011,
+		})
+		owner := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
+
+		stale, err := svc.IssueRecoveryCode(pid(task), owner)
+		if err != nil {
+			t.Fatalf("first issue failed: %v", err)
+		}
+		fresh, err := svc.IssueRecoveryCode(pid(task), owner)
+		if err != nil {
+			t.Fatalf("reissue failed: %v", err)
+		}
+		if stale == fresh {
+			t.Fatal("reissue must produce a different code")
+		}
+
+		// 旧码先试：必须失败且不留任何副作用（访问权仍归原浏览器）。
+		if _, err := svc.Recover("buyer@example.com", stale, gptcontract.Actor{
+			TenantID: task.TenantID, BrowserDigest: "digest-B",
+		}); !errors.Is(err, gptapplication.ErrRecoveryInvalid) {
+			t.Fatalf("stale code must be rejected, got %v", err)
+		}
+		var afterStale gptdomain.Task
+		if err := db.First(&afterStale, task.ID).Error; err != nil {
+			t.Fatalf("reload task failed: %v", err)
+		}
+		if afterStale.BrowserDigest != "digest-A" || afterStale.AccessVersion != 0 {
+			t.Fatalf("stale attempt must not transfer, got digest=%q version=%d", afterStale.BrowserDigest, afterStale.AccessVersion)
+		}
+
+		// 新码可用：转移成功、访问版本递增。
+		if _, err := svc.Recover("buyer@example.com", fresh, gptcontract.Actor{
+			TenantID: task.TenantID, BrowserDigest: "digest-B",
+		}); err != nil {
+			t.Fatalf("fresh code must be accepted, got %v", err)
 		}
 	})
 

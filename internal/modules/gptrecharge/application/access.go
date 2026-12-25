@@ -164,7 +164,9 @@ func (s *Service) RecoverBound(contact, code string, target gptcontract.Actor) (
 		return failed, ErrRecoveryInvalid
 	}
 
-	ok, err := s.store.TransferOnRecovery(matched.ID, matched.AccessVersion, target.BrowserDigest, now)
+	// 摘要与版本都交给存储层在事务内复核：只在候选行上比对摘要，读与写之间重发过码
+	// 就会消费已作废的旧码（缺陷 07）。
+	ok, err := s.store.TransferOnRecovery(matched.ID, matched.AccessVersion, codeDigest, target.BrowserDigest, now)
 	if err != nil {
 		return failed, ErrRecoveryInvalid
 	}

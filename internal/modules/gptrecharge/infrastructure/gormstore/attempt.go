@@ -3,6 +3,7 @@ package gormstore
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
@@ -85,6 +86,76 @@ func (s *Store) ClaimSubmit(id uint, expectedVersion uint64, attemptNo int, idem
 		return false, err
 	}
 	return claimed, nil
+}
+
+// RequeueForAuthorization 事务内把授权已失效的 queued 任务退回 awaiting_auth：
+// 推进版本与提交代次（作废旧代次的队列投递与在飞领取），清空授权与挑战，并留证事件。
+// 只做 queued → awaiting_auth 的受控回收，不碰 submitting / processing 等在途状态。
+func (s *Store) RequeueForAuthorization(id uint, expectedVersion uint64, attemptNo int, reason string, now time.Time) (bool, error) {
+	if id == 0 {
+		return false, nil
+	}
+	if !gptdomain.CanTransition(gptdomain.StatusQueued, gptdomain.StatusAwaitingAuth) {
+		return false, nil
+	}
+
+	requeued := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var task gptdomain.Task
+		if err := tx.Where("deleted_at IS NULL").First(&task, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if task.AttemptNo != attemptNo {
+			return nil
+		}
+
+		result := tx.Model(&gptdomain.Task{}).
+			Where("id = ? AND version = ? AND attempt_no = ? AND status = ? AND frozen_reason = ? AND upstream_uuid IS NULL AND deleted_at IS NULL",
+				id, expectedVersion, attemptNo, string(gptdomain.StatusQueued), "").
+			Updates(map[string]any{
+				"status":               string(gptdomain.StatusAwaitingAuth),
+				"version":              expectedVersion + 1,
+				"attempt_no":           task.AttemptNo + 1,
+				"challenge_digest":     nil,
+				"challenge_expires_at": nil,
+				"target_digest":        nil,
+				"target_account_id":    nil,
+				"grant_ref_ciphertext": "",
+				"grant_expires_at":     nil,
+				"next_action_at":       nil,
+				"reason":               strings.TrimSpace(reason),
+				"updated_at":           now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return nil
+		}
+
+		event := gptdomain.Event{
+			TaskID:      id,
+			AttemptNo:   task.AttemptNo,
+			Event:       "requeue_authorization",
+			FromStatus:  gptdomain.StatusQueued,
+			ToStatus:    gptdomain.StatusAwaitingAuth,
+			Operator:    "worker",
+			EvidenceRef: strings.TrimSpace(reason),
+			At:          now,
+		}
+		if err := tx.Create(&event).Error; err != nil {
+			return err
+		}
+		requeued = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return requeued, nil
 }
 
 // RecordAccepted 事务内保存受理 UUID、擦除在途授权与挑战，并 submitting→processing。
