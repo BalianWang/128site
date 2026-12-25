@@ -144,19 +144,19 @@ func (s *Store) MarkReceiptPartiallyReversed(receipt *gptdomain.Receipt, clawbac
 	return nil
 }
 
-// ResolveUnpaidReceiptRefund 未决退款核实渠道已终止且确证未退后解冻：清除在途请求号，
-// 处置回到 refund_cancelled 审计态，记录审计原因；不恢复旧授权或 queued 代次。
-func (s *Store) ResolveUnpaidReceiptRefund(receipt *gptdomain.Receipt, restoreTo gptdomain.Status, now time.Time) error {
+// ResolveUnpaidReceiptRefund 未决退款核实渠道已终止且确证未退后解冻：只清除在途请求号，
+// **保留原处置**（attributed / exception）作为归属事实，记录审计原因；不恢复旧授权或
+// queued 代次。把处置改成 refund_cancelled 会让任务回到可履约状态却查不到 attributed。
+func (s *Store) ResolveUnpaidReceiptRefund(receipt *gptdomain.Receipt, now time.Time) error {
 	if receipt == nil {
 		return errors.New("recharge receipt is nil")
 	}
 	result := s.db.Model(&gptdomain.Receipt{}).
-		Where("id = ? AND deleted_at IS NULL AND disposition IN ?",
+		Where("id = ? AND deleted_at IS NULL AND disposition IN ? AND refund_request_no IS NOT NULL",
 			receipt.ID, refundClaimableDispositions).
 		Updates(map[string]any{
-			"disposition":       gptcontract.ReceiptDispositionRefundCancelled,
 			"refund_request_no": nil,
-			"audit_reason":      auditReasonFor("unpaid_refund_resolved:" + string(restoreTo)),
+			"audit_reason":      auditReasonFor("unpaid_refund_resolved:" + receipt.Disposition),
 			"updated_at":        now,
 		})
 	if result.Error != nil {

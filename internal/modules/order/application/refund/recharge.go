@@ -425,6 +425,13 @@ func (s *RechargeRefundService) RecordReversal(receiptID, adminID uint, proof gp
 		if partial {
 			freezeReason = gptcontract.FreezeReasonPartialReversal
 		}
+		// 异常款（重复 / 少付 / 冲突）与正常任务无关：冲正它不许冻结、迁移或改写正常
+		// 任务与预留卡，否则同单 A 正常、B 重复时，处理 B 会把 A 的履约卡死。
+		if task != nil && receipt.Disposition != gptdomain.ReceiptDispositionAttributed {
+			logger.Warnw("gpt_recharge_reversal_exception_skips_task",
+				"task_id", task.ID, "receipt_id", receipt.ID, "disposition", receipt.Disposition)
+			task = nil
+		}
 		if task != nil {
 			frozen, err := rs.FreezeTask(task, freezeReason, proof.EvidenceRef, now)
 			if err != nil {
@@ -508,26 +515,30 @@ func (s *RechargeRefundService) ResolveUnpaidRefund(receiptID, adminID uint, pro
 		if err != nil {
 			return err
 		}
-		if task == nil {
-			return gptcontract.ErrRefundNotEligible
+		// 只有已归属的正常实收才对应任务状态机；异常款（重复 / 少付 / 冲突）与正常任务
+		// 无关，解冻它不许迁移、冻结或改写正常任务与预留卡。
+		if receipt.Disposition == gptdomain.ReceiptDispositionAttributed {
+			if task == nil {
+				return gptcontract.ErrRefundNotEligible
+			}
+			restoreTo := gptdomain.StatusAwaitingAuth
+			if task.UpstreamUUID != nil || task.AttemptNo != 0 {
+				restoreTo = gptdomain.StatusManualReview
+			}
+			advanced, err := rs.ClaimRefundTransition(task, task.Status, restoreTo, strconv.FormatUint(uint64(adminID), 10), now)
+			if err != nil {
+				return err
+			}
+			if !advanced {
+				return gptcontract.ErrRefundNotEligible
+			}
 		}
-		restoreTo := gptdomain.StatusAwaitingAuth
-		if task.UpstreamUUID != nil || task.AttemptNo != 0 {
-			restoreTo = gptdomain.StatusManualReview
-		}
-		advanced, err := rs.ClaimRefundTransition(task, task.Status, restoreTo, strconv.FormatUint(uint64(adminID), 10), now)
-		if err != nil {
-			return err
-		}
-		if !advanced {
-			return gptcontract.ErrRefundNotEligible
-		}
-		if err := rs.ResolveUnpaidReceiptRefund(receipt, restoreTo, now); err != nil {
+		if err := rs.ResolveUnpaidReceiptRefund(receipt, now); err != nil {
 			return err
 		}
 		logger.Infow("gpt_recharge_refund_resolved",
 			"order_no", orderNoOrFallback(order),
-			"task_id", task.ID,
+			"task_id", taskIDOrZero(task),
 			"receipt_id", receipt.ID,
 			"trade_no", receipt.ChannelTradeNo,
 		)

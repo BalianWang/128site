@@ -66,8 +66,10 @@ type Store interface {
 	// 原实收金额与交付事实不变，扣回金额与证据引用写入审计原因，可选记录渠道退款号。
 	// 仅在 attributed / exception 且本地无在途退款时可写；否则返回 ErrRefundNotEligible。
 	MarkReceiptPartiallyReversed(receipt *domain.Receipt, clawback money.Amount, channelRefundNo, evidenceRef string, now time.Time) error
-	// ResolveUnpaidReceiptRefund 未决退款核实终止且确证未退后解冻：清除在途标记，记录审计原因。
-	ResolveUnpaidReceiptRefund(receipt *domain.Receipt, restoreTo domain.Status, now time.Time) error
+	// ResolveUnpaidReceiptRefund 未决退款核实终止且确证未退后解冻：只清除在途退款标记并
+	// 记录审计原因，**不改写处置**——收款行原处置（attributed / exception）就是它的归属
+	// 事实，解冻后必须原样保留，否则任务回到可履约状态却查不到 attributed 收款行。
+	ResolveUnpaidReceiptRefund(receipt *domain.Receipt, now time.Time) error
 	// ListReceiptsByOrderID 按父单检索全部收款行（含异常款），供退款额度与对账复核。
 	ListReceiptsByOrderID(orderID uint) ([]*domain.Receipt, error)
 	// FreezeTask 冻结任务：渠道外部冲正或同流水实收冲突都走这里。状态边允许时推进到

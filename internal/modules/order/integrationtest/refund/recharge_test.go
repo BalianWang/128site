@@ -642,8 +642,10 @@ func TestRechargeRefundResolveUnpaidRestoresWithoutRevivingGrant(t *testing.T) {
 		t.Fatalf("revoked grant must not be revived: %q", refreshedTask.GrantRefCiphertext)
 	}
 	refreshedReceipt := loadReceipt(t, db, receipt.ID)
-	if refreshedReceipt.Disposition != gptcontract.ReceiptDispositionRefundCancelled {
-		t.Fatalf("receipt disposition=%s, want refund_cancelled", refreshedReceipt.Disposition)
+	// 解冻只清在途标记、保留原归属：把处置改写成 refund_cancelled 会让任务回到
+	// awaiting_auth 却查不到 attributed 收款行（既不能授权也不能再认领退款）。
+	if refreshedReceipt.Disposition != gptdomain.ReceiptDispositionAttributed {
+		t.Fatalf("receipt disposition=%s, want attributed（原归属必须保留）", refreshedReceipt.Disposition)
 	}
 	if refreshedReceipt.RefundRequestNo != nil {
 		t.Fatalf("in-flight refund marker must be cleared after resolve: %+v", refreshedReceipt)
