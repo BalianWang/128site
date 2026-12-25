@@ -255,14 +255,31 @@ func (s *Store) ClaimRefundTransition(task *gptdomain.Task, from, to gptdomain.S
 	if !gptdomain.CanTransition(from, to) {
 		return false, nil
 	}
+	updates := map[string]any{
+		"status":     string(to),
+		"version":    task.Version + 1,
+		"updated_at": now,
+	}
+	if to == gptdomain.StatusAwaitingAuth {
+		// 退回"全新授权"必须连同旧授权一起作废（缺陷 N06）：解冻后旧挑战、目标与授权
+		// 引用都还在的话，买家可以直接用解冻前那份授权确认，等于绕过二次授权。
+		// 与授权过期释放（ReleaseExpiredQueued）同一口径：清挑战 / 目标 / 引用与期限，
+		// 推进提交代次，让旧代次的迟到预览、确认与受理回包全部失效。
+		updates["attempt_no"] = task.AttemptNo + 1
+		updates["challenge_digest"] = nil
+		updates["challenge_expires_at"] = nil
+		updates["target_digest"] = nil
+		updates["target_account_id"] = nil
+		updates["target_email_ciphertext"] = ""
+		updates["grant_ref_ciphertext"] = ""
+		updates["grant_expires_at"] = nil
+		updates["next_action_at"] = nil
+		updates["reason"] = "refund_resolved_requeue_authorization"
+	}
 	result := s.db.Model(&gptdomain.Task{}).
 		Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL AND frozen_reason = ?",
 			task.ID, task.Version, string(from), "").
-		Updates(map[string]any{
-			"status":     string(to),
-			"version":    task.Version + 1,
-			"updated_at": now,
-		})
+		Updates(updates)
 	if result.Error != nil {
 		return false, result.Error
 	}
