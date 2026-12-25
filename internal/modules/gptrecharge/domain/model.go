@@ -94,6 +94,10 @@ type Receipt struct {
 	AuditReason        string       `gorm:"type:varchar(64);index" json:"audit_reason,omitempty"`
 	RefundRequestNo    *string      `gorm:"type:varchar(64)" json:"refund_request_no,omitempty"`
 	ChannelRefundNo    *string      `gorm:"type:varchar(128);uniqueIndex" json:"channel_refund_no,omitempty"`
+	// ReversalAmount 已登记的外部冲正扣回金额（全额冲正等于原实收，部分冲正小于原实收）；
+	// NULL 表示未冲正。重放核对靠它与渠道冲正号一起判定同一事实，避免同号换金额被当成
+	// 重复通知静默放过（缺陷 N07）。
+	ReversalAmount *money.Amount `gorm:"type:decimal(20,2)" json:"reversal_amount,omitempty"`
 	// 退款经办与核验留痕：认领人、认领时间、核验时间、脱敏证据引用与终止依据。
 	// 与任务事件互补——异常款没有任务事件，认领人只能落在收款行上（缺陷 16）。
 	RefundOperatorID        *uint      `gorm:"index" json:"refund_operator_id,omitempty"`

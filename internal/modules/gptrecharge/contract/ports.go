@@ -63,12 +63,13 @@ type Store interface {
 	ClaimReceiptRefund(receipt *domain.Receipt, requestNo, operator string, operatorID uint, now time.Time) (bool, error)
 	// ConfirmReceiptRefund 渠道退款核实到账后落账：处置置 refunded，持久化可选渠道退款号。
 	ConfirmReceiptRefund(receipt *domain.Receipt, proof RefundProof, now time.Time) error
-	// MarkReceiptReversed 登记渠道外部冲正：处置置 reversed，保留原实收事实与证据引用。
-	MarkReceiptReversed(receipt *domain.Receipt, channelRefundNo, evidenceRef string, now time.Time) error
+	// MarkReceiptReversed 登记渠道外部全额冲正：处置置 reversed，扣回金额（等于原实收）、
+	// 脱敏证据引用、核验人与核验时间一并落库，原实收事实不变。
+	MarkReceiptReversed(receipt *domain.Receipt, reversalAmount money.Amount, channelRefundNo, evidenceRef string, operatorID uint, now time.Time) error
 	// MarkReceiptPartiallyReversed 登记渠道外部部分冲正（少收）：处置置 partial_reversed，
-	// 原实收金额与交付事实不变，扣回金额与证据引用写入审计原因，可选记录渠道退款号。
+	// 原实收金额与交付事实不变，扣回金额落独立列、证据引用与核验人一并留痕。
 	// 仅在 attributed / exception 且本地无在途退款时可写；否则返回 ErrRefundNotEligible。
-	MarkReceiptPartiallyReversed(receipt *domain.Receipt, clawback money.Amount, channelRefundNo, evidenceRef string, now time.Time) error
+	MarkReceiptPartiallyReversed(receipt *domain.Receipt, clawback money.Amount, channelRefundNo, evidenceRef string, operatorID uint, now time.Time) error
 	// ResolveUnpaidReceiptRefund 未决退款核实终止且确证未退后解冻：只清除在途退款标记并
 	// 记录审计原因，**不改写处置**——收款行原处置（attributed / exception）就是它的归属
 	// 事实，解冻后必须原样保留，否则任务回到可履约状态却查不到 attributed 收款行。

@@ -1088,6 +1088,7 @@ export const messages = {
         },
         reversal: {
           warning: '冲正为不可逆操作，仅登记渠道外部退款 / 冲正证据，不改动历史成功交付。',
+          amountHint: '填渠道实际扣回金额：等于原实收为全额冲正，小于原实收为部分冲正（待核）。',
         },
         resolve: {
           title: '确认解冻未决退款？',
@@ -5985,6 +5986,7 @@ export const messages = {
         },
         reversal: {
           warning: '沖正為不可逆操作，僅登記渠道外部退款 / 沖正證據，不改動歷史成功交付。',
+          amountHint: '填渠道實際扣回金額：等於原實收為全額沖正，小於原實收為部分沖正（待核）。',
         },
         resolve: {
           title: '確認解凍未決退款？',
@@ -10882,6 +10884,7 @@ export const messages = {
         },
         reversal: {
           warning: 'Reversal is irreversible. It only records external channel refund / reversal evidence; historical successful deliveries are not changed.',
+          amountHint: 'Enter the amount actually clawed back: equal to the original receipt means a full reversal, less means a partial reversal pending review.',
         },
         resolve: {
           title: 'Confirm unfreezing the pending refund?',

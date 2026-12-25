@@ -1,6 +1,9 @@
 package refund_test
 
 import (
+	"errors"
+
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	g "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	"github.com/shopspring/decimal"
 	"testing"
@@ -63,5 +66,50 @@ func TestReAuditUnsubmittedGeneration(t *testing.T) {
 	after := loadTask(t, db, task.ID)
 	if after.Status != g.StatusAwaitingAuth {
 		t.Errorf("unsubmitted generation status=%s uuid=%v", after.Status, after.UpstreamUUID)
+	}
+}
+
+// TestReAuditReversalRecordsFacts 缺陷 N07 加固：外部部分冲正必须把扣回金额落独立列、
+// 与脱敏依据和核验人一起留痕；同号同金额是幂等重放（不重复登记、不改金额）；
+// 同号换金额属异事实，必须报冲突而不是静默成功。
+func TestReAuditReversalRecordsFacts(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, r, _ := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{TaskStatus: g.StatusAwaitingAuth, PaymentAmount: decimal.NewFromInt(100), ReceiptAmount: decimal.NewFromInt(100)})
+	if err := fx.svc.RecordReversal(r.ID, 7, refundProofFor(r, 7, decimal.NewFromInt(20), "REV-9")); err != nil {
+		t.Fatalf("record partial reversal: %v", err)
+	}
+	after := loadReceipt(t, db, r.ID)
+	if after.Disposition != gptcontract.ReceiptDispositionPartialReversed {
+		t.Fatalf("disposition = %s, want partial_reversed", after.Disposition)
+	}
+	if after.ReversalAmount == nil || !after.ReversalAmount.Decimal.Equal(decimal.NewFromInt(20)) {
+		t.Fatalf("recorded clawback = %v, want 20", after.ReversalAmount)
+	}
+	if after.RefundEvidenceRef == "" {
+		t.Fatal("reversal evidence reference must be persisted")
+	}
+	if after.RefundVerifiedBy == nil || *after.RefundVerifiedBy != 7 {
+		t.Fatalf("reversal operator = %v, want 7", after.RefundVerifiedBy)
+	}
+	if after.RefundVerifiedAt == nil {
+		t.Fatal("reversal verification time must be persisted")
+	}
+	// 同一笔的重复通知：幂等返回成功，且不按第二次金额改写账本。
+	if err := fx.svc.RecordReversal(r.ID, 7, refundProofFor(r, 7, decimal.NewFromInt(20), "REV-9")); err != nil {
+		t.Fatalf("replay of identical reversal must be idempotent: %v", err)
+	}
+	if replay := loadReceipt(t, db, r.ID); replay.ReversalAmount == nil ||
+		!replay.ReversalAmount.Decimal.Equal(decimal.NewFromInt(20)) {
+		t.Fatalf("replay rewrote clawback: %v", replay.ReversalAmount)
+	}
+	// 同号换金额：必须报冲突，交人工对账。
+	err := fx.svc.RecordReversal(r.ID, 7, refundProofFor(r, 7, decimal.NewFromInt(30), "REV-9"))
+	if !errors.Is(err, gptcontract.ErrRefundReversalConflict) {
+		t.Fatalf("same refund no with other amount = %v, want ErrRefundReversalConflict", err)
+	}
+	if conflict := loadReceipt(t, db, r.ID); conflict.ReversalAmount == nil ||
+		!conflict.ReversalAmount.Decimal.Equal(decimal.NewFromInt(20)) {
+		t.Fatalf("conflict rewrote clawback: %v", conflict.ReversalAmount)
 	}
 }

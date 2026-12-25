@@ -75,9 +75,12 @@ describe('gpt refund / reversal eligibility', () => {
     expect(canConfirmRefund(attributed as any)).toBe(false)
   })
 
-  it('shows reversal only for exception (unattributed) receipts, never for attributed ones', () => {
+  // 缺陷 N07：已归属款（attributed）同样是"渠道真实扣回"的事实来源，必须给冲正入口；
+  // 本地退款在途与已冲正 / 已退款的只读，不给入口。
+  it('allows reversal on attributed and exception receipts, blocks in-flight and closed rows', () => {
     expect(canReverseReceipt(exception as any)).toBe(true)
-    expect(canReverseReceipt(attributed as any)).toBe(false)
+    expect(canReverseReceipt(attributed as any)).toBe(true)
+    expect(canReverseReceipt(inFlight as any)).toBe(false)
     expect(canReverseReceipt(alreadyRefunded as any)).toBe(false)
   })
 
@@ -529,15 +532,14 @@ describe('gpt recharge admin page', () => {
     expect(listOrdersCall()![1]).toEqual(expect.objectContaining({ params: expect.objectContaining({ contact: '1380000' }) }))
   })
 
-  it('hides reversal for attributed receipts and shows it only for exception ones', async () => {
+  it('shows reversal for both attributed and exception receipts, hides it while a local refund claim is in flight', async () => {
     granted.add(permissionKeys.reversal)
     mountPage()
     await flush()
     await switchToReceipts()
-    const attributedRow = rowFor('T-ATT')
-    const exceptionRow = rowFor('T-EXC')
-    expect(buttonIn(attributedRow, 'admin.gptRecharge.actions.reversal')).toBeUndefined()
-    expect(buttonIn(exceptionRow, 'admin.gptRecharge.actions.reversal')).toBeDefined()
+    expect(buttonIn(rowFor('T-ATT'), 'admin.gptRecharge.actions.reversal')).toBeDefined()
+    expect(buttonIn(rowFor('T-EXC'), 'admin.gptRecharge.actions.reversal')).toBeDefined()
+    expect(buttonIn(rowFor('T-PEND'), 'admin.gptRecharge.actions.reversal')).toBeUndefined()
   })
 
   it('exposes no free amount input on the refund path (full refund only)', async () => {
@@ -684,7 +686,9 @@ describe('gpt recharge admin page', () => {
     await nextTick()
 
     const frozenPendingRow = rowFor('T-FRZ-PEND')
-    for (const label of ['confirmRefund', 'reversal', 'resolve'] as const) {
+    // 冲正在本地退款在途时不给入口（退款与冲正互斥），其余资金动作必须禁用且点击无效。
+    expect(buttonIn(frozenPendingRow, 'admin.gptRecharge.actions.reversal')).toBeUndefined()
+    for (const label of ['confirmRefund', 'resolve'] as const) {
       const btn = buttonIn(frozenPendingRow, `admin.gptRecharge.actions.${label}`)!
       expect(btn.disabled).toBe(true)
       btn.click()

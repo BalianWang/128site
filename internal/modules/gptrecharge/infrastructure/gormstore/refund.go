@@ -2,7 +2,6 @@ package gormstore
 
 import (
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -97,19 +96,39 @@ func (s *Store) ConfirmReceiptRefund(receipt *gptdomain.Receipt, proof gptcontra
 	return nil
 }
 
+// reversalFactsUpdates 冲正登记的统一字段集：处置、扣回金额、脱敏证据引用、核验人、
+// 核验时间与短标签。扣回金额必须落独立列而不是塞进 audit_reason 自由文本——重放核对与
+// 对账都要拿它逐字比对，塞文本既会被 varchar(64) 截断，也没法可靠比较（缺陷 N07）。
+func reversalFactsUpdates(disposition string, amount money.Amount, channelRefundNo, evidenceRef string,
+	operatorID uint, auditTag string, now time.Time) map[string]any {
+	updates := map[string]any{
+		"disposition":         disposition,
+		"reversal_amount":     amount,
+		"refund_evidence_ref": strings.TrimSpace(evidenceRef),
+		"refund_verified_at":  now,
+		"audit_reason":        auditReasonFor(auditTag),
+		"updated_at":          now,
+	}
+	if operatorID != 0 {
+		updates["refund_verified_by"] = operatorID
+	}
+	if no := strings.TrimSpace(channelRefundNo); no != "" {
+		updates["channel_refund_no"] = no
+	}
+	return updates
+}
+
 // MarkReceiptReversed 登记渠道外部退款 / 冲正：处置置 reversed，保留原实收事实与
 // 脱敏证据引用；不回写已成功交付、不释放预留卡。
 // CAS 守卫：已被本地退款认领（refund_request_no 非空）的在途行拒绝冲正，
 // 退款与冲正互不抢占（设计 §4 互斥）。
-func (s *Store) MarkReceiptReversed(receipt *gptdomain.Receipt, channelRefundNo, evidenceRef string, now time.Time) error {
+func (s *Store) MarkReceiptReversed(receipt *gptdomain.Receipt, reversalAmount money.Amount,
+	channelRefundNo, evidenceRef string, operatorID uint, now time.Time) error {
 	if receipt == nil {
 		return errors.New("recharge receipt is nil")
 	}
-	updates := map[string]any{
-		"disposition":  gptcontract.ReceiptDispositionReversed,
-		"audit_reason": auditReasonFor("reversal:" + evidenceRef),
-		"updated_at":   now,
-	}
+	updates := reversalFactsUpdates(gptcontract.ReceiptDispositionReversed, reversalAmount,
+		channelRefundNo, evidenceRef, operatorID, "channel_reversal", now)
 	if strings.TrimSpace(channelRefundNo) != "" {
 		updates["channel_refund_no"] = strings.TrimSpace(channelRefundNo)
 	}
@@ -130,18 +149,12 @@ func (s *Store) MarkReceiptReversed(receipt *gptdomain.Receipt, channelRefundNo,
 // 原实收金额、归属与交付事实一律不变；本次扣回金额与证据引用写入审计原因，可选记录
 // 渠道退款号。partial_reversed 不在可认领退款处置白名单内，因此天然挡住本地再退款。
 func (s *Store) MarkReceiptPartiallyReversed(receipt *gptdomain.Receipt, clawback money.Amount,
-	channelRefundNo, evidenceRef string, now time.Time) error {
+	channelRefundNo, evidenceRef string, operatorID uint, now time.Time) error {
 	if receipt == nil {
 		return errors.New("recharge receipt is nil")
 	}
-	updates := map[string]any{
-		"disposition":  gptcontract.ReceiptDispositionPartialReversed,
-		"audit_reason": auditReasonFor(fmt.Sprintf("partial_reversal:%s|%s", clawback.Decimal.String(), strings.TrimSpace(evidenceRef))),
-		"updated_at":   now,
-	}
-	if strings.TrimSpace(channelRefundNo) != "" {
-		updates["channel_refund_no"] = strings.TrimSpace(channelRefundNo)
-	}
+	updates := reversalFactsUpdates(gptcontract.ReceiptDispositionPartialReversed, clawback,
+		channelRefundNo, evidenceRef, operatorID, "partial_reversal", now)
 	result := s.db.Model(&gptdomain.Receipt{}).
 		Where("id = ? AND deleted_at IS NULL AND disposition IN ? AND refund_request_no IS NULL",
 			receipt.ID, refundClaimableDispositions).

@@ -34,6 +34,9 @@ var (
 	ErrRefundPartialUnsupported = errors.New("partial recharge refund not supported in first release")
 	ErrRefundCurrencyMismatch   = errors.New("recharge refund currency mismatch")
 	ErrRefundTxAdapterMissing   = errors.New("recharge transaction adapter missing")
+	// ErrRefundReversalConflict 同一渠道冲正号下报了与已登记不一致的事实（金额等）：
+	// 不是重复通知，必须转人工对账，不能当成幂等重放静默成功（缺陷 N07）。
+	ErrRefundReversalConflict = errors.New("recharge reversal conflicts with recorded reversal facts")
 )
 
 // RefundProof 是财务人工核实渠道退款 / 冲正后的留证凭证。渠道退款号在
@@ -127,6 +130,35 @@ func (p RefundProof) ValidatePartialReversal(receipt *domain.Receipt) error {
 		return ErrRefundPartialUnsupported
 	}
 	return nil
+}
+
+// SameReversal 判定本次冲正凭证与已登记冲正是否为**同一事实**的重放：渠道冲正号、
+// 扣回金额、原交易号与币种全部一致才算重复通知。同号换金额（先登记 20 再报 100）
+// 属"异事实"，调用方必须转人工待核——既不能当成幂等重放返回成功，也不能据本次金额
+// 改写已登记的扣回事实（缺陷 N07）。
+func (p RefundProof) SameReversal(receipt *domain.Receipt) bool {
+	if receipt == nil || receipt.ReversalAmount == nil {
+		return false
+	}
+	if strings.TrimSpace(p.OriginalTradeNo) != receipt.ChannelTradeNo {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(p.Currency), receipt.Currency) {
+		return false
+	}
+	proofNo := ""
+	if p.ChannelRefundNo != nil {
+		proofNo = strings.TrimSpace(*p.ChannelRefundNo)
+	}
+	recordedNo := ""
+	if receipt.ChannelRefundNo != nil {
+		recordedNo = strings.TrimSpace(*receipt.ChannelRefundNo)
+	}
+	// 冲正号缺失时无法证明是同一笔扣回，一律按异事实处理，交人工对账。
+	if proofNo == "" || proofNo != recordedNo {
+		return false
+	}
+	return p.Amount.Decimal.Equal(receipt.ReversalAmount.Decimal)
 }
 
 // validateReversalFacts 全额 / 部分冲正共用的必填事实核验：原交易号、币种与脱敏回执

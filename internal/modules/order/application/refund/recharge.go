@@ -400,19 +400,23 @@ func (s *RechargeRefundService) RecordReversal(receiptID, adminID uint, proof gp
 		switch receipt.Disposition {
 		case gptdomain.ReceiptDispositionAttributed, gptdomain.ReceiptDispositionException:
 			// 可冲正源处置：尚未退款 / 冲正的实收行。
-		case gptcontract.ReceiptDispositionReversed:
-			// 按渠道退款流水去重：同一冲正重复通知只复核，不重复冻结。
-			if sameChannelRefundNo(receipt, proof) {
+		case gptcontract.ReceiptDispositionReversed, gptcontract.ReceiptDispositionPartialReversed:
+			// 已登记过冲正：只有渠道冲正号、扣回金额、原交易号与币种全部一致才算同一笔的
+			// 重复通知，复核后直接返回——不重复冻结、不改写已登记事实。同号换金额（先登记
+			// 20 再报 100）属异事实，必须转人工对账：既不能当成幂等重放静默成功，也不能按
+			// 本次金额改写账本（缺陷 N07）。
+			if proof.SameReversal(receipt) {
 				return nil
 			}
-			return gptcontract.ErrRefundNotEligible
-		case gptcontract.ReceiptDispositionPartialReversed:
-			// 部分冲正同样按渠道退款流水去重；换流水号的另一次扣回不再自动改写账本，
-			// 交人工按对账结果处置。
-			if sameChannelRefundNo(receipt, proof) {
-				return nil
-			}
-			return gptcontract.ErrRefundNotEligible
+			logger.Warnw("gpt_recharge_reversal_conflict",
+				"receipt_id", receipt.ID,
+				"disposition", receipt.Disposition,
+				"recorded_refund_no", strValue(receipt.ChannelRefundNo),
+				"recorded_amount", reversalAmountText(receipt),
+				"reported_refund_no", strValue(proof.ChannelRefundNo),
+				"reported_amount", proof.Amount.Decimal.String(),
+			)
+			return gptcontract.ErrRefundReversalConflict
 		default:
 			// 已正常退款 / 已解冻等处置不得再被冲正凭证改写，避免与账本事实冲突。
 			return gptcontract.ErrRefundNotEligible
@@ -468,7 +472,7 @@ func (s *RechargeRefundService) RecordReversal(receiptID, adminID uint, proof gp
 		}
 		if partial {
 			if err := rs.MarkReceiptPartiallyReversed(receipt, proof.Amount,
-				strValue(channelRefundNo), proof.EvidenceRef, now); err != nil {
+				strValue(channelRefundNo), proof.EvidenceRef, proof.OperatorID, now); err != nil {
 				return err
 			}
 			logger.Warnw("gpt_recharge_partial_reversal_recorded",
@@ -480,7 +484,8 @@ func (s *RechargeRefundService) RecordReversal(receiptID, adminID uint, proof gp
 			)
 			return nil
 		}
-		if err := rs.MarkReceiptReversed(receipt, strValue(channelRefundNo), proof.EvidenceRef, now); err != nil {
+		if err := rs.MarkReceiptReversed(receipt, proof.Amount,
+			strValue(channelRefundNo), proof.EvidenceRef, proof.OperatorID, now); err != nil {
 			return err
 		}
 		logger.Warnw("gpt_recharge_reversal_recorded",
@@ -837,12 +842,13 @@ func strValue(p *string) string {
 	return *p
 }
 
-// sameChannelRefundNo 渠道退款流水去重：冲正 / 部分冲正重复通知只复核，不重复冻结与记账。
-func sameChannelRefundNo(receipt *gptdomain.Receipt, proof gptcontract.RefundProof) bool {
-	if receipt == nil || proof.ChannelRefundNo == nil || receipt.ChannelRefundNo == nil {
-		return false
+// reversalAmountText 已登记扣回金额的日志文本；历史冲正（本次上线前登记、没有独立
+// 金额列）返回空串，表示无法核对，必须人工对账。
+func reversalAmountText(receipt *gptdomain.Receipt) string {
+	if receipt == nil || receipt.ReversalAmount == nil {
+		return ""
 	}
-	return strings.TrimSpace(*proof.ChannelRefundNo) == strings.TrimSpace(*receipt.ChannelRefundNo)
+	return receipt.ReversalAmount.Decimal.String()
 }
 
 // utcNow 每次调用都重新取当前 UTC 时间。`time.Now().UTC` 是**方法值**，绑定在求值时

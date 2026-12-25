@@ -19,6 +19,7 @@ import {
   permissionKeys,
   toRfc3339,
   validateRechargeProof,
+  validateReversalAmount,
   validateUnpaidResolution,
 } from '@/utils/gptRecharge'
 import { Button } from '@/components/ui/button'
@@ -268,6 +269,12 @@ const proofValidation = () => {
     evidence_ref: proofForm.evidence_ref,
   })
   const missing = [...proof.missing]
+  const invalid = [...proof.invalid]
+  if (proofMode.value === 'reversal') {
+    // 冲正必须按渠道真实扣回金额登记：等于原实收是全额冲正，小于原实收是部分冲正。
+    const reversal = validateReversalAmount({ amount: proofForm.amount, original: proofTarget.value?.amount })
+    invalid.push(...reversal.invalid)
+  }
   if (proofMode.value === 'resolve') {
     const unpaid = validateUnpaidResolution({
       channel_terminated: proofForm.channel_terminated,
@@ -275,7 +282,7 @@ const proofValidation = () => {
     })
     missing.push(...unpaid.missing)
   }
-  return { ok: missing.length === 0 && proof.invalid.length === 0, missing }
+  return { ok: missing.length === 0 && invalid.length === 0, missing, invalid }
 }
 
 const submitProof = async () => {
@@ -926,7 +933,7 @@ onMounted(() => {
             </div>
             <div>
               <Label>{{ t('admin.gptRecharge.proof.amount') }}</Label>
-              <Input :model-value="proofForm.amount" disabled />
+              <Input v-model="proofForm.amount" :disabled="proofMode !== 'reversal'" />
             </div>
           </div>
           <div class="grid grid-cols-2 gap-3">
@@ -939,6 +946,9 @@ onMounted(() => {
               <Input v-model="proofForm.channel_refund_no" />
             </div>
           </div>
+          <p v-if="proofMode === 'reversal'" class="text-xs text-muted-foreground">
+            {{ t('admin.gptRecharge.reversal.amountHint') }}
+          </p>
           <div>
             <Label for="gpt-proof-evidence">{{ t('admin.gptRecharge.proof.evidenceRef') }}</Label>
             <Textarea id="gpt-proof-evidence" v-model="proofForm.evidence_ref" rows="2" />

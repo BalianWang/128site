@@ -83,11 +83,35 @@ export function canConfirmRefund(receipt: GptReceiptLike | null | undefined): bo
 }
 
 /**
- * 冲正入口仅对异常款（未归属收款行）显示；已归属款不展示。
+ * 真实外部冲正登记入口：已归属款（attributed）同样是"渠道真实扣回"的事实来源，一并给
+ * 入口；已退款 / 已冲正的收款行只读，本地退款在途时退款与冲正互斥不给入口。
+ * 金额是否可核对、能不能登记最终仍由后端按冲正号与扣回金额复核（缺陷 N07）。
  */
 export function canReverseReceipt(receipt: GptReceiptLike | null | undefined): boolean {
   if (!receipt) return false
-  return receipt.disposition === 'exception'
+  if (receipt.refund_request_no) return false
+  return RECEIPT_DISPOSITIONS.includes(receipt.disposition as (typeof RECEIPT_DISPOSITIONS)[number])
+}
+
+/**
+ * 冲正扣回金额本地校验：必须为正的定点两位小数且不超过原实收；等于原实收即全额冲正，
+ * 小于原实收即部分冲正（登记后冻结待核，不作本地全退）。后端仍按渠道凭证复核。
+ */
+export function validateReversalAmount(input: {
+  amount: string
+  original: string | number | undefined | null
+}): { ok: boolean; invalid: string[]; full: boolean } {
+  const invalid: string[] = []
+  const raw = String(input.amount ?? '').trim()
+  const value = Number(raw)
+  const original = Number(input.original ?? 0)
+  if (!raw || !/^\d+(\.\d{1,2})?$/.test(raw) || !Number.isFinite(value) || value <= 0) {
+    invalid.push('amount')
+  } else if (Number.isFinite(original) && original > 0 && value > original) {
+    invalid.push('amount')
+  }
+  const full = invalid.length === 0 && Math.abs(value - original) < 1e-9
+  return { ok: invalid.length === 0, invalid, full }
 }
 
 /** 未决退款解冻仅允许在 refund_pending 状态提交。 */
