@@ -441,12 +441,6 @@ html[data-telegram-mini-app="true"] body {
     text-overflow: ellipsis;
   }
 
-  .theme-section-heading {
-    font-weight: 700;
-    letter-spacing: -0.02em;
-    line-height: var(--ui-leading-display);
-  }
-
   .theme-prose :where(h1, h2, h3, h4, h5, h6, strong) {
     color: var(--ui-text-primary);
   }

@@ -166,7 +166,45 @@
     "latest": {
       "title": "Latest Updates",
       "description": "Stay updated with our latest news and announcements"
-    }
+    },
+      "plans": {
+        "title": "Choose a subscription",
+        "description": "Billed monthly, cancel anytime. All three plans share the same delivery and support.",
+        "priceTbd": "Price on product page",
+        "cta": "View plans",
+        "popular": "Most popular",
+        "plus": {
+          "name": "PLUS",
+          "tagline": "Everyday personal use",
+          "benefits": ["Quota for daily chat and drafting", "Automatic delivery, usually under a minute", "12-hour support on business days"]
+        },
+        "pro20": {
+          "name": "PRO20",
+          "tagline": "Heavy daily use",
+          "benefits": ["About twice the PLUS quota", "Priority queue at peak hours", "Automatic retry on failure", "12-hour support on business days"]
+        },
+        "pro50": {
+          "name": "PRO50",
+          "tagline": "Teams and small studios",
+          "benefits": ["About five times the PLUS quota", "Concurrent use across devices", "Dedicated support channel", "Order receipts on request; contact support for invoices"]
+        }
+      },
+      "evidence": {
+        "title": "Why 128PLUS",
+        "partnersLabel": "Teams we serve",
+        "delivery": { "title": "Delivery", "description": "Shipped automatically after payment; receipts are available immediately." },
+        "warranty": { "title": "Cover", "description": "If the subscription stops working, open a request from the order page; the receipt stays with the order." },
+        "receipt": { "title": "Receipts", "description": "Every order has a downloadable delivery receipt." }
+      },
+      "faq": {
+        "title": "Frequently asked",
+        "payment": { "q": "Which payment methods are supported?", "a": "Alipay and other mainstream methods; choose at checkout." },
+        "arrival": { "q": "How fast is delivery?", "a": "Automatic delivery usually takes under a minute; manual handling within 12 hours on business days." },
+        "switch": { "q": "Can I move my subscription to another account?", "a": "The subscription binds to the first account that uses it and cannot be transferred." },
+        "failure": { "q": "What if the top-up fails?", "a": "Retry from the order page; if it still fails, open a support request — the receipt stays with the order." },
+        "refund": { "q": "Can I get a refund?", "a": "Full refund before delivery; after delivery, unused days are settled through support." },
+        "receipt": { "q": "Where do I find my receipt?", "a": "Account → Orders → Delivery receipt." }
+      }
   },
   "products": {
     "priceAria": "Price {price}",

@@ -1,7 +1,7 @@
 <template>
   <div class="home-page min-h-screen bg-background text-foreground">
     <!-- Hero：banner，卡片模式下右侧并排最新动态 -->
-    <section v-if="showHeroSection" class="relative z-10 pt-24">
+    <section id="home-hero" v-if="showHeroSection" class="relative z-10 pt-24">
       <div class="container mx-auto grid gap-4 px-4 lg:grid-cols-12">
         <div v-if="bannerLoading" class="theme-skeleton" :class="[bannerSizeClass, showNewsPanel ? 'lg:col-span-8' : 'lg:col-span-12']"></div>
         <div
@@ -18,7 +18,7 @@
           <div class="absolute inset-0 -z-10 bg-gradient-to-tr from-black/65 via-black/20 to-transparent"></div>
 
           <h1 class="hero-title line-clamp-2 max-w-[16em] text-2xl font-bold text-white md:text-[40px]">{{ heroTitle }}</h1>
-          <p class="mt-2.5 hidden max-w-xl truncate text-[15px] text-white/80 md:block">{{ heroSubtitle }}</p>
+          <p class="t-body-lg mt-2.5 hidden max-w-xl truncate text-white/80 md:block">{{ heroSubtitle }}</p>
           <button
             type="button"
             class="mt-3.5 h-9 w-fit rounded-full bg-neutral-50 px-4 text-sm font-semibold text-neutral-900 transition-colors hover:bg-neutral-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white md:mt-5 md:h-10 md:px-5"
@@ -60,24 +60,24 @@
           <!-- 头条：最新一条放大，带类型、摘要和配图 -->
           <router-link
             :to="`/blog/${leadPost.slug}`"
-            class="group mt-4 flex min-h-0 flex-1 items-start gap-3 px-1 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+            class="group mt-4 flex min-h-0 flex-1 items-start gap-3 px-1"
           >
             <div class="min-w-0 flex-1">
               <div class="flex items-center gap-2 text-xs text-muted-foreground">
                 <Badge variant="secondary"><component :is="postTypeIcon(leadPost)" class="h-3 w-3" aria-hidden="true" />{{ postTypeLabel(leadPost) }}</Badge>
                 <time class="tabular-nums">{{ formatDate(leadPost.published_at) }}</time>
               </div>
-              <h3 class="mt-2 line-clamp-2 text-xl font-bold leading-snug transition-colors group-hover:text-primary">{{ getLocalizedText(leadPost.title) }}</h3>
+              <h3 class="mt-2 line-clamp-2 text-xl font-bold leading-snug transition-colors group-hover:text-muted-foreground">{{ getLocalizedText(leadPost.title) }}</h3>
               <p v-if="getLocalizedText(leadPost.summary)" class="mt-1.5 line-clamp-2 text-sm text-muted-foreground">{{ getLocalizedText(leadPost.summary) }}</p>
             </div>
-            <img v-if="leadPost.thumbnail" :src="getImageUrl(leadPost.thumbnail)" alt="" class="h-16 w-16 shrink-0 rounded-xl object-cover" />
+            <img v-if="leadPost.thumbnail" :src="getImageUrl(leadPost.thumbnail)" alt="" class="h-16 w-16 shrink-0 rounded-[6px] object-cover" />
           </router-link>
 
-          <ol v-if="posts.length > 1" class="mx-1 divide-y border-t">
+          <ol v-if="posts.length > 1" class="mx-1 divide-y divide-hairline border-t border-hairline">
             <li v-for="post in posts.slice(1)" :key="post.id">
               <router-link
                 :to="`/blog/${post.slug}`"
-                class="flex h-9 items-center gap-2.5 text-sm transition-colors hover:text-primary focus-visible:outline-2 focus-visible:outline-primary"
+                class="flex h-9 items-center gap-2.5 text-sm transition-colors hover:text-muted-foreground"
               >
                 <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-secondary text-muted-foreground" :title="postTypeLabel(post)">
                   <component :is="postTypeIcon(post)" class="h-3.5 w-3.5" aria-hidden="true" />
@@ -89,53 +89,96 @@
             </li>
           </ol>
         </aside>
+
+        <!-- 小屏没有右侧栏，最新动态以纯列表形式跟在 banner 后面 -->
+        <div v-if="latestSectionVisible && posts.length > 0" class="lg:hidden">
+          <div class="mb-2 flex items-baseline justify-between gap-3">
+            <h2 class="t-heading-m">{{ t('home.latest.title') }}</h2>
+            <div class="flex items-center gap-1.5">
+              <router-link v-if="blogEnabled" to="/blog" class="theme-pill-link"><Newspaper class="mr-1 h-3.5 w-3.5" aria-hidden="true" />{{ t('nav.blog') }}<ChevronRight class="h-3.5 w-3.5" aria-hidden="true" /></router-link>
+              <router-link v-if="noticeEnabled" to="/notice" class="theme-pill-link"><Bell class="mr-1 h-3.5 w-3.5" aria-hidden="true" />{{ t('nav.notice') }}<ChevronRight class="h-3.5 w-3.5" aria-hidden="true" /></router-link>
+            </div>
+          </div>
+          <ol class="divide-y divide-hairline border-t border-hairline">
+            <li v-for="post in posts" :key="post.id">
+              <router-link :to="`/blog/${post.slug}`" class="flex items-center gap-3 py-3 transition-colors hover:text-muted-foreground">
+                <div class="min-w-0 flex-1">
+                  <p class="t-body truncate font-medium">{{ getLocalizedText(post.title) }}</p>
+                  <p class="t-caption mt-0.5 text-muted-foreground">{{ postTypeLabel(post) }} · {{ formatDate(post.published_at) }}</p>
+                </div>
+                <ChevronRight class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+              </router-link>
+            </li>
+          </ol>
+        </div>
       </div>
     </section>
 
-    <ProductCatalog
-      class="pb-14"
-      :class="showHeroSection ? 'pt-5 lg:pt-6' : 'pt-24'"
-      :layout="isListMode ? 'list' : 'grid'"
-      @category-name="seoCategoryName = $event"
-    />
-
-
-    <!-- 大屏且有 banner 时最新动态已并入 hero 右侧，这里只给小屏 / 无 banner 时兜底 -->
-    <div v-if="latestSectionVisible" :class="showNewsPanel && 'lg:hidden'">
-    <hr class="theme-section-divider mx-4 md:mx-auto md:max-w-6xl" />
-
-    <section class="relative z-10 py-12">
-      <div class="container mx-auto px-4">
-        <div class="mb-6 flex items-end justify-between gap-4">
-          <div>
-            <h2 class="theme-section-heading text-[1.7rem]">{{ t('home.latest.title') }}</h2>
-            <p class="mt-1 text-sm text-muted-foreground">{{ t('home.latest.description') }}</p>
-          </div>
-          <div class="flex items-center gap-1.5">
-            <router-link v-if="blogEnabled" to="/blog" class="theme-pill-link"><Newspaper class="mr-1 h-3.5 w-3.5" aria-hidden="true" />{{ t('nav.blog') }}<ChevronRight class="h-3.5 w-3.5" aria-hidden="true" /></router-link>
-            <router-link v-if="noticeEnabled" to="/notice" class="theme-pill-link"><Bell class="mr-1 h-3.5 w-3.5" aria-hidden="true" />{{ t('nav.notice') }}<ChevronRight class="h-3.5 w-3.5" aria-hidden="true" /></router-link>
-          </div>
-        </div>
-
-        <div v-if="posts.length > 0" class="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-4">
-          <article
-            v-for="post in posts"
-            :key="post.id"
-            class="theme-float group flex cursor-pointer flex-col rounded-[6px] bg-card p-5"
-            @click="goToPost(post.slug)"
-          >
-            <div class="mb-2 text-xs text-muted-foreground">{{ formatDate(post.published_at) }}</div>
-            <h3 class="line-clamp-2 text-base font-semibold">{{ getLocalizedText(post.title) }}</h3>
-            <p class="mt-2 line-clamp-2 text-sm text-muted-foreground">{{ getLocalizedText(post.summary) }}</p>
-            <div class="mt-auto pt-4"><span class="theme-pill-link group-hover:bg-foreground group-hover:text-background">{{ t('blog.readMore') }}<ChevronRight class="h-3.5 w-3.5" aria-hidden="true" /></span></div>
-          </article>
-        </div>
-        <div v-else class="rounded-2xl border border-dashed py-12 text-center text-muted-foreground">
-          {{ t('blog.empty') }}
-        </div>
+    <!-- 套餐：三档共用同一套交付与售后，价格统一指向商品页 -->
+    <section id="home-plans" class="container mx-auto px-4 pt-16 md:pt-20">
+      <SectionHeading :title="t('home.plans.title')" :description="t('home.plans.description')" />
+      <div class="mt-8 grid gap-4 lg:grid-cols-3">
+        <PlanCard
+          v-for="plan in plans"
+          :key="plan.key"
+          :name="plan.name"
+          :tagline="plan.tagline"
+          :benefits="plan.benefits"
+          :popular="plan.popular"
+        />
       </div>
     </section>
+
+    <div id="home-catalog">
+      <ProductCatalog
+        class="pb-14"
+        :class="showHeroSection ? 'pt-12 lg:pt-16' : 'pt-24'"
+        :layout="isListMode ? 'list' : 'grid'"
+        @category-name="seoCategoryName = $event"
+      />
     </div>
+
+    <!-- 为什么选择：交付 / 保障 / 凭证 -->
+    <section id="home-evidence" class="container mx-auto px-4 py-16 md:py-20">
+      <SectionHeading :title="t('home.evidence.title')" :description="t('home.evidence.partnersLabel')" />
+      <div class="mt-8 grid gap-4 md:grid-cols-3">
+        <div v-for="item in evidence" :key="item.title" class="rounded-[6px] border border-hairline p-6">
+          <component :is="item.icon" class="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+          <h3 class="t-heading-s mt-4">{{ item.title }}</h3>
+          <p class="t-body mt-2 text-muted-foreground">{{ item.description }}</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 常见问题 -->
+    <section id="home-faq" class="container mx-auto px-4 pb-16 md:pb-20">
+      <SectionHeading :title="t('home.faq.title')" />
+      <div class="mt-8 max-w-3xl divide-y divide-hairline border-y border-hairline">
+        <details v-for="item in faq" :key="item.key" class="group py-4">
+          <summary class="t-body flex cursor-pointer list-none items-center justify-between gap-4 font-medium">
+            <span>{{ item.q }}</span>
+            <span class="shrink-0 text-muted-foreground" aria-hidden="true">
+              <Plus class="h-4 w-4 group-open:hidden" />
+              <Minus class="hidden h-4 w-4 group-open:block" />
+            </span>
+          </summary>
+          <p class="t-body mt-2 text-muted-foreground">{{ item.a }}</p>
+        </details>
+      </div>
+    </section>
+
+    <!-- 结尾 CTA -->
+    <section id="home-cta-band" class="container mx-auto px-4 pb-20">
+      <div class="flex flex-col items-start gap-6 rounded-[6px] border border-hairline p-8 md:flex-row md:items-center md:justify-between md:p-12">
+        <div>
+          <h2 class="t-heading-l">{{ t('home.cta.title') }}</h2>
+          <p class="t-body mt-2 max-w-xl text-muted-foreground">{{ t('home.cta.description') }}</p>
+        </div>
+        <Button size="2xl" as-child class="shrink-0">
+          <RouterLink to="/products">{{ t('home.cta.button') }}</RouterLink>
+        </Button>
+      </div>
+    </section>
 
     <AnnouncementModal
       v-if="activeAnnouncement"
@@ -148,11 +191,12 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { useRouter, useRoute } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { Bell, ChevronRight, Newspaper } from 'lucide-vue-next'
+import { Bell, ChevronRight, Minus, Newspaper, Plus, ReceiptText, ShieldCheck, Zap } from 'lucide-vue-next'
 import { postAPI } from '../api'
 import { Badge } from '../components/ui/badge'
+import { Button } from '../components/ui/button'
 import { getImageUrl } from '../utils/image'
 import { useLocalized } from '../composables/useProduct'
 import { useBannerCarousel } from '../composables/useBannerCarousel'
@@ -160,10 +204,11 @@ import { usePageSeo } from '../composables/usePageSeo'
 import { useAppStore } from '../stores/app'
 import ProductCatalog from '../components/ProductCatalog.vue'
 import AnnouncementModal from '../components/AnnouncementModal.vue'
+import PlanCard from '../components/PlanCard.vue'
+import SectionHeading from '../components/SectionHeading.vue'
 import { useAnnouncement, type HomeAnnouncement } from '../composables/useAnnouncement'
 
-const router = useRouter()
-const { t } = useI18n()
+const { t, tm, rt } = useI18n()
 const { getLocalizedText } = useLocalized()
 const appStore = useAppStore()
 
@@ -173,6 +218,31 @@ const blogEnabled = computed(() => navBuiltin.value?.blog !== false)
 const noticeEnabled = computed(() => navBuiltin.value?.notice !== false)
 const latestSectionVisible = computed(() => blogEnabled.value || noticeEnabled.value)
 const isListMode = computed(() => templateMode.value === 'list')
+
+// ==================== 套餐 / 背书 / FAQ 文案 ====================
+/** i18n 的 benefits 是字符串数组，tm 取出编译后的消息，rt 逐条渲染 */
+const benefitsOf = (key: string): string[] => {
+  const list = tm(key) as unknown
+  return Array.isArray(list) ? list.map((item) => rt(item as Parameters<typeof rt>[0])) : []
+}
+
+const plans = computed(() => [
+  { key: 'plus', name: t('home.plans.plus.name'), tagline: t('home.plans.plus.tagline'), benefits: benefitsOf('home.plans.plus.benefits'), popular: false },
+  { key: 'pro20', name: t('home.plans.pro20.name'), tagline: t('home.plans.pro20.tagline'), benefits: benefitsOf('home.plans.pro20.benefits'), popular: true },
+  { key: 'pro50', name: t('home.plans.pro50.name'), tagline: t('home.plans.pro50.tagline'), benefits: benefitsOf('home.plans.pro50.benefits'), popular: false },
+])
+
+const evidence = computed(() => [
+  { title: t('home.evidence.delivery.title'), description: t('home.evidence.delivery.description'), icon: Zap },
+  { title: t('home.evidence.warranty.title'), description: t('home.evidence.warranty.description'), icon: ShieldCheck },
+  { title: t('home.evidence.receipt.title'), description: t('home.evidence.receipt.description'), icon: ReceiptText },
+])
+
+const faq = computed(() => ['payment', 'arrival', 'switch', 'failure', 'refund', 'receipt'].map((key) => ({
+  key,
+  q: t(`home.faq.${key}.q`),
+  a: t(`home.faq.${key}.a`),
+})))
 
 // ==================== Shared State ====================
 const posts = ref<any[]>([])
@@ -204,7 +274,7 @@ const showNewsPanel = computed(() => latestSectionVisible.value && posts.value.l
 const leadPost = computed(() => posts.value[0])
 const postTypeIcon = (post: { type?: string }) => (post.type === 'notice' ? Bell : Newspaper)
 const postTypeLabel = (post: { type?: string }) => (post.type === 'notice' ? t('nav.notice') : t('nav.blog'))
-const bannerSizeClass = 'h-48 rounded-[6px] md:h-64 md:rounded-[6px] lg:h-80'
+const bannerSizeClass = 'h-48 rounded-[6px] md:h-64 lg:h-80'
 
 // ==================== SEO ====================
 const route = useRoute()
@@ -224,10 +294,6 @@ usePageSeo({
 const formatDate = (dateString: string) => {
   if (!dateString) return ''
   return new Date(dateString).toLocaleDateString()
-}
-
-const goToPost = (slug: string) => {
-  router.push(`/blog/${slug}`)
 }
 
 const loadLatestPosts = async () => {

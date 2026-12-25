@@ -1,0 +1,43 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { readSource as read } from './helpers/fsWalk.ts'
+
+const readJson = (p: string) => JSON.parse(read(new URL(p, import.meta.url)))
+const flat = (o: any, prefix = ''): string[] =>
+  Object.entries(o).flatMap(([k, v]) =>
+    typeof v === 'object' && v !== null ? flat(v, `${prefix}${k}.`) : [`${prefix}${k}`])
+
+test('existing home copy survives and three locales agree on the new keys', () => {
+  const zh = readJson('../src/i18n/locales/zh-CN.json')
+  for (const key of ['hero', 'stats', 'featured', 'cta', 'latest']) {
+    assert.ok(zh.home[key], `home.${key} was dropped — a second top-level "home" key probably overwrote it`)
+  }
+  const locales = ['zh-CN', 'zh-TW', 'en-US'].map((l) => flat(readJson(`../src/i18n/locales/${l}.json`)))
+  const pick = (keys: string[]) => keys.filter((k) => /^home\.(plans|evidence|faq)\./.test(k)).sort()
+  assert.deepEqual(pick(locales[1]), pick(locales[0]))
+  assert.deepEqual(pick(locales[2]), pick(locales[0]))
+  assert.ok(pick(locales[0]).length >= 20)
+  // 扁平结构：不再出现 home.plans.items.*
+  assert.ok(!pick(locales[0]).some((k) => k.startsWith('home.plans.items.')))
+})
+
+test('home renders hero → plans → catalog → evidence → faq → cta', () => {
+  const home = read(new URL('../src/views/Home.vue', import.meta.url))
+  const order = ['home-hero', 'home-plans', 'home-catalog', 'home-evidence', 'home-faq', 'home-cta-band']
+    .map((id) => home.indexOf(`id="${id}"`))
+  assert.ok(order.every((i) => i >= 0), 'missing a section id')
+  assert.deepEqual([...order].sort((a, b) => a - b), order)
+})
+
+test('plan cards never invent a price and use as-child links', () => {
+  const card = read(new URL('../src/components/PlanCard.vue', import.meta.url))
+  assert.match(card, /plans\.priceTbd/)
+  assert.doesNotMatch(card, /[$¥]\s?\d/)
+  assert.match(card, /as-child/)
+})
+
+test('no dead section-heading class left behind', () => {
+  const css = read(new URL('../src/style.css', import.meta.url))
+  assert.doesNotMatch(css, /\.theme-section-heading/)
+  assert.doesNotMatch(read(new URL('../src/views/Home.vue', import.meta.url)), /theme-section-heading/)
+})
