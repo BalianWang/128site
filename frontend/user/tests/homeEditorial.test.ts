@@ -77,7 +77,28 @@ test('home hero never disappears when no banner is configured', () => {
   assert.match(fallback, /\/favicon\.svg/, 'fallback lost the Ai brand mark')
   assert.match(fallback, /t\('home\.hero\.title'\)/)
   assert.match(fallback, /t\('home\.hero\.subtitle'\)/)
-  assert.match(fallback, /to="\/products"/, 'fallback lost its primary CTA')
+  // 商品入口已下线：兜底区不再摆「浏览商品」，省得点进一个空目录
+  assert.doesNotMatch(fallback, /to="\/products"/, 'fallback still carries the browse-products CTA')
+  assert.doesNotMatch(fallback, /home\.hero\.cta/)
+})
+
+test('home catalog drops the search and category rail', () => {
+  const home = read(new URL('../src/views/Home.vue', import.meta.url))
+  assert.match(home, /<ProductCatalog[\s\S]{0,200}:show-filters="false"/)
+  const catalog = read(new URL('../src/components/ProductCatalog.vue', import.meta.url))
+  assert.match(catalog, /<aside v-if="showFilters"/)
+  assert.match(catalog, /showFilters: true/)
+})
+
+test('plan cards invite a subscription, not a catalogue detour', () => {
+  const card = read(new URL('../src/components/PlanCard.vue', import.meta.url))
+  assert.match(card, /home\.plans\.cta/)
+  const zh = JSON.parse(read(new URL('../src/i18n/locales/zh-CN.json', import.meta.url)))
+  const tw = JSON.parse(read(new URL('../src/i18n/locales/zh-TW.json', import.meta.url)))
+  const en = JSON.parse(read(new URL('../src/i18n/locales/en-US.json', import.meta.url)))
+  assert.equal(zh.home.plans.cta, '订阅')
+  assert.equal(tw.home.plans.cta, '訂閱')
+  assert.equal(en.home.plans.cta, 'Subscribe')
 })
 
 test('both hero variants title with the display role', () => {

@@ -13,12 +13,6 @@
           <img src="/favicon.svg" alt="" aria-hidden="true" class="h-9 w-9 md:h-10 md:w-10" />
           <h1 class="t-display mt-auto max-w-[16em] text-white">{{ t('home.hero.title') }}</h1>
           <p class="t-body mt-2 hidden max-w-xl text-white/75 md:block">{{ t('home.hero.subtitle') }}</p>
-          <router-link
-            to="/products"
-            class="mt-4 inline-flex h-9 w-fit items-center rounded-full bg-white px-4 text-sm font-semibold text-black transition-colors hover:bg-white/85 md:h-10 md:px-5"
-          >
-            {{ t('home.hero.cta') }}
-          </router-link>
         </div>
         <div
           v-else
@@ -35,7 +29,9 @@
 
           <h1 class="t-display line-clamp-2 max-w-[16em] text-white">{{ heroTitle }}</h1>
           <p class="t-body-lg mt-2.5 hidden max-w-xl truncate text-white/80 md:block">{{ heroSubtitle }}</p>
+          <!-- 只在运营给这条 banner 配了跳转目标时才出现；无目标时不摆一个没有去处的按钮 -->
           <button
+            v-if="hasHeroLink"
             type="button"
             class="mt-3.5 h-9 w-fit rounded-full bg-white px-4 text-sm font-semibold text-black transition-colors hover:bg-white/85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white md:mt-5 md:h-10 md:px-5"
             @click="goToHeroLink"
@@ -149,6 +145,7 @@
       <ProductCatalog
         class="pb-14 pt-12 lg:pt-16"
         :layout="isListMode ? 'list' : 'grid'"
+        :show-filters="false"
         @category-name="seoCategoryName = $event"
       />
     </div>
@@ -276,6 +273,7 @@ const {
   heroTitle,
   heroSubtitle,
   heroPrimaryButtonText,
+  hasHeroLink,
   loadBanners,
   selectHeroBanner,
   goToHeroLink,

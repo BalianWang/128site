@@ -1,8 +1,8 @@
 <template>
   <div ref="rootRef">
-    <div class="container mx-auto px-4 lg:flex lg:items-start lg:gap-6">
+    <div class="container mx-auto px-4" :class="{ 'lg:flex lg:items-start lg:gap-6': showFilters }">
       <!-- 大屏：左侧分类栏，跟随滚动。小屏：搜索框 + 分类开关，点开才展开列表 -->
-      <aside class="catalog-aside lg:sticky lg:top-20 lg:w-60 lg:shrink-0 lg:overflow-y-auto lg:rounded-[6px] lg:bg-card lg:p-3">
+      <aside v-if="showFilters" class="catalog-aside lg:sticky lg:top-20 lg:w-60 lg:shrink-0 lg:overflow-y-auto lg:rounded-[6px] lg:bg-card lg:p-3">
         <div class="flex gap-2">
           <div class="relative min-w-0 flex-1">
             <Search class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
@@ -213,9 +213,12 @@ const props = withDefaults(defineProps<{
   homeRouteName?: string
   /** grid：卡片网格；list：紧凑的横条，一屏能看更多商品 */
   layout?: 'grid' | 'list'
+  /** 是否展示搜索框与分类栏；首页只做展示，不需要筛选 */
+  showFilters?: boolean
 }>(), {
   homeRouteName: 'home',
   layout: 'grid',
+  showFilters: true,
 })
 
 const emit = defineEmits<{
