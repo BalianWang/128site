@@ -140,10 +140,10 @@ func (c *Creator) CreateRechargePayment(ctx context.Context, input paymentcontra
 		PayURL:         strings.TrimSpace(result.RedirectURL),
 		QRCode:         strings.TrimSpace(result.QRCodeURL),
 	}
+	// 渠道流水只接受网关真正返回的值。跳转 / 二维码建单在创建时没有渠道 trade_no，
+	// 这里必须留空，由首次可信证据绑定；把本站 out_trade_no 写进 ProviderRef 会让
+	// 之后的真实流水被判成"原交易号被改"（缺陷 N01）。
 	providerRef := strings.TrimSpace(result.ProviderRef)
-	if providerRef == "" {
-		providerRef = gatewayNo
-	}
 
 	writeErr := c.payments.WithinTransaction(func(tx paymentcontract.Transaction) error {
 		current, err := tx.Payments().GetByIDForUpdate(payment.ID)
@@ -159,7 +159,10 @@ func (c *Creator) CreateRechargePayment(ctx context.Context, input paymentcontra
 		}
 		current.PayURL = start.PayURL
 		current.QRCode = start.QRCode
-		current.ProviderRef = providerRef
+		if providerRef != "" {
+			// 绝不回写空值：并发回调可能已抢先绑定真实渠道流水。
+			current.ProviderRef = providerRef
+		}
 		if result.Payload != nil {
 			payload := jsonmap.JSON{}
 			for k, v := range result.Payload {

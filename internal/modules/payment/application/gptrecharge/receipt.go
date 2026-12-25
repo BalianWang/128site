@@ -574,7 +574,7 @@ func (s *Service) applyReceiptInTx(
 					return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
 						evidence, amount, currency, code, true, false, nil)
 				}
-				if ref := strings.TrimSpace(lockedPayment.ProviderRef); ref != "" &&
+				if ref := boundChannelRef(lockedPayment); ref != "" &&
 					ref != strings.TrimSpace(evidence.TradeNo) {
 					return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
 						evidence, amount, currency, constants.PaymentExceptionRechargeFrozen, true, false, nil)
@@ -626,6 +626,27 @@ func (s *Service) applyReceiptInTx(
 	}
 }
 
+// boundChannelRef 返回这条支付真正绑定过的渠道流水号。
+// 历史跳转建单没有渠道 trade_no，曾把本站网关单号兜底写进 ProviderRef；那个值不是渠道
+// 流水，不能当成"已绑定"，否则首次可信证据会被误判成"原交易号被改"（缺陷 N01）。
+// 只在这里逐笔识别，绝不做批量清空。
+func boundChannelRef(payment *paymentdomain.Payment) string {
+	if payment == nil {
+		return ""
+	}
+	ref := strings.TrimSpace(payment.ProviderRef)
+	if ref == "" {
+		return ""
+	}
+	if ref == strings.TrimSpace(payment.GatewayOrderNo) {
+		return ""
+	}
+	if payment.PaymentAttemptKey != nil && ref == strings.TrimSpace(*payment.PaymentAttemptKey) {
+		return ""
+	}
+	return ref
+}
+
 func (s *Service) recordAttributed(
 	tx paymentcontract.Transaction,
 	rechargeStore gptcontract.Store,
@@ -643,7 +664,7 @@ func (s *Service) recordAttributed(
 	if !amount.Equal(lockedPayment.Amount.Decimal) {
 		return nil, ErrRechargeAmountMismatch
 	}
-	if ref := strings.TrimSpace(lockedPayment.ProviderRef); ref != "" &&
+	if ref := boundChannelRef(lockedPayment); ref != "" &&
 		ref != strings.TrimSpace(evidence.TradeNo) {
 		return nil, ErrRechargeReceiptInvalid
 	}
@@ -662,7 +683,8 @@ func (s *Service) recordAttributed(
 
 	lockedPayment.Status = constants.PaymentStatusSuccess
 	lockedPayment.PaidAt = &now
-	if strings.TrimSpace(lockedPayment.ProviderRef) == "" {
+	// 首次可信证据是唯一绑定时机：空白或历史兜底的本站单号都改写成真实渠道流水。
+	if boundChannelRef(lockedPayment) == "" {
 		lockedPayment.ProviderRef = strings.TrimSpace(evidence.TradeNo)
 	}
 	lockedPayment.ExceptionCode = ""
