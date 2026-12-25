@@ -10,7 +10,7 @@
           class="relative isolate flex flex-col justify-start overflow-hidden bg-[#111114] p-5 md:p-9"
           :class="[bannerSizeClass, showNewsPanel ? 'lg:col-span-8' : 'lg:col-span-12']"
         >
-          <img src="/favicon.svg" alt="" aria-hidden="true" class="h-9 w-9 md:h-10 md:w-10" />
+          <img src="/brand-mark-white.svg" alt="" aria-hidden="true" class="h-9 w-9 md:h-10 md:w-10" />
           <h1 class="t-display mt-auto max-w-[16em] text-white">{{ t('home.hero.title') }}</h1>
           <p class="t-body mt-2 hidden max-w-xl text-white/75 md:block">{{ t('home.hero.subtitle') }}</p>
         </div>

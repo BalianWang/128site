@@ -11,7 +11,7 @@
               :alt="brandSiteName"
               class="h-9 max-w-[180px] object-contain"
             />
-            <img v-else src="/favicon.svg" alt="" class="h-8 w-8" />
+            <img v-else src="/brand-mark-ink.svg" alt="" class="h-8 w-8" />
             <h3 class="t-heading-s text-foreground">{{ brandSiteName }}</h3>
           </div>
           <p class="text-sm leading-relaxed max-w-sm text-muted-foreground">
@@ -85,7 +85,7 @@
         class="flex flex-col items-center justify-between gap-4 border-t border-hairline pt-8 text-xs text-muted-foreground md:flex-row">
         <div class="space-y-1 text-center md:text-left">
           <p class="flex items-center justify-center gap-1.5 md:justify-start">
-            <img src="/favicon.svg" alt="" class="h-4 w-4 opacity-80" />
+            <img src="/brand-mark-ink.svg" alt="" class="h-4 w-4 opacity-80" />
             <span class="font-semibold text-foreground">128PLUS</span>
           </p>
           <p class="tabular-nums">&copy; {{ currentYear }} {{ brandSiteName }}. {{ t('footer.rights') }}</p>
