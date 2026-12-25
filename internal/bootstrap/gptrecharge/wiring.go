@@ -42,58 +42,37 @@ var (
 )
 
 // Assemble 装配订阅充值领域服务、协调器与上游适配；返回启动期校验错误。
-// 未启用时不装配任何领域服务，HTTP 入口按停卖返回，Worker 对应任务静默跳过。
+//
+// 总开关（gpt_recharge.enabled）只决定"是否允许新收款"，不决定"是否装配"：
+// 关闭开关后仍装配存量能力，否则一旦关开关，已发出支付链接的订单就再也
+// 无法核对到账、迟到款无法入异常、历史订单无法售后（缺陷 14）。装配可用性
+// 由配置完整性决定；关闭开关且配置不全时跳过装配（站点照常启动，仅记日志）。
 func Assemble(c *container.Container) error {
 	if c == nil || c.Config == nil {
 		return errors.New("gpt recharge: container is nil")
 	}
 	cfg := c.Config.GptRecharge
+	blocker := assemblyBlocker(c)
 	if !cfg.Enabled {
-		return nil
-	}
-
-	if msg := cfg.ValidateRechargeSecrets(); msg != "" {
-		return errors.New(msg)
-	}
-	if strings.TrimSpace(cfg.CSRFTokenSecret(c.Config.App.SecretKey)) == "" {
-		return errors.New("gpt recharge: csrf token secret missing")
-	}
-	if strings.TrimSpace(cfg.ProductID) == "" ||
-		strings.TrimSpace(cfg.MerchantBaseURL) == "" ||
-		strings.TrimSpace(cfg.MerchantAPIKey) == "" {
-		return fmt.Errorf("%w: product_id / merchant_base_url / merchant_api_key 均不得为空", errWiringConfigMissing)
-	}
-	// 注意：epay_channel_id 不在 gptrecharge 装配层校验。支付建单链路
-	// payment/gptrecharge.resolveChannel 在 EpayChannelID==0 或渠道未启用/非法时
-	// 返回 ErrRechargeChannel fail-closed；配置缺失即停卖（无法生成支付单），
-	// 不在装配期拒绝进程启动。
-	if !gptcontract.KnownRechargeVersion(strings.TrimSpace(cfg.EpayVersion)) {
-		return fmt.Errorf("%w: unsupported epay version %q", errWiringConfigMissing, cfg.EpayVersion)
-	}
-
-	// 验款能力断言：启动期拒绝 nil 且未实现主动查单能力的验款器。
-	var verifier paymentcontract.EpayRechargeVerifier
-	if c.PaymentProviderRegistry != nil {
-		if adapter, ok := c.PaymentProviderRegistry.Lookup(constants.PaymentProviderEpay, ""); ok {
-			if v, implements := adapter.(paymentcontract.EpayRechargeVerifier); implements {
-				verifier = v
-			}
+		if blocker != nil {
+			logger.Infow("gpt_recharge_assembly_skipped", "reason", blocker.Error())
+			return nil
 		}
+	} else if blocker != nil {
+		return blocker
 	}
-	if verifier == nil {
-		return errWiringVerifier
-	}
-
+	// 验款器已在 assemblyBlocker 内做非空断言；装配处不再持有额外引用。
 	store := gptgormstore.NewWithKeys(gormdb.DB, gptgormstore.Keys{
 		AESSecret:   cfg.AESSecret,
 		IndexSecret: cfg.ContactIndexSecret,
 	})
 
 	coordinator := gptqueue.NewCoordinator(gptqueue.CoordinatorConfig{
-		Client:            c.QueueClient,
-		Redis:             cache.Client(),
-		QueueEnabled:      c.Config.Queue.Enabled,
-		SubmissionAllowed: cfg.SubmitAllowed,
+		Client:       c.QueueClient,
+		Redis:        cache.Client(),
+		QueueEnabled: c.Config.Queue.Enabled,
+		// 总开关关闭时停止自动出库（"只收不发"不是期望状态），存量实收仍可核对入账。
+		SubmissionAllowed: cfg.SubmitAllowed && cfg.Enabled,
 		QueueName:         queue.DefaultQueue,
 	})
 
@@ -166,6 +145,7 @@ func Assemble(c *container.Container) error {
 		Versions:       resolver,
 		Alerts:         alerts,
 		OrphanRecovery: orphanRecovery,
+		SaleDisabled:   !cfg.Enabled,
 	})
 
 	refund := orderrefund.NewRechargeRefundService(orderrefund.RechargeRefundOptions{
@@ -195,6 +175,52 @@ func Assemble(c *container.Container) error {
 	return nil
 }
 
+// assemblyBlocker 汇总装配期必需的配置与能力；返回 nil 表示可以装配。
+// 启用时任何缺项都是启动期错误（fail-closed）；关闭总开关时调用方把它降级为
+// "跳过装配"的日志理由，避免关开关就必须同时清空密钥这类脆弱的运维约束。
+func assemblyBlocker(c *container.Container) error {
+	cfg := c.Config.GptRecharge
+	if msg := cfg.ValidateRechargeSecrets(); msg != "" {
+		return errors.New(msg)
+	}
+	if strings.TrimSpace(cfg.CSRFTokenSecret(c.Config.App.SecretKey)) == "" {
+		return errors.New("gpt recharge: csrf token secret missing")
+	}
+	if strings.TrimSpace(cfg.ProductID) == "" ||
+		strings.TrimSpace(cfg.MerchantBaseURL) == "" ||
+		strings.TrimSpace(cfg.MerchantAPIKey) == "" {
+		return fmt.Errorf("%w: product_id / merchant_base_url / merchant_api_key 均不得为空", errWiringConfigMissing)
+	}
+	// 注意：epay_channel_id 不在 gptrecharge 装配层校验。支付建单链路
+	// payment/gptrecharge.resolveChannel 在 EpayChannelID==0 或渠道未启用/非法时
+	// 返回 ErrRechargeChannel fail-closed；配置缺失即停卖（无法生成支付单），
+	// 不在装配期拒绝进程启动。
+	if !gptcontract.KnownRechargeVersion(strings.TrimSpace(cfg.EpayVersion)) {
+		return fmt.Errorf("%w: unsupported epay version %q", errWiringConfigMissing, cfg.EpayVersion)
+	}
+	if rechargeVerifier(c) == nil {
+		// 验款能力断言：启动期拒绝 nil 且未实现主动查单能力的验款器。
+		return errWiringVerifier
+	}
+	return nil
+}
+
+// rechargeVerifier 取出实现了充值主动查单能力的 epay 验款器；缺失返回 nil。
+func rechargeVerifier(c *container.Container) paymentcontract.EpayRechargeVerifier {
+	if c.PaymentProviderRegistry == nil {
+		return nil
+	}
+	adapter, ok := c.PaymentProviderRegistry.Lookup(constants.PaymentProviderEpay, "")
+	if !ok {
+		return nil
+	}
+	verifier, implements := adapter.(paymentcontract.EpayRechargeVerifier)
+	if !implements {
+		return nil
+	}
+	return verifier
+}
+
 // Handlers 是充值 HTTP 入口装配结果。
 type Handlers struct {
 	Storefront *gpthttp.StorefrontHandler
@@ -202,12 +228,14 @@ type Handlers struct {
 	Admin      *gpthttp.AdminHandler
 }
 
-// New 装配充值 HTTP 处理器；未启用时返回 nil 处理器，路由层按停卖不注册。
+// New 装配充值 HTTP 处理器。路由按"是否已装配领域服务"注册，而不是按总开关：
+// 关闭开关后仍要能查看/核对存量订单与售后（新收款由闸门拒绝）。未装配时返回
+// nil 处理器，路由层不注册。
 func New(c *container.Container) Handlers {
 	var storefront *gpthttp.StorefrontHandler
 	var accessHandler *gpthttp.Handler
 	var admin *gpthttp.AdminHandler
-	if c.Config.GptRecharge.Enabled {
+	if c.GptRechargeStore != nil && c.GptRechargeService != nil {
 		resolver := &orderNoResolver{}
 		if concrete, ok := c.OrderStore.(*ordergormstore.Store); ok {
 			resolver.store = concrete

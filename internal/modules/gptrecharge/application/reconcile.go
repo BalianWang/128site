@@ -66,7 +66,10 @@ type ReconcileOptions struct {
 	Versions       gptcontract.RechargeVersionResolver
 	Alerts         gptcontract.AlertSink
 	OrphanRecovery OrphanReceiptRecovery
-	Now            func() time.Time
+	// SaleDisabled 为总开关关闭标记：只拦"新收款"（下单 / 发起支付），
+	// 回调验款、原单核查与售后不受影响。零值表示允许新收款。
+	SaleDisabled bool
+	Now          func() time.Time
 }
 
 // ReconcileService 周期补偿编排：过期租约回收、卡死转人工、到期任务入队与合并查询。
@@ -80,6 +83,7 @@ type ReconcileService struct {
 	versions    gptcontract.RechargeVersionResolver
 	alerts      gptcontract.AlertSink
 	orphan      OrphanReceiptRecovery
+	saleOff     bool
 	now         func() time.Time
 	rng         *rand.Rand
 }
@@ -101,6 +105,7 @@ func NewReconcileService(opts ReconcileOptions) *ReconcileService {
 		versions:    opts.Versions,
 		alerts:      opts.Alerts,
 		orphan:      opts.OrphanRecovery,
+		saleOff:     opts.SaleDisabled,
 		now:         now,
 		rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
@@ -217,6 +222,10 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 func (s *ReconcileService) ReadyForSale(ctx context.Context) error {
 	if s.coordinator == nil {
 		return ErrSaleNotReady
+	}
+	if s.saleOff {
+		// 总开关关闭：停止一切新收款，但回调验款 / 原单核查 / 售后不走本闸（缺陷 14）。
+		return ErrSaleDisabled
 	}
 	if !s.coordinator.QueueEnabled() {
 		return ErrSaleDisabled

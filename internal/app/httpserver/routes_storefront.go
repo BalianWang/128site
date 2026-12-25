@@ -175,7 +175,8 @@ func registerStorefrontRoutes(
 		apicredentialtransport.RegisterUserRoutes(user, userApiCredentialHandler)
 	}
 
-	// 订阅充值（GPT 代充）前台入口；未启用时 handler 为 nil，不注册。
+	// 订阅充值（GPT 代充）前台入口；未装配（配置不全）时 handler 为 nil，不注册。
+	// 关闭总开关仍会装配：存量订单仍要能查看与核对，新收款由开售闸门拒绝。
 	gptRecharge := gptrechargebootstrap.New(c)
 	if gptRecharge.Storefront != nil && gptRecharge.Access != nil {
 		csrf := middleware.RechargeCsrfMiddleware(cfg.GptRecharge.CSRFTokenSecret(cfg.App.SecretKey))

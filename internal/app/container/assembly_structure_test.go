@@ -92,3 +92,26 @@ func readContainerSource(t *testing.T, path string) string {
 	}
 	return string(raw)
 }
+
+// TestRechargeProductResolutionNeverPanics 结构守卫：充值商品不可用时只允许降级，
+// 不允许 panic —— 商品下架不该让整站启动失败（缺陷 14）：容器里唯一允许 panic 的位置
+// 已经不存在，因此这里直接断言"充值商品解析的调用点走降级函数、且该文件不再 panic"。
+func TestRechargeProductResolutionNeverPanics(t *testing.T) {
+	directory := currentContainerDirectory(t)
+	source := readContainerSource(t, filepath.Join(directory, "services_application.go"))
+
+	// 旧实现把"充值商品不可用"接在 panic(err) 上；该路径不得复活。
+	for _, forbidden := range []string{"provider_init_recharge_product_invalid"} {
+		if strings.Contains(source, forbidden) {
+			t.Errorf("services_application.go must not contain %q: 商品不可用必须降级，不得 panic", forbidden)
+		}
+	}
+	for _, required := range []string{
+		"rechargeProductID := c.rechargeProductIDAtStartup()",
+		"func (c *Container) rechargeProductIDAtStartup() uint",
+	} {
+		if !strings.Contains(source, required) {
+			t.Errorf("services_application.go must contain %q", required)
+		}
+	}
+}

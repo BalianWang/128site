@@ -1064,6 +1064,18 @@ func TestRechargeEndToEnd(t *testing.T) {
 		coord.queueEnabled = false
 		require.ErrorIs(t, reconcile.ReadyForSale(ctx), gptapplication.ErrSaleDisabled)
 
+		// 总开关关闭（SaleDisabled）：即使心跳新鲜、队列启用也拒绝新收款（缺陷 14）。
+		coord.queueEnabled = true
+		saleOff := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+			Store:        gptgormstore.New(db, flowRechargeSecret),
+			Coordinator:  coord,
+			Alerts:       &flowAlerts{},
+			SaleDisabled: true,
+		})
+		require.NoError(t, coord.MarkAlive(ctx))
+		require.ErrorIs(t, saleOff.ReadyForSale(ctx), gptapplication.ErrSaleDisabled,
+			"master switch off must close new sales even with fresh heartbeat")
+
 		// 恢复：队列启用 + 重新写心跳 → 重新放行。
 		coord.queueEnabled = true
 		require.NoError(t, coord.MarkAlive(ctx))

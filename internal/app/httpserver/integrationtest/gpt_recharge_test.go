@@ -690,3 +690,52 @@ func TestRechargeCheckoutThroughRealContainer(t *testing.T) {
 
 	require.Equal(t, 1, fakeQueue.enqueued, "timeout cancel task must be enqueued once")
 }
+
+// TestRechargeSaleOffKeepsExistingCapability 守住缺陷 14：关闭总开关后，装配仍然成立
+// （存量订单可查看 / 核对 / 售后），只把"新收款"关掉；同时整站启动不受影响。
+func TestRechargeSaleOffKeepsExistingCapability(t *testing.T) {
+	originalDB, originalLog := gormdb.DB, logger.L
+	t.Cleanup(func() { gormdb.DB, logger.L = originalDB, originalLog })
+	logger.L = zap.NewNop()
+	require.NoError(t, gormdb.InitDB("sqlite", ":memory:", gormdb.DBPoolConfig{MaxOpenConns: 1, MaxIdleConns: 1}, "release"))
+	db, err := gormdb.DB.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	require.NoError(t, migrations.AutoMigrate())
+
+	// 商品已下架：不得阻断启动，只让"新售"不可用。
+	product := productdomain.Product{
+		ID:              1001,
+		Slug:            "gpt-recharge-plus-off",
+		TitleJSON:       jsonmap.JSON{"zh": "PLUS"},
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		IsActive:        false,
+	}
+	require.NoError(t, gormdb.DB.Create(&product).Error)
+
+	cfg := &config.Config{}
+	cfg.App.SecretKey = "integration-test-secret-key-with-32-bytes-long"
+	cfg.JWT.SecretKey = "integration-test-jwt-secret-key-with-32-bytes-long"
+	cfg.GptRecharge.Enabled = false
+	cfg.GptRecharge.ProductID = "1001"
+	cfg.GptRecharge.AESSecret = "recharge-aes-secret-value"
+	cfg.GptRecharge.ContactIndexSecret = "recharge-index-secret-value"
+	cfg.GptRecharge.RecoveryCodeSecret = "recharge-recovery-secret-value"
+	cfg.GptRecharge.MerchantBaseURL = "https://merchant.example.com"
+	cfg.GptRecharge.MerchantAPIKey = "merchant-api-key"
+	cfg.GptRecharge.EpayVersion = "v1"
+
+	c, err := container.NewContainer(cfg)
+	require.NoError(t, err, "商品下架 + 关闭总开关也不得让容器装配失败")
+
+	// 存量能力：领域服务与 HTTP 入口都要装配出来，才能查看 / 核对 / 售后。
+	require.NoError(t, gptrechargebootstrap.Assemble(c))
+	require.NotNil(t, c.GptRechargeStore, "关闭总开关后仍须装配仓储以支持存量核对")
+	require.NotNil(t, c.GptRechargeReconcile)
+	handlers := gptrechargebootstrap.New(c)
+	require.NotNil(t, handlers.Storefront, "关闭总开关后仍须保留前台存量订单入口")
+	require.NotNil(t, handlers.Admin, "关闭总开关后仍须保留后台售后入口")
+
+	// 新收款：开售闸门按总开关拒绝。
+	require.ErrorIs(t, c.GptRechargeReconcile.ReadyForSale(context.Background()), gptapplication.ErrSaleDisabled)
+}

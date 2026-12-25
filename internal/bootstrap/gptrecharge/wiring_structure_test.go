@@ -1,8 +1,16 @@
 package gptrecharge
 
 import (
+	"context"
 	"os"
 	"testing"
+
+	"github.com/dujiao-next/internal/app/container"
+	"github.com/dujiao-next/internal/config"
+	"github.com/dujiao-next/internal/constants"
+	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
+	"github.com/dujiao-next/internal/modules/payment/infrastructure/gateway/provider"
+	"github.com/dujiao-next/internal/shared/jsonmap"
 
 	"github.com/stretchr/testify/require"
 )
@@ -19,4 +27,82 @@ func TestWiringOrphanRecoveryBound(t *testing.T) {
 		"ReconcileOptions 必须显式传入孤儿回收端口")
 	require.Contains(t, src, "orphanRecovery == nil",
 		"孤儿回收端口缺失必须在启动期拒绝，而不是运行时静默跳过")
+}
+
+// verifierOnlyProvider 只用于装配期能力断言：验证"实现主动查单能力的 epay 适配器"能被识别。
+type verifierOnlyProvider struct {
+	paymentcontract.GatewayProvider
+}
+
+func (v *verifierOnlyProvider) VerifyRecharge(jsonmap.JSON, map[string][]string) (paymentcontract.EpayEvidence, error) {
+	return paymentcontract.EpayEvidence{}, nil
+}
+
+func (v *verifierOnlyProvider) QueryRecharge(context.Context, jsonmap.JSON, string) (paymentcontract.EpayEvidence, error) {
+	return paymentcontract.EpayEvidence{}, nil
+}
+
+func completeRechargeConfig() config.GptRechargeConfig {
+	var cfg config.GptRechargeConfig
+	cfg.ProductID = "1001"
+	cfg.MerchantBaseURL = "https://merchant.example.com"
+	cfg.MerchantAPIKey = "merchant-key"
+	cfg.EpayVersion = "v1"
+	cfg.AESSecret = "aes-secret-value"
+	cfg.ContactIndexSecret = "index-secret-value"
+	cfg.RecoveryCodeSecret = "recovery-secret-value"
+	return cfg
+}
+
+func rechargeContainerWithVerifier(cfg config.GptRechargeConfig, withVerifier bool) *container.Container {
+	c := &container.Container{Config: &config.Config{}}
+	c.Config.GptRecharge = cfg
+	c.Config.App.SecretKey = "app-secret"
+	if withVerifier {
+		registry := provider.NewRegistry()
+		// 与真实装配一致：epay 是单一渠道类型，按 (providerType, "") 注册。
+		registry.Register(constants.PaymentProviderEpay, "", &verifierOnlyProvider{})
+		c.PaymentProviderRegistry = registry
+	}
+	return c
+}
+
+// TestAssemblyBlockerSeparatesSaleFromCapability 守住缺陷 14 的口径分离：
+// 装配可用性只由配置完整性决定；启用时任何缺项仍是启动期错误（fail-closed），
+// 关闭总开关时同一缺项降级为"跳过装配"，不得拖垮整站启动。
+func TestAssemblyBlockerSeparatesSaleFromCapability(t *testing.T) {
+	t.Run("complete_config_passes", func(t *testing.T) {
+		require.NoError(t, assemblyBlocker(rechargeContainerWithVerifier(completeRechargeConfig(), true)))
+	})
+
+	t.Run("missing_verifier_blocks", func(t *testing.T) {
+		require.ErrorIs(t, assemblyBlocker(rechargeContainerWithVerifier(completeRechargeConfig(), false)), errWiringVerifier)
+	})
+
+	t.Run("missing_merchant_config_blocks", func(t *testing.T) {
+		cfg := completeRechargeConfig()
+		cfg.MerchantAPIKey = ""
+		require.ErrorIs(t, assemblyBlocker(rechargeContainerWithVerifier(cfg, true)), errWiringConfigMissing)
+	})
+
+	t.Run("unknown_version_blocks", func(t *testing.T) {
+		cfg := completeRechargeConfig()
+		cfg.EpayVersion = "v9"
+		require.ErrorIs(t, assemblyBlocker(rechargeContainerWithVerifier(cfg, true)), errWiringConfigMissing)
+	})
+
+	t.Run("disabled_with_blocker_skips_instead_of_failing", func(t *testing.T) {
+		cfg := completeRechargeConfig()
+		cfg.Enabled = false
+		cfg.MerchantAPIKey = ""
+		// 关闭总开关且配置不全：Assemble 直接返回 nil（不触碰数据库），站点照常启动。
+		require.NoError(t, Assemble(rechargeContainerWithVerifier(cfg, false)))
+	})
+
+	t.Run("enabled_with_blocker_fails_startup", func(t *testing.T) {
+		cfg := completeRechargeConfig()
+		cfg.Enabled = true
+		cfg.MerchantAPIKey = ""
+		require.ErrorIs(t, Assemble(rechargeContainerWithVerifier(cfg, false)), errWiringConfigMissing)
+	})
 }

@@ -620,11 +620,41 @@ func TestEpayRechargeReceipt(t *testing.T) {
 		}
 	})
 
-	t.Run("recheck_rejects_inactive_or_mismatched_channel", func(t *testing.T) {
+	// 渠道停用只拦"新单"：已发生的支付尝试仍要能按原渠道身份核对入账（缺陷 14）。
+	t.Run("recheck_verifies_inactive_channel_inflight", func(t *testing.T) {
 		db := setupRechargePaymentDB(t)
 		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: false})
 		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
 		attemptID := seedRechargeAttempt(t, db, orderID, channelID, "RGP-R11", constants.PaymentStatusInitiated, nil)
+		verifier := &fakeVerifier{evidence: paymentcontract.EpayEvidence{
+			MerchantID:     testRechargeMerchant,
+			GatewayOrderNo: "RGP-R11",
+			TradeNo:        "T-R11",
+			PaymentType:    constants.PaymentChannelTypeAlipay,
+			AmountRaw:      "100.00",
+			Currency:       "CNY",
+			Source:         paymentcontract.EpayEvidenceSourceQuery,
+			ProofKind:      paymentcontract.EpayProofQueryKeyAuthenticated,
+			Status:         constants.EpayTradeStatusSuccess,
+		}}
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, verifier)
+
+		if err := svc.RecheckRechargePayment(context.Background(), attemptID); err != nil {
+			t.Fatalf("recheck failed: %v", err)
+		}
+		if len(verifier.queried) != 1 || verifier.queried[0] != "RGP-R11" {
+			t.Fatalf("verifier queried=%v, want RGP-R11", verifier.queried)
+		}
+		assertReceiptAttributed(t, db, attemptID, orderID, "T-R11")
+		assertPaymentStatus(t, db, attemptID, constants.PaymentStatusSuccess)
+	})
+
+	// 渠道类型不符仍 fail-closed：停用不等于放宽渠道身份校验。
+	t.Run("recheck_rejects_mismatched_channel", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeUsdt, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+		attemptID := seedRechargeAttempt(t, db, orderID, channelID, "RGP-R12", constants.PaymentStatusInitiated, nil)
 		verifier := &fakeVerifier{}
 		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, verifier)
 
@@ -632,9 +662,43 @@ func TestEpayRechargeReceipt(t *testing.T) {
 			t.Fatalf("err=%v, want ErrRechargeChannelMismatch", err)
 		}
 		if len(verifier.queried) != 0 {
-			t.Fatalf("verifier outbound=%v, must not call disabled channel", verifier.queried)
+			t.Fatalf("verifier outbound=%v, must not query mismatched channel", verifier.queried)
 		}
 		assertPaymentStatus(t, db, attemptID, constants.PaymentStatusInitiated)
+	})
+
+	// 总开关关闭后，已发出链接的在途实收仍必须能核对入账（缺陷 14）。
+	t.Run("sale_off_still_attributes_inflight_receipt", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+		attemptID := seedRechargeAttempt(t, db, orderID, channelID, "RGP-R13", constants.PaymentStatusInitiated, nil)
+
+		cfg := defaultConfig(channelID)
+		cfg.Enabled = false
+		verifier := &fakeVerifier{evidence: paymentcontract.EpayEvidence{
+			MerchantID:     testRechargeMerchant,
+			GatewayOrderNo: "RGP-R13",
+			TradeNo:        "T-R13",
+			PaymentType:    constants.PaymentChannelTypeAlipay,
+			AmountRaw:      "100.00",
+			Currency:       "CNY",
+			Source:         paymentcontract.EpayEvidenceSourceQuery,
+			ProofKind:      paymentcontract.EpayProofQueryKeyAuthenticated,
+			Status:         constants.EpayTradeStatusSuccess,
+		}}
+		svc := newTestService(db, cfg, &fakeCreator{}, verifier)
+
+		// 新收款仍被拒绝。
+		if _, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest), 0); !errors.Is(err, ErrRechargeDisabled) {
+			t.Fatalf("start err=%v, want ErrRechargeDisabled", err)
+		}
+		// 存量核对与回调入账照常。
+		if err := svc.RecheckRechargePayment(context.Background(), attemptID); err != nil {
+			t.Fatalf("recheck under sale-off failed: %v", err)
+		}
+		assertReceiptAttributed(t, db, attemptID, orderID, "T-R13")
+		assertPaymentStatus(t, db, attemptID, constants.PaymentStatusSuccess)
 	})
 
 	t.Run("duplicate_receipt_rejected_by_unique_index", func(t *testing.T) {
@@ -776,6 +840,25 @@ func TestEpayRechargePendingEvidenceUnmatched(t *testing.T) {
 // 孤儿回收：支付已 Success 但无 attributed 收款行的记录，走同一归属事务落一条实收行
 // 并推进任务；重复扫描不重复归属；已正常归属的不被误处理。
 func TestEpayRechargeOrphanReceiptRecovery(t *testing.T) {
+	// 关闭总开关后仍要能补扫孤儿收款行（缺陷 14：停售不得截断存量核对）。
+	t.Run("sale_off_still_recovers", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: false})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+		orphanID := seedRechargeAttempt(t, db, orderID, channelID, "RGP-ORPHAN-OFF", constants.PaymentStatusSuccess, nil)
+		verifier := &fakeVerifier{evidence: receiptEvidence("T-ORPHAN-OFF", "RGP-ORPHAN-OFF", "100.00",
+			paymentcontract.EpayEvidenceSourceQuery, paymentcontract.EpayProofQueryKeyAuthenticated)}
+
+		cfg := defaultConfig(channelID)
+		cfg.Enabled = false
+		svc := newTestService(db, cfg, &fakeCreator{}, verifier)
+
+		if err := svc.RecoverOrphanReceipts(context.Background()); err != nil {
+			t.Fatalf("orphan recovery under sale-off failed: %v", err)
+		}
+		assertReceiptAttributed(t, db, orphanID, orderID, "T-ORPHAN-OFF")
+	})
+
 	db := setupRechargePaymentDB(t)
 	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
 	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})

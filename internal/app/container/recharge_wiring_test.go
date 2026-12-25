@@ -29,6 +29,47 @@ func openRechargeWiringDB(t *testing.T) *gorm.DB {
 	return db
 }
 
+// TestRechargeProductUnavailableDegradesWithoutPanic 守住缺陷 14：充值商品下架或被改成
+// 其它交付类型时，启动期只把注入的充值商品 ID 降级为 0（下单入口 fail-closed 拒绝），
+// 绝不能让普通商城跟着无法启动。
+func TestRechargeProductUnavailableDegradesWithoutPanic(t *testing.T) {
+	db := openRechargeWiringDB(t)
+
+	require.NoError(t, db.Create(&productdomain.Product{
+		ID: 2001, Slug: "gpt-plus-off", TitleJSON: jsonmap.JSON{"zh": "PLUS"},
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge, IsActive: false,
+	}).Error)
+	require.NoError(t, db.Create(&productdomain.Product{
+		ID: 2002, Slug: "manual-now", TitleJSON: jsonmap.JSON{"zh": "Manual"},
+		FulfillmentType: "manual", IsActive: true,
+	}).Error)
+
+	newContainer := func(enabled bool, pid string) *Container {
+		cfg := &config.Config{}
+		cfg.GptRecharge.Enabled = enabled
+		cfg.GptRecharge.ProductID = pid
+		return &Container{Config: cfg, ProductRepo: productgormstore.NewProductStore(db)}
+	}
+
+	// 未上架 / 交付类型不符 / 不存在 / 未启用：都返回 0，且不 panic。
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		pid     string
+	}{
+		{name: "下架商品", enabled: true, pid: "2001"},
+		{name: "交付类型不符", enabled: true, pid: "2002"},
+		{name: "商品不存在", enabled: true, pid: "9999"},
+		{name: "总开关关闭", enabled: false, pid: "2001"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NotPanics(t, func() {
+				require.Equal(t, uint(0), newContainer(tc.enabled, tc.pid).rechargeProductIDAtStartup())
+			})
+		})
+	}
+}
+
 func TestResolveRechargeProductID(t *testing.T) {
 	db := openRechargeWiringDB(t)
 

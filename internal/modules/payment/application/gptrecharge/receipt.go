@@ -39,9 +39,8 @@ var (
 // 验签通过但缺交易号 / 无法归单 / 歧义的可信通知，先落待核证据行（指纹去重、
 // 不产生 attributed 收款行），再按原哨兵拒绝。
 func (s *Service) ApplyRechargeReceipt(ctx context.Context, evidence paymentcontract.EpayEvidence) (*paymentdomain.Payment, error) {
-	if !s.cfg.Enabled {
-		return nil, ErrRechargeDisabled
-	}
+	// 总开关只拦新收款（StartRechargePayment）。已发出支付链接的订单，其回调/查单
+	// 证据仍必须能核对入账，否则关一次开关就把在途资金变成孤儿（缺陷 14）。
 	if err := validateRechargeReceiptFacts(evidence); err != nil {
 		return nil, err
 	}
@@ -166,9 +165,8 @@ const orphanRecoveryPageSize = 50
 // 充值支付。按主键游标分页、幂等可重入：归属成功后 attributed 收款行存在，下一轮扫描
 // 自动排除；归属失败保持原状，下轮重试。Redis 不参与本扫描，归属事务外不持有 Redis 句柄。
 func (s *Service) RecoverOrphanReceipts(ctx context.Context) error {
-	if !s.cfg.Enabled {
-		return nil
-	}
+	// 孤儿回收属于存量核对：关闭总开关后仍要补扫"钱已到但没落归属"的收款行，
+	// 否则停售期正好让这些款无人认领（缺陷 14）。
 	lookup, ok := any(s.paymentStore).(paymentcontract.RechargePaymentLookup)
 	if !ok {
 		return ErrRechargeLookupMissing
@@ -208,9 +206,7 @@ func (s *Service) RecoverOrphanReceipts(ctx context.Context) error {
 // RecheckRechargePayment 按既有支付尝试的持久化网关单号主动查单并复用实收事务。
 // 查单结果不明时返回错误，调用方不得据此确认收款；查单命中后与回调走同一归属规则。
 func (s *Service) RecheckRechargePayment(ctx context.Context, paymentID uint) error {
-	if !s.cfg.Enabled {
-		return ErrRechargeDisabled
-	}
+	// 见 ApplyRechargeReceipt：主动查单属于存量核对能力，不受总开关影响。
 	if s.verifier == nil {
 		return ErrRechargeChannel
 	}
@@ -236,7 +232,9 @@ func (s *Service) RecheckRechargePayment(ctx context.Context, paymentID uint) er
 		if err != nil {
 			return ErrRechargeChannel
 		}
-		if channel == nil || !channel.IsActive ||
+		// 渠道停用只代表不能再下新单；已发生的支付尝试仍必须能按原渠道身份核对，
+		// 否则停用渠道等于把在途款挡在门外（缺陷 14）。类型不符仍是硬拒绝。
+		if channel == nil ||
 			channel.ProviderType != constants.PaymentProviderEpay ||
 			channel.ChannelType != constants.PaymentChannelTypeAlipay {
 			return ErrRechargeChannelMismatch
@@ -259,9 +257,7 @@ func (s *Service) RecheckRechargePayment(ctx context.Context, paymentID uint) er
 // RecheckRechargePaymentByOrder 按父订单号定位最近一笔未成功支付尝试主动查单；
 // 已成功的历史尝试不重复查单。订单无在途尝试返回 ErrRechargeAttemptNotFound。
 func (s *Service) RecheckRechargePaymentByOrder(ctx context.Context, orderID uint) error {
-	if !s.cfg.Enabled {
-		return ErrRechargeDisabled
-	}
+	// 见 ApplyRechargeReceipt：按原单查证是存量能力，不受总开关影响。
 	payments, err := s.paymentStore.ListByOrderID(orderID)
 	if err != nil {
 		return ErrRechargeInvalid
@@ -389,8 +385,9 @@ func (s *Service) applyReceiptInTx(
 	if err != nil || channel == nil {
 		return nil, ErrRechargeChannel
 	}
+	// 停用渠道仍要能核对已发生的实收（缺陷 14）；渠道类型与商户快照仍 fail-closed 校验。
 	if channel.ProviderType != constants.PaymentProviderEpay ||
-		channel.ChannelType != constants.PaymentChannelTypeAlipay || !channel.IsActive {
+		channel.ChannelType != constants.PaymentChannelTypeAlipay {
 		return nil, ErrRechargeChannelMismatch
 	}
 

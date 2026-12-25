@@ -109,11 +109,7 @@ func (c *Container) initApplicationServices() {
 		RateLimiter: orderrisklimiter.New(),
 	})
 	orderQueue := orderqueue.New(c.QueueClient)
-	rechargeProductID, err := c.resolveRechargeProductID()
-	if err != nil {
-		logger.Errorw("provider_init_recharge_product_invalid", "error", err)
-		panic(err)
-	}
+	rechargeProductID := c.rechargeProductIDAtStartup()
 	c.OrderService = orderapp.NewOrderService(orderapp.OrderServiceOptions{
 		OrderStore:              c.OrderStore,
 		UserStore:               c.UserStore,
@@ -164,9 +160,24 @@ func (c *Container) initApplicationServices() {
 	)
 }
 
+// rechargeProductIDAtStartup 返回启动期注入的充值商品 ID。
+//
+// 商品下架、被改成其它交付类型或配置缺失时只降级为 0（下单入口
+// CreateRechargeOrder 以 ErrRechargeProductNotConfigured fail-closed 拒绝新充值单），
+// 绝不让整站启动失败——充值商品下架不应该连带普通商城无法启动（缺陷 14）。
+// 存量订单的核对与售后由 gptrecharge 装配层按配置完整性独立判断，不依赖该 ID。
+func (c *Container) rechargeProductIDAtStartup() uint {
+	id, err := c.resolveRechargeProductID()
+	if err != nil {
+		logger.Errorw("provider_init_recharge_product_unavailable", "error", err)
+		return 0
+	}
+	return id
+}
+
 // resolveRechargeProductID 把 gpt_recharge.product_id（字符串）解析为订单服务需要的
-// 充值专用商品 ID，并在启动期校验商品存在、上架且交付类型为 gpt_recharge。
-// 充值未启用时返回 0；启用后任一校验失败由调用方 fail-closed 拒绝启动。
+// 充值专用商品 ID，并校验商品存在、上架且交付类型为 gpt_recharge。
+// 充值未启用时返回 0；任一校验失败返回错误，由调用方降级而不是拒绝启动。
 func (c *Container) resolveRechargeProductID() (uint, error) {
 	if !c.Config.GptRecharge.Enabled {
 		return 0, nil
