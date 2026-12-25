@@ -1,9 +1,6 @@
 <template>
-  <nav
-    class="fixed top-0 left-0 right-0 z-50 bg-card/80 border-b backdrop-blur-md transition-all"
-    :class="scrolled ? 'py-2 shadow-lg' : 'py-4'"
-    :style="{ transitionDuration: 'var(--ui-duration-normal)' }">
-    <div class="container mx-auto px-4 flex items-center justify-between gap-4">
+  <nav class="fixed top-0 left-0 right-0 z-50 h-16 border-b border-hairline bg-[var(--ui-bg-overlay)] backdrop-blur-xl">
+    <div class="container mx-auto flex h-full items-center justify-between gap-4 px-4">
       <!-- Logo -->
       <router-link to="/" class="theme-wordmark group relative gap-3" :title="brandSiteName">
         <img
@@ -43,8 +40,7 @@
             <ShoppingCart class="w-4 h-4 shrink-0" />
             <span class="text-xs font-medium">{{ t('navbar.cart') }}</span>
             <span v-if="cartCount > 0"
-              class="absolute -top-1 -right-1 inline-flex items-center justify-center rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none min-w-[1.1rem] bg-foreground text-background"
-              :class="{ 'theme-bounce-in': cartBounce }">
+              class="absolute -top-1 -right-1 inline-flex min-w-[1.1rem] items-center justify-center rounded-full bg-foreground px-1.5 py-0.5 text-[10px] font-bold leading-none text-background">
               {{ cartCount }}
             </span>
           </router-link>
@@ -136,7 +132,7 @@
       leave-from-class="translate-x-0"
       leave-to-class="translate-x-full">
       <div v-if="showMobileMenu"
-        class="lg:hidden fixed right-0 top-0 bottom-0 z-[70] w-72 max-w-[80vw] bg-card/95 backdrop-blur-xl border-l overflow-y-auto"
+        class="lg:hidden fixed right-0 top-0 bottom-0 z-[70] w-72 max-w-[80vw] overflow-y-auto border-l bg-[var(--ui-bg-page)]"
         style="overscroll-behavior: none;">
         <div class="p-5 space-y-1">
           <!-- Header -->
@@ -204,7 +200,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '../stores/app'
 import { useCartStore } from '../stores/cart'
@@ -228,8 +224,6 @@ const { primaryNavItems, secondaryNavItems } = useNavConfig()
 
 const showMobileMenu = ref(false)
 const langOpen = ref(false)
-const scrolled = ref(false)
-const cartBounce = ref(false)
 
 const menuItems = primaryNavItems
 
@@ -269,25 +263,6 @@ const changeLanguage = (langCode: string) => {
   langOpen.value = false
 }
 
-const handleScroll = () => {
-  scrolled.value = window.scrollY > 20
-}
-
-// Cart badge bounce animation on count change
-watch(cartCount, (newVal, oldVal) => {
-  if (newVal > oldVal) {
-    cartBounce.value = true
-    setTimeout(() => { cartBounce.value = false }, 400)
-  }
-})
-
-onMounted(() => {
-  window.addEventListener('scroll', handleScroll, { passive: true })
-})
-
-onUnmounted(() => {
-  window.removeEventListener('scroll', handleScroll)
-})
 </script>
 
 <style scoped>
