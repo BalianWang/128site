@@ -101,7 +101,7 @@ func (s *Service) IssueRecoveryCode(orderID uint, actor gptcontract.Actor) (stri
 	if task == nil || !sameAccess(task, actor) {
 		return "", ErrAccessDenied
 	}
-	if !transferable(task) || task.FrozenReason != "" {
+	if !recoveryIssuable(task) || task.FrozenReason != "" {
 		return "", ErrAccessDenied
 	}
 
@@ -265,7 +265,9 @@ func sameAccess(task *gptdomain.Task, actor gptcontract.Actor) bool {
 		task.AccessVersion == actor.AccessVersion
 }
 
-// transferable 已付且未履约终态的订单才允许签发找回码或转移访问权。
+// transferable 已付且未履约终态的订单才允许转移访问权。
+// 付款前签发的找回码在付款前不可用：转移访问权等于把"这笔未付单归谁"改写，
+// 只有订单真正付款后才允许（设计：付款前可保存码、付款后方可转移）。
 func transferable(task *gptdomain.Task) bool {
 	switch task.Status {
 	case gptdomain.StatusPendingPayment, gptdomain.StatusClosed, gptdomain.StatusSucceeded:
@@ -275,16 +277,28 @@ func transferable(task *gptdomain.Task) bool {
 	}
 }
 
+// recoveryIssuable 允许签发找回码的任务状态：未关单、未履约终态即可。
+// 与 transferable 分开是为了让买家在付款前就能保存一次性码（丢浏览器后仍能找回并付款），
+// 而"码能不能用来换绑浏览器"仍由 transferable 在转移时把关（缺陷 24）。
+func recoveryIssuable(task *gptdomain.Task) bool {
+	switch task.Status {
+	case gptdomain.StatusClosed, gptdomain.StatusSucceeded:
+		return false
+	default:
+		return true
+	}
+}
+
 // allowedActions 按任务状态派生前端可用能力词表；冻结单不提供任何动作。
-// 词表与前端按钮门控一一对应：待付可发起支付 / 查单；等待授权可找回码、预览授权、
-// 确认授权、安全换号与查单；其余在途 / 人工 / 退款中状态仅可查单；终态为空。
+// 词表与前端按钮门控一一对应：待付可发起支付 / 保存找回码 / 查单；等待授权可找回码、
+// 预览授权、确认授权、安全换号与查单；其余在途 / 人工 / 退款中状态仅可查单；终态为空。
 func allowedActions(status gptdomain.Status, frozen bool) []string {
 	if frozen {
 		return []string{}
 	}
 	switch status {
 	case gptdomain.StatusPendingPayment:
-		return []string{"pay", "recheck"}
+		return []string{"pay", "issue_recovery_code", "recheck"}
 	case gptdomain.StatusAwaitingAuth:
 		return []string{"issue_recovery_code", "preview_grant", "confirm_grant", "change_account", "recheck"}
 	case gptdomain.StatusQueued, gptdomain.StatusSubmitting, gptdomain.StatusProcessing,

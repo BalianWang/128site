@@ -12,9 +12,10 @@ import (
 	"gorm.io/gorm"
 )
 
-// deniedRecoveryStatuses 不允许签发找回码的任务状态。
+// deniedRecoveryStatuses 不允许签发找回码的任务状态：只排除关单与履约终态。
+// 待付款单也允许签发（付款前可保存码），但 transferableRecoveryStatuses 仍不允许
+// 付款前换绑浏览器（缺陷 24）。
 var deniedRecoveryStatuses = []any{
-	string(gptdomain.StatusPendingPayment),
 	string(gptdomain.StatusClosed),
 	string(gptdomain.StatusSucceeded),
 }
@@ -22,6 +23,9 @@ var deniedRecoveryStatuses = []any{
 // transferableRecoveryStatuses 允许转移访问权的任务状态：只有"尚未外发"的任务可以换绑浏览器。
 // 已外发（submitting / manual_review / refund_pending 等）的单据必须保留原单核查，
 // 换绑会让新设备接管一张已经提交给上游的单，与"已外发保留原单核查"冲突。
+// 精确边界以"worker 是否已领取"为准：queued 尚未领取可换绑；一旦进入 submitting 及之后
+// （含 verification / processing）即视为已外发，一律不可转移；pending_payment 依设计 §28
+// "付款前可保存码、付款后方可转移"亦不在白名单内。矩阵直测见 TestTransferOnRecoveryStatusGate。
 var transferableRecoveryStatuses = []any{
 	string(gptdomain.StatusQueued),
 	string(gptdomain.StatusAwaitingAuth),

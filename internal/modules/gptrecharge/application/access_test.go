@@ -106,7 +106,7 @@ func newAccessServiceAt(db *gorm.DB, reader gptcontract.OrderSnapshotReader, now
 }
 
 func TestRechargeRecovery(t *testing.T) {
-	t.Run("unpaid_order_rejects_issue_and_recovery_transfer", func(t *testing.T) {
+	t.Run("unpaid_order_allows_code_issue_but_rejects_transfer", func(t *testing.T) {
 		db := setupAccessDB(t)
 		reader := &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{}}
 		svc := newAccessService(db, reader)
@@ -120,14 +120,28 @@ func TestRechargeRecovery(t *testing.T) {
 		})
 
 		actor := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "digest-A", AccessVersion: 0}
-		if _, err := svc.IssueRecoveryCode(pid(task), actor); !errors.Is(err, gptapplication.ErrAccessDenied) {
-			t.Fatalf("unpaid issue must be denied, got %v", err)
+		// 付款前可以先保存一次性码：丢浏览器后仍能找回这张未付单去付款（缺陷 24）。
+		code, err := svc.IssueRecoveryCode(pid(task), actor)
+		if err != nil {
+			t.Fatalf("unpaid issue must be allowed so the buyer can save the code, got %v", err)
 		}
-		if _, err := svc.Recover("buyer@example.com", "00000000000000000000000000000000", gptcontract.Actor{
+		if len(code) < 32 {
+			t.Fatalf("recovery code must carry at least 128 bits, got %d chars", len(code))
+		}
+		// 但付款前不能靠这个码换绑浏览器：那等于改写"这笔未付单归谁"。
+		if _, err := svc.Recover("buyer@example.com", code, gptcontract.Actor{
 			TenantID:      task.TenantID,
 			BrowserDigest: "digest-B",
 		}); !errors.Is(err, gptapplication.ErrRecoveryInvalid) {
 			t.Fatalf("unpaid recovery must be rejected, got %v", err)
+		}
+		// 关单后连签发都不允许。
+		if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+			Update("status", string(gptdomain.StatusClosed)).Error; err != nil {
+			t.Fatalf("close task failed: %v", err)
+		}
+		if _, err := svc.IssueRecoveryCode(pid(task), actor); !errors.Is(err, gptapplication.ErrAccessDenied) {
+			t.Fatalf("closed order issue must be denied, got %v", err)
 		}
 	})
 

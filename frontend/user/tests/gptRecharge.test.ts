@@ -413,7 +413,7 @@ test('回跳③：跨设备找回成功，按返回单号再查订单（order_no
   assert.equal(store.order.value?.order_no, 'R2026002')
 })
 
-test('回跳③：找回响应仅回 order_id 时，兜底按该标识再查订单', async () => {
+test('回跳③：找回响应只有内部 order_id 时按失败处理，绝不拿它去查订单', async () => {
   const { store, calls } = makeOrderStore({
     recoverData: { order_id: '77' },
     orderData: { ...SUMMARY, order_no: 'R2026001' },
@@ -421,10 +421,11 @@ test('回跳③：找回响应仅回 order_id 时，兜底按该标识再查订�
   store.recoverForm.value.contact = 'buyer@example.com'
   store.recoverForm.value.code = 'recovery-code-128'
   await store.handleRecover()
-  const getCall = calls.find((c) => c.method === 'GET')
-  assert.ok(getCall)
-  assert.equal(getCall?.path, '/gpt-recharge/orders/77')
-  assert.equal(store.viewState.value, 'detail')
+  // 内部 ID 不是查单标识：不能发起 GET，也不能悄悄进详情态。
+  assert.equal(calls.filter((c) => c.method === 'GET').length, 0)
+  assert.notEqual(store.viewState.value, 'detail')
+  assert.ok(store.recoverError.value.length > 0)
+  assert.equal(store.order.value, null)
 })
 
 test('回跳④：找回失败（码过期/不存在）落到错误态，不展示订单、不调 getOrder', async () => {

@@ -210,12 +210,14 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     try {
       const response = await api.recover({ contact, code })
       const data = response.data.data || {}
-      const orderNo: string = data.order_no || data.order_id
+      // 只认公开订单号：内部 order_id 不是可查单的标识，拿它去查只会 404，
+      // 而一次性找回码已经被消费（缺陷 24）。缺失即按失败提示，绝不兜底。
+      const orderNo = typeof data.order_no === 'string' ? data.order_no.trim() : ''
       if (!orderNo) {
         recoverError.value = t('gptRecharge.errors.generic')
         return
       }
-      await loadOrder(String(orderNo))
+      await loadOrder(orderNo)
     } catch (err: any) {
       const status = err?.status ?? err?.statusCode
       recoverError.value =

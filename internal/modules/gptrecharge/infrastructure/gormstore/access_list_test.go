@@ -251,3 +251,84 @@ func TestListReceiptsFilteredSQL(t *testing.T) {
 		require.EqualValues(t, 3, total)
 	})
 }
+
+// TestIssueRecoveryDigestStatusGate 锁定签发找回码的状态闸门：待付款单也能签发（付款前先
+// 保存码），关单与履约终态一律拒绝；换绑浏览器仍由 TransferOnRecovery 单独把关（缺陷 24）。
+func TestIssueRecoveryDigestStatusGate(t *testing.T) {
+	db := setupListDB(t)
+	store := newListStore(t, db)
+	now := time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+
+	for i, status := range []gptdomain.Status{gptdomain.StatusPendingPayment, gptdomain.StatusClosed, gptdomain.StatusSucceeded} {
+		task := seedListTask(t, store, struct {
+			tenant   string
+			contact  string
+			status   gptdomain.Status
+			child    uint
+			created  time.Time
+			attempt  int
+			orderRef uint
+		}{
+			tenant: "main", contact: "buyer@example.com", status: status,
+			child: uint(9100 + i), created: now, orderRef: uint(8100 + i),
+		})
+		err := store.IssueRecoveryDigest(task.ID, task.AccessVersion, "digest-"+string(status), now.Add(time.Hour), now)
+		if status == gptdomain.StatusPendingPayment {
+			require.NoError(t, err, "unpaid order must be able to save a recovery code")
+			var after gptdomain.Task
+			require.NoError(t, db.First(&after, task.ID).Error)
+			require.NotNil(t, after.RecoveryDigest)
+			require.Equal(t, "digest-"+string(status), *after.RecoveryDigest)
+			continue
+		}
+		require.Error(t, err, "status %s must reject recovery code issue", status)
+	}
+}
+
+// TestTransferOnRecoveryStatusGate 直测存储层换绑闸门的状态矩阵（纵深防御）：
+// 只有"尚未外发"的 queued / awaiting_auth 允许换绑浏览器，待付款单即便已签发找回码
+// 也必须拒绝（付款前可保存码、付款后方可转移，缺陷 24 N2）。
+func TestTransferOnRecoveryStatusGate(t *testing.T) {
+	db := setupListDB(t)
+	require.NoError(t, db.AutoMigrate(&gptdomain.Event{}))
+	store := newListStore(t, db)
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+
+	statuses := []gptdomain.Status{
+		gptdomain.StatusPendingPayment,
+		gptdomain.StatusAwaitingAuth,
+		gptdomain.StatusQueued,
+		gptdomain.StatusSubmitting,
+		gptdomain.StatusProcessing,
+		gptdomain.StatusVerification,
+		gptdomain.StatusManualReview,
+		gptdomain.StatusRefundPending,
+		gptdomain.StatusSucceeded,
+		gptdomain.StatusClosed,
+	}
+	wantTransfer := map[gptdomain.Status]bool{
+		gptdomain.StatusAwaitingAuth: true,
+		gptdomain.StatusQueued:       true,
+	}
+
+	for i, status := range statuses {
+		task := seedListTask(t, store, struct {
+			tenant   string
+			contact  string
+			status   gptdomain.Status
+			child    uint
+			created  time.Time
+			attempt  int
+			orderRef uint
+		}{
+			tenant: "main", contact: "buyer@example.com", status: status,
+			child: uint(9200 + i), created: now, orderRef: uint(8200 + i),
+		})
+		require.NoError(t, db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+			Update("recovery_digest", "code-digest").Error)
+
+		moved, err := store.TransferOnRecovery(task.ID, task.AccessVersion, "code-digest", "new-browser", now)
+		require.NoError(t, err)
+		require.Equal(t, wantTransfer[status], moved, "status %s transfer decision", status)
+	}
+}

@@ -13,7 +13,8 @@ func TestAllowedActionsByStatus(t *testing.T) {
 		frozen bool
 		want   []string
 	}{
-		{gptdomain.StatusPendingPayment, false, []string{"pay", "recheck"}},
+		// 待付款单也允许保存找回码（付款前可存码、付款后才可换绑浏览器）。
+		{gptdomain.StatusPendingPayment, false, []string{"pay", "issue_recovery_code", "recheck"}},
 		{gptdomain.StatusAwaitingAuth, false, []string{"issue_recovery_code", "preview_grant", "confirm_grant", "change_account", "recheck"}},
 		{gptdomain.StatusQueued, false, []string{"recheck"}},
 		{gptdomain.StatusSubmitting, false, []string{"recheck"}},

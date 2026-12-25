@@ -72,6 +72,9 @@ type PlanCatalog interface {
 // OrderResolver 按订单号解析订单（应用层已完成访问权校验的窄场景）。
 type OrderResolver interface {
 	GetAnyByOrderNo(orderNo string) (*orderdomain.Order, error)
+	// GetAnyByID 把内部父单 ID 解析为订单，仅供"找回响应回公开订单号"使用：
+	// 响应里绝不能把内部 ID 当订单号交给前端（缺陷 24）。
+	GetAnyByID(id uint) (*orderdomain.Order, error)
 }
 
 // StorefrontHandler 订阅充值前台入口。

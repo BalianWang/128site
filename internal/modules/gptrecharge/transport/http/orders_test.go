@@ -59,6 +59,13 @@ func (r *fakeOrderResolver) GetAnyByOrderNo(orderNo string) (*orderdomain.Order,
 	return r.order, nil
 }
 
+func (r *fakeOrderResolver) GetAnyByID(id uint) (*orderdomain.Order, error) {
+	if r.order == nil || r.order.ID != id {
+		return nil, nil
+	}
+	return r.order, nil
+}
+
 type fakeSaleGate struct {
 	err error
 }

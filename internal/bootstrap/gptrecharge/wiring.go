@@ -327,6 +327,14 @@ func (r *orderNoResolver) GetAnyByOrderNo(orderNo string) (*orderdomain.Order, e
 	return r.store.GetAnyByOrderNo(orderNo)
 }
 
+// GetAnyByID 供找回响应把内部父单 ID 换成公开订单号（缺陷 24）。
+func (r *orderNoResolver) GetAnyByID(id uint) (*orderdomain.Order, error) {
+	if r == nil || r.store == nil || id == 0 {
+		return nil, errors.New("order resolver unavailable")
+	}
+	return r.store.GetByID(id)
+}
+
 // orderSummaryReader 把订单仓储适配为后台批量读取订单展示快照的窄端口；
 // 一次 IN 查询回填 order_no / sku / amount / currency / paid_at，避免列表内 N+1。
 type orderSummaryReader struct {

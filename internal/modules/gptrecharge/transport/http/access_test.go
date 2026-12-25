@@ -137,8 +137,9 @@ func (f *fakeAccessService) ReadOrder(orderID uint, actor contract.Actor) (contr
 
 func TestRecoverHandlerRefreshesCookie(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	const parentOrderNo = "DJ-RECOVER-1002"
 	svc := &fakeAccessService{boundResult: contract.RecoveryResult{OrderID: 1002, AccessVersion: 1}}
-	h := NewHandler(svc, &fakeOrderResolver{order: &orderdomain.Order{ID: 1002, OrderNo: "1002"}}, nil)
+	h := NewHandler(svc, &fakeOrderResolver{order: &orderdomain.Order{ID: 1002, OrderNo: parentOrderNo}}, nil)
 
 	r := gin.New()
 	r.POST("/recharge/recover", func(c *gin.Context) { h.Recover(c, "main.example.test") })
@@ -167,9 +168,23 @@ func TestRecoverHandlerRefreshesCookie(t *testing.T) {
 		t.Fatalf("refreshed cookie=%s, want digest-B|1", refreshed.Value)
 	}
 
+	// 响应只回公开订单号：内部父单 ID 不是前端可用的查单标识（缺陷 24）。
+	var recoverBody struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(recoverRec.Body.Bytes(), &recoverBody); err != nil {
+		t.Fatalf("decode recover body: %v", err)
+	}
+	if got := recoverBody.Data["order_no"]; got != parentOrderNo {
+		t.Fatalf("recover data.order_no=%v, want %s", got, parentOrderNo)
+	}
+	if _, leaked := recoverBody.Data["order_id"]; leaked {
+		t.Fatalf("recover response must not expose internal order_id, body=%s", recoverRec.Body.String())
+	}
+
 	// 旧版本 Cookie 读详情被拒（业务码 403）；新 Cookie 读详情成功。
 	svc.readErr = application.ErrAccessDenied
-	oldReq := httptest.NewRequest("GET", "/recharge/1002", nil)
+	oldReq := httptest.NewRequest("GET", "/recharge/"+parentOrderNo, nil)
 	oldReq.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-B|0"})
 	oldRec := httptest.NewRecorder()
 	r.ServeHTTP(oldRec, oldReq)
@@ -188,7 +203,7 @@ func TestRecoverHandlerRefreshesCookie(t *testing.T) {
 
 	svc.readErr = nil
 	svc.readSummary = contract.SafeSummary{OrderNo: "RG-1002"}
-	newReq := httptest.NewRequest("GET", "/recharge/1002", nil)
+	newReq := httptest.NewRequest("GET", "/recharge/"+parentOrderNo, nil)
 	newReq.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-B|1"})
 	newRec := httptest.NewRecorder()
 	r.ServeHTTP(newRec, newReq)
@@ -197,6 +212,36 @@ func TestRecoverHandlerRefreshesCookie(t *testing.T) {
 	}
 	if svc.readSeen.AccessVersion != 1 {
 		t.Fatalf("read actor version=%d, want 1", svc.readSeen.AccessVersion)
+	}
+}
+
+// 父单解析不到时按服务端错误返回：绝不把内部父单 ID 当订单号交给前端，
+// 否则一次性找回码已被消费、页面却拿着一个打不开的标识（缺陷 24）。
+func TestRecoverHandlerNeverLeaksInternalOrderID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	svc := &fakeAccessService{boundResult: contract.RecoveryResult{OrderID: 4321, AccessVersion: 1}}
+	h := NewHandler(svc, &fakeOrderResolver{}, nil)
+
+	r := gin.New()
+	r.POST("/recharge/recover", func(c *gin.Context) { h.Recover(c, "main.example.test") })
+
+	req := httptest.NewRequest("POST", "/recharge/recover", strings.NewReader(`{"contact":"buyer@example.com","code":"abc"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: "digest-B|0"})
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	var body struct {
+		StatusCode int `json:"status_code"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if body.StatusCode != 500 {
+		t.Fatalf("status_code=%d body=%s, want 500", body.StatusCode, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "4321") {
+		t.Fatalf("recover error body must not expose internal order id, body=%s", rec.Body.String())
 	}
 }
 

@@ -203,6 +203,32 @@ func (h *Handler) Recover(c *gin.Context, tenantID string) {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_recover_failed", err)
 		return
 	}
+	// 访问权已转移：先刷新目标设备 Cookie（不因随后的订单号解析失败而让设备失权）。
 	SetAccessCookie(c, actor.BrowserDigest, result.AccessVersion, secureCookie(c))
-	response.Success(c, gin.H{"order_id": result.OrderID})
+	orderNo, err := h.orderNoByID(result.OrderID)
+	if err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_recover_failed", err)
+		return
+	}
+	// 只回公开订单号：内部父单 ID 不是前端可用的查单标识（缺陷 24）。
+	response.Success(c, gin.H{"order_no": orderNo})
+}
+
+// orderNoByID 把内部父单 ID 解析为公开订单号；缺失解析器或订单行按服务端错误处理，
+// 绝不把内部 ID 回给前端（否则一次性找回码已被消费，页面却打不开订单）。
+func (h *Handler) orderNoByID(id uint) (string, error) {
+	if h.resolver == nil {
+		return "", errors.New("recharge order resolver missing")
+	}
+	if id == 0 {
+		return "", errors.New("recharge recovery returned empty order id")
+	}
+	order, err := h.resolver.GetAnyByID(id)
+	if err != nil {
+		return "", err
+	}
+	if order == nil || strings.TrimSpace(order.OrderNo) == "" {
+		return "", errors.New("recharge recovery parent order missing")
+	}
+	return strings.TrimSpace(order.OrderNo), nil
 }
