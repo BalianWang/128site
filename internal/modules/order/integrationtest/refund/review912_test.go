@@ -2,12 +2,14 @@ package refund_test
 
 import (
 	"errors"
+	"testing"
+	"time"
 
+	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	g "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	"github.com/shopspring/decimal"
-	"testing"
-	"time"
+	"gorm.io/gorm"
 )
 
 func TestReAuditRefundOldGrant(t *testing.T) {
@@ -112,4 +114,110 @@ func TestReAuditReversalRecordsFacts(t *testing.T) {
 		!conflict.ReversalAmount.Decimal.Equal(decimal.NewFromInt(20)) {
 		t.Fatalf("conflict rewrote clawback: %v", conflict.ReversalAmount)
 	}
+}
+
+// 退款确认后的回池必须看见被隔离的占卡：把"有占卡但被隔离"当成无占卡会让隔离卡
+// 永久挂在已退款子单上（缺陷 N14）；"隔离 + 正常"两张属存量不一致，必须整单跳过回池
+// 并告警，而不是把两张误判成唯一一张后只放一张。
+func TestReAuditRefundReleaseHandlesQuarantinedHold(t *testing.T) {
+	t.Run("only_quarantined", func(t *testing.T) {
+		db := setupRechargeRefundDB(t)
+		fx := newRechargeRefundFixture(t, db)
+		_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+			TaskStatus: g.StatusAwaitingAuth, PaymentAmount: decimal.NewFromInt(100), ReceiptAmount: decimal.NewFromInt(100),
+		})
+		hold := seedRechargeHold(t, db, task.ChildOrderID, cardsecretdomain.StatusReserved)
+		quarantineRefundHold(t, db, hold.ID)
+
+		if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+			t.Fatalf("begin refund failed: %v", err)
+		}
+		if err := fx.svc.ConfirmRefund(receipt.ID, 7, refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "RF-N14-1")); err != nil {
+			t.Fatalf("confirm refund failed: %v", err)
+		}
+
+		after := loadHold(t, db, hold.ID)
+		if after.Status != cardsecretdomain.StatusAvailable {
+			t.Fatalf("quarantined hold status = %s, want available (released)", after.Status)
+		}
+		if after.OrderID != nil {
+			t.Fatalf("released hold must drop order_id, got %d", *after.OrderID)
+		}
+		if after.QuarantinedAt == nil {
+			t.Fatal("released hold must keep its quarantine marker: 回池不等于可售")
+		}
+	})
+
+	t.Run("quarantined_plus_normal", func(t *testing.T) {
+		db := setupRechargeRefundDB(t)
+		fx := newRechargeRefundFixture(t, db)
+		_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+			TaskStatus: g.StatusAwaitingAuth, PaymentAmount: decimal.NewFromInt(100), ReceiptAmount: decimal.NewFromInt(100),
+		})
+		hold := seedRechargeHold(t, db, task.ChildOrderID, cardsecretdomain.StatusReserved)
+		quarantineRefundHold(t, db, hold.ID)
+		// 第二张卡只挂占卡关系、不再造第二条订单明细：否则会先撞上"明细形态异常"分支
+		// （skip_shape），多卡守卫根本走不到（复审观察 1）。
+		extra := seedExtraReservedHold(t, db, task.ChildOrderID, *hold)
+
+		if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+			t.Fatalf("begin refund failed: %v", err)
+		}
+		if err := fx.svc.ConfirmRefund(receipt.ID, 7, refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "RF-N14-2")); err != nil {
+			t.Fatalf("confirm refund failed: %v", err)
+		}
+
+		// 两张都不许动：多占卡是存量不一致，误放任意一张都会掩盖对账问题。
+		for _, cardID := range []uint{hold.ID, extra.ID} {
+			after := loadHold(t, db, cardID)
+			if after.Status != cardsecretdomain.StatusReserved {
+				t.Fatalf("ambiguous multi-hold card %d status = %s, want reserved", cardID, after.Status)
+			}
+			if after.OrderID == nil || *after.OrderID != task.ChildOrderID {
+				t.Fatalf("ambiguous multi-hold card %d must stay reserved on the child order", cardID)
+			}
+		}
+	})
+}
+
+// seedExtraReservedHold 在同一子单上再挂一张正常占卡，但不新增订单明细：
+// 用来精确命中"多卡"分支（seedRechargeHold 会额外建明细，先触发形态异常）。
+func seedExtraReservedHold(t *testing.T, db *gorm.DB, childID uint, like cardsecretdomain.Secret) cardsecretdomain.Secret {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+	orderID := childID
+	card := cardsecretdomain.Secret{
+		ProductID:  like.ProductID,
+		SKUID:      like.SKUID,
+		Secret:     "internal-card-ciphertext-extra",
+		Status:     cardsecretdomain.StatusReserved,
+		OrderID:    &orderID,
+		ReservedAt: &now,
+		Purpose:    cardsecretdomain.PurposeRecharge,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	if err := db.Create(&card).Error; err != nil {
+		t.Fatalf("create extra reserved card failed: %v", err)
+	}
+	return card
+}
+
+// quarantineRefundHold 把占卡标记为隔离（后台处置动作）。
+func quarantineRefundHold(t *testing.T, db *gorm.DB, cardID uint) {
+	t.Helper()
+	if err := db.Model(&cardsecretdomain.Secret{}).Where("id = ?", cardID).
+		Update("quarantined_at", time.Now().UTC()).Error; err != nil {
+		t.Fatalf("quarantine card failed: %v", err)
+	}
+}
+
+// loadHold 读回占卡当前状态。
+func loadHold(t *testing.T, db *gorm.DB, cardID uint) cardsecretdomain.Secret {
+	t.Helper()
+	var card cardsecretdomain.Secret
+	if err := db.Where("id = ?", cardID).First(&card).Error; err != nil {
+		t.Fatalf("reload card %d failed: %v", cardID, err)
+	}
+	return card
 }

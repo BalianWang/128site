@@ -210,7 +210,10 @@ func (s *OrderService) cancelRechargeOrderInTx(tx ordercontract.Transaction, par
 		return err
 	}
 
-	// 释放确切的预占卡：按子单 + reserved 复核，必须恰好一张且与订单项一致。
+	// 释放确切的预占卡：按子单 + reserved 复核**完整**预留关系（含隔离卡），必须恰好
+	// 一张且与订单项一致。隔离卡被隐藏会零张回滚、或在"隔离 + 正常"时把两张误判成
+	// 唯一一张（缺陷 N14）；释放走 FinishRecharge 回 available 但保留 quarantined_at，
+	// 因此隔离卡仍不会被分配出去，处置依据不丢。
 	reserved, err := rechargeSecrets.ListReservedByChildOrderID(lockedChild.ID)
 	if err != nil {
 		return err

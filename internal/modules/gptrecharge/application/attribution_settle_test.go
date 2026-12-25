@@ -207,3 +207,48 @@ func TestSubmitPersistsAttributionSnapshot(t *testing.T) {
 		t.Fatalf("snapshot must be irreversible digests: %+v", stored)
 	}
 }
+
+// 预留卡被隔离时核销必须转人工，而不是当成"查不到卡"继续重试或落账（缺陷 N14）。
+func TestRechargeSettleQuarantinedReservationMarksReview(t *testing.T) {
+	const cardKey = "PLUS-CDK-QUAR"
+	const email = "buyer@example.com"
+	db := setupPollDB(t)
+	task := seedAttributedTask(t, db, cardKey, email)
+	result := gptcontract.Result{
+		UpstreamUUID:     "UP-ATTR",
+		OrderType:        "card_key",
+		PlanType:         "plus",
+		CardKey:          cardKey,
+		Email:            email,
+		Status:           gptcontract.MerchantStatusSuccess,
+		PaymentConfirmed: true,
+	}
+	alerts := &fakePollAlerts{}
+	svc := gptapplication.NewPollService(gptapplication.PollOptions{
+		Store:    gptgormstore.New(db, testSubmitSecret),
+		Merchant: &fakePollMerchant{},
+		Cards:    &fakePollCards{err: gptcontract.ErrReservedCardQuarantined},
+		Gate:     &fakePollGate{enabled: true, slot: true},
+		Alerts:   alerts,
+	})
+
+	if err := svc.Settle(task.ID, 0, result); !errors.Is(err, gptapplication.ErrSettleNoCard) {
+		t.Fatalf("err = %v, want ErrSettleNoCard（隔离不得落账）", err)
+	}
+	got := reloadPollTask(t, db, task.ID)
+	if got.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status = %q, want manual_review", got.Status)
+	}
+	if !strings.Contains(got.Reason, "quarantined") {
+		t.Fatalf("reason = %q, want quarantined 事实", got.Reason)
+	}
+	if len(alerts.kinds) == 0 {
+		t.Fatal("quarantined reservation must raise an alert")
+	}
+	for _, kind := range alerts.kinds {
+		if kind == "card_quarantined" {
+			return
+		}
+	}
+	t.Fatalf("alert kinds = %v, want card_quarantined", alerts.kinds)
+}

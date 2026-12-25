@@ -89,9 +89,13 @@ type RechargeRepository interface {
 	// FinishRecharge 核销或安全释放本单预留卡；仅匹配用途、SKU、卡 ID、
 	// reserved 状态与持有子单，恰好更新一行，否则回滚并返回错误。
 	FinishRecharge(cardID, skuID, childID uint, consume bool, now time.Time) error
-	// ListReservedByChildOrderID 列出持有该子单的预留内部卡；普通卡目的为空，
-	// 不经过本端口。
+	// ListReservedByChildOrderID 列出持有该子单的**完整**预留关系（含已隔离卡）：
+	// 关单与退款要靠它判断"这张子单到底占了几张卡"，隔离卡被隐藏会让关单因零张卡
+	// 回滚、退款按无占卡处理，或在"隔离 + 正常"时把两张误判成唯一一张（缺陷 N14）。
 	ListReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error)
+	// ListReleasableReservedByChildOrderID 只列出**可外发**的预留卡（排除隔离卡）：
+	// 发卡与交付读卡必须用这个视角，隔离卡一律不得分配（缺陷 08 语义）。
+	ListReleasableReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error)
 }
 
 // RechargeStockCount 是按 SKU、状态与隔离标记统计的内部卡数量；只有计数，

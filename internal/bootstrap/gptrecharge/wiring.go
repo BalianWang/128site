@@ -557,7 +557,10 @@ func catalogCurrency(svc *settingsapp.Service) string {
 // 发给商户（那样正常上游明文回包也永远匹配不上）。
 type rechargeCards struct {
 	secrets interface {
+		// 完整预留关系（含隔离卡）用于区分"无预留卡"与"预留卡被隔离"（缺陷 N14）。
 		ListReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error)
+		// 可外发预留卡（排除隔离卡）：隔离卡一律不得分配（缺陷 08）。
+		ListReleasableReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error)
 	}
 	policy *cardsecretrecharge.Policy
 	orders rechargeChildOrderReader
@@ -587,11 +590,20 @@ func (r *rechargeCards) ReservedRechargeCard(childID uint) (gptcontract.Reserved
 	if r == nil || r.secrets == nil || r.policy == nil || r.orders == nil {
 		return gptcontract.ReservedCard{}, ErrCardSourceUnavailable
 	}
-	secrets, err := r.secrets.ListReservedByChildOrderID(childID)
+	// 发卡只看可外发的预留卡：隔离卡一律不得分配（缺陷 08）。但"没有卡"与"卡被隔离"
+	// 必须区分——后者不是库存缺失，而是需要人工处置的事实（缺陷 N14）。
+	secrets, err := r.secrets.ListReleasableReservedByChildOrderID(childID)
 	if err != nil {
 		return gptcontract.ReservedCard{}, err
 	}
 	if len(secrets) == 0 {
+		all, err := r.secrets.ListReservedByChildOrderID(childID)
+		if err != nil {
+			return gptcontract.ReservedCard{}, err
+		}
+		if len(all) > 0 {
+			return gptcontract.ReservedCard{}, gptcontract.ErrReservedCardQuarantined
+		}
 		return gptcontract.ReservedCard{}, nil
 	}
 	if len(secrets) > 1 {

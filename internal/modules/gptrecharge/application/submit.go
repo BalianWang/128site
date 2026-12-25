@@ -206,6 +206,11 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	}
 	card, err := s.reservedCard(task.ChildOrderID)
 	if err != nil {
+		// 卡被隔离是待人工处置的事实，必须保留根因（否则派单侧只看到笼统的
+		// "提交无效"，运维无法判断该走人工还是查库存，缺陷 N14）。
+		if errors.Is(err, gptcontract.ErrReservedCardQuarantined) {
+			return err
+		}
 		return ErrSubmitInvalid
 	}
 	if card.CardKey == "" {

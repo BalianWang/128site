@@ -435,3 +435,140 @@ func (t noLockTx) RechargeSecrets() cardsecretcontract.RechargeRepository {
 type plainCardSecretRepo struct {
 	cardsecretcontract.Repository
 }
+
+// 隔离后的预留卡必须仍被关单看见：完整占卡关系里就是一张，必须能按时关单、释放占卡，
+// 且隔离标记保留（回池不等于可售）；"隔离 + 正常"两张属存量不一致，必须拒绝关单
+// 而不是把两张误判成唯一一张后只放一张（缺陷 N14）。
+func TestReAuditExpiredCancelHandlesQuarantinedHold(t *testing.T) {
+	cases := []struct {
+		name string
+		// setup 在关单前把占卡弄成目标状态；返回期望的关单结果与期望的卡状态。
+		setup func(t *testing.T, f rechargeFixture, hold cardsecretdomain.Secret) (wantCancelErr bool, wantStatuses map[uint]string)
+	}{
+		{
+			name: "only_quarantined",
+			setup: func(t *testing.T, f rechargeFixture, hold cardsecretdomain.Secret) (bool, map[uint]string) {
+				quarantineCard(t, f, hold.ID)
+				return false, map[uint]string{hold.ID: cardsecretdomain.StatusAvailable}
+			},
+		},
+		{
+			name: "quarantined_plus_normal",
+			setup: func(t *testing.T, f rechargeFixture, hold cardsecretdomain.Secret) (bool, map[uint]string) {
+				quarantineCard(t, f, hold.ID)
+				// 存量不一致：同一子单上还有第二张正常占卡（历史上多分配过）。
+				extra := seedExtraReservedCard(t, f, hold)
+				return true, map[uint]string{
+					hold.ID:  cardsecretdomain.StatusReserved,
+					extra.ID: cardsecretdomain.StatusReserved,
+				}
+			},
+		},
+		{
+			name: "single_normal",
+			setup: func(t *testing.T, f rechargeFixture, hold cardsecretdomain.Secret) (bool, map[uint]string) {
+				return false, map[uint]string{hold.ID: cardsecretdomain.StatusAvailable}
+			},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRechargeFixture(t, 15, nil, nil)
+			f.addInternalCard(t, "PLUS", "fp-n14-"+tc.name)
+			order, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-n14-"+tc.name, "buyer@example.com"))
+			if err != nil {
+				t.Fatalf("checkout failed: %v", err)
+			}
+			holds := f.reservedCards(t)
+			if len(holds) != 1 {
+				t.Fatalf("expected one reserved card, got %d", len(holds))
+			}
+			wantCancelErr, wantStatuses := tc.setup(t, f, holds[0])
+			expireOrder(t, f, order.ID)
+
+			_, err = f.svc.CancelExpiredOrder(context.Background(), order.ID)
+			if wantCancelErr {
+				if err == nil {
+					t.Fatal("ambiguous multi-hold order must be frozen, not cancelled")
+				}
+			} else if err != nil {
+				t.Fatalf("quarantined hold must not block expiry cancel: %v", err)
+			}
+
+			for cardID, want := range wantStatuses {
+				var after cardsecretdomain.Secret
+				if err := f.db.Where("id = ?", cardID).First(&after).Error; err != nil {
+					t.Fatalf("reload card %d failed: %v", cardID, err)
+				}
+				if after.Status != want {
+					t.Fatalf("card %d status = %s, want %s", cardID, after.Status, want)
+				}
+				if want == cardsecretdomain.StatusAvailable && after.OrderID != nil {
+					t.Fatalf("released card %d must drop order_id, got %v", cardID, *after.OrderID)
+				}
+			}
+
+			// 隔离标记必须保留：回池不等于可售，处置依据不能丢。
+			var quarantined cardsecretdomain.Secret
+			if err := f.db.Where("id = ?", holds[0].ID).First(&quarantined).Error; err != nil {
+				t.Fatalf("reload hold failed: %v", err)
+			}
+			if tc.name == "single_normal" {
+				if quarantined.QuarantinedAt != nil {
+					t.Fatal("normal hold must stay unquarantined")
+				}
+			} else if quarantined.QuarantinedAt == nil {
+				t.Fatal("quarantined card must keep its quarantine marker after release")
+			}
+
+			if !wantCancelErr {
+				var closed gptdomain.Task
+				if err := f.db.Where("parent_order_id = ?", order.ID).First(&closed).Error; err != nil {
+					t.Fatalf("reload task failed: %v", err)
+				}
+				if closed.Status != gptdomain.StatusClosed {
+					t.Fatalf("task status = %s, want closed", closed.Status)
+				}
+			}
+		})
+	}
+}
+
+// quarantineCard 把占卡标记为隔离（后台处置动作）。
+func quarantineCard(t *testing.T, f rechargeFixture, cardID uint) {
+	t.Helper()
+	if err := f.db.Model(&cardsecretdomain.Secret{}).Where("id = ?", cardID).
+		Update("quarantined_at", time.Now().UTC()).Error; err != nil {
+		t.Fatalf("quarantine card failed: %v", err)
+	}
+}
+
+// seedExtraReservedCard 造一张同样挂在该子单上的正常占卡，复现"隔离 + 正常"的存量不一致。
+func seedExtraReservedCard(t *testing.T, f rechargeFixture, hold cardsecretdomain.Secret) cardsecretdomain.Secret {
+	t.Helper()
+	now := time.Now().UTC()
+	orderID := uint(0)
+	if hold.OrderID != nil {
+		orderID = *hold.OrderID
+	}
+	extra := cardsecretdomain.Secret{
+		ProductID:  hold.ProductID,
+		SKUID:      hold.SKUID,
+		Secret:     "sealed-ciphertext-fp-n14-extra",
+		Status:     cardsecretdomain.StatusReserved,
+		Purpose:    cardsecretdomain.PurposeRecharge,
+		OrderID:    &orderID,
+		ReservedAt: &now,
+		Fingerprint: func() *string {
+			fp := "fp-n14-extra"
+			return &fp
+		}(),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := f.db.Create(&extra).Error; err != nil {
+		t.Fatalf("create extra reserved card failed: %v", err)
+	}
+	return extra
+}

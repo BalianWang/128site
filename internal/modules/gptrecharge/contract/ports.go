@@ -317,3 +317,8 @@ type RechargeInventoryRow struct {
 type InventoryReader interface {
 	RechargeInventory(productID uint) ([]RechargeInventoryRow, error)
 }
+
+// ErrReservedCardQuarantined 表示子单的预留卡已被隔离：隔离卡不可外发、
+// 也不可转普通可售，必须转人工处置（缺陷 N14）。与"无预留卡"必须区分，
+// 否则隔离会被误报成库存缺失并触发无意义的重试。
+var ErrReservedCardQuarantined = errors.New("gpt recharge: reserved card quarantined")

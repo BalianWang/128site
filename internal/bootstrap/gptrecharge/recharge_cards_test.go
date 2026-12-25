@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"github.com/shopspring/decimal"
@@ -107,6 +108,17 @@ type stubCardSecrets struct{ rows []cardsecretdomain.Secret }
 
 func (s stubCardSecrets) ListReservedByChildOrderID(uint) ([]cardsecretdomain.Secret, error) {
 	return s.rows, nil
+}
+
+// ListReleasableReservedByChildOrderID 与真实仓储同语义：隔离卡不可外发（缺陷 08 / N14）。
+func (s stubCardSecrets) ListReleasableReservedByChildOrderID(uint) ([]cardsecretdomain.Secret, error) {
+	releasable := make([]cardsecretdomain.Secret, 0, len(s.rows))
+	for _, row := range s.rows {
+		if row.QuarantinedAt == nil {
+			releasable = append(releasable, row)
+		}
+	}
+	return releasable, nil
 }
 
 type stubChildOrders struct {
@@ -671,4 +683,35 @@ func TestRechargePlanCatalogMatchesActualSaleability(t *testing.T) {
 			t.Fatalf("want only PLUS, got %+v", items)
 		}
 	})
+}
+
+// 隔离卡不可外发，但"卡被隔离"必须与"没有预留卡"区分：前者是待人工处置的事实，
+// 后者才是库存缺失；把隔离误报成缺卡会让重试掩盖真实风险（缺陷 N14）。
+func TestRechargeCardsQuarantinedReservationIsNotMissing(t *testing.T) {
+	db := openCardTestDB(t)
+	policy := testCardPolicy()
+	_, skuID, rows := importRechargeCards(t, db, policy, []string{"PLUS-DDDD-EEEE-3333"})
+	seeded := rows[0]
+	now := time.Now().UTC()
+	seeded.QuarantinedAt = &now
+
+	cards := &rechargeCards{
+		secrets: stubCardSecrets{rows: []cardsecretdomain.Secret{seeded}},
+		policy:  policy,
+		orders:  stubChildOrders{order: childOrderWithSKU(skuID)},
+	}
+	if _, err := cards.ReservedRechargeCard(1); !errors.Is(err, gptcontract.ErrReservedCardQuarantined) {
+		t.Fatalf("quarantined reservation must report quarantined, got %v", err)
+	}
+
+	// 没有任何预留卡时仍然是零值 + 无错误（保持既有契约）。
+	empty := &rechargeCards{
+		secrets: stubCardSecrets{},
+		policy:  policy,
+		orders:  stubChildOrders{order: childOrderWithSKU(skuID)},
+	}
+	card, err := empty.ReservedRechargeCard(1)
+	if err != nil || card.CardID != 0 {
+		t.Fatalf("missing reservation must stay empty, got %+v err=%v", card, err)
+	}
 }

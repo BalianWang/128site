@@ -1107,3 +1107,41 @@ func TestRechargeImportRebindRace(t *testing.T) {
 		}
 	})
 }
+
+// 预留卡的两个视角必须分开：完整占卡关系（含隔离）供关单/退款判断"占了几张"，
+// 可发视角（排除隔离）供发卡/交付使用。混用会隐藏隔离卡，让关单零张回滚、
+// 退款按无占卡处理、或在"隔离 + 正常"时把两张误判成唯一一张（缺陷 N14）。
+func TestRechargeStoreReservedListsSplitByQuarantine(t *testing.T) {
+	db := setupRechargeTestDB(t)
+	product, skus := createRechargeProduct(t, db)
+	rows := insertRechargeCards(t, db, product.ID, skus["PLUS"].ID, []string{"PLUS-5001-AAAA", "PLUS-5002-BBBB"})
+	store := cardsecretgormstore.NewRechargeStore(db)
+	childID := uint(4321)
+	now := time.Now().UTC().Truncate(time.Second)
+	quarantined := rows[0]
+	for _, row := range rows {
+		if err := db.Model(&cardsecretdomain.Secret{}).Where("id = ?", row.ID).
+			Updates(map[string]any{"status": cardsecretdomain.StatusReserved, "order_id": childID, "reserved_at": now}).Error; err != nil {
+			t.Fatalf("reserve card %d failed: %v", row.ID, err)
+		}
+	}
+	if err := db.Model(&cardsecretdomain.Secret{}).Where("id = ?", quarantined.ID).
+		Update("quarantined_at", now).Error; err != nil {
+		t.Fatalf("quarantine card failed: %v", err)
+	}
+
+	all, err := store.ListReservedByChildOrderID(childID)
+	if err != nil {
+		t.Fatalf("list all reserved failed: %v", err)
+	}
+	if len(all) != 2 {
+		t.Fatalf("complete reservation view must include quarantined card, got %d", len(all))
+	}
+	releasable, err := store.ListReleasableReservedByChildOrderID(childID)
+	if err != nil {
+		t.Fatalf("list releasable reserved failed: %v", err)
+	}
+	if len(releasable) != 1 || releasable[0].ID == quarantined.ID {
+		t.Fatalf("releasable view must exclude quarantined card only, got %+v", releasable)
+	}
+}

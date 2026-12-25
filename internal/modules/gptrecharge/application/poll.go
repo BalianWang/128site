@@ -280,6 +280,14 @@ func (s *PollService) Settle(taskID uint, attempt uint64, result gptcontract.Res
 	// 持卡事实复核：预留卡与受理快照卡密钥必须一致；证据不足 / 不符转人工，不放卡。
 	card, err := s.cards.ReservedRechargeCard(task.ChildOrderID)
 	if err != nil {
+		// 卡被隔离不是"查不到卡"：它是待人工处置的事实，必须登记复核而不是
+		// 走普通查卡失败（否则隔离会被当成库存缺失反复重试，缺陷 N14）。
+		if errors.Is(err, gptcontract.ErrReservedCardQuarantined) {
+			s.alert("card_quarantined", task, gptcontract.SafeErrorDetail(err))
+			_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
+				"reserved_card_quarantined", gptcontract.EvidenceMerchantQuery, now)
+			return ErrSettleNoCard
+		}
 		s.alert("card_lookup_failed", task, gptcontract.SafeErrorDetail(err))
 		return err
 	}

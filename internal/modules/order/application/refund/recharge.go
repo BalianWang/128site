@@ -342,6 +342,9 @@ func (s *RechargeRefundService) releaseUnusedHoldAfterRefund(tx ordercontract.Tr
 		return nil
 	}
 	rechargeSecrets := secretsPort.RechargeSecrets()
+	// 完整预留关系（含隔离卡）：把"有占卡但被隔离"当成无占卡会让隔离卡永久挂在
+	// 子单上，也会把"隔离 + 正常"两张误判成唯一一张（缺陷 N14）。释放后隔离标记保留，
+	// 隔离卡依旧不可分配，处置依据留在卡上。
 	reserved, err := rechargeSecrets.ListReservedByChildOrderID(childID)
 	if err != nil {
 		return err
@@ -360,6 +363,11 @@ func (s *RechargeRefundService) releaseUnusedHoldAfterRefund(tx ordercontract.Tr
 		logger.Warnw("gpt_recharge_refund_release_skipped_sku_mismatch",
 			"task_id", task.ID, "child_order_id", childID, "card_id", card.ID)
 		return nil
+	}
+	if card.QuarantinedAt != nil {
+		// 隔离卡回池后仍带隔离标记、不可分配；这里留痕说明"回池不等于可售"。
+		logger.Warnw("gpt_recharge_refund_released_quarantined_card",
+			"task_id", task.ID, "child_order_id", childID, "card_id", card.ID)
 	}
 	if err := rechargeSecrets.FinishRecharge(card.ID, items[0].SKUID, childID, false, now); err != nil {
 		if errors.Is(err, cardsecretcontract.ErrRechargeHoldNotFound) {

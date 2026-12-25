@@ -108,13 +108,27 @@ func (r *RechargeStore) FinishRecharge(cardID, skuID, childID uint, consume bool
 	return nil
 }
 
-// ListReservedByChildOrderID 列出持有该子单的预留内部卡（id asc）。
+// ListReservedByChildOrderID 列出持有该子单的**完整**预留关系（含隔离卡，id asc）。
+// 关单与退款必须看到隔离卡：否则隔离后关单会因零张卡回滚、"隔离 + 正常"时两张被
+// 误判成唯一一张，退款还会把"有占卡但被隔离"当成无占卡（缺陷 N14）。
 func (r *RechargeStore) ListReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error) {
 	if childID == 0 {
 		return nil, nil
 	}
 	var items []cardsecretdomain.Secret
-	// 隔离卡一律不得分配：即使曾被占用到某个子单，读取预留卡时也必须排除（缺陷 08）。
+	err := r.db.Where("order_id = ? AND purpose = ? AND status = ? AND deleted_at IS NULL",
+		childID, cardsecretdomain.PurposeRecharge, cardsecretdomain.StatusReserved).
+		Order("id asc").Find(&items).Error
+	return items, err
+}
+
+// ListReleasableReservedByChildOrderID 只列出可外发的预留卡（排除隔离卡，id asc）。
+// 隔离卡不可分配、不可转普通可售，发卡与交付读卡必须用这个视角（缺陷 08 / N14）。
+func (r *RechargeStore) ListReleasableReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error) {
+	if childID == 0 {
+		return nil, nil
+	}
+	var items []cardsecretdomain.Secret
 	err := r.db.Where("order_id = ? AND purpose = ? AND status = ? AND quarantined_at IS NULL AND deleted_at IS NULL",
 		childID, cardsecretdomain.PurposeRecharge, cardsecretdomain.StatusReserved).
 		Order("id asc").Find(&items).Error

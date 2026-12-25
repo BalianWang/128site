@@ -489,3 +489,35 @@ func TestReviewSettlementAtomicity(t *testing.T) {
 		t.Errorf("ok=%v err=%v task=%s card=%s deliveries=%d parent=%s", ok, err, task.Status, card.Status, n, parent.Status)
 	}
 }
+
+// 隔离卡不得被交付核销：交付读卡必须用"可发"视角，占卡被隔离时既不写 fulfillment、
+// 也不把卡核销成 used，卡保持 reserved 交人处置（缺陷 N14）。
+func TestSettlementSkipsQuarantinedCard(t *testing.T) {
+	db := setupDeliveryDB(t)
+	fx := seedDeliveryScenario(t, db, "UP-A", gptdomain.StatusProcessing, "")
+	if err := db.Model(&cardsecretdomain.Secret{}).Where("id = ?", fx.card.ID).
+		Update("quarantined_at", time.Now().UTC()).Error; err != nil {
+		t.Fatalf("quarantine reserved card failed: %v", err)
+	}
+	store := gptgormstore.New(db, "")
+	now := time.Now().UTC()
+	result := gptcontract.Result{UpstreamUUID: "UP-A", Status: "success", PaymentConfirmed: true}
+
+	ok, err := store.Settle(fx.task.ID, fx.task.Version, fx.task.AttemptNo, result, now)
+	if err != nil {
+		t.Fatalf("settle with quarantined card must not error: %v", err)
+	}
+	if ok {
+		t.Fatal("quarantined card must not be settled as delivered")
+	}
+	if countFulfillments(t, db, fx.childID) != 0 {
+		t.Fatal("quarantined card must not write fulfillment")
+	}
+	card := reloadCard(t, db, fx.card.ID)
+	if card.Status != cardsecretdomain.StatusReserved {
+		t.Fatalf("quarantined card status = %s, want reserved", card.Status)
+	}
+	if card.QuarantinedAt == nil {
+		t.Fatal("quarantine marker must be preserved")
+	}
+}

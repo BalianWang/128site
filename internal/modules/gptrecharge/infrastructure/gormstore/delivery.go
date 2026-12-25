@@ -132,9 +132,11 @@ func (s *Store) Settle(taskID uint, expectedVersion uint64, attemptNo int, resul
 			return err
 		}
 
-		// 预留卡复核：恰好一张、SKU 与订单项一致，随后核销。
+		// 预留卡复核：恰好一张**可外发**卡、SKU 与订单项一致，随后核销。
+		// 隔离卡不可外发，因此这里必须用可发视角；隔离卡是否占着子单由关单/退款路径
+		// 用完整预留关系处置（缺陷 N14）。
 		rechargeSecrets := cardsecretgormstore.NewRechargeStore(tx)
-		cards, err := rechargeSecrets.ListReservedByChildOrderID(child.ID)
+		cards, err := rechargeSecrets.ListReleasableReservedByChildOrderID(child.ID)
 		if err != nil {
 			return err
 		}
