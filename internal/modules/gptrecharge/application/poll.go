@@ -475,14 +475,16 @@ func (s *PollService) dispatchFailed(ctx context.Context, task *gptdomain.Task, 
 
 // failedReviewFacts 产出查询失败转人工的冻结原因与证据引用。
 //
-// 可裁决类别（业务拒绝 / 卡不可用 / 协议错误）的 frozen_reason 逐字写 "failure_<class>"，
-// 与提交侧同一字符串、逐字命中退款裁决白名单；失败指纹只进事件证据引用，不粘进
-// frozen_reason。其余不可裁决类别保持 "upstream_failed:<受控 token>"。
+// 可恢复 / 可裁决类别（业务拒绝 / 卡不可用 / 协议错误 / 会话过期）的 frozen_reason 逐字写
+// "failure_<class>"，与提交侧同一字符串；失败指纹只进事件证据引用，不粘进 frozen_reason。
+// 其余不可裁决类别保持 "upstream_failed:<受控 token>"。注意：会话过期类只取得补交恢复资格，
+// 不进入退款裁决白名单（RefundDecisionEligibleReason 仍只认 business_rejected / card_unusable / protocol）。
 func failedReviewFacts(class gptdomain.FailureClass, result gptcontract.Result) (reason, evidenceRef string) {
 	token := gptcontract.UpstreamFailureReasonToken(result.FailureReason)
 	evidenceRef = result.UpstreamUUID
 	switch class {
-	case gptdomain.FailureBusinessRejected, gptdomain.FailureCardUnusable, gptdomain.FailureProtocol:
+	case gptdomain.FailureBusinessRejected, gptdomain.FailureCardUnusable, gptdomain.FailureProtocol,
+		gptdomain.FailureSessionExpired:
 		reason = "failure_" + string(class)
 		if token != "" && token != gptcontract.UpstreamTokenUnspecified {
 			evidenceRef = result.UpstreamUUID + "|query_failed:" + token

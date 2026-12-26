@@ -1848,6 +1848,7 @@
     "sessionLabel": "會話憑據",
     "sessionHint": "打開 chatgpt.com/api/auth/session，複製整段 JSON 貼到下方",
     "sessionPlaceholder": "貼上整段會話 JSON",
+    "sessionRequired": "請貼上整段會話 JSON",
     "sessionExpired": "會話已過期，請重新複製",
     "consentCheck": "我已閱讀並同意上述授權說明",
     "consentPoint1": "憑據僅用於本次充值",

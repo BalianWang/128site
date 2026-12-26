@@ -9,6 +9,7 @@ func TestRechargeSessionErrorKeysRegistered(t *testing.T) {
 		"error.recharge_session_invalid",
 		"error.recharge_session_not_found",
 		"error.recharge_session_conflict",
+		"error.recharge_session_not_attachable",
 		"error.recharge_session_expired",
 		"error.recharge_session_failed",
 	}

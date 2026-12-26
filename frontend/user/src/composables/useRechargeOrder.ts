@@ -320,32 +320,42 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   /**
    * 补交会话：先提交新会话（回执只回引用），再绑定到当前订单。
    * 服务端复核订单状态与冻结原因；不合法的目标由后端拒绝，前端不复制状态白名单。
-   * 成功后清空本地粘贴内容与引用，凭据副本不留在组件内存。
+   * 成功后清空本地粘贴内容与引用，凭据副本不留组件内存；补交失败主动销毁本次新提交的会话。
    */
   const handleAttach = async () => {
     if (!order.value) return
     const raw = sessionText.value.trim()
     if (!raw) {
-      actionError.value = t('gptRecharge.sessionExpired')
+      actionError.value = t('gptRecharge.sessionRequired')
       lastFailedAction.value = 'attach_session'
       return
     }
     acting.value = true
     beginAction()
+    let submittedRef = ''
     try {
       const sessionResponse = await api.submitSession(raw)
       const sessionData = sessionResponse.data?.data ?? {}
-      const ref = typeof sessionData.session_ref === 'string' ? sessionData.session_ref.trim() : ''
-      if (!ref) {
+      submittedRef = typeof sessionData.session_ref === 'string' ? sessionData.session_ref.trim() : ''
+      if (!submittedRef) {
         failAction('attach_session', new Error(t('gptRecharge.errors.generic')))
         return
       }
-      sessionRef.value = ref
+      sessionRef.value = submittedRef
       sessionText.value = ''
-      await api.attachOrderSession(order.value.order_no, ref)
+      await api.attachOrderSession(order.value.order_no, submittedRef)
+      // 补交成功：本地不再保留引用，避免买家在本页误点销毁刚绑定的凭据。
+      sessionRef.value = ''
       await reloadCurrent()
     } catch (err: any) {
-      // 补交未推进：本次引用不留内存，避免后续销毁误触旧单。
+      // 补交未推进：本次新提交的会话主动销毁（失败被吞，会话按 TTL 回收），不留可复用凭据。
+      if (submittedRef) {
+        try {
+          await api.destroySession(submittedRef)
+        } catch {
+          // 销毁失败不覆盖补交错误
+        }
+      }
       sessionRef.value = ''
       failAction('attach_session', err)
     } finally {

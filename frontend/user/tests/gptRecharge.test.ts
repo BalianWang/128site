@@ -659,7 +659,7 @@ test('重新查询 / 发找回码失败同样落到动作级提示', async () =>
   assert.equal(store.lastFailedAction.value, 'issue_recovery_code')
 })
 
-test('补交：提交新会话后绑定到当前订单，成功清空本地粘贴内容', async () => {
+test('补交：提交新会话后绑定到当前订单，成功清空本地粘贴内容与引用', async () => {
   const attachSummary = { ...AUTH_SUMMARY, allowed_actions: ['attach_session', 'recheck'] }
   const { store, calls } = makeOrderStore({ query: DETAIL_QUERY, orderData: attachSummary })
   store.init()
@@ -670,19 +670,21 @@ test('补交：提交新会话后绑定到当前订单，成功清空本地粘�
 
   const sessionCalls = calls.filter((c) => c.path === '/gpt-recharge/sessions')
   const attachCalls = calls.filter((c) => c.path === '/gpt-recharge/orders/R2026001/session')
+  const destroyCalls = calls.filter((c) => c.path.startsWith('/gpt-recharge/sessions/'))
   assert.equal(sessionCalls.length, 1)
   assert.equal(attachCalls.length, 1)
   assert.deepEqual(attachCalls[0].body, { session_ref: 'sess-1' })
   assert.equal(store.sessionText.value, '')
-  assert.equal(store.sessionRef.value, 'sess-1')
+  assert.equal(store.sessionRef.value, '')
+  assert.equal(destroyCalls.length, 0, '成功后不得销毁刚绑定的凭据')
 })
 
-test('补交失败：清空本次会话引用，动作级提示落到 attach_session', async () => {
+test('补交失败：主动销毁本次新提交的会话，清空引用并落到 attach_session', async () => {
   const failures: Record<string, any> = {
     '/gpt-recharge/orders/R2026001/session': Object.assign(new Error('attach rejected'), { status: 400 }),
   }
   const attachSummary = { ...AUTH_SUMMARY, allowed_actions: ['attach_session', 'recheck'] }
-  const { store } = makeOrderStore({ query: DETAIL_QUERY, orderData: attachSummary, pathWriteErrors: failures })
+  const { store, calls } = makeOrderStore({ query: DETAIL_QUERY, orderData: attachSummary, pathWriteErrors: failures })
   store.init()
   await tick()
 
@@ -691,6 +693,22 @@ test('补交失败：清空本次会话引用，动作级提示落到 attach_ses
   assert.equal(store.actionError.value, 'attach rejected')
   assert.equal(store.lastFailedAction.value, 'attach_session')
   assert.equal(store.sessionRef.value, '')
+  const destroyCalls = calls.filter((c) => c.path === '/gpt-recharge/sessions/sess-1')
+  assert.equal(destroyCalls.length, 1, '补交失败须 best-effort 销毁新会话')
+})
+
+test('补交：空粘贴走必填提示，不提交会话', async () => {
+  const attachSummary = { ...AUTH_SUMMARY, allowed_actions: ['attach_session', 'recheck'] }
+  const { store, calls } = makeOrderStore({ query: DETAIL_QUERY, orderData: attachSummary })
+  store.init()
+  await tick()
+
+  store.sessionText.value = '   '
+  await store.handleAttach()
+  assert.equal(store.lastFailedAction.value, 'attach_session')
+  assert.equal(store.actionError.value, 'gptRecharge.sessionRequired')
+  assert.equal(calls.filter((c) => c.path === '/gpt-recharge/sessions').length, 0)
+  assert.equal(calls.filter((c) => c.path.endsWith('/session')).length, 0)
 })
 
 test('销毁：销毁本页持有的会话引用，成功后清空本地引用', async () => {

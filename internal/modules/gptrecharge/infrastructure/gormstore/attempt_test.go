@@ -690,5 +690,13 @@ func TestResumeExpiredReviewRejectsMismatch(t *testing.T) {
 		if reloaded.Status != tc.status || reloaded.FrozenReason != tc.reason {
 			t.Errorf("%s: task changed: status=%s reason=%q", tc.name, reloaded.Status, reloaded.FrozenReason)
 		}
+		if reloaded.Version != tc.seedV {
+			t.Errorf("%s: version advanced: version=%d, want %d", tc.name, reloaded.Version, tc.seedV)
+		}
+		var events int64
+		db.Model(&gptdomain.Event{}).Where("task_id = ?", task.ID).Count(&events)
+		if events != 0 {
+			t.Errorf("%s: mismatch must not write event: events=%d", tc.name, events)
+		}
 	}
 }

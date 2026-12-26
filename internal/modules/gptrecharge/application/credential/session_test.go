@@ -39,6 +39,8 @@ type fakeSessionStore struct {
 	claimCalls   int
 	resumeCalls  int
 	releaseCalls int
+	claimMiss    bool
+	resumeMiss   bool
 	nextID       uint
 }
 
@@ -114,6 +116,9 @@ func (f *fakeSessionStore) GetTaskByParentOrderID(parentOrderID uint) (*gptdomai
 
 // Claim 内存 CAS：按版本 + 原状态复核，命中后推进状态与版本。
 func (f *fakeSessionStore) Claim(id uint, version uint64, from, to gptdomain.Status, _ time.Time) (bool, error) {
+	if f.claimMiss {
+		return false, nil
+	}
 	task, ok := f.tasks[id]
 	if !ok || task.Version != version || task.Status != from {
 		return false, nil
@@ -127,6 +132,9 @@ func (f *fakeSessionStore) Claim(id uint, version uint64, from, to gptdomain.Sta
 // ResumeExpiredReview 内存 CAS：仅 manual_review 且冻结原因为会话过期类时，
 // 清冻结原因回到 awaiting_auth。
 func (f *fakeSessionStore) ResumeExpiredReview(id uint, version uint64, _ time.Time) (bool, error) {
+	if f.resumeMiss {
+		return false, nil
+	}
 	task, ok := f.tasks[id]
 	if !ok || task.Version != version || task.Status != gptdomain.StatusManualReview ||
 		task.FrozenReason != gptdomain.FrozenReasonSessionExpired {
@@ -560,6 +568,89 @@ func TestAttachToOrderRecoversFromSessionExpiredManualReview(t *testing.T) {
 // T17 防线：queued / submitting / processing / verification / 终态，以及 manual_review 下
 // 除会话过期类以外的所有冻结原因（结局不明、卡不可用、业务拒绝、协议错误、冲突、错卡、歧义、
 // upstream_failed:*）一律拒绝；拒绝路径不得绑定、不得入队、不得改动任务事实。
+// T17-R1/S-I2：并发导致 Claim CAS 未命中时，必须返回 ErrSessionNotAttachable、零入队，
+// 任务 status/version/frozen_reason 不变；本次刚绑定的新会话就地让位擦除（密文清零、
+// 擦除时间落库、绑单位释放），不留驻留密文与悬挂绑定。
+func TestAttachToOrderClaimMissRollsBackNewBindAndSkipsQueue(t *testing.T) {
+	now := time.Now().UTC()
+	store := newFakeStore()
+	store.claimMiss = true
+	queue := &fakeQueue{}
+	svc := newTestServiceWithQueue(store, queue, now)
+	res, err := svc.Submit(context.Background(), "1", "owner", leakingSessionRaw(t, now))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+
+	releaseBefore := store.releaseCalls
+	versionBefore := store.tasks[9001].Version
+	err = svc.AttachToOrder(context.Background(), "1", 9001, res.SessionRef, "owner")
+	if !errors.Is(err, gptcontract.ErrSessionNotAttachable) {
+		t.Fatalf("err = %v, want ErrSessionNotAttachable", err)
+	}
+	if len(queue.enqueued) != 0 {
+		t.Fatalf("CAS 未命中不得入队: enqueue=%d", len(queue.enqueued))
+	}
+	reloaded := store.tasks[9001]
+	if reloaded.Status != gptdomain.StatusAwaitingAuth || reloaded.Version != versionBefore || reloaded.FrozenReason != "" {
+		t.Fatalf("任务事实被改动: status=%q version=%d reason=%q", reloaded.Status, reloaded.Version, reloaded.FrozenReason)
+	}
+	if store.bindCalls != 1 || store.releaseCalls != releaseBefore+1 {
+		t.Fatalf("绑定/让位计数异常: bind=%d release=%d", store.bindCalls, store.releaseCalls)
+	}
+	rolled := store.byID(1)
+	if rolled == nil {
+		t.Fatal("新会话行缺失")
+	}
+	if rolled.PayloadCiphertext != "" {
+		t.Fatal("CAS 未命中后新会话密文必须清零")
+	}
+	if rolled.ErasedAt == nil {
+		t.Fatal("CAS 未命中后必须落 erased_at")
+	}
+	if rolled.OrderID != nil {
+		t.Fatalf("新会话绑单位必须释放: order_id=%v", *rolled.OrderID)
+	}
+	if rolled.State != gptdomain.SessionErased {
+		t.Fatalf("state = %q, want erased", rolled.State)
+	}
+}
+
+// T17-R1/S-I2：恢复步骤（manual_review → awaiting_auth）CAS 未命中同样回滚新会话、零入队、
+// 任务事实不变。
+func TestAttachToOrderResumeMissRollsBackNewBindAndSkipsQueue(t *testing.T) {
+	now := time.Now().UTC()
+	store := newFakeStore()
+	store.tasks[9002].Status = gptdomain.StatusManualReview
+	store.tasks[9002].FrozenReason = gptdomain.FrozenReasonSessionExpired
+	store.resumeMiss = true
+	queue := &fakeQueue{}
+	svc := newTestServiceWithQueue(store, queue, now)
+	res, err := svc.Submit(context.Background(), "1", "owner", leakingSessionRaw(t, now))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+
+	versionBefore := store.tasks[9002].Version
+	err = svc.AttachToOrder(context.Background(), "1", 9002, res.SessionRef, "owner")
+	if !errors.Is(err, gptcontract.ErrSessionNotAttachable) {
+		t.Fatalf("err = %v, want ErrSessionNotAttachable", err)
+	}
+	if len(queue.enqueued) != 0 {
+		t.Fatalf("CAS 未命中不得入队: enqueue=%d", len(queue.enqueued))
+	}
+	reloaded := store.tasks[9002]
+	if reloaded.Status != gptdomain.StatusManualReview || reloaded.Version != versionBefore ||
+		reloaded.FrozenReason != gptdomain.FrozenReasonSessionExpired {
+		t.Fatalf("任务事实被改动: status=%q version=%d reason=%q", reloaded.Status, reloaded.Version, reloaded.FrozenReason)
+	}
+	rolled := store.byID(1)
+	if rolled == nil || rolled.PayloadCiphertext != "" || rolled.ErasedAt == nil || rolled.OrderID != nil {
+		t.Fatalf("新会话必须回滚擦除: state=%q cipher=%q erased_at=%v order_id=%v",
+			rolled.State, rolled.PayloadCiphertext, rolled.ErasedAt, rolled.OrderID)
+	}
+}
+
 func TestAttachToOrderRejectsFrozenTargetTask(t *testing.T) {
 	now := time.Now().UTC()
 	cases := []struct {
@@ -571,6 +662,7 @@ func TestAttachToOrderRejectsFrozenTargetTask(t *testing.T) {
 		{gptdomain.StatusProcessing, ""},
 		{gptdomain.StatusVerification, ""},
 		{gptdomain.StatusRefundPending, ""},
+		{gptdomain.StatusPendingPayment, ""},
 		{gptdomain.StatusSucceeded, ""},
 		{gptdomain.StatusClosed, ""},
 		{gptdomain.StatusManualReview, "upstream_unknown"},
@@ -596,6 +688,8 @@ func TestAttachToOrderRejectsFrozenTargetTask(t *testing.T) {
 			t.Fatalf("%s/%s: submit: %v", tc.status, tc.reason, err)
 		}
 		bindBefore := store.bindCalls
+		releaseBefore := store.releaseCalls
+		versionBefore := store.tasks[9001].Version
 		err = svc.AttachToOrder(context.Background(), "1", 9001, res.SessionRef, "owner")
 		if !errors.Is(err, gptcontract.ErrSessionNotAttachable) {
 			t.Errorf("%s/%s: err = %v, want ErrSessionNotAttachable", tc.status, tc.reason, err)
@@ -603,9 +697,25 @@ func TestAttachToOrderRejectsFrozenTargetTask(t *testing.T) {
 		if store.bindCalls != bindBefore || len(queue.enqueued) != 0 {
 			t.Errorf("%s/%s: 拒绝路径不得绑定/入队（bind=%d enqueue=%d）", tc.status, tc.reason, store.bindCalls, len(queue.enqueued))
 		}
+		if store.releaseCalls != releaseBefore {
+			t.Errorf("%s/%s: 拒绝路径不得让位旧会话（release=%d）", tc.status, tc.reason, store.releaseCalls)
+		}
 		reloaded := store.tasks[9001]
 		if reloaded.Status != tc.status || reloaded.FrozenReason != tc.reason {
 			t.Errorf("%s/%s: 任务事实被改动: status=%q reason=%q", tc.status, tc.reason, reloaded.Status, reloaded.FrozenReason)
+		}
+		if reloaded.Version != versionBefore {
+			t.Errorf("%s/%s: 任务版本被推进: version=%d, want %d", tc.status, tc.reason, reloaded.Version, versionBefore)
+		}
+		rejected := store.byID(1)
+		if rejected == nil {
+			t.Fatalf("%s/%s: 新会话行缺失", tc.status, tc.reason)
+		}
+		if rejected.OrderID != nil {
+			t.Errorf("%s/%s: 被拒绝的新会话不得悬挂绑单: order_id=%v", tc.status, tc.reason, *rejected.OrderID)
+		}
+		if rejected.PayloadCiphertext == "" {
+			t.Errorf("%s/%s: 拒绝路径不应擦除新会话密文", tc.status, tc.reason)
 		}
 	}
 }

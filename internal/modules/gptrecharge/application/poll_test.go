@@ -1153,11 +1153,15 @@ func TestQueryFailureFreezeReasonAlignsRefundWhitelist(t *testing.T) {
 		wantFrozen       string
 		isolate          bool
 		decisionAccepted bool
+		wantUpstream     bool
 	}{
 		{name: "business_rejected", failureReason: "40020", wantFrozen: "failure_business_rejected", isolate: false, decisionAccepted: true},
 		{name: "card_unusable", failureReason: "40902", wantFrozen: "failure_card_unusable", isolate: true, decisionAccepted: true},
 		{name: "protocol", failureReason: "40904", wantFrozen: "failure_protocol", isolate: false, decisionAccepted: true},
-		{name: "unknown_keeps_upstream_failed", failureReason: "42902", wantFrozen: "", isolate: false, decisionAccepted: false},
+		// 会话过期类查询失败：落受控 failure_session_expired（与提交侧同串，可被补交恢复），
+		// 但不进退款裁决白名单——RecordRefundDecision 仍被拒。
+		{name: "session_expired", failureReason: "40005", wantFrozen: "failure_session_expired", isolate: false, decisionAccepted: false, wantUpstream: false},
+		{name: "unknown_keeps_upstream_failed", failureReason: "42902", wantFrozen: "", isolate: false, decisionAccepted: false, wantUpstream: true},
 	}
 
 	for _, tc := range cases {
@@ -1206,14 +1210,12 @@ func TestQueryFailureFreezeReasonAlignsRefundWhitelist(t *testing.T) {
 			if got.Status != gptdomain.StatusManualReview {
 				t.Fatalf("status = %q, want manual_review", got.Status)
 			}
-			if tc.decisionAccepted {
-				if got.FrozenReason != tc.wantFrozen {
-					t.Fatalf("frozen reason = %q, want %q", got.FrozenReason, tc.wantFrozen)
-				}
-			} else {
+			if tc.wantUpstream {
 				if !strings.HasPrefix(got.FrozenReason, "upstream_failed:") {
 					t.Fatalf("frozen reason = %q, want upstream_failed:*", got.FrozenReason)
 				}
+			} else if got.FrozenReason != tc.wantFrozen {
+				t.Fatalf("frozen reason = %q, want %q", got.FrozenReason, tc.wantFrozen)
 			}
 			if tc.isolate != cards.isolatedFor(childID, 21) {
 				t.Fatalf("isolate record = %v, want %v", cards.isolated, tc.isolate)

@@ -144,8 +144,11 @@ func (h *SessionHandler) mapSessionError(c *gin.Context, err error) {
 		ginutil.RespondError(c, response.CodeNotFound, "error.recharge_session_not_found", nil)
 	case errors.Is(err, gptcontract.ErrSessionOrderConflict):
 		ginutil.RespondError(c, response.CodeConflict, "error.recharge_session_conflict", nil)
-	case errors.Is(err, gptcontract.ErrSessionNotAttachable),
-		errors.Is(err, gptcontract.ErrSessionAccessTokenExpired):
+	case errors.Is(err, gptcontract.ErrSessionNotAttachable):
+		// 目标单当前不可补交（在途 / 终态 / 非过期类冻结 / CAS 竞争 / 会话已擦除）：
+		// 与"会话令牌本身已过期"区分开，避免误导买家重新粘贴同一份仍被拒绝。
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_session_not_attachable", nil)
+	case errors.Is(err, gptcontract.ErrSessionAccessTokenExpired):
 		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_session_expired", nil)
 	case errors.Is(err, gptcontract.ErrSessionMalformed),
 		errors.Is(err, gptcontract.ErrSessionMissingField),

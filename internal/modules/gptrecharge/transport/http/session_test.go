@@ -144,6 +144,48 @@ func TestSessionAttachBindsByOrderNo(t *testing.T) {
 	}
 }
 
+// T17-R2：目标单不可补交与令牌本身过期必须映射到各自业务码与文案，互不共用"会话已过期"。
+func TestSessionAttachMapsDistinctRejectionCodes(t *testing.T) {
+	type body struct {
+		StatusCode int    `json:"status_code"`
+		Msg        string `json:"msg"`
+	}
+	cases := []struct {
+		name    string
+		err     error
+		wantMsg string
+		notMsg  string
+	}{
+		{"not attachable", gptcontract.ErrSessionNotAttachable, "该订单当前暂不支持补交", "会话已过期"},
+		{"token expired", gptcontract.ErrSessionAccessTokenExpired, "会话已过期", "该订单当前暂不支持补交"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &fakeSessionService{attachErr: tc.err}
+			router := newSessionRouter(svc)
+			req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/ORD-5001/session",
+				strings.NewReader(`{"session_ref":"ref-9f3a"}`))
+			req.Header.Set("Content-Type", "application/json")
+			addSessionActor(req)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			var out body
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatalf("decode: %v body=%s", err, rec.Body.String())
+			}
+			if out.StatusCode != http.StatusBadRequest {
+				t.Fatalf("status_code=%d, want 400", out.StatusCode)
+			}
+			if !strings.Contains(out.Msg, tc.wantMsg) {
+				t.Fatalf("msg=%q, want contains %q", out.Msg, tc.wantMsg)
+			}
+			if strings.Contains(out.Msg, tc.notMsg) {
+				t.Fatalf("msg=%q must not contain %q", out.Msg, tc.notMsg)
+			}
+		})
+	}
+}
+
 // jsonString 把一段 JSON 文本编码为请求体里的字符串字面量（转义后内嵌）。
 func jsonString(v string) string {
 	b, _ := json.Marshal(v)

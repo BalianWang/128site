@@ -258,6 +258,11 @@ func (s *Service) AttachToOrder(ctx context.Context, tenantID string, orderID ui
 	}
 
 	// 任务状态推进：CAS 命中才入队；任一步未命中一律拒绝，不投递、不重复推进。
+	// CAS 未命中时把本次刚绑定的新会话就地让位擦除（密文清零、释放绑单位），
+	// 拒绝路径不留驻留密文与悬挂绑定；旧会话已被让位属预期，无需保留。
+	rollbackNewBind := func() {
+		_, _ = s.store.SupersedeSessionForOrder(orderID, now)
+	}
 	version := task.Version
 	if recoverable {
 		resumed, err := s.store.ResumeExpiredReview(task.ID, version, now)
@@ -265,6 +270,7 @@ func (s *Service) AttachToOrder(ctx context.Context, tenantID string, orderID ui
 			return err
 		}
 		if !resumed {
+			rollbackNewBind()
 			return gptcontract.ErrSessionNotAttachable
 		}
 		version++
@@ -274,6 +280,7 @@ func (s *Service) AttachToOrder(ctx context.Context, tenantID string, orderID ui
 		return err
 	}
 	if !queued {
+		rollbackNewBind()
 		return gptcontract.ErrSessionNotAttachable
 	}
 	if s.queue != nil {

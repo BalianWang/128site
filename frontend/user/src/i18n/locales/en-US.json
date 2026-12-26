@@ -1848,6 +1848,7 @@
     "sessionLabel": "Session credentials",
     "sessionHint": "Open chatgpt.com/api/auth/session and paste the entire JSON below",
     "sessionPlaceholder": "Paste the entire session JSON",
+    "sessionRequired": "Paste the entire session JSON",
     "sessionExpired": "Session expired, please copy again",
     "consentCheck": "I have read and agree to the authorization terms above",
     "consentPoint1": "Used only for this recharge",
