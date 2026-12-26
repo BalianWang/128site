@@ -2,7 +2,6 @@ package container
 
 import (
 	"context"
-	"errors"
 
 	"github.com/dujiao-next/internal/authz"
 	catalogproductbootstrap "github.com/dujiao-next/internal/bootstrap/catalogproduct"
@@ -147,15 +146,17 @@ func (c *Container) initIdentityAndCatalogServices() {
 	c.ProductWriteService = productServices.Write
 }
 
-// DBPingContext 探测主库（读写连接）是否可用，供 /ready 的硬依赖检查使用。
-// 调用方负责给 ctx 设超时；nil 容器或尚未初始化的数据库直接返回错误。
-func (c *Container) DBPingContext(ctx context.Context) error {
-	if c == nil || gormdb.DB == nil {
-		return errors.New("database not initialized")
-	}
-	db, err := gormdb.DB.DB()
+// DBPingContext 探测主库是否可用，供 /ready 的硬依赖检查使用。
+//
+// SQLite 下走既有的只读连接池（gormdb.ProbeConn，WAL 读不阻塞唯一的写连接），
+// 因此长事务占用写连接时不会把探针拖成假 503；PostgreSQL 与内存库回落到主连接池。
+// 与 Redis 探针同一套注入风格：这里只产出 func(ctx) error，由路由层注入 probe.Probe 的
+// 依赖字段，探针不感知连接来源；因此是包级函数而非容器方法（无状态可依赖）。
+// 调用方负责给 ctx 设超时。
+func DBPingContext(ctx context.Context) error {
+	conn, err := gormdb.ProbeConn()
 	if err != nil {
 		return err
 	}
-	return db.PingContext(ctx)
+	return conn.PingContext(ctx)
 }

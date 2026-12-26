@@ -2,6 +2,7 @@ package probe
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -156,5 +157,132 @@ func TestReportDegradedWarnIsThrottled(t *testing.T) {
 	}
 	if !throttle.allow(now.Add(warnInterval+time.Second), warnInterval) {
 		t.Fatal("超过节流窗口后应再次告警")
+	}
+}
+
+// TestReportWithoutDatabaseProbeFailsClosed 锁住"探针没接线"这一部署事故：
+// 没检查过的实例必须报不就绪，绝不能默认就绪。
+func TestReportWithoutDatabaseProbeFailsClosed(t *testing.T) {
+	p := &Probe{}
+	report := p.Run(context.Background(), time.Now())
+
+	if report.Ready {
+		t.Fatal("DBPing 未接线时必须判定不就绪")
+	}
+	dbCheck := checkByName(t, report, CheckNameDatabase)
+	if dbCheck.OK || !dbCheck.Required {
+		t.Fatalf("未接线的主库检查项应失败且仍标记为必需依赖: %+v", dbCheck)
+	}
+	if len(report.Degraded) != 0 {
+		t.Fatalf("主库失败时不应产生降级明细: %+v", report.Degraded)
+	}
+}
+
+// TestProbeOnceSkipsExpiredContext 锁住 M9 的口径：预算已耗尽时不再打依赖，
+// 但 ping 真返回 nil 仍算成功探测（那说明依赖确实响应了）。
+func TestProbeOnceSkipsExpiredContext(t *testing.T) {
+	called := false
+	ping := func(context.Context) error {
+		called = true
+		return nil
+	}
+
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	ok, detail := probeOnce(expired, ping)
+	if ok || detail != "timeout" {
+		t.Fatalf("ctx 已过期应按 timeout 记录，got ok=%v detail=%q", ok, detail)
+	}
+	if called {
+		t.Fatal("ctx 已过期时不应再去打依赖")
+	}
+
+	// 反向口径：ping 成功返回 nil 就是一次成功探测。
+	ok, detail = probeOnce(context.Background(), ping)
+	if !ok || detail != "" {
+		t.Fatalf("ping 返回 nil 应记成功，got ok=%v detail=%q", ok, detail)
+	}
+	if !called {
+		t.Fatal("ctx 有效时应实际发起探测")
+	}
+}
+
+// TestReportContractEmptyDegradedIsArray 锁住"无降级时 degraded 是 [] 而不是 null"：
+// 消费方会写 jq '.degraded | length'，null 会让整条管道报错。
+func TestReportContractEmptyDegradedIsArray(t *testing.T) {
+	p := &Probe{
+		DBPing:    func(context.Context) error { return nil },
+		RedisPing: func(context.Context) error { return nil },
+	}
+	report := p.Run(context.Background(), time.Now())
+
+	raw, err := json.Marshal(struct {
+		Degraded []string `json:"degraded"`
+	}{Degraded: report.Degraded})
+	if err != nil {
+		t.Fatalf("marshal degraded: %v", err)
+	}
+	if string(raw) != `{"degraded":[]}` {
+		t.Fatalf("无降级时 degraded 必须序列化为 []，got %s", raw)
+	}
+}
+
+// TestReportContractShape 锁住 /ready 的线格式：字段名、取值集合与 JSON 形状只增不删。
+func TestReportContractShape(t *testing.T) {
+	p := &Probe{
+		DBPing:    func(context.Context) error { return nil },
+		RedisPing: func(context.Context) error { return errors.New("down") },
+	}
+	report := p.Run(context.Background(), time.Now())
+
+	raw, err := json.Marshal(struct {
+		Status   string      `json:"status"`
+		Checks   interface{} `json:"checks"`
+		Degraded interface{} `json:"degraded"`
+	}{Status: "ready", Checks: report.Checks, Degraded: report.Degraded})
+	if err != nil {
+		t.Fatalf("marshal readiness payload: %v", err)
+	}
+
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal readiness payload: %v", err)
+	}
+	for _, key := range []string{"status", "checks", "degraded"} {
+		if _, ok := decoded[key]; !ok {
+			t.Fatalf("契约字段 %q 缺失: %s", key, raw)
+		}
+	}
+
+	var checks []map[string]json.RawMessage
+	if err := json.Unmarshal(decoded["checks"], &checks); err != nil {
+		t.Fatalf("checks 必须是对象数组: %v", err)
+	}
+	if len(checks) != 2 {
+		t.Fatalf("database + redis 两项检查，got %s", raw)
+	}
+	allowedKeys := map[string]struct{}{"name": {}, "ok": {}, "required": {}, "detail": {}}
+	for _, check := range checks {
+		for key := range check {
+			if _, ok := allowedKeys[key]; !ok {
+				t.Fatalf("checks 出现未声明的字段 %q: %s", key, raw)
+			}
+		}
+		for _, key := range []string{"name", "ok", "required"} {
+			if _, ok := check[key]; !ok {
+				t.Fatalf("checks[].%s 是契约字段，不得省略: %s", key, raw)
+			}
+		}
+	}
+	if string(checks[0]["name"]) != `"database"` || string(checks[1]["name"]) != `"redis"` {
+		t.Fatalf("checks 顺序与名称必须是 database/redis，got %s", raw)
+	}
+
+	var degraded []string
+	if err := json.Unmarshal(decoded["degraded"], &degraded); err != nil {
+		t.Fatalf("degraded 必须是字符串数组（空时是 [] 而不是 null）: %v", err)
+	}
+	if len(degraded) != 1 || degraded[0] != CheckNameRedis {
+		t.Fatalf("degraded 应只含 redis，got %s", raw)
 	}
 }

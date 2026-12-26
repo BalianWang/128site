@@ -1630,6 +1630,10 @@ func TestReadinessTracksPrimaryDB(t *testing.T) {
 	require.Equal(t, false, database["ok"])
 	require.Equal(t, true, database["required"])
 	require.NotEmpty(t, database["detail"], "主库不可用应给出原因明细")
+	// 503 也要带稳定的 degraded 形状（空数组而不是 null/缺字段），便于脚本与告警统一解析。
+	degraded, ok := payload["degraded"].([]interface{})
+	require.True(t, ok, "503 响应必须带 degraded 数组: %v", payload)
+	require.Empty(t, degraded, "未配置 Redis 时 503 不该有降级明细")
 
 	healthCode, healthPayload := probe("/health")
 	require.Equal(t, http.StatusOK, healthCode, "/health 不得依赖主库")

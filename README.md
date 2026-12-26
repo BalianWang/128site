@@ -290,34 +290,101 @@ The two probes have deliberately different jobs — do not swap them:
 
 - `GET /health` is **liveness**: it answers only "the process is alive and the HTTP loop is
   turning". It touches no external dependency (database, Redis, queue, merchant APIs), so it
-  is the only probe allowed to drive a restart. Container healthchecks and systemd use it.
+  is the only probe allowed to drive a restart. Its machine consumer is the container
+  healthcheck. The systemd unit the manager script installs runs the binary as `Type=simple`
+  with `Restart=always` and no `WatchdogSec`, so on that path the restart signal is process
+  exit — it does not poll `/health`; `/ready` is used there only for startup wait and
+  post-deploy verification (`probe_ready`).
 - `GET /ready` is **readiness**: it answers "can this instance serve requests correctly right
-  now". The primary database (read/write ping) is a hard dependency — unavailable returns
-  `503`. Redis is **not** a hard dependency: the rate limiter fails open onto in-process
-  counters when Redis is missing or erroring, so a Redis outage still returns `200` with
+  now". The primary database is a hard dependency — unavailable returns `503`. On SQLite the
+  ping goes through the dedicated read-only pool (`gormdb.ProbeConn`, WAL reads do not block
+  the single write connection), so a long transaction holding the writer cannot turn the probe
+  into a false `503`; the trade-off is that it reports "database reachable", not "writer
+  idle". PostgreSQL and in-memory databases fall back to the primary pool.
+  Redis is **not** a hard dependency: the rate limiter fails open onto in-process counters when
+  Redis is missing or erroring, so a Redis outage still returns `200` with
   `"degraded": ["redis"]` and a throttled warn log. Only the flows that own a Redis-backed
   gate (GPT recharge sale gate, Google OAuth redirect intent) refuse on their own; the
-  site-level request path does not. A `503` therefore means "take this
-  instance out of rotation and alert"; it must never be wired to a restart, and it is not
-  used as a reverse-proxy upstream check (pulling traffic would surface as 502).
+  site-level request path does not. A `503` therefore means "take this instance out of
+  rotation and alert"; it must never be wired to a restart, and it is not used as a
+  reverse-proxy upstream check (pulling traffic would surface as 502).
 
 Both probes answer within a second or two — every dependency ping runs under its own
-deadline. The `/ready` body keeps `status` (`ready` / `unavailable`) for deploy scripts and CI
-and adds `checks` (per-dependency `name` / `ok` / `required` / `detail`) plus `degraded`
-incrementally. Compose healthcheck for the app container:
+deadline (1s per dependency, 2s for the whole probe), and an already-exhausted budget is
+recorded as `timeout` without contacting the dependency again.
 
-```yaml
-    healthcheck:
-      # liveness only: must stay on /health, never /ready
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 60s
+### `/ready` response contract
+
+Consumers are deploy scripts, CI smoke tests and uptime monitors, so this shape is frozen:
+fields are only ever added, never removed, and existing names/values keep their meaning.
+
+| field | type | meaning |
+|---|---|---|
+| `status` | string | `ready` (HTTP 200) or `unavailable` (HTTP 503) |
+| `checks` | array | per dependency: `name`, `ok`, `required`, optional `detail` (`timeout` / `unavailable` — deliberately coarse, never raw errors) |
+| `degraded` | array | names of non-required dependencies that are failing; `[]` when none (never `null`) |
+
+`name` is currently `database` (the primary database, internally `gormdb`) and `redis`;
+`redis` is omitted entirely when Redis is not configured. Consumers must walk `checks` by
+name, never by length or index. A contract test (`internal/app/probe`) locks this shape.
+
+### Deployment manifest and healthcheck
+
+`docker-compose.yml.example` in the repository root is the single source of truth for the app
+container (`/health`-based liveness, restart policy, limits, security options). Render it with
+the current image tag when deploying:
+
+```bash
+sed 's/${APP_IMAGE_TAG}/<short-sha>/' docker-compose.yml.example > /opt/dujiao-next/docker-compose.yml
 ```
 
-`start_period` must cover cold start plus database migration/bootstrap; failing probes in that
-window do not count against `retries`.
+`healthcheck` must stay on `/health` (never `/ready`), with
+`interval 30s / timeout 5s / retries 3 / start_period 60s`; `start_period` covers cold start
+plus database migration/bootstrap, so slow migrations are not counted against `retries`.
+Secrets never appear in the manifest — the app reads `./config.yml`, Redis reads
+`./redis/redis.conf`.
+
+### Deployment pre-flight and daily backups
+
+Two small host scripts guard the data, both live in `scripts/` and are expected at
+`/opt/dujiao-next/scripts/` on the host (re-copy them whenever they change):
+
+- `verify-deploy-state.sh <root>` — run **before** switching the image tag. It resolves the
+  effective compose (`docker compose config`), refuses to continue unless `app` has a bind
+  mount for `/app/db` pointing at `<root>/data/db`, refuses when `dujiao.db` is missing or
+  unreadable, and refuses when `orders` / `products` / `payment_channels` dropped below the
+  baseline it recorded on the last successful run (`<root>/backups/deploy-baseline.json`).
+  Every refusal is a non-zero exit — the deploy must stop there.
+- `backup-sqlite-daily.sh <root>` — one online backup (`sqlite3.Connection.backup`, the app
+  keeps serving) to `<root>/backups/daily/dujiao-YYYYMMDD.db`, then `PRAGMA integrity_check`;
+  failure exits non-zero and removes the partial file. The newest 7 files are kept
+  (`KEEP_DAYS` at the top of the script). Installed as a systemd timer from
+  `scripts/systemd/dujiao-next-backup.{service,timer}` (daily 03:30, `Persistent=true`):
+
+  ```bash
+  sudo install -m 0644 scripts/systemd/dujiao-next-backup.service scripts/systemd/dujiao-next-backup.timer /etc/systemd/system/
+  sudo systemctl daemon-reload && sudo systemctl enable --now dujiao-next-backup.timer
+  systemctl list-timers dujiao-next-backup.timer     # next run
+  ```
+
+  Restore (stop the app first, then swap the files back and start it):
+
+  ```bash
+  cd /opt/dujiao-next && docker compose stop app
+  cp backups/daily/dujiao-YYYYMMDD.db data/db/dujiao.db
+  rm -f data/db/dujiao.db-wal data/db/dujiao.db-shm
+  docker compose start app
+  ```
+
+### Ops: reading degraded state
+
+There is no metrics subsystem; degraded and unavailable states surface as throttled structured
+warnings (at most one per minute each), so grep the app log for:
+
+- `readiness_redis_degraded` — Redis unreachable while the site is still serving
+  (`impact: rate limit falls back to in-process counters`);
+- `readiness_database_unavailable` — primary database unreachable, `/ready` is returning 503;
+- `rate_limit_redis_fallback` — the rate limiter switched to its in-process fallback.
 
 Self-update preflights the candidate before swapping.
 A configuration or database initialization failure can restore the previous binary only

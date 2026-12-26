@@ -1,0 +1,6 @@
+[Unit]
+Description=128PLUS daily SQLite backup (/opt/dujiao-next/data/db/dujiao.db)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash /opt/dujiao-next/scripts/backup-sqlite-daily.sh /opt/dujiao-next

@@ -1,0 +1,80 @@
+# 128PLUS 应用容器清单 —— 部署清单的唯一事实源，渲染目标 /opt/dujiao-next/docker-compose.yml。
+# 双向同步：改这里要同步线上；线上改了必须回写这里，冲突以本文件为准。规则见 README「探针」一节。
+name: dujiao-next
+
+services:
+  app:
+    image: dujiao-next:${APP_IMAGE_TAG}
+    pull_policy: never
+    restart: unless-stopped
+    init: true
+    user: "1000:1001"
+    stop_grace_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:6682:8080"
+      - "172.18.0.1:6682:8080"
+    volumes:
+      - ./config.yml:/app/config.yml:ro
+      - ./data/db:/app/db
+      - ./data/uploads:/app/uploads
+      - ./data/logs:/app/logs
+    deploy:
+      resources:
+        limits:
+          cpus: "1.00"
+          memory: 1G
+    # liveness only: 必须指向 /health（零外部依赖），不要改成 /ready
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - dujiao
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    user: "1000:1001"
+    command: ["redis-server", "/etc/redis/redis.conf"]
+    volumes:
+      - ./redis/redis.conf:/etc/redis/redis.conf:ro
+      - ./data/redis:/data
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$(sed -n 's/^requirepass //p' /etc/redis/redis.conf) redis-cli ping | grep -q PONG"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - dujiao
+
+networks:
+  dujiao:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

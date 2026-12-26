@@ -2,6 +2,7 @@ package gormdb
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -89,6 +90,24 @@ func useSQLiteReadPool(db *gorm.DB, dsn string, pool DBPoolConfig) error {
 		Replicas: []gorm.Dialector{sqlite.Dialector{Conn: readDB}},
 	}))
 }
+
+// ProbeConn 返回健康探测该用的连接：SQLite 有独立只读池时用它（WAL 下读不阻塞唯一的写连接），
+// 其它驱动（PostgreSQL、内存库）回落到主连接池。
+//
+// 只供轻量探测（如 /ready 的 PingContext）使用，不要拿它跑业务查询——写连接自锁与事务可见性
+// 语义都依赖调用方走 gorm.DB。
+func ProbeConn() (*sql.DB, error) {
+	if sqliteReadDB != nil {
+		return sqliteReadDB, nil
+	}
+	if DB == nil {
+		return nil, errProbeDatabaseUnavailable
+	}
+	return DB.DB()
+}
+
+// errProbeDatabaseUnavailable 数据库尚未初始化。
+var errProbeDatabaseUnavailable = errors.New("database not initialized")
 
 func newGORMLogger(mode string, writer gormlogger.Writer) gormlogger.Interface {
 	if !strings.EqualFold(strings.TrimSpace(mode), "release") {

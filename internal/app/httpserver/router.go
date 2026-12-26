@@ -283,7 +283,8 @@ func SetupRouter(cfg *config.Config, c *container.Container) *gin.Engine {
 	//
 	// /health 是 liveness：只回答"进程活着、HTTP 循环在转"，不碰任何外部依赖
 	// （数据库、Redis、队列、商户接口一律不查），因此它失败才意味着进程需要重启。
-	// 调用者：容器 healthcheck、systemd。
+	// 调用者：容器 healthcheck（systemd 单元是 Type=simple + Restart=always，
+	// 靠进程退出重启，不轮询本端点）。
 	r.GET("/health", func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
@@ -291,12 +292,12 @@ func SetupRouter(cfg *config.Config, c *container.Container) *gin.Engine {
 
 	// /ready 是 readiness：回答"现在能不能正确服务请求"，只用于摘流量与告警，
 	// 绝不作为重启判据（否则依赖抖动会变成重启风暴）。
-	// 依赖分层：主库（读写探测）是硬依赖，不可用即 503；Redis 不是硬依赖——
+	// 依赖分层：主库（可达性探测，SQLite 走只读池）是硬依赖，不可用即 503；Redis 不是硬依赖——
 	// 限流中间件在 Redis 故障时退回进程内计数继续放行（fail-open），所以 Redis
 	// 不可用仍返回 200，只在 payload 里记 degraded 并打 warn 日志。
 	// 响应兼容性：status=ready/unavailable 的语义与取值保持不变，checks/degraded
 	// 只是增量字段，部署脚本与 CI 按 status 判定即可。
-	readiness := &probe.Probe{DBPing: c.DBPingContext}
+	readiness := &probe.Probe{DBPing: container.DBPingContext}
 	if redisClient != nil {
 		readiness.RedisPing = func(ctx context.Context) error { return redisClient.Ping(ctx).Err() }
 	}

@@ -298,6 +298,20 @@ if command -v jq >/dev/null 2>&1; then
   fi
 fi
 
+# 缺 jq/curl 时报"缺少依赖"，而不是把依赖缺失误报成服务不就绪。
+mkdir -p "${TEST_TMP}/empty-bin"
+missing_dep_out=$( ( PATH="${TEST_TMP}/empty-bin" require_probe_deps ) 2>&1 || true )
+if [[ "$missing_dep_out" == *"缺少 curl"* ]]; then
+  pass "readiness probe reports missing curl"
+else
+  fail "readiness probe must report missing curl (got: ${missing_dep_out})"
+fi
+if ( PATH="${TEST_TMP}/empty-bin" probe_ready http://localhost ) 2>/dev/null; then
+  fail "readiness probe without curl must fail"
+else
+  pass "readiness probe without curl fails fast"
+fi
+
 if (
   require_installed_state() { return 0; }
   check_application_config() { return 0; }

@@ -114,3 +114,81 @@ func closeDBForTest(db *gorm.DB, readDB *sql.DB) {
 		}
 	}
 }
+
+// TestProbeConnUsesReadOnlyPoolForFileSQLite 锁住 /ready 的探测连接选择：
+// 文件库必须走独立只读池（WAL 读不阻塞唯一的写连接），否则长事务会把探针拖成假 503。
+func TestProbeConnUsesReadOnlyPoolForFileSQLite(t *testing.T) {
+	previousDB, previousReadDB := DB, sqliteReadDB
+	t.Cleanup(func() {
+		if DB != nil {
+			if sqlDB, err := DB.DB(); err == nil && sqlDB != nil {
+				_ = sqlDB.Close()
+			}
+		}
+		if sqliteReadDB != nil {
+			_ = sqliteReadDB.Close()
+		}
+		DB, sqliteReadDB = previousDB, previousReadDB
+	})
+
+	if err := InitDB("sqlite", filepath.Join(t.TempDir(), "probe.db"), DBPoolConfig{MaxOpenConns: 1, MaxIdleConns: 1}, "release"); err != nil {
+		t.Fatalf("init file sqlite: %v", err)
+	}
+	mainConn, err := DB.DB()
+	if err != nil {
+		t.Fatalf("main conn: %v", err)
+	}
+	probeConn, err := ProbeConn()
+	if err != nil {
+		t.Fatalf("probe conn: %v", err)
+	}
+	if probeConn == mainConn {
+		t.Fatal("文件库应使用独立只读池作为探测连接")
+	}
+	if err := probeConn.PingContext(context.Background()); err != nil {
+		t.Fatalf("ping read pool: %v", err)
+	}
+}
+
+// TestProbeConnFallsBackToPrimaryPoolForMemorySQLite 内存库没有只读池（每条连接是独立库），
+// 探测必须回落到主连接池，而不是报错。
+func TestProbeConnFallsBackToPrimaryPoolForMemorySQLite(t *testing.T) {
+	previousDB, previousReadDB := DB, sqliteReadDB
+	t.Cleanup(func() {
+		if DB != nil {
+			if sqlDB, err := DB.DB(); err == nil && sqlDB != nil {
+				_ = sqlDB.Close()
+			}
+		}
+		if sqliteReadDB != nil {
+			_ = sqliteReadDB.Close()
+		}
+		DB, sqliteReadDB = previousDB, previousReadDB
+	})
+
+	if err := InitDB("sqlite", ":memory:", DBPoolConfig{MaxOpenConns: 1, MaxIdleConns: 1}, "release"); err != nil {
+		t.Fatalf("init memory sqlite: %v", err)
+	}
+	mainConn, err := DB.DB()
+	if err != nil {
+		t.Fatalf("main conn: %v", err)
+	}
+	probeConn, err := ProbeConn()
+	if err != nil {
+		t.Fatalf("probe conn: %v", err)
+	}
+	if probeConn != mainConn {
+		t.Fatal("内存库没有独立只读池，探测应回落主连接池")
+	}
+}
+
+// TestProbeConnFailsBeforeInit 未初始化数据库时必须返回错误，让探针 fail-closed。
+func TestProbeConnFailsBeforeInit(t *testing.T) {
+	previousDB, previousReadDB := DB, sqliteReadDB
+	DB, sqliteReadDB = nil, nil
+	t.Cleanup(func() { DB, sqliteReadDB = previousDB, previousReadDB })
+
+	if _, err := ProbeConn(); err == nil {
+		t.Fatal("数据库未初始化时 ProbeConn 必须报错")
+	}
+}

@@ -14,6 +14,25 @@
 // 该结论由两处测试共同锁定：middleware 侧证明 Redis 不可用时请求仍被正常受理，
 // 本包单测证明失败只产生降级明细。没有重新核实 fail-open 之前，不要把 Redis
 // 提升为硬依赖——那会让 Redis 抖动直接把整站摘出流量。
+//
+// # /ready 响应契约（对部署脚本、CI、uptime 监控的稳定性承诺）
+//
+//	status   string   "ready"（HTTP 200）或 "unavailable"（HTTP 503），取值与语义不随迭代改变
+//	checks   array    每项 {name, ok, required, detail?}；detail 只有粗粒度原因（timeout/unavailable），
+//	                  成功时省略。name 目前为 "database"（主库）与 "redis"，Redis 未配置时缺省该项
+//	degraded array    非必需依赖失灵的依赖名列表，无降级时为 []（不是 null）
+//
+// 承诺：字段只增不删、既有字段名与取值语义不变；消费方必须按名字遍历 checks，
+// 不得按数组长度或下标解析（Redis 未配置时 checks 只有 database 一项）。
+// 新增依赖种类可以增加 name/degraded 取值，这属于兼容扩展。
+//
+// # 已知取舍
+//
+//   - 主库探测走 gormdb.ProbeConn：SQLite 有只读池时用只读池（WAL 下读不阻塞唯一的写连接），
+//     因此长事务占用写连接不会把探针拖成假 503；代价是它反映"库可达"而非"写连接空闲"。
+//     PostgreSQL 与内存库回落主连接池。
+//   - 降级与主库失灵只打节流后的结构化 warn（readiness_redis_degraded /
+//     readiness_database_unavailable），本项目暂无 metrics 子系统。
 package probe
 
 import (
@@ -36,6 +55,14 @@ const Budget = 2 * Timeout
 // warnInterval 依赖异常日志的节流窗口。探针会被部署脚本、CI、外部监控轮询，
 // 故障期间必须避免每个请求都打一条日志。
 const warnInterval = time.Minute
+
+// 响应里 checks[].name 的取值。一次性定义，避免路由、测试、文档各写一遍字符串。
+// database 指的是 gormdb 持有的主库（内部数据类型名），对外沿用 database 这一运维词汇；
+// JSON 字段名与取值已作为契约冻结（见包注释），改名属破坏性变更。
+const (
+	CheckNameDatabase = "database"
+	CheckNameRedis    = "redis"
+)
 
 // Check 单个依赖的探测结果。
 // Required 为 false 的依赖不可用时只产生 degraded 明细，不影响整体就绪。
@@ -79,9 +106,16 @@ func (t *warnThrottle) allow(now time.Time, window time.Duration) bool {
 }
 
 // probeOnce 在单次探测预算内执行 ping，把结果收敛成 (ok, detail)。
+//
+// 进入时 ctx 已经过期就直接按 timeout 记录，不再打依赖：预算耗尽的请求没有剩余时间，
+// 再去排队等一次 ping 只会放大尾延迟。反过来，ping 真返回 nil 就说明依赖确实响应了，
+// 即使此刻 ctx 刚过期也记 OK——那是一次成功的探测，不该为对齐日志而改成失败。
 func probeOnce(ctx context.Context, ping func(context.Context) error) (bool, string) {
 	if ping == nil {
 		return true, ""
+	}
+	if ctx.Err() != nil {
+		return false, "timeout"
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
@@ -110,7 +144,7 @@ func (p *Probe) Run(ctx context.Context, now time.Time) Report {
 	}
 	dbOK, dbDetail := probeOnce(ctx, dbPing)
 	report.Checks = append(report.Checks, Check{
-		Name:     "database",
+		Name:     CheckNameDatabase,
 		OK:       dbOK,
 		Required: true,
 		Detail:   dbDetail,
@@ -129,13 +163,13 @@ func (p *Probe) Run(ctx context.Context, now time.Time) Report {
 	}
 	redisOK, redisDetail := probeOnce(ctx, p.RedisPing)
 	report.Checks = append(report.Checks, Check{
-		Name:     "redis",
+		Name:     CheckNameRedis,
 		OK:       redisOK,
 		Required: false,
 		Detail:   redisDetail,
 	})
 	if !redisOK {
-		report.Degraded = append(report.Degraded, "redis")
+		report.Degraded = append(report.Degraded, CheckNameRedis)
 		if p.redisWarn.allow(now, warnInterval) {
 			logger.Warnw("readiness_redis_degraded", "detail", redisDetail,
 				"impact", "rate limit falls back to in-process counters")

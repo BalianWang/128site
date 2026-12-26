@@ -1206,8 +1206,22 @@ check_application_config() {
   run_application_cli check-config -c config.yml
 }
 
+# require_probe_deps 校验就绪探测依赖。缺依赖时必须报"缺什么"，
+# 否则调用方会把"缺 jq/curl"误读成"服务没起来"，排查方向完全错。
+require_probe_deps() {
+  command -v curl >/dev/null 2>&1 || {
+    log_error "缺少 curl，无法探测 /ready 就绪状态"
+    return 1
+  }
+  command -v jq >/dev/null 2>&1 || {
+    log_error "缺少 jq，无法解析 /ready 响应"
+    return 1
+  }
+}
+
 probe_ready() {
   local result
+  require_probe_deps || return 1
   result=$(curl --fail --silent --show-error --max-time 3 --write-out '\n%{http_code}' "$1/ready") || return 1
   [[ "${result##*$'\n'}" == 200 ]] || return 1
   jq -e '.status == "ready"' <<< "${result%$'\n'*}" >/dev/null 2>&1
@@ -1216,6 +1230,8 @@ probe_ready() {
 wait_for_local_health() {
   local app_port=$1
   local attempt
+  # 依赖缺失时直接失败，不在 40 次重试里白等 80 秒。
+  require_probe_deps || return 1
   for ((attempt = 1; attempt <= 40; attempt++)); do
     if probe_ready "http://127.0.0.1:${app_port}" 2>/dev/null; then
       return 0
