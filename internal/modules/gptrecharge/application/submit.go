@@ -275,6 +275,10 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	// 不可证明一律冻结待核，不把不可信 UUID 当中可核销事实（缺陷 15）。
 	attribution, reason := buildAttribution(task, card, email, accepted)
 	if reason != "" {
+		// 上游确实建了单（回包带 upstream_uuid），只是证明不了它属于本单。冻结之前先把
+		// 这个单号落成证据：不落证的话本代次 upstream_uuid 永远为空、后台只读补查会被
+		// 判"无原请求"直接拒绝，运营只能靠人工猜（缺陷 N08 残留）。
+		s.recordAcceptedEvidence(task.ID, task.AttemptNo, reason, accepted.UpstreamUUID, now)
 		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, reason, accepted.UpstreamUUID, now)
 		s.alert("submit_attribution_mismatch", task.ID, task.AttemptNo, reason)
 		return ErrSubmitInvalid
@@ -486,6 +490,17 @@ func (s *SubmitService) markManualReview(id uint, expectedVersion uint64, attemp
 	marked, err := s.store.MarkManualReview(id, expectedVersion, attemptNo, reason, evidenceRef, now)
 	if err != nil || !marked {
 		s.alert("manual_review_failed", id, attemptNo, reason)
+	}
+}
+
+// recordAcceptedEvidence 先落受理引用证据再冻结：顺序上先落证，冻结 CAS 未命中（并发
+// 推进）也不会丢掉上游单号这个资产。证据写入失败只告警，不阻断冻结。
+func (s *SubmitService) recordAcceptedEvidence(id uint, attemptNo int, reason, upstreamUUID string, now time.Time) {
+	if strings.TrimSpace(upstreamUUID) == "" {
+		return
+	}
+	if _, err := s.store.RecordAcceptedEvidence(id, attemptNo, reason, upstreamUUID, now); err != nil {
+		s.alert("accepted_evidence_failed", id, attemptNo, reason)
 	}
 }
 

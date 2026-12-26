@@ -365,18 +365,73 @@ func (s *Store) RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now tim
 	return advanced, nil
 }
 
-// LatestLateAccepted 取本代次迟到受理证据里保存的上游 UUID；没有返回空串。
-// 冻结先赢（冲正 / 收款冲突 / 人工）时受理回执只落成迟到事件、任务上的 upstream_uuid
-// 永远是空，后台只读补查要靠它把原请求找回来（缺陷 N08）。只返回受理类证据，
-// 其它 late_evidence（例如上游报错）不带可补查的请求标识，仍按不可补查处理。
+// acceptedEvidenceEvent 受理引用证据的事件名。与 late_evidence 分开取名，是为了让
+// "迟到的受理回包"与"本代次受理异常现场"在审计里可区分，查询时一并认。
+const acceptedEvidenceEvent = "accepted_evidence"
+
+// RecordAcceptedEvidence 登记受理异常现场的上游受理引用：只落证据事件，不改状态、
+// 不推进版本、不写 upstream_uuid。任务已由 MarkManualReview 冻结，这里补的是"上游
+// 到底建了哪一单"这条事实，后台据此做只读补查（缺陷 N08 残留）。
+func (s *Store) RecordAcceptedEvidence(id uint, attemptNo int, reason, upstreamUUID string, now time.Time) (bool, error) {
+	upstreamUUID = strings.TrimSpace(upstreamUUID)
+	if id == 0 || upstreamUUID == "" {
+		return false, nil
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "accepted_evidence"
+	}
+
+	created := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var task gptdomain.Task
+		if err := tx.Where("deleted_at IS NULL").First(&task, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		dedup := dedupKeyFor(fmt.Sprintf("accepted:%d:%d", id, attemptNo))
+		event := gptdomain.Event{
+			TaskID:     id,
+			AttemptNo:  attemptNo,
+			Event:      acceptedEvidenceEvent,
+			FromStatus: task.Status,
+			ToStatus:   task.Status,
+			Operator:   "worker",
+			// upstream_uuid 列宽 80 < evidence_ref 列宽 255，原样落库不会截断。
+			EvidenceRef: upstreamUUID,
+			DedupKey:    &dedup,
+			At:          now,
+		}
+		if err := tx.Create(&event).Error; err != nil {
+			if isUniqueViolation(err) {
+				return nil
+			}
+			return err
+		}
+		created = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return created, nil
+}
+
+// LatestLateAccepted 取本代次受理引用证据里保存的上游 UUID；没有返回空串。
+// 冻结先赢（冲正 / 收款冲突 / 人工）时受理回执只落成证据事件、任务上的 upstream_uuid
+// 永远是空，后台只读补查要靠它把原请求找回来（缺陷 N08）。受理引用有两个来源：
+// 迟到回包（late_evidence）与受理异常现场（accepted_evidence），一并认；
+// 上游报错类证据不带可补查的请求标识，仍按不可补查处理。
 func (s *Store) LatestLateAccepted(id uint, attemptNo int) (string, error) {
 	if id == 0 {
 		return "", nil
 	}
 	rows := make([]gptdomain.Event, 0, 1)
 	err := s.db.
-		Where("task_id = ? AND attempt_no = ? AND event = ? AND evidence_ref <> ''",
-			id, attemptNo, "late_evidence").
+		Where("task_id = ? AND attempt_no = ? AND event IN ? AND evidence_ref <> ''",
+			id, attemptNo, []string{"late_evidence", acceptedEvidenceEvent}).
 		Order("id DESC").Limit(1).Find(&rows).Error
 	if err != nil {
 		return "", err

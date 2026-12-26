@@ -62,9 +62,11 @@ func (f *fakeSubmitSnapshotReader) GetRechargeOrderSnapshot(orderID uint) (gptco
 type fakeSubmitMerchant struct {
 	mu        sync.Mutex
 	createN   int
+	queryN    int
 	accepted  gptcontract.Accepted
 	err       error
 	lastInput gptcontract.CreateInput
+	queryIDs  []string
 }
 
 func (f *fakeSubmitMerchant) VerifyGrant(_ context.Context, _ string) (gptcontract.Grant, error) {
@@ -85,8 +87,18 @@ func (f *fakeSubmitMerchant) Create(_ context.Context, input gptcontract.CreateI
 	return accepted, f.err
 }
 
-func (f *fakeSubmitMerchant) Query(_ context.Context, _ []string) ([]gptcontract.Result, error) {
+func (f *fakeSubmitMerchant) Query(_ context.Context, ids []string) ([]gptcontract.Result, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.queryN++
+	f.queryIDs = append([]string{}, ids...)
 	return nil, nil
+}
+
+func (f *fakeSubmitMerchant) queries() (int, []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.queryN, append([]string{}, f.queryIDs...)
 }
 
 func (f *fakeSubmitMerchant) calls() int {
@@ -1512,5 +1524,93 @@ func TestSubmitExpiredWhileLoadingCardRequeuesWithoutCall(t *testing.T) {
 	kinds := alerts.kinds()
 	if len(kinds) != 1 || kinds[0] != "requeue_authorization" {
 		t.Errorf("alerts=%v, want single requeue_authorization", kinds)
+	}
+}
+
+// R05 验收（第三轮复核 N08 残留）：受理归属校验失败但回包带着上游单号时，必须先把
+// 单号落成证据，后台只读补查才找得回原请求；同时不得把"不可信受理"升级成任务事实。
+func TestManualRequeryUsesAcceptedEvidenceFromAttributionMismatch(t *testing.T) {
+	task, db, svc, m, _ := seedTargetSubmitTask(t, "buyer@example.test", "target@example.test")
+	m.accepted.CardKey = "PLUS-another"
+	if err := svc.Submit(context.Background(), task.ID, 0); !errors.Is(err, gptapplication.ErrSubmitInvalid) {
+		t.Fatalf("submit err=%v, want ErrSubmitInvalid", err)
+	}
+
+	var after gptdomain.Task
+	if err := db.Where("deleted_at IS NULL").First(&after, task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", after.Status)
+	}
+	// 归属证明不了就不认这单：任务事实里不能留下不可信单号。
+	if after.UpstreamUUID != nil {
+		t.Fatalf("upstream uuid=%q adopted into task fact", *after.UpstreamUUID)
+	}
+
+	var events []gptdomain.Event
+	if err := db.Where("task_id = ?", task.ID).Find(&events).Error; err != nil {
+		t.Fatal(err)
+	}
+	var acceptedRefs []string
+	for _, e := range events {
+		if e.Event == "accepted_evidence" {
+			acceptedRefs = append(acceptedRefs, e.EvidenceRef)
+		}
+	}
+	if len(acceptedRefs) != 1 || acceptedRefs[0] != "UP-19" {
+		t.Fatalf("accepted evidence=%v, want single UP-19", acceptedRefs)
+	}
+
+	poll := gptapplication.NewPollService(gptapplication.PollOptions{
+		Store: gptgormstore.New(db, testSubmitSecret), Merchant: m,
+		Gate: &fakeSubmitGate{enabled: true, slot: true}, Alerts: &fakeSubmitAlerts{},
+	})
+	if err := poll.Requery(context.Background(), task.ID, 0); err != nil {
+		t.Fatalf("manual requery rejected: %v", err)
+	}
+	queried, ids := m.queries()
+	if queried != 1 || len(ids) != 1 || ids[0] != "UP-19" {
+		t.Fatalf("queried=%d ids=%v, want single UP-19", queried, ids)
+	}
+
+	// 只读：补查不得推进状态、不得补写 UUID、不得改代次。
+	var reread gptdomain.Task
+	if err := db.Where("deleted_at IS NULL").First(&reread, task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if reread.Status != gptdomain.StatusManualReview || reread.UpstreamUUID != nil || reread.AttemptNo != after.AttemptNo {
+		t.Fatalf("requery mutated task: status=%s uuid=%v attempt=%d", reread.Status, reread.UpstreamUUID, reread.AttemptNo)
+	}
+}
+
+// R05 反向验收：上游报错现场只有脱敏错误描述、没有受理单号，绝不能被当成 UUID 去补查，
+// 否则后台会拿着一段错误文本去外呼，既查不到东西又浪费额度。
+func TestManualRequeryRejectsWhenOnlyErrorTextExists(t *testing.T) {
+	task, db, svc, m, _ := seedTargetSubmitTask(t, "buyer@example.test", "target@example.test")
+	m.err = errors.New("upstream timeout while creating order")
+	if err := svc.Submit(context.Background(), task.ID, 0); err == nil {
+		t.Fatal("unexpected acceptance")
+	}
+	if reloadSubmitTask(t, db, task.ID).Status != gptdomain.StatusManualReview {
+		t.Fatal("not in manual review")
+	}
+	var events []gptdomain.Event
+	if err := db.Where("task_id = ? AND event = ?", task.ID, "accepted_evidence").Find(&events).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("error text recorded as accepted evidence: %v", events[0].EvidenceRef)
+	}
+
+	poll := gptapplication.NewPollService(gptapplication.PollOptions{
+		Store: gptgormstore.New(db, testSubmitSecret), Merchant: m,
+		Gate: &fakeSubmitGate{enabled: true, slot: true}, Alerts: &fakeSubmitAlerts{},
+	})
+	if err := poll.Requery(context.Background(), task.ID, 0); !errors.Is(err, gptapplication.ErrRequeryNotAllowed) {
+		t.Fatalf("requery err=%v, want ErrRequeryNotAllowed", err)
+	}
+	if queried, _ := m.queries(); queried != 0 {
+		t.Fatalf("merchant queried %d times without an accepted ref", queried)
 	}
 }

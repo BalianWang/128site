@@ -122,8 +122,14 @@ type Store interface {
 	// task+attempt 去重，无论冻结 CAS 是否命中都落库；冻结用重读后的当前版本/状态 CAS。
 	// 不覆盖当前代次、UUID 与状态事实；返回是否冻结成功。
 	FreezeLateEvidence(id uint, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error)
-	// LatestLateAccepted 取本代次迟到受理证据里保存的上游 UUID（没有返回空串）：冻结先赢时
-	// 受理回执只落成证据事件、任务 upstream_uuid 恒为空，后台只读补查靠它找回原请求。
+	// RecordAcceptedEvidence 登记"受理异常现场的上游受理引用"：只落证据事件，不改状态、
+	// 不推进版本、不写 upstream_uuid。用于受理归属校验失败但回包确实带着上游单号的情况——
+	// 单号是资产，必须先留证，后台才能对本代次做只读补查（缺陷 N08 残留）。
+	// 事件按 task+attempt+kind 去重；返回是否新写入。
+	RecordAcceptedEvidence(id uint, attemptNo int, reason, upstreamUUID string, now time.Time) (bool, error)
+	// LatestLateAccepted 取本代次受理引用证据（迟到回包 / 受理异常现场）里的上游 UUID，
+	// 没有返回空串：这些路径下任务 upstream_uuid 恒为空，后台只读补查靠它找回原请求。
+	// 上游报错类证据不带可补查的请求标识，仍按不可补查处理。
 	LatestLateAccepted(id uint, attemptNo int) (string, error)
 
 	// Settle 在上游确认成功后同一事务内完成落账：复核实收归属、状态 / 代次 / UUID / 持卡
