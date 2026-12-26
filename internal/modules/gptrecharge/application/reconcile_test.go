@@ -871,3 +871,145 @@ func TestReconcileResendsSessionBoundQueuedTask(t *testing.T) {
 	}
 	t.Fatalf("补偿扫描必须补发会话链路 queued 任务, submitted=%v task=%d", got, task.ID)
 }
+
+// recordingReconcileMerchant 记录上游 Create 调用次数；T13 路径下不应发生外呼。
+type recordingReconcileMerchant struct {
+	mu      sync.Mutex
+	createN int
+}
+
+func (m *recordingReconcileMerchant) VerifyGrant(_ context.Context, _ string) (gptcontract.Grant, error) {
+	return gptcontract.Grant{}, gptcontract.ErrMerchantGrantNotConfigured
+}
+
+func (m *recordingReconcileMerchant) Create(_ context.Context, _ gptcontract.CreateInput) (gptcontract.Accepted, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.createN++
+	return gptcontract.Accepted{}, errors.New("must not reach upstream")
+}
+
+func (m *recordingReconcileMerchant) Query(_ context.Context, _ []string) ([]gptcontract.Result, error) {
+	return nil, nil
+}
+
+func (m *recordingReconcileMerchant) creates() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.createN
+}
+
+// TestExpiredSubmittingNeverReplays 租约过期的 submitting 任务经两轮补偿扫描：只冻结转人工，
+// 不二次外呼、不重新入队、不退款、不放卡；绑定会话密文清零（erase_reason=manual_review）。
+func TestExpiredSubmittingNeverReplays(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	db := setupExpiredOrdersDB(t)
+	store := gptgormstore.New(db, "expired-scope-secret")
+
+	parentID, childID := uint(4501), uint(5501)
+	seedRechargeSession(t, db, seedRechargeSessionSpec{
+		tenant:     "main.example.test",
+		refDigest:  "digest-sess-expired-submitting",
+		state:      gptdomain.SessionAttached,
+		expiresAt:  now.Add(20 * time.Minute),
+		orderID:    &parentID,
+		keepCipher: true,
+	})
+
+	lease := now.Add(-time.Minute)
+	task := &gptdomain.Task{
+		TenantID:      "main.example.test",
+		ParentOrderID: &parentID,
+		ChildOrderID:  childID,
+		RequestKey:    "RK-EXP-SUB-1",
+		Status:        gptdomain.StatusSubmitting,
+		AttemptNo:     0,
+		Version:       0,
+		BrowserDigest: "digest-A",
+		Contact:       "buyer@example.com",
+		NextActionAt:  &lease,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := db.Create(task).Error; err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+	receipt := &gptdomain.Receipt{
+		Provider:           "epay",
+		MerchantAccount:    "merchant-001",
+		ChannelTradeNo:     "trade-4501",
+		FulfillmentOrderID: &parentID,
+		Amount:             money.FromDecimal(decimal.NewFromInt(100)),
+		Currency:           "CNY",
+		Disposition:        gptdomain.ReceiptDispositionAttributed,
+		EvidenceSource:     "callback",
+	}
+	if err := store.CreateReceipt(receipt); err != nil {
+		t.Fatalf("seed receipt: %v", err)
+	}
+
+	merchant := &recordingReconcileMerchant{}
+	coord := &recordingSubmitCoordinator{}
+	submit := NewSubmitService(SubmitOptions{
+		Store:    store,
+		Merchant: merchant,
+		Gate:     coord,
+		Alerts:   &fakeExpiredAlerts{},
+		Secret:   "expired-scope-secret",
+	})
+	svc := NewReconcileService(ReconcileOptions{
+		Store:          store,
+		Submitter:      submit,
+		Coordinator:    coord,
+		Alerts:         &fakeExpiredAlerts{},
+		AuthCapability: fakeExpiredAuthCapability{ready: true},
+	})
+
+	for round := 0; round < 2; round++ {
+		if err := svc.Reconcile(ctx, now); err != nil {
+			t.Fatalf("reconcile round %d failed: %v", round, err)
+		}
+	}
+
+	var reloaded gptdomain.Task
+	if err := db.First(&reloaded, task.ID).Error; err != nil {
+		t.Fatalf("reload task: %v", err)
+	}
+	if reloaded.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", reloaded.Status)
+	}
+	if reloaded.FrozenReason != UnknownOutcomeReason {
+		t.Fatalf("frozen_reason=%q, want %q", reloaded.FrozenReason, UnknownOutcomeReason)
+	}
+	if merchant.creates() != 0 {
+		t.Fatalf("租约过期不得重发建单, Create calls=%d", merchant.creates())
+	}
+	for _, id := range coord.submitted() {
+		if id == task.ID {
+			t.Fatalf("过期 submitting 不得重新入队建单, submitted=%v", coord.submitted())
+		}
+	}
+
+	var receiptN int64
+	db.Model(&gptdomain.Receipt{}).Count(&receiptN)
+	if receiptN != 1 {
+		t.Fatalf("receipts=%d, want 1", receiptN)
+	}
+	var refundN int64
+	db.Model(&gptdomain.Task{}).Where("status = ?", gptdomain.StatusRefundPending).Count(&refundN)
+	if refundN != 0 {
+		t.Fatalf("refund_pending tasks=%d, want 0", refundN)
+	}
+
+	var erased gptdomain.Session
+	if err := db.Where("order_id = ?", parentID).First(&erased).Error; err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if erased.PayloadCiphertext != "" {
+		t.Fatalf("结局不明必须清零会话密文, payload=%q", erased.PayloadCiphertext)
+	}
+	if erased.EraseReason != gptdomain.EraseReasonManualReview {
+		t.Fatalf("erase_reason=%q, want %q", erased.EraseReason, gptdomain.EraseReasonManualReview)
+	}
+}

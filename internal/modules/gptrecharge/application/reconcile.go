@@ -187,7 +187,9 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 		}
 	}
 
-	// 过期租约：submitting 按未知请求处置，不恢复 queued、不重放建单。
+	// 过期租约：submitting 按未知请求冻结转人工，不恢复 queued、不重放建单、不退款、不回池；
+	// 凭据本体由 ResolveUnknown 按 manual_review 擦除。只扫租约（next_action_at）过期的
+	// submitting，不用只覆盖 processing/verification 的 ListStuckInFlight 判断建单租约。
 	afterID := uint(0)
 	for {
 		page, err := s.store.ListExpiredSubmitting(now, afterID, reconcilePageSize)

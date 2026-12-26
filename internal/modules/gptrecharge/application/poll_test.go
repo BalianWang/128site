@@ -995,7 +995,7 @@ func TestReviewS04RequeryConclusionDistinguishesMissingAndConflict(t *testing.T)
 // 任务状态 / 版本 / 代次不变，也不产生裁决事件。
 func TestRecordRefundDecisionRejectsIneligibleReason(t *testing.T) {
 	ineligible := []string{
-		"submit_upstream_error",
+		gptapplication.UnknownOutcomeReason,
 		"submit_attribution_mismatch",
 		"result_conflict",
 		"card_key_mismatch",

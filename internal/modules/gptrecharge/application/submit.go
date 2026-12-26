@@ -37,6 +37,10 @@ var (
 // submitLeaseTTL 领取后执行租约；到期未决按未知请求转人工，不恢复 queued。
 const submitLeaseTTL = 5 * time.Minute
 
+// UnknownOutcomeReason 结局不明（超时 / 无响应 / 5xx / 429 / 领取后崩溃 / 租约过期）的
+// 冻结原因：一律冻结转人工，不重发、不退款、不回池；后台按此原因检索待人工单量。
+const UnknownOutcomeReason = "upstream_unknown"
+
 // submitDeferDelay 领取前暂时失败的退避窗口。额度按滚动窗口发放，立刻重试没有意义；
 // 但也不能拖到分钟级补偿扫描才恢复——短授权窗口可能就此错过（缺陷 38）。
 const submitDeferDelay = 20 * time.Second
@@ -366,7 +370,7 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 
 	accepted, err := s.merchant.Create(ctx, input)
 	if err != nil {
-		s.handleCreateFailure(task, card, err, now)
+		s.handleCreateFailure(ctx, task, card, err, now)
 		return err
 	}
 	if accepted.UpstreamUUID == "" {
@@ -418,10 +422,10 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 
 // handleCreateFailure 按上游失败分类分流建单失败：
 //   - 明确失败：落安全证据、CAS 转 manual_review，并按六行规则保持预占或隔离；
-//   - 结果不明（超时 / 无响应 / 5xx / 未识别码）：走既有 T13 冻结路径，保持占用。
+//   - 结果不明（超时 / 无响应 / 5xx / 未识别码）：冻结转人工，保持占用并擦除凭据。
 //
 // 履约侧不产生 refund_pending、不自动换卡；卡的释放只能由订单结束事务按未耗证据独立判断。
-func (s *SubmitService) handleCreateFailure(task *gptdomain.Task, card gptcontract.ReservedCard, err error, now time.Time) {
+func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain.Task, card gptcontract.ReservedCard, err error, now time.Time) {
 	var failure *gptcontract.MerchantFailure
 	class := gptdomain.FailureUnknown
 	if errors.As(err, &failure) {
@@ -431,8 +435,10 @@ func (s *SubmitService) handleCreateFailure(task *gptdomain.Task, card gptcontra
 	alertDetail := truncate(gptcontract.SafeErrorDetail(err), 200)
 	if class == gptdomain.FailureUnknown {
 		// 结果不确定：不重放，按原请求留证转人工。留证与告警只写安全描述——上游原文可能
-		// 回显卡密或目标邮箱，绝不落库、不落日志（缺陷 28）。
-		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "submit_upstream_error", safeDetail, now)
+		// 回显卡密或目标邮箱，绝不落库、不落日志（缺陷 28）。凭据本体一并清零：人工后续
+		// 核查 / 补查都不需要会话凭据（设计 §7.4）。
+		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, UnknownOutcomeReason, safeDetail, now)
+		s.eraseUnknownSession(ctx, task)
 		s.alert("submit_unknown", task.ID, task.AttemptNo, alertDetail)
 		return
 	}
@@ -456,8 +462,8 @@ func (s *SubmitService) isolateReservedCard(task *gptdomain.Task, card gptcontra
 }
 
 // ResolveUnknown 把领取后崩溃、租约过期或结果不确定的任务转入人工核查；
-// 只按原代次核实，不恢复 queued、不重发建单。
-func (s *SubmitService) ResolveUnknown(_ context.Context, taskID uint, attempt uint64, reason string) error {
+// 只按原代次核实，不恢复 queued、不重发建单、不退款、不回池。
+func (s *SubmitService) ResolveUnknown(ctx context.Context, taskID uint, attempt uint64, reason string) error {
 	now := s.now()
 	task, err := s.store.GetTaskByID(taskID)
 	if err != nil {
@@ -472,19 +478,46 @@ func (s *SubmitService) ResolveUnknown(_ context.Context, taskID uint, attempt u
 	if task.Status != gptdomain.StatusSubmitting {
 		return ErrSubmitNotReady
 	}
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		reason = "unknown_attempt"
+	subReason := strings.TrimSpace(reason)
+	if subReason == "" {
+		subReason = "unknown_attempt"
 	}
-	marked, err := s.store.MarkManualReview(task.ID, task.Version, task.AttemptNo, reason, "", now)
+	marked, err := s.store.MarkManualReview(task.ID, task.Version, task.AttemptNo, UnknownOutcomeReason, subReason, now)
 	if err != nil {
 		return err
 	}
 	if !marked {
 		return ErrSubmitConflict
 	}
-	s.alert("submit_unknown_resolved", task.ID, task.AttemptNo, reason)
+	s.eraseUnknownSession(ctx, task)
+	s.alert("submit_unknown_resolved", task.ID, task.AttemptNo, subReason)
 	return nil
+}
+
+// eraseUnknownSession 结局不明时善后擦除绑定会话凭据本体：密文清零、erase_reason=manual_review。
+// 凭据本体不进人工留证——人工后续核查与补查都不需要凭据（设计 §7.4）。擦除是尽力而为：
+// 失败只告警，不回滚冻结事实；无绑定会话（legacy 授权路径）为 no-op。
+func (s *SubmitService) eraseUnknownSession(ctx context.Context, task *gptdomain.Task) {
+	if task == nil || task.ParentOrderID == nil {
+		return
+	}
+	session, err := s.store.GetSessionByOrderID(*task.ParentOrderID)
+	if err != nil {
+		s.alert("session_erase_failed", task.ID, task.AttemptNo, "unknown session lookup failed")
+		return
+	}
+	if session == nil {
+		return
+	}
+	if s.sessions != nil {
+		if err := s.sessions.EraseAfterSubmit(ctx, session.ID, gptdomain.EraseReasonManualReview); err != nil {
+			s.alert("session_erase_failed", task.ID, task.AttemptNo, "erase after unknown failed")
+		}
+		return
+	}
+	if _, err := s.store.EraseSessionByOrderID(*task.ParentOrderID, gptdomain.EraseReasonManualReview, s.now()); err != nil {
+		s.alert("session_erase_failed", task.ID, task.AttemptNo, "erase after unknown failed")
+	}
 }
 
 // RecordLateEvidence 登记旧代次迟到结果的脱敏证据并冻结任务；

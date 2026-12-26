@@ -2173,8 +2173,157 @@ func TestSubmitUnknownFailureKeepsUnknownFreeze(t *testing.T) {
 	if reloaded.Status != gptdomain.StatusManualReview {
 		t.Fatalf("status=%s, want manual_review", reloaded.Status)
 	}
-	if reloaded.Reason != "submit_upstream_error" {
-		t.Fatalf("reason=%q, want submit_upstream_error", reloaded.Reason)
+	if reloaded.Reason != gptapplication.UnknownOutcomeReason {
+		t.Fatalf("reason=%q, want %q", reloaded.Reason, gptapplication.UnknownOutcomeReason)
+	}
+	if reloaded.FrozenReason != gptapplication.UnknownOutcomeReason {
+		t.Fatalf("frozen_reason=%q, want %q", reloaded.FrozenReason, gptapplication.UnknownOutcomeReason)
+	}
+	assertNoRefundPending(db, t)
+}
+
+// ---- Task 13：结局不明 → 冻结转人工（不重发、不退款、不回池） ----
+
+// storeErasingSessionSource 在记录擦除调用的同时把密文写回真实仓储，便于测试断言 DB 终态。
+type storeErasingSessionSource struct {
+	inner *fakeSubmitSessionSource
+	db    *gorm.DB
+}
+
+func (s storeErasingSessionSource) LoadForSubmit(ctx context.Context, orderID uint) (gptcontract.Credential, uint, error) {
+	return s.inner.LoadForSubmit(ctx, orderID)
+}
+
+func (s storeErasingSessionSource) EraseAfterSubmit(_ context.Context, sessionID uint, reason string) error {
+	if err := s.inner.EraseAfterSubmit(context.Background(), sessionID, reason); err != nil {
+		return err
+	}
+	_, err := gptgormstore.New(s.db, testSubmitSecret).EraseSession(sessionID, reason, time.Now().UTC())
+	return err
+}
+
+// TestUnknownOutcomeFreezesWithoutRetry 结局不明（超时 / 无响应）：上游 Create 只外呼一次，
+// 任务冻结转人工，不再入队建单；会话凭据本体清零（erase_reason=manual_review），敏感原文不进告警。
+func TestUnknownOutcomeFreezesWithoutRetry(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	db := setupSubmitDB(t)
+	parentID, childID := uint(5401), uint(6401)
+	session := seedSubmitSession(t, db, parentID, now)
+
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: parentID, childID: childID, grant: false, target: false})
+
+	merchant := &fakeSubmitMerchant{err: errors.New("dial tcp: i/o timeout")}
+	gate := &fakeSubmitGate{enabled: true, slot: true}
+	cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 51, SKUID: 21, CardKey: "PLUS-cdk-51"}}
+	alerts := &fakeSubmitAlerts{}
+	queue := &fakeSubmitQueue{}
+	source := &fakeSubmitSessionSource{
+		cred: gptcontract.Credential{
+			Email:        "buyer@example.com",
+			AccountID:    "acct-51",
+			AccessToken:  "tok-secret",
+			SessionToken: "sess-secret",
+		},
+		sessionID: session.ID,
+	}
+	svc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+		Store:    gptgormstore.New(db, testSubmitSecret),
+		Merchant: merchant,
+		Gate:     gate,
+		Cards:    cards,
+		Alerts:   alerts,
+		Reader:   &fakeSubmitSnapshotReader{},
+		Queue:    queue,
+		Sessions: storeErasingSessionSource{inner: source, db: db},
+		Secret:   testSubmitSecret,
+		Now:      time.Now().UTC,
+	})
+
+	if err := svc.Submit(ctx, task.ID, 0); err == nil {
+		t.Fatalf("unknown outcome must surface upstream error")
+	}
+	if calls := merchant.calls(); calls != 1 {
+		t.Fatalf("结局不明不得二次外呼, Create calls=%d, want 1", calls)
+	}
+	for _, item := range queue.items() {
+		if item.Kind == "submit" {
+			t.Fatalf("结局不明不得重新入队建单: %+v", item)
+		}
+	}
+
+	reloaded := reloadSubmitTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", reloaded.Status)
+	}
+	if reloaded.FrozenReason != gptapplication.UnknownOutcomeReason {
+		t.Fatalf("frozen_reason=%q, want %q", reloaded.FrozenReason, gptapplication.UnknownOutcomeReason)
+	}
+
+	var erased gptdomain.Session
+	if err := db.First(&erased, session.ID).Error; err != nil {
+		t.Fatalf("reload session failed: %v", err)
+	}
+	if erased.PayloadCiphertext != "" {
+		t.Fatalf("结局不明必须清零会话密文, payload=%q", erased.PayloadCiphertext)
+	}
+	if erased.EraseReason != gptdomain.EraseReasonManualReview {
+		t.Fatalf("erase_reason=%q, want %q", erased.EraseReason, gptdomain.EraseReasonManualReview)
+	}
+	for _, detail := range alerts.detailTexts() {
+		if strings.Contains(detail, "tok-secret") || strings.Contains(detail, "sess-secret") {
+			t.Fatalf("敏感原文流入告警: %q", detail)
+		}
+	}
+}
+
+// TestUnknownOutcomeNoRefundNoCardRelease 结局不明：不新增收款行、不产生 refund_pending、
+// 预留卡保持本单预占（不隔离、不释放、不核销）。
+func TestUnknownOutcomeNoRefundNoCardRelease(t *testing.T) {
+	ctx := context.Background()
+	db := setupSubmitDB(t)
+	merchant := &fakeSubmitMerchant{err: &gptcontract.MerchantFailure{
+		Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonNon2xx,
+		HTTPStatus: 502, Code: 50201, Correlation: "corr-9",
+	}}
+	cards := &isolateRecordingCards{card: gptcontract.ReservedCard{CardID: 52, SKUID: 21, CardKey: "PLUS-cdk-52"}}
+	alerts := &fakeSubmitAlerts{}
+	svc := newSubmitService(db, merchant, &fakeSubmitGate{enabled: true, slot: true}, cards, alerts)
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1052, childID: 2052, grant: true, target: true})
+	before := countSubmitReceipts(db)
+
+	if err := svc.Submit(ctx, task.ID, 0); err == nil {
+		t.Fatalf("unknown failure must surface upstream error")
+	}
+	if calls := merchant.calls(); calls != 1 {
+		t.Fatalf("Create calls=%d, want 1", calls)
+	}
+	reloaded := reloadSubmitTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", reloaded.Status)
+	}
+	if reloaded.FrozenReason != gptapplication.UnknownOutcomeReason {
+		t.Fatalf("frozen_reason=%q, want %q", reloaded.FrozenReason, gptapplication.UnknownOutcomeReason)
+	}
+	if cards.isolatedCard != 0 || cards.isolatedChild != 0 {
+		t.Fatalf("结局不明不得隔离预留卡: isolated=%d/%d, child=%d", cards.isolatedCard, cards.isolatedChild, task.ChildOrderID)
+	}
+	if countSubmitReceipts(db) != before {
+		t.Fatalf("结局不明不得新增收款行")
 	}
 	assertNoRefundPending(db, t)
 }
