@@ -312,46 +312,11 @@ func TestRechargeWireThroughRealContainer(t *testing.T) {
 	}
 	assertNoPascalCase(t, summaryData)
 
-	// 4) preview-grant：body 带空 ref。任务仍是待付态，服务层在访问权复核处 fail-closed；
-	//    断言请求被正确解析到服务层（非形状绑定错误），且不是 500。
-	previewRec, _ := f.wireDo(t, &recs, owner, http.MethodPost, "/gpt-recharge/orders/"+orderNo+"/preview-grant",
-		`{"ref":""}`, nil)
-	require.NotEqual(t, 500, previewRec.bizCode, "preview-grant 不得 500: %s", previewRec.path)
-	require.Contains(t, []int{400, 403, 404}, previewRec.bizCode, "preview-grant 应为 4xx 拒绝: %s", previewRec.path)
-
-	// 5) preview-grant 完全空体（不带任何 JSON）：须有确定错误码，不能 500。
-	previewEmptyRec, _ := f.wireDo(t, &recs, owner, http.MethodPost, "/gpt-recharge/orders/"+orderNo+"/preview-grant", "", nil)
-	require.NotEqual(t, 500, previewEmptyRec.bizCode, "空体 preview-grant 不得 500: %s", previewEmptyRec.path)
-
-	// 6) confirm-grant：携带占位 challenge_id。待付态下 fail-closed，非 500。
-	confirmRec, _ := f.wireDo(t, &recs, owner, http.MethodPost, "/gpt-recharge/orders/"+orderNo+"/confirm-grant",
-		`{"challenge_id":"not-a-real-challenge"}`, nil)
-	require.NotEqual(t, 500, confirmRec.bizCode, "confirm-grant 不得 500: %s", confirmRec.path)
-
-	// 7) change-account：换一个未授权浏览器会话调用，断言 403 且任务行零副作用。
-	stranger := f.wireBrowser(t)
-	taskBefore := wireLoadTask(t, uint(orderID))
-	changeRec, _ := f.wireDo(t, &recs, stranger, http.MethodPost, "/gpt-recharge/orders/"+orderNo+"/change-account", `{}`, nil)
-	require.Equal(t, 403, changeRec.bizCode, "未授权换号应 403: %s", changeRec.path)
-	taskAfter := wireLoadTask(t, uint(orderID))
-	require.Equal(t, taskBefore.Version, taskAfter.Version, "未授权 Actor 不得改动任务 version")
-	require.Equal(t, taskBefore.UpdatedAt.Unix(), taskAfter.UpdatedAt.Unix(), "未授权 Actor 不得改动任务 updated_at")
-	// 越权路径必须在写任何东西之前就拒绝：挑战摘要、授权密文、提交代次、访问版本、
-	// 状态与预留卡都不得变化（否则越权请求能清掉他人的挑战/授权并推进代次）。
-	require.Equal(t, taskBefore.ChallengeDigest, taskAfter.ChallengeDigest, "未授权换号不得清/改挑战摘要")
-	require.Equal(t, taskBefore.GrantRefCiphertext, taskAfter.GrantRefCiphertext, "未授权换号不得清/改授权密文")
-	require.Equal(t, taskBefore.AttemptNo, taskAfter.AttemptNo, "未授权换号不得推进提交代次")
-	require.Equal(t, taskBefore.AccessVersion, taskAfter.AccessVersion, "未授权换号不得改动访问版本")
-	require.Equal(t, taskBefore.Status, taskAfter.Status, "未授权换号不得改动任务状态")
-	cardsBefore := wireReservedCardStatuses(t, taskBefore.ChildOrderID)
-	require.NotEmpty(t, cardsBefore, "夹具必须存在挂在子单上的预留卡，否则该断言无意义")
-	require.Equal(t, cardsBefore, wireReservedCardStatuses(t, taskAfter.ChildOrderID), "未授权换号不得改动预留卡")
-
 	// 8) 不存在的纯数字订单号：404/403，不泄露存在性。
 	unknownRec, _ := f.wireDo(t, &recs, owner, http.MethodGet, "/gpt-recharge/orders/99999999999999", "", nil)
 	require.Contains(t, []int{403, 404}, unknownRec.bizCode, "未知订单号应 404/403: %s", unknownRec.path)
 
-	// 9) 把任务夹具推进到等待授权并补一条归属实收：签发找回码与一次性挑战不访问上游商户，
+	// 9) 把任务夹具推进到等待授权并补一条归属实收：签发找回码不访问上游商户，
 	//    此处用真实 HTTP 路径验证其成功响应的序列化字节。该推进是测试夹具，不代表真实收款链路通过。
 	wirePromoteToAwaitingAuth(t, uint(orderID))
 
@@ -359,12 +324,6 @@ func TestRechargeWireThroughRealContainer(t *testing.T) {
 	require.Equal(t, 0, recoveryRec.bizCode, "持单会话签发找回码应成功: %s", recoveryRec.path)
 	recoveryCode, _ := recoveryData["recovery_code"].(string)
 	require.NotEmpty(t, recoveryCode, "data.recovery_code 非空")
-
-	challengeRec, challengeData := f.wireDo(t, &recs, owner, http.MethodPost, "/gpt-recharge/orders/"+orderNo+"/challenge", `{}`, nil)
-	require.Equal(t, 0, challengeRec.bizCode, "持单会话签发挑战应成功: %s", challengeRec.path)
-	challengeID, _ := challengeData["challenge_id"].(string)
-	require.NotEmpty(t, challengeID, "data.challenge_id 非空")
-	assertNoPascalCase(t, challengeData)
 
 	// 9.1) 阶段与支付态互相独立：夹具把任务推进到待授权（父单仍待付款），
 	//      摘要必须报 stage=awaiting_auth 且 payment_status=unpaid——旧实现把父单状态
@@ -391,15 +350,7 @@ func seedWireSKUID(t *testing.T) uint {
 	return sku.ID
 }
 
-// wireLoadTask 按父订单 ID 读取任务行，供零副作用断言。
-func wireLoadTask(t *testing.T, parentOrderID uint) gptdomain.Task {
-	t.Helper()
-	var task gptdomain.Task
-	require.NoError(t, gormdb.DB.Where("parent_order_id = ?", parentOrderID).First(&task).Error)
-	return task
-}
-
-// wirePromoteToAwaitingAuth 在夹具层把任务置为等待授权并补归属实收，使找回码 / 挑战两步可达。
+// wirePromoteToAwaitingAuth 在夹具层把任务置为等待授权并补归属实收，使找回码可达。
 func wirePromoteToAwaitingAuth(t *testing.T, parentOrderID uint) {
 	t.Helper()
 	now := time.Now().UTC()
@@ -422,17 +373,4 @@ func wirePromoteToAwaitingAuth(t *testing.T, parentOrderID uint) {
 		UpdatedAt:          now,
 	}
 	require.NoError(t, gormdb.DB.Create(&receipt).Error)
-}
-
-// wireReservedCardStatuses 返回该子单名下预留卡的 "id:status" 列表，用于断言越权请求
-// 未改动预留卡（既不核销也不释放）。
-func wireReservedCardStatuses(t *testing.T, childOrderID uint) []string {
-	t.Helper()
-	var cards []cardsecretdomain.Secret
-	require.NoError(t, gormdb.DB.Where("order_id = ?", childOrderID).Order("id").Find(&cards).Error)
-	out := make([]string, 0, len(cards))
-	for _, card := range cards {
-		out = append(out, fmt.Sprintf("%d:%s", card.ID, card.Status))
-	}
-	return out
 }

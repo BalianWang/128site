@@ -162,10 +162,6 @@ type flowMerchant struct {
 	err          error
 }
 
-func (f *flowMerchant) VerifyGrant(context.Context, string) (gptcontract.Grant, error) {
-	return gptcontract.Grant{}, gptcontract.ErrMerchantGrantNotConfigured
-}
-
 func (f *flowMerchant) Create(_ context.Context, _ gptcontract.CreateInput) (gptcontract.Accepted, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
