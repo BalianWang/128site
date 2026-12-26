@@ -2,6 +2,9 @@ package application_test
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -45,7 +48,7 @@ func setupSubmitDB(t *testing.T) *gorm.DB {
 	}
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
-	if err := db.AutoMigrate(&gptdomain.Task{}, &gptdomain.Receipt{}, &gptdomain.Event{}); err != nil {
+	if err := db.AutoMigrate(&gptdomain.Task{}, &gptdomain.Receipt{}, &gptdomain.Event{}, &gptdomain.Session{}); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
 	}
 	return db
@@ -105,6 +108,12 @@ func (f *fakeSubmitMerchant) calls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.createN
+}
+
+func (f *fakeSubmitMerchant) last() gptcontract.CreateInput {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastInput
 }
 
 type fakeSubmitGate struct {
@@ -1793,5 +1802,240 @@ func TestReviewS02ExpiryReleasesClaimBackToAwaitingAuth(t *testing.T) {
 	}
 	if events != 1 {
 		t.Fatalf("release must record exactly one requeue_authorization event, got %d", events)
+	}
+}
+
+// ---- 会话链路提交（Task 11）----
+
+// expectedIdempotencyKey 复算提交侧派生口径，用于锁定幂等键公式与稳定性。
+// 口径：hex(HMAC-SHA256(key=sha256(indexSecret+"|idempotency"),
+// msg=tenantID+"|"+orderID+"|"+attemptNo))，64 字符。
+func expectedIdempotencyKey(tenantID string, orderID uint, attemptNo int, indexSecret string) string {
+	sum := sha256.Sum256([]byte(indexSecret + "|idempotency"))
+	mac := hmac.New(sha256.New, sum[:])
+	fmt.Fprintf(mac, "%s|%d|%d", tenantID, orderID, attemptNo)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// fakeSubmitSessionErase 记录一次擦除调用。
+type fakeSubmitSessionErase struct {
+	id     uint
+	reason string
+}
+
+// fakeSubmitSessionSource 记录会话端口调用：LoadForSubmit 返回夹具凭据，EraseAfterSubmit 记录擦除。
+type fakeSubmitSessionSource struct {
+	mu         sync.Mutex
+	cred       gptcontract.Credential
+	sessionID  uint
+	loadErr    error
+	loadOrder  uint
+	eraseCalls []fakeSubmitSessionErase
+}
+
+func (f *fakeSubmitSessionSource) LoadForSubmit(_ context.Context, orderID uint) (gptcontract.Credential, uint, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.loadOrder = orderID
+	return f.cred, f.sessionID, f.loadErr
+}
+
+func (f *fakeSubmitSessionSource) EraseAfterSubmit(_ context.Context, sessionID uint, reason string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.eraseCalls = append(f.eraseCalls, fakeSubmitSessionErase{id: sessionID, reason: reason})
+	return nil
+}
+
+func (f *fakeSubmitSessionSource) erase() []fakeSubmitSessionErase {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeSubmitSessionErase(nil), f.eraseCalls...)
+}
+
+// seedSubmitSession 造一条绑定订单、仍 attached 且未过期的会话行。
+func seedSubmitSession(t *testing.T, db *gorm.DB, orderID uint, now time.Time) *gptdomain.Session {
+	t.Helper()
+	session := &gptdomain.Session{
+		TenantID:          "main.example.test",
+		RefDigest:         "digest-sess-1",
+		BrowserDigest:     "digest-A",
+		PayloadCiphertext: "cipher-dummy",
+		EmailIndex:        "email-index-sess-1",
+		State:             gptdomain.SessionAttached,
+		OrderID:           &orderID,
+		ExpiresAt:         now.Add(20 * time.Minute),
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := gptgormstore.New(db, testSubmitSecret).CreateSession(session); err != nil {
+		t.Fatalf("seed session failed: %v", err)
+	}
+	return session
+}
+
+func newSubmitServiceWithSessions(db *gorm.DB, m gptcontract.Merchant, gate gptcontract.SubmitGate, cards gptcontract.RechargeCardSource, alerts gptcontract.AlertSink, sessions gptcontract.SessionCredentialSource) *gptapplication.SubmitService {
+	return gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+		Store:    gptgormstore.New(db, testSubmitSecret),
+		Merchant: m,
+		Gate:     gate,
+		Cards:    cards,
+		Alerts:   alerts,
+		Reader:   &fakeSubmitSnapshotReader{},
+		Sessions: sessions,
+		Secret:   testSubmitSecret,
+		Now:      time.Now().UTC,
+	})
+}
+
+// TestIdempotencyKeyIsStablePerAttempt 锁定派生口径：同 (tenant, order, attempt) 稳定，
+// attempt+1 变化，长度 64；旧 HMAC(taskID|attemptNo) 不再使用。
+func TestIdempotencyKeyIsStablePerAttempt(t *testing.T) {
+	ctx := context.Background()
+	db := setupSubmitDB(t)
+	merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-KEY-1", OrderType: "card_key", PlanType: "plus"}}
+	gate := &fakeSubmitGate{enabled: true, slot: true}
+	cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: "PLUS-key-1"}}
+	svc := newSubmitService(db, merchant, gate, cards, nil)
+
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1001, childID: 2001, grant: true, target: true})
+	if err := svc.Submit(ctx, task.ID, 0); err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+	reloaded := reloadSubmitTask(t, db, task.ID)
+	want := expectedIdempotencyKey("main.example.test", 1001, 0, testSubmitSecret)
+	if reloaded.IdempotencyKey == nil || *reloaded.IdempotencyKey != want {
+		t.Fatalf("idempotencyKey=%v, want %s", reloaded.IdempotencyKey, want)
+	}
+	if len(*reloaded.IdempotencyKey) != 64 {
+		t.Fatalf("idempotencyKey length=%d, want 64", len(*reloaded.IdempotencyKey))
+	}
+
+	// attempt+1：派生键必须变化。
+	task2 := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 1, parentID: 1002, childID: 2002, grant: true, target: true})
+	merchant.accepted.UpstreamUUID = "UP-KEY-2"
+	if err := svc.Submit(ctx, task2.ID, 1); err != nil {
+		t.Fatalf("submit 2 failed: %v", err)
+	}
+	reloaded2 := reloadSubmitTask(t, db, task2.ID)
+	want2 := expectedIdempotencyKey("main.example.test", 1002, 1, testSubmitSecret)
+	if reloaded2.IdempotencyKey == nil || *reloaded2.IdempotencyKey != want2 {
+		t.Fatalf("idempotencyKey2=%v, want %s", reloaded2.IdempotencyKey, want2)
+	}
+	if *reloaded2.IdempotencyKey == *reloaded.IdempotencyKey {
+		t.Fatalf("attempt+1 派生键必须变化: %s", *reloaded2.IdempotencyKey)
+	}
+}
+
+// TestSubmitSessionPathCarriesCredentialAndErasesConsumed 会话链路：凭据只出现在上游请求体，
+// 受理明确结局后擦除一次（consumed）；敏感原文不得流入告警。
+func TestSubmitSessionPathCarriesCredentialAndErasesConsumed(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	db := setupSubmitDB(t)
+	parentID, childID := uint(5301), uint(6301)
+	session := seedSubmitSession(t, db, parentID, now)
+
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: parentID, childID: childID, grant: false, target: false})
+
+	merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-sess-1", OrderType: "card_key", PlanType: "plus"}}
+	gate := &fakeSubmitGate{enabled: true, slot: true}
+	cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardKey: "PLUS-cdk-9"}}
+	alerts := &fakeSubmitAlerts{}
+	source := &fakeSubmitSessionSource{
+		cred: gptcontract.Credential{
+			Email:        "buyer@example.com",
+			AccountID:    "acct-9",
+			AccessToken:  "tok-secret",
+			SessionToken: "sess-secret",
+		},
+		sessionID: session.ID,
+	}
+	svc := newSubmitServiceWithSessions(db, merchant, gate, cards, alerts, source)
+
+	if err := svc.Submit(ctx, task.ID, 0); err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+	if source.loadOrder != parentID {
+		t.Fatalf("LoadForSubmit order=%d, want %d", source.loadOrder, parentID)
+	}
+
+	in := merchant.last()
+	if in.AccessToken != "tok-secret" || in.SessionToken != "sess-secret" {
+		t.Fatalf("会话凭据必须进 CreateInput: %+v", in)
+	}
+	if in.Email != "buyer@example.com" || in.AccountID != "acct-9" {
+		t.Fatalf("会话目标必须进 CreateInput: %+v", in)
+	}
+
+	erase := source.erase()
+	if len(erase) != 1 {
+		t.Fatalf("erase calls=%d, want 1", len(erase))
+	}
+	if erase[0].id != session.ID || erase[0].reason != gptdomain.EraseReasonConsumed {
+		t.Fatalf("erase=%+v, want id=%d reason=%s", erase, session.ID, gptdomain.EraseReasonConsumed)
+	}
+
+	reloaded := reloadSubmitTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusProcessing {
+		t.Fatalf("status=%s, want processing", reloaded.Status)
+	}
+	for _, detail := range alerts.detailTexts() {
+		if strings.Contains(detail, "tok-secret") || strings.Contains(detail, "sess-secret") {
+			t.Fatalf("敏感原文流入告警: %q", detail)
+		}
+	}
+}
+
+// TestSubmitSessionPathFailClosedWithoutSource 会话链路未装配凭据端口时 fail-closed：
+// 明确报错、不领取、不打上游、任务保持 queued。
+func TestSubmitSessionPathFailClosedWithoutSource(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	db := setupSubmitDB(t)
+	parentID, childID := uint(5302), uint(6302)
+	seedSubmitSession(t, db, parentID, now)
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: parentID, childID: childID, grant: false, target: false})
+
+	merchant := &fakeSubmitMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-nosrc", OrderType: "card_key", PlanType: "plus"}}
+	svc := newSubmitService(db, merchant, &fakeSubmitGate{enabled: true, slot: true}, &fakeSubmitCards{}, nil)
+
+	if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptapplication.ErrSubmitSessionSourceMissing) {
+		t.Fatalf("err=%v, want ErrSubmitSessionSourceMissing", err)
+	}
+	if merchant.calls() != 0 {
+		t.Fatalf("未注入凭据端口时不得打上游, calls=%d", merchant.calls())
+	}
+	reloaded := reloadSubmitTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusQueued {
+		t.Fatalf("status=%s, want queued", reloaded.Status)
 	}
 }

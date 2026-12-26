@@ -21,7 +21,7 @@ func setupAttemptDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open sqlite failed: %v", err)
 	}
-	if err := db.AutoMigrate(&gptdomain.Task{}, &gptdomain.Receipt{}, &gptdomain.Event{}); err != nil {
+	if err := db.AutoMigrate(&gptdomain.Task{}, &gptdomain.Receipt{}, &gptdomain.Event{}, &gptdomain.Session{}); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
 	}
 	return db
@@ -557,4 +557,56 @@ func TestReviewS02ReleaseExpiredGrantCASMatrix(t *testing.T) {
 			t.Fatalf("bound row must be untouched: %+v", got)
 		}
 	})
+}
+
+// TestClaimSubmitAcceptsSessionBoundTask 会话链路任务不带 legacy grant 三字段（引用 / 目标 /
+// 有效期），领取 CAS 必须仍能命中（I1：会话路径 queued 任务既领得到，补偿扫描也补得发）。
+func TestClaimSubmitAcceptsSessionBoundTask(t *testing.T) {
+	now := time.Now().UTC()
+	db := setupAttemptDB(t)
+	store := gptgormstore.New(db, attemptTestSecret)
+
+	parentID := uint(3301)
+	session := gptdomain.Session{
+		TenantID:          "main.example.test",
+		RefDigest:         "digest-sess-claim",
+		BrowserDigest:     "digest-A",
+		PayloadCiphertext: "cipher-dummy",
+		EmailIndex:        "email-index-claim",
+		State:             gptdomain.SessionAttached,
+		OrderID:           &parentID,
+		ExpiresAt:         now.Add(10 * time.Minute),
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := db.Create(&session).Error; err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	task := gptdomain.Task{
+		TenantID:      "main.example.test",
+		ParentOrderID: &parentID,
+		ChildOrderID:  3302,
+		RequestKey:    "req-attempt-sess-1",
+		Status:        gptdomain.StatusQueued,
+		AttemptNo:     0,
+		Version:       0,
+		BrowserDigest: "digest-A",
+		Contact:       "buyer@example.com",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := db.Create(&task).Error; err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+
+	leaseAt := now.Add(5 * time.Minute)
+	ok, err := store.ClaimSubmit(task.ID, 0, 0, "idem-sess-1", leaseAt, now)
+	if err != nil || !ok {
+		t.Fatalf("session-bound queued task must be claimable, ok=%v err=%v", ok, err)
+	}
+	reloaded := reloadAttemptTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusSubmitting {
+		t.Fatalf("status=%s, want submitting", reloaded.Status)
+	}
 }

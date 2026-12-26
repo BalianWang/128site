@@ -782,3 +782,92 @@ func TestReconcileSkipsErasedSessions(t *testing.T) {
 		t.Fatalf("swept=%v, want only due session %d", swept, due.ID)
 	}
 }
+
+// recordingSubmitCoordinator 记录补偿扫描发出的建单投递任务 ID。
+type recordingSubmitCoordinator struct {
+	mu        sync.Mutex
+	submitIDs []uint
+}
+
+func (f *recordingSubmitCoordinator) EnqueueSubmit(id uint, _ int, _ time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.submitIDs = append(f.submitIDs, id)
+	return nil
+}
+func (f *recordingSubmitCoordinator) EnqueueQuery(uint, int, time.Duration) error { return nil }
+func (f *recordingSubmitCoordinator) EnqueueReconcile() error                     { return nil }
+func (f *recordingSubmitCoordinator) SubmissionAllowed() bool                     { return true }
+func (f *recordingSubmitCoordinator) TakeMerchantSlot(context.Context, string) (bool, error) {
+	return true, nil
+}
+func (f *recordingSubmitCoordinator) ReleaseMerchantSlot(context.Context) {}
+func (f *recordingSubmitCoordinator) MarkAlive(context.Context) error     { return nil }
+func (f *recordingSubmitCoordinator) LastAlive(context.Context) (time.Time, error) {
+	return time.Now().UTC(), nil
+}
+func (f *recordingSubmitCoordinator) QueueEnabled() bool { return true }
+func (f *recordingSubmitCoordinator) RateLimiterAvailable(context.Context) (bool, error) {
+	return true, nil
+}
+
+func (f *recordingSubmitCoordinator) submitted() []uint {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]uint(nil), f.submitIDs...)
+}
+
+// TestReconcileResendsSessionBoundQueuedTask 守住 I1：付款后入队失败而留在 queued 的
+// 会话链路任务（无 legacy grant 三字段），补偿扫描 ListDueQueued 仍能列出并补发建单投递。
+func TestReconcileResendsSessionBoundQueuedTask(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	db := setupExpiredOrdersDB(t)
+	store := gptgormstore.New(db, "expired-scope-secret")
+
+	parentID := uint(4401)
+	seedRechargeSession(t, db, seedRechargeSessionSpec{
+		tenant:     "main.example.test",
+		refDigest:  "digest-sess-resend",
+		state:      gptdomain.SessionAttached,
+		expiresAt:  now.Add(20 * time.Minute),
+		orderID:    &parentID,
+		keepCipher: true,
+	})
+
+	task := &gptdomain.Task{
+		TenantID:      "main.example.test",
+		ParentOrderID: &parentID,
+		ChildOrderID:  4402,
+		RequestKey:    "RK-RESEND-1",
+		Status:        gptdomain.StatusQueued,
+		AttemptNo:     0,
+		Version:       0,
+		BrowserDigest: "digest-A",
+		Contact:       "buyer@example.com",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := db.Create(task).Error; err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+
+	coord := &recordingSubmitCoordinator{}
+	svc := NewReconcileService(ReconcileOptions{
+		Store:          store,
+		Coordinator:    coord,
+		Alerts:         &fakeExpiredAlerts{},
+		AuthCapability: fakeExpiredAuthCapability{ready: true},
+	})
+	if err := svc.Reconcile(ctx, now); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	got := coord.submitted()
+	for _, id := range got {
+		if id == task.ID {
+			return
+		}
+	}
+	t.Fatalf("补偿扫描必须补发会话链路 queued 任务, submitted=%v task=%d", got, task.ID)
+}

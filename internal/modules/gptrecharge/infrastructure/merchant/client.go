@@ -90,6 +90,13 @@ func (c *Client) Create(ctx context.Context, input gptcontract.CreateInput) (gpt
 		"user":    map[string]string{"email": strings.TrimSpace(input.Email)},
 		"account": map[string]string{"id": strings.TrimSpace(input.AccountID)},
 	}
+	// 会话凭据只在本调用栈内组装；空值不写进请求体（legacy 授权路径不带会话字段）。
+	if accessToken := strings.TrimSpace(input.AccessToken); accessToken != "" {
+		token["accessToken"] = accessToken
+	}
+	if sessionToken := strings.TrimSpace(input.SessionToken); sessionToken != "" {
+		token["sessionToken"] = sessionToken
+	}
 	// 首发仅 card_key：不提交地区、planType、银行卡等直充字段。
 	payload := map[string]any{
 		"orderType": "card_key",

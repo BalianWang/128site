@@ -113,7 +113,8 @@ type submitEnqueue struct {
 }
 
 // enqueueAfterCommit 在归属事务提交后投递建单任务（delay 0）。投递失败只告警：
-// 任务已是 queued，周期补偿扫描按 due 条件仍会补发，不产生"queued 但永不提交"的静默卡死。
+// 任务已是 queued，周期补偿扫描的 ListDueQueued 会把会话链路任务一并列出并补发建单；
+// 会话可用性由提交前闸门与领取后复核拦截，不产生"queued 但永不提交"的静默卡死。
 func (s *Service) enqueueAfterCommit(enqueue *submitEnqueue) {
 	if enqueue == nil || enqueue.taskID == 0 || s.queue == nil {
 		return

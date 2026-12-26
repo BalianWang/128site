@@ -990,3 +990,64 @@ func TestClientAuthorizationContractNotReady(t *testing.T) {
 		t.Fatalf("err=%v, want ErrMerchantGrantNotConfigured（拒绝伪授权桩必须保留）", err)
 	}
 }
+
+// TestCreateSendsAccessAndSessionToken 守住会话路径建单字段口径：上游请求体必须携带
+// token.accessToken / token.sessionToken / token.user.email / token.account.id，
+// orderType 与 cardKey 保持 card_key 模式；Idempotency-Key 走请求头。
+func TestCreateSendsAccessAndSessionToken(t *testing.T) {
+	ctx := context.Background()
+	var captured map[string]any
+	var idemHeader string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		idemHeader = r.Header.Get("Idempotency-Key")
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &captured)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"code":0,"message":"success","data":{"order_no":"UP-token-1","card_key":"PLUS-1","order_type":"card_key"}}`))
+	}))
+	defer srv.Close()
+
+	client := newTestMerchantClient(t, srv.URL)
+	accepted, err := client.Create(ctx, gptcontract.CreateInput{
+		IdempotencyKey: "abc123",
+		CardKey:        "PLUS-1",
+		Email:          "buyer@example.com",
+		AccountID:      "acct-9",
+		AccessToken:    "tok-secret",
+		SessionToken:   "sess-secret",
+	})
+	if err != nil {
+		t.Fatalf("create failed: %v", err)
+	}
+	if accepted.UpstreamUUID != "UP-token-1" {
+		t.Fatalf("unexpected upstream uuid: %+v", accepted)
+	}
+	if idemHeader != "abc123" {
+		t.Fatalf("Idempotency-Key header = %q, want %q", idemHeader, "abc123")
+	}
+	if captured["orderType"] != "card_key" {
+		t.Fatalf("orderType = %v, want card_key", captured["orderType"])
+	}
+	if captured["cardKey"] != "PLUS-1" {
+		t.Fatalf("cardKey = %v, want PLUS-1", captured["cardKey"])
+	}
+	token, _ := captured["token"].(map[string]any)
+	if token == nil {
+		t.Fatal("token object missing")
+	}
+	if token["accessToken"] != "tok-secret" {
+		t.Fatalf("token.accessToken = %v, want tok-secret", token["accessToken"])
+	}
+	if token["sessionToken"] != "sess-secret" {
+		t.Fatalf("token.sessionToken = %v, want sess-secret", token["sessionToken"])
+	}
+	user, _ := token["user"].(map[string]any)
+	if user["email"] != "buyer@example.com" {
+		t.Fatalf("token.user.email = %v, want buyer@example.com", user["email"])
+	}
+	account, _ := token["account"].(map[string]any)
+	if account["id"] != "acct-9" {
+		t.Fatalf("token.account.id = %v, want acct-9", account["id"])
+	}
+}

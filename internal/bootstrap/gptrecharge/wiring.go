@@ -137,6 +137,7 @@ func Assemble(c *container.Container) error {
 		Cards:       cards,
 		Alerts:      alerts,
 		Reader:      reader,
+		Sessions:    sessionSvc,
 		AESSecret:   cfg.AESSecret,
 		IndexSecret: cfg.ContactIndexSecret,
 	})

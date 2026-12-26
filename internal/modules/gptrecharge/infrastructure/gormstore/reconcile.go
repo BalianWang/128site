@@ -151,10 +151,12 @@ func (s *Store) LatestRequeryEvidence(taskID uint) (*gptdomain.Event, error) {
 }
 
 // ListDueQueued 列出到期可提交的排队任务（next_action_at 为空或已到期），按主键升序、afterID 之后分页。
-// 授权已过期或已冻结的任务不参与排队，减少无效扫描。
+// legacy 授权已过期的任务不参与排队；会话链路任务无 legacy grant 字段（grant_expires_at 为
+// NULL），不被该过滤排除——其可用性由领取 CAS 与提交前闸门复核。已冻结任务同样不参与排队。
 func (s *Store) ListDueQueued(now time.Time, afterID uint, limit int) ([]*gptdomain.Task, error) {
 	var tasks []*gptdomain.Task
-	err := s.db.Where("deleted_at IS NULL AND id > ? AND status = ? AND frozen_reason = ? AND grant_expires_at IS NOT NULL AND grant_expires_at > ? AND (next_action_at IS NULL OR next_action_at <= ?)",
+	err := s.db.Where("deleted_at IS NULL AND id > ? AND status = ? AND frozen_reason = ? "+
+		"AND (grant_expires_at IS NULL OR grant_expires_at > ?) AND (next_action_at IS NULL OR next_action_at <= ?)",
 		afterID, string(gptdomain.StatusQueued), "", now, now).
 		Order("id ASC").Limit(limit).Find(&tasks).Error
 	return tasks, err

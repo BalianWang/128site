@@ -48,13 +48,17 @@ func (s *Store) ClaimSubmit(id uint, expectedVersion uint64, attemptNo int, idem
 			return err
 		}
 
-		// 授权有效性必须与领取在同一条 CAS 里复核（缺陷 N08）：应用层在取额度、读卡、
-		// 等数据库锁之前读过一次授权，从那次判断到这里可能已经跨过授权过期点；过期授权
-		// 仍被领取就会拿它去外发。有效期、授权引用与目标账号缺失一律不许领取。
+		// 事实有效性必须与领取在同一条 CAS 里复核（缺陷 N08）：应用层在取额度、读卡、
+		// 等数据库锁之前读过一次事实，从那次判断到这里可能已经跨过有效期；过期事实仍被
+		// 领取就会拿它去外发。两条链路二选一：legacy 授权要求引用 / 目标 / 有效期齐备；
+		// 会话链路任务不带 legacy grant 字段（引用 / 目标 / 目标邮箱均空），其会话可用性
+		// 由提交前闸门与领取后的复核拦截。
 		result := tx.Model(&gptdomain.Task{}).
 			Where("id = ? AND version = ? AND attempt_no = ? AND status = ? AND frozen_reason = ? "+
-				"AND upstream_uuid IS NULL AND grant_expires_at IS NOT NULL AND grant_expires_at > ? "+
-				"AND grant_ref_ciphertext <> '' AND target_account_id IS NOT NULL AND deleted_at IS NULL",
+				"AND upstream_uuid IS NULL AND deleted_at IS NULL AND ( "+
+				"  (grant_expires_at IS NOT NULL AND grant_expires_at > ? AND grant_ref_ciphertext <> '' AND target_account_id IS NOT NULL) "+
+				"  OR (grant_ref_ciphertext = '' AND target_account_id IS NULL AND target_email_ciphertext = '') "+
+				")",
 				id, expectedVersion, attemptNo, string(gptdomain.StatusQueued), "", now).
 			Updates(map[string]any{
 				"status":          string(gptdomain.StatusSubmitting),

@@ -238,12 +238,16 @@ func (g Grant) Valid(now time.Time, expectedDigest string) error {
 
 // CreateInput 创建上游充值订单输入。首发仅 card_key 模式，
 // 不含地区、planType、银行卡等直充字段。
+// AccessToken / SessionToken 为会话路径凭据明文，只在提交上游调用栈内存在：
+// 不进日志、错误串、事件与持久化存储；legacy 授权路径留空。
 type CreateInput struct {
 	MerchantID     string
 	IdempotencyKey string
 	CardKey        string
 	Email          string
 	AccountID      string
+	AccessToken    string
+	SessionToken   string
 }
 
 // Accepted 是上游受理回执；受理只代表已建单，最终结果以查询为准。

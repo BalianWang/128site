@@ -29,6 +29,9 @@ var (
 	ErrStaleAttempt = errors.New("recharge stale attempt")
 	// ErrSubmitInvalid 授权、卡、实收等前置事实不满足。
 	ErrSubmitInvalid = errors.New("recharge submit invalid")
+	// ErrSubmitSessionSourceMissing 会话路径任务未装配凭据端口；fail-closed，
+	// 不得 panic、不得用空凭据提交上游。
+	ErrSubmitSessionSourceMissing = errors.New("recharge submit session source missing")
 )
 
 // submitLeaseTTL 领取后执行租约；到期未决按未知请求转人工，不恢复 queued。
@@ -48,8 +51,9 @@ type SubmitOptions struct {
 	Reader   gptcontract.OrderSnapshotReader
 	// Queue 查询任务入队端口；缺省时受理后只靠周期补偿扫描查询。
 	Queue gptcontract.RechargeTaskQueue
-	// AESSecret 联系方式解密主密钥；IndexSecret 联系索引 HMAC 密钥。
-	// 二者必须相互独立；Secret 为单密钥遗留兼容入口。
+	// Sessions 会话凭据端口；会话路径任务必填。未注入时会话路径 fail-closed，
+	// legacy 授权路径不消费本端口。
+	Sessions    gptcontract.SessionCredentialSource
 	AESSecret   string
 	IndexSecret string
 	Secret      string
@@ -59,16 +63,17 @@ type SubmitOptions struct {
 // SubmitService 编排排队任务的上游建单领取、受理留证与不确定结果隔离。
 // 事务内不访问上游；建单外呼在领取事务之后，受理回执在独立事务内落库。
 type SubmitService struct {
-	store    gptcontract.Store
-	merchant gptcontract.Merchant
-	gate     gptcontract.SubmitGate
-	cards    gptcontract.RechargeCardSource
-	alerts   gptcontract.AlertSink
-	reader   gptcontract.OrderSnapshotReader
-	queue    gptcontract.RechargeTaskQueue
-	now      func() time.Time
-	aesKey   []byte
-	indexKey []byte
+	store       gptcontract.Store
+	merchant    gptcontract.Merchant
+	gate        gptcontract.SubmitGate
+	cards       gptcontract.RechargeCardSource
+	alerts      gptcontract.AlertSink
+	reader      gptcontract.OrderSnapshotReader
+	queue       gptcontract.RechargeTaskQueue
+	sessions    gptcontract.SessionCredentialSource
+	now         func() time.Time
+	aesKey      []byte
+	indexSecret string
 }
 
 // NewSubmitService 构造提交编排服务；AESSecret 派生联系方式解密主密钥，
@@ -82,18 +87,18 @@ func NewSubmitService(opts SubmitOptions) *SubmitService {
 	}
 	aesSecret := strings.TrimSpace(firstNonEmpty(opts.AESSecret, opts.Secret))
 	indexSecret := strings.TrimSpace(firstNonEmpty(opts.IndexSecret, opts.Secret))
-	sum := sha256.Sum256([]byte(indexSecret + "|contact-index"))
 	return &SubmitService{
-		store:    opts.Store,
-		merchant: opts.Merchant,
-		gate:     opts.Gate,
-		cards:    opts.Cards,
-		alerts:   opts.Alerts,
-		reader:   opts.Reader,
-		queue:    opts.Queue,
-		now:      now,
-		aesKey:   crypto.DeriveKey(aesSecret),
-		indexKey: sum[:],
+		store:       opts.Store,
+		merchant:    opts.Merchant,
+		gate:        opts.Gate,
+		cards:       opts.Cards,
+		alerts:      opts.Alerts,
+		reader:      opts.Reader,
+		queue:       opts.Queue,
+		sessions:    opts.Sessions,
+		now:         now,
+		aesKey:      crypto.DeriveKey(aesSecret),
+		indexSecret: indexSecret,
 	}
 }
 
@@ -123,6 +128,63 @@ func authorizationGap(task *gptdomain.Task, now time.Time) string {
 		return "grant_expired"
 	}
 	return ""
+}
+
+// lookupSession 返回订单绑定的会话行；查询错误通过第二个返回值上抛，行缺失返回 nil。
+func (s *SubmitService) lookupSession(task *gptdomain.Task) (*gptdomain.Session, error) {
+	if task.ParentOrderID == nil {
+		return nil, nil
+	}
+	return s.store.GetSessionByOrderID(*task.ParentOrderID)
+}
+
+// boundSession 返回任务绑定的会话行；无绑定、查询失败或行缺失时返回 nil。
+// 链路归属以"订单是否绑定会话"为准：有绑定行走会话链路，否则走 legacy 授权链路。
+func (s *SubmitService) boundSession(task *gptdomain.Task) *gptdomain.Session {
+	session, err := s.lookupSession(task)
+	if err != nil {
+		return nil
+	}
+	return session
+}
+
+// availabilityGap 按链路复核提交前事实；返回空串表示可领取。
+// legacy 链路复核授权引用 / 目标 / 有效期；会话链路复核绑定会话仍 attached 且未过期。
+// 返回的原因标签均为受控码，不含会话原文与上游回显。
+func (s *SubmitService) availabilityGap(task *gptdomain.Task, now time.Time) string {
+	session, err := s.lookupSession(task)
+	if err != nil {
+		return "session_lookup_error"
+	}
+	if session != nil {
+		if s.sessions == nil {
+			return "session_source_missing"
+		}
+		if session.State != gptdomain.SessionAttached {
+			return "session_unavailable"
+		}
+		if !session.ExpiresAt.After(now) {
+			return "session_expired"
+		}
+		return ""
+	}
+	return authorizationGap(task, now)
+}
+
+// guardAvailability 提交前事实闸门：不可用时按原因分流——端口缺失 / 读取失败 fail-closed，
+// 其余事实受控退回待授权并推进代次。返回 nil 表示可继续领取。
+func (s *SubmitService) guardAvailability(task *gptdomain.Task, now time.Time) error {
+	reason := s.availabilityGap(task, now)
+	if reason == "" {
+		return nil
+	}
+	switch reason {
+	case "session_source_missing":
+		return ErrSubmitSessionSourceMissing
+	case "session_lookup_error":
+		return ErrSubmitInvalid
+	}
+	return s.requeueAuthorization(task, reason, now)
 }
 
 // deferPreClaim 记录"领取前暂时失败"：只把下次动作时间推后，任务保持排队、版本与状态
@@ -217,11 +279,11 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	if task.ParentOrderID == nil {
 		return ErrSubmitInvalid
 	}
-	// 授权链路不完整（目标被清空 / 授权引用被清空 / 授权过期）：多数来自找回转移或安全换号，
-	// 受控退回待授权并推进代次，让买家重新授权；否则任务会永远停在 queued 被反复重试，
-	// 自动推进彻底停摆（缺陷 07）。
-	if reason := authorizationGap(task, now); reason != "" {
-		return s.requeueAuthorization(task, reason, now)
+	// 授权 / 会话链路不完整（目标被清空 / 授权引用被清空 / 授权过期，或会话缺失 / 过期）：
+	// 多数来自找回转移、安全换号或会话 TTL 到期，受控退回待授权并推进代次，让买家重新
+	// 授权 / 补交；否则任务会永远停在 queued 被反复重试，自动推进彻底停摆（缺陷 07）。
+	if err := s.guardAvailability(task, now); err != nil {
+		return err
 	}
 	if err := s.requireAttributed(*task.ParentOrderID); err != nil {
 		return err
@@ -239,17 +301,17 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		return ErrSubmitInvalid
 	}
 
-	// 取额度与读卡都是真实 I/O，可能就此跨过授权过期点（第三轮复核 R02 / 缺陷 N08
-	// 残留）。授权有效性必须与"领取"用同一个当下时刻判定：进入函数时的时间只够做
+	// 取额度与读卡都是真实 I/O，可能就此跨过授权 / 会话过期点（第三轮复核 R02 / 缺陷 N08
+	// 残留）。事实有效性必须与"领取"用同一个当下时刻判定：进入函数时的时间只够做
 	// 早退，不能拿来当领取 CAS 与租约的基准，否则过期授权照样被领取并拿去外呼。
-	// 刷新后重新复核，过期即受控退回待授权（推进代次、可重试），绝不外呼。
+	// 刷新后重新复核，不可用即受控退回待授权（推进代次、可重试），绝不外呼。
 	now = s.now()
-	if reason := authorizationGap(task, now); reason != "" {
-		return s.requeueAuthorization(task, reason, now)
+	if err := s.guardAvailability(task, now); err != nil {
+		return err
 	}
 
 	// 每代一次幂等键；先持久化领取意图，再事务外建单。
-	idemKey := s.idempotencyKey(task.ID, task.AttemptNo)
+	idemKey := s.idempotencyKey(task)
 	leaseAt := now.Add(submitLeaseTTL)
 	claimed, err := s.store.ClaimSubmit(task.ID, task.Version, task.AttemptNo, idemKey, leaseAt, now)
 	if err != nil {
@@ -259,26 +321,47 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		return ErrSubmitConflict
 	}
 
-	// 领取本身是一次数据库事务（真实 I/O），时钟可能就在它内部越过授权过期点，而此前
-	// 所有复核都发生在领取之前。外呼前最后一道闸门固定在这里——用**当前时钟**重核授权，
+	// 领取本身是一次数据库事务（真实 I/O），时钟可能就在它内部越过授权 / 会话过期点，
+	// 而此前所有复核都发生在领取之前。外呼前最后一道闸门固定在这里——用**当前时钟**重核事实，
 	// 不成立就用本次领取得到的版本 / 代次 CAS 撤销领取、退回待授权，绝不外呼（缺陷 N08 / S02）。
 	// 撤销只在 Create 之前发生；已经外发的调用结果不明时只按原单查证，不撤销、不重放。
-	if reason := authorizationGap(task, s.now()); reason != "" {
+	if reason := s.availabilityGap(task, s.now()); reason != "" {
 		return s.releaseExpiredClaim(task, reason)
 	}
 
-	// 充值目标必须是已核验的授权目标邮箱：联系方式仅用于找回与售后（缺陷 19）。
-	email, err := s.decryptTargetEmail(task)
-	if err != nil {
-		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "target_email_decrypt_failed", "", now)
-		return ErrSubmitInvalid
+	// 充值目标与凭据按链路取数：legacy 用已核验授权目标邮箱；会话链路在本调用栈内解密
+	// 会话凭据，明文只留局部变量，不写日志 / 事件 / 错误串。联系方式仅用于找回与售后（缺陷 19）。
+	var email, accountID, accessToken, sessionToken string
+	var sessionID uint
+	session := s.boundSession(task)
+	if session == nil {
+		decrypted, err := s.decryptTargetEmail(task)
+		if err != nil {
+			s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "target_email_decrypt_failed", "", now)
+			return ErrSubmitInvalid
+		}
+		email = decrypted
+		accountID = strings.TrimSpace(*task.TargetAccountID)
+	} else {
+		cred, id, err := s.sessions.LoadForSubmit(ctx, *task.ParentOrderID)
+		if err != nil {
+			s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "session_credential_unavailable", "", now)
+			return ErrSubmitInvalid
+		}
+		email = strings.TrimSpace(cred.Email)
+		accountID = strings.TrimSpace(cred.AccountID)
+		accessToken = cred.AccessToken
+		sessionToken = cred.SessionToken
+		sessionID = id
 	}
 	input := gptcontract.CreateInput{
 		MerchantID:     strings.TrimSpace(merchantID(task.MerchantID)),
 		IdempotencyKey: idemKey,
 		CardKey:        card.CardKey,
 		Email:          email,
-		AccountID:      strings.TrimSpace(*task.TargetAccountID),
+		AccountID:      accountID,
+		AccessToken:    accessToken,
+		SessionToken:   sessionToken,
 	}
 
 	accepted, err := s.merchant.Create(ctx, input)
@@ -317,6 +400,13 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		_, _ = s.store.FreezeLateEvidence(task.ID, task.AttemptNo, "accepted_stale_generation", accepted.UpstreamUUID, now)
 		s.alert("accepted_stale_generation", task.ID, task.AttemptNo, accepted.UpstreamUUID)
 		return nil
+	}
+	// 受理已落库（明确结局）：擦除会话凭据本体（consumed）。擦除幂等，已擦除行 no-op；
+	// 失败只告警，不回滚受理事实。legacy 授权路径无会话行，不消费本端口。
+	if session != nil && s.sessions != nil {
+		if err := s.sessions.EraseAfterSubmit(ctx, sessionID, gptdomain.EraseReasonConsumed); err != nil {
+			s.alert("session_erase_failed", task.ID, task.AttemptNo, "erase after accepted failed")
+		}
 	}
 	// 受理后立即排一次查询：上游从建单到进入可查询态有间隔，独立查询任务能在退避窗口内
 	// 拿到结果，不必等分钟级扫描——短授权窗口下扫描可能已经错过（缺陷 38）。投递失败只
@@ -535,10 +625,18 @@ func (s *SubmitService) alert(kind string, taskID uint, attemptNo int, detail st
 	s.alerts.AlertRecharge(kind, taskID, attemptNo, truncate(detail, 200))
 }
 
-// idempotencyKey 按任务与代次生成稳定的每代一次幂等键；同代次重试复用同一键。
-func (s *SubmitService) idempotencyKey(taskID uint, attemptNo int) string {
-	mac := hmac.New(sha256.New, s.indexKey)
-	fmt.Fprintf(mac, "%d|%d", taskID, attemptNo)
+// idempotencyKey 按租户 + 订单 + 代次派生每代一次幂等键；同 (tenant, order, attempt)
+// 稳定，attempt+1 变化。域分离：派生密钥与联系索引 / 会话摘要互不可比。
+// 口径：hex(HMAC-SHA256(key=sha256(indexSecret+"|idempotency"),
+// msg=tenantID+"|"+orderID+"|"+attemptNo))，64 字符。
+func (s *SubmitService) idempotencyKey(task *gptdomain.Task) string {
+	sum := sha256.Sum256([]byte(s.indexSecret + "|idempotency"))
+	mac := hmac.New(sha256.New, sum[:])
+	orderID := uint(0)
+	if task.ParentOrderID != nil {
+		orderID = *task.ParentOrderID
+	}
+	fmt.Fprintf(mac, "%s|%d|%d", strings.TrimSpace(task.TenantID), orderID, task.AttemptNo)
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
