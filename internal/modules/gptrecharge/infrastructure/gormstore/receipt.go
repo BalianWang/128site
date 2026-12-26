@@ -10,6 +10,7 @@ import (
 	"github.com/dujiao-next/internal/shared/money"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // normalizePage 收敛后台分页参数：页码 ≥1，页大小默认 20、上限 100。
@@ -174,7 +175,20 @@ func (s *Store) ListReceiptsFiltered(filter gptcontract.ReceiptListFilter) ([]*d
 	return receipts, total, nil
 }
 
-// GetReceiptByTrade 按收款渠道、商户号与渠道交易号查询实收记录；不存在返回 (nil, nil)。
+// InsertPendingReceipt 让唯一索引裁决首次并发写入，避免唯一冲突使 PostgreSQL 事务中止。
+func (s *Store) InsertPendingReceipt(receipt *domain.Receipt) (bool, error) {
+	if receipt == nil || receipt.Disposition != domain.ReceiptDispositionPendingEvidence {
+		return false, errors.New("invalid pending receipt")
+	}
+	result := s.db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "provider"}, {Name: "merchant_account"}, {Name: "channel_trade_no"}},
+		DoNothing: true,
+	}).Create(receipt)
+	return result.RowsAffected == 1, result.Error
+}
+
+// GetReceiptByTrade 只锁待核行。已归属和异常款的退款路径先锁收款行再锁父单，
+// 支付回调已持有父单锁，重复通知不得按相反顺序再锁这些行。
 func (s *Store) GetReceiptByTrade(provider, merchantAccount, channelTradeNo string) (*domain.Receipt, error) {
 	var receipt domain.Receipt
 	err := s.db.Where("provider = ? AND merchant_account = ? AND channel_trade_no = ? AND deleted_at IS NULL",
@@ -184,6 +198,20 @@ func (s *Store) GetReceiptByTrade(provider, merchantAccount, channelTradeNo stri
 	}
 	if err != nil {
 		return nil, err
+	}
+	if receipt.Disposition == domain.ReceiptDispositionPendingEvidence {
+		// 以锁定后的最新状态为准。等待时若已被处置，终止本次事务，不能当作没有流水。
+		var locked domain.Receipt
+		err := s.db.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ? AND disposition = ? AND deleted_at IS NULL", receipt.ID, domain.ReceiptDispositionPendingEvidence).
+			First(&locked).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, gptcontract.ErrSettleConflict
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &locked, nil
 	}
 	return &receipt, nil
 }

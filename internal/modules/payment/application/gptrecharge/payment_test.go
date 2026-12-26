@@ -1438,3 +1438,165 @@ func TestReviewS03AmbiguityKeepsOriginalAttempt(t *testing.T) {
 		t.Fatalf("attempts=%d after retry, want 1 (a second payable link was created)", len(attempts))
 	}
 }
+
+type reviewSStore struct {
+	paymentcontract.Store
+	paymentcontract.RechargePaymentLookup
+	after func()
+}
+
+func (s *reviewSStore) WithinTransaction(fn func(paymentcontract.Transaction) error) error {
+	err := s.Store.WithinTransaction(fn)
+	if s.after != nil {
+		after := s.after
+		s.after = nil
+		after()
+	}
+	return err
+}
+
+func TestReviewF30Conflict(t *testing.T) {
+	for _, mode := range []string{"pending_pair", "interleaved"} {
+		t.Run(mode, func(t *testing.T) {
+			db, ch, id := localOrder(t)
+			for _, no := range []string{"RGP-A", "RGP-B"} {
+				seedRechargeAttempt(t, db, id, ch, no, constants.PaymentStatusPending, nil)
+			}
+			s := newTestService(db, defaultConfig(ch), &fakeCreator{}, nil)
+			ctx := context.Background()
+			a := localReceipt("RGP-A", "TS", "100.00")
+			a.Status = "TRADE_FINISHED"
+			if _, err := s.ApplyRechargeReceipt(ctx, a); err == nil {
+				t.Fatal("unexpected success")
+			}
+			if r := loadTestReceipt(t, db, "TS"); r == nil || r.Disposition != gptdomain.ReceiptDispositionPendingEvidence {
+				t.Fatal("missing pending")
+			}
+			replay := func() {
+				_, err := s.ApplyRechargeReceipt(ctx, localReceipt("RGP-A", "TS", "100.00"))
+				t.Log("A replay", err)
+			}
+			b := localReceipt("RGP-B", "TS", "100.00")
+			if mode == "pending_pair" {
+				b.Status = "TRADE_FINISHED"
+			} else {
+				// 在第一笔事务释放连接后、调用方继续前，调度另一笔已就绪的回调。
+				s.paymentStore = &reviewSStore{s.paymentStore, s.paymentStore.(paymentcontract.RechargePaymentLookup), replay}
+			}
+			_, err := s.ApplyRechargeReceipt(ctx, b)
+			if mode == "pending_pair" {
+				replay()
+			}
+			r := loadTestReceipt(t, db, "TS")
+			if r.Disposition != gptdomain.ReceiptDispositionPendingEvidence || !receiptEvidenceConflictMarked(r) {
+				t.Fatalf("disposition=%v task=%v reason=%q B error=%v", r.Disposition, loadTestTaskByParent(t, db, id).Status, r.AuditReason, err)
+			}
+			assertOrderUnpaid(t, db, id)
+		})
+	}
+}
+
+// 冲突确认时必须把"业务拒绝"作为返回值交给调用方：调用方据此不再换号重试、
+// 不再把该笔当成已受理，标记写入与拒绝返回必须同一次提交。
+func TestReviewF30ConflictRejectSurface(t *testing.T) {
+	for _, mode := range []string{"pending_pair", "interleaved"} {
+		t.Run(mode, func(t *testing.T) {
+			db, ch, id := localOrder(t)
+			for _, no := range []string{"RGP-A", "RGP-B"} {
+				seedRechargeAttempt(t, db, id, ch, no, constants.PaymentStatusPending, nil)
+			}
+			s := newTestService(db, defaultConfig(ch), &fakeCreator{}, nil)
+			ctx := context.Background()
+			a := localReceipt("RGP-A", "TS", "100.00")
+			a.Status = "TRADE_FINISHED"
+			if _, err := s.ApplyRechargeReceipt(ctx, a); err == nil {
+				t.Fatal("unexpected success")
+			}
+			var replayErr error
+			replay := func() {
+				_, replayErr = s.ApplyRechargeReceipt(ctx, localReceipt("RGP-A", "TS", "100.00"))
+			}
+			b := localReceipt("RGP-B", "TS", "100.00")
+			if mode == "pending_pair" {
+				b.Status = "TRADE_FINISHED"
+			} else {
+				s.paymentStore = &reviewSStore{s.paymentStore, s.paymentStore.(paymentcontract.RechargePaymentLookup), replay}
+			}
+			_, err := s.ApplyRechargeReceipt(ctx, b)
+			if !errors.Is(err, ErrRechargeReceiptConflict) || !errors.Is(err, paymentcontract.ErrRechargeEvidencePending) {
+				t.Fatalf("B error = %v, want pending conflict", err)
+			}
+			if mode == "pending_pair" {
+				replay()
+			}
+			// 两种模式下 A 的后续成功回调都必须被已提交的冲突标记挡下，不得转正。
+			if !errors.Is(replayErr, ErrRechargeReceiptConflict) {
+				t.Fatalf("A replay error = %v, want conflict", replayErr)
+			}
+			r := loadTestReceipt(t, db, "TS")
+			if r.Disposition != gptdomain.ReceiptDispositionPendingEvidence || !receiptEvidenceConflictMarked(r) {
+				t.Fatalf("disposition=%v reason=%q", r.Disposition, r.AuditReason)
+			}
+			assertOrderUnpaid(t, db, id)
+			if task := loadTestTaskByParent(t, db, id); task.Status != gptdomain.StatusPendingPayment {
+				t.Fatalf("task status = %s", task.Status)
+			}
+		})
+	}
+}
+
+// 同一待核通知重放不能误冻，后续成功必须复用原行。
+func TestReviewF30IdenticalReplay(t *testing.T) {
+	db, ch, id := localOrder(t)
+	seedRechargeAttempt(t, db, id, ch, "RGP-A", constants.PaymentStatusPending, nil)
+	s := newTestService(db, defaultConfig(ch), &fakeCreator{}, nil)
+	ctx := context.Background()
+	a := localReceipt("RGP-A", "TS", "100.00")
+	a.Status = "TRADE_FINISHED"
+	for i := 0; i < 2; i++ {
+		if _, err := s.ApplyRechargeReceipt(ctx, a); !errors.Is(err, ErrRechargeTradeStatusUnexpected) {
+			t.Fatalf("pending %d: %v", i, err)
+		}
+	}
+	before := loadTestReceipt(t, db, "TS")
+	if before == nil || receiptEvidenceConflictMarked(before) {
+		t.Fatal("identical replay marked as conflict")
+	}
+	a.Status = constants.EpayTradeStatusSuccess
+	if _, err := s.ApplyRechargeReceipt(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	after := loadTestReceipt(t, db, "TS")
+	if after == nil || after.ID != before.ID || after.Disposition != gptdomain.ReceiptDispositionAttributed {
+		t.Fatalf("unexpected receipt: %+v", after)
+	}
+	assertOrderPaid(t, db, id)
+}
+
+// 模拟标记写入失败，禁止把未持久化的冲突当作已处置。
+func TestReviewF30ConflictWriteFailure(t *testing.T) {
+	db, ch, id := localOrder(t)
+	seedRechargeAttempt(t, db, id, ch, "RGP-A", constants.PaymentStatusPending, nil)
+	s := newTestService(db, defaultConfig(ch), &fakeCreator{}, nil)
+	ctx := context.Background()
+	a := localReceipt("RGP-A", "TS", "100.00")
+	a.Status = "TRADE_FINISHED"
+	if _, err := s.ApplyRechargeReceipt(ctx, a); !errors.Is(err, ErrRechargeTradeStatusUnexpected) {
+		t.Fatal(err)
+	}
+	if err := db.Exec("CREATE TRIGGER reject_mark BEFORE UPDATE ON gpt_recharge_receipts BEGIN SELECT RAISE(ABORT, 'mark unavailable'); END").Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{"TRADE_FINISHED", constants.EpayTradeStatusSuccess} {
+		b := localReceipt("RGP-A", "TS", "90.00")
+		b.Status = status
+		if _, err := s.ApplyRechargeReceipt(ctx, b); err == nil || errors.Is(err, paymentcontract.ErrRechargeEvidencePending) || errors.Is(err, ErrRechargeReceiptConflict) {
+			t.Fatalf("storage failure masked: %v", err)
+		}
+	}
+	r := loadTestReceipt(t, db, "TS")
+	if r == nil || receiptEvidenceConflictMarked(r) || r.Disposition != gptdomain.ReceiptDispositionPendingEvidence {
+		t.Fatal("failed mark changed receipt")
+	}
+	assertOrderUnpaid(t, db, id)
+}

@@ -71,7 +71,9 @@ func (s *Service) ApplyRechargeReceipt(ctx context.Context, evidence paymentcont
 	attempt, err := lookup.FindRechargeAttempt(evidence.GatewayOrderNo)
 	if err != nil {
 		if errors.Is(err, paymentcontract.ErrRechargeAttemptAmbiguous) {
-			_ = s.recordPendingEvidence(evidence, "ambiguous")
+			if pendingErr := s.recordPendingEvidence(evidence, "ambiguous"); pendingErr != nil {
+				return nil, pendingErr
+			}
 			return nil, fmt.Errorf("%w: %w", paymentcontract.ErrRechargeEvidencePending, ErrRechargeAttemptAmbiguous)
 		}
 		return nil, ErrRechargeUpdateFailed
@@ -90,82 +92,39 @@ func (s *Service) ApplyRechargeReceipt(ctx context.Context, evidence paymentcont
 	}
 
 	var applied *paymentdomain.Payment
-	err = s.paymentStore.WithinTransaction(func(tx paymentcontract.Transaction) error {
-		rechargePort, ok := any(tx).(gptcontract.RechargeTx)
-		if !ok {
-			return ErrRechargeTxAdapterMissing
-		}
-		payment, txErr := s.applyReceiptInTx(tx, rechargePort.Recharge(), attempt, evidence)
-		if txErr != nil {
-			return txErr
-		}
-		applied = payment
-		return nil
+	err = s.withReceiptTx(func(tx paymentcontract.Transaction, store gptcontract.Store) error {
+		var txErr error
+		applied, txErr = s.applyReceiptInTx(tx, store, attempt, evidence)
+		return txErr
 	})
-	var conflict *receiptEvidenceConflict
-	if errors.As(err, &conflict) {
-		// 记账事务已回滚：冲突标记必须在**另一个事务**里提交，否则"拒绝返回时标记已提交"
-		// 这条硬要求无从成立（缺陷 1A 三次修复的共同失效点）。
-		if markErr := s.commitReceiptConflict(conflict); markErr != nil {
-			return nil, markErr
-		}
-		return nil, fmt.Errorf("%w: %w", paymentcontract.ErrRechargeEvidencePending, ErrRechargeReceiptConflict)
+	if err != nil {
+		return nil, err
 	}
-	return applied, err
+	return applied, nil
 }
 
-// receiptEvidenceConflict 是事务内发现"同号待核行与本次证据互相矛盾"时带出事务的信号：
-// 它携带落库所需的待核行 ID 与本次观测（差异金额 + 脱敏来源 + 时间），由
-// ApplyRechargeReceipt 在记账事务回滚之后单独提交为 conflict 处置。
-type receiptEvidenceConflict struct {
-	receiptID   uint
-	amount      decimal.Decimal
-	evidenceRef string
-	auditReason string
-	cause       error
-}
-
-func (e *receiptEvidenceConflict) Error() string {
-	return "recharge receipt evidence conflict: " + e.cause.Error()
-}
-
-func (e *receiptEvidenceConflict) Unwrap() error { return e.cause }
-
-// commitReceiptConflict 在独立事务里把待核行标记为 conflict 并提交。条件更新未命中说明
-// 并发路径已把这行处置成别的结论（例如同时被转正），此时不改写、按"重查后重试"拒绝。
-func (s *Service) commitReceiptConflict(conflict *receiptEvidenceConflict) error {
-	if conflict == nil || conflict.receiptID == 0 {
-		return ErrRechargeReceiptConflict
-	}
-	conflictAmount := money.FromDecimal(conflict.amount)
-	marked := false
+// withReceiptTx 仅在已确认冲突标记时提交并在提交后拒绝业务请求。
+// 数据库错误（含提交失败）必须原样返回，不能被业务拒绝掩盖。
+func (s *Service) withReceiptTx(fn func(paymentcontract.Transaction, gptcontract.Store) error) error {
+	var conflict bool
 	err := s.paymentStore.WithinTransaction(func(tx paymentcontract.Transaction) error {
-		rechargePort, ok := any(tx).(gptcontract.RechargeTx)
+		port, ok := any(tx).(gptcontract.RechargeTx)
 		if !ok {
 			return ErrRechargeTxAdapterMissing
 		}
-		hit, markErr := rechargePort.Recharge().MarkPendingReceiptConflict(conflict.receiptID, &gptdomain.Receipt{
-			AuditReason:         conflict.auditReason,
-			ConflictAmount:      &conflictAmount,
-			ConflictEvidenceRef: conflict.evidenceRef,
-			UpdatedAt:           time.Now().UTC(),
-		})
-		if markErr != nil {
-			return markErr
+		err := fn(tx, port.Recharge())
+		if err == ErrRechargeReceiptConflict {
+			conflict = true
+			return nil
 		}
-		marked = hit
-		return nil
+		return err
 	})
 	if err != nil {
 		return err
 	}
-	if !marked {
-		return ErrRechargeAttemptConflict
+	if conflict {
+		return fmt.Errorf("%w: %w", paymentcontract.ErrRechargeEvidencePending, ErrRechargeReceiptConflict)
 	}
-	logger.Errorw("gpt_recharge_receipt_conflict_recorded",
-		"receipt_id", conflict.receiptID,
-		"evidence_ref", conflict.evidenceRef,
-	)
 	return nil
 }
 
@@ -177,19 +136,7 @@ func (s *Service) recordPendingEvidence(evidence paymentcontract.EpayEvidence, r
 	if channelTradeNo == "" {
 		channelTradeNo = "FP:" + evidenceFingerprint(evidence)
 	}
-	return s.paymentStore.WithinTransaction(func(tx paymentcontract.Transaction) error {
-		rechargePort, ok := any(tx).(gptcontract.RechargeTx)
-		if !ok {
-			return ErrRechargeTxAdapterMissing
-		}
-		recharge := rechargePort.Recharge()
-		existing, err := recharge.GetReceiptByTrade(constants.PaymentProviderEpay, strings.TrimSpace(evidence.MerchantID), channelTradeNo)
-		if err != nil {
-			return err
-		}
-		if existing != nil {
-			return nil
-		}
+	return s.withReceiptTx(func(_ paymentcontract.Transaction, recharge gptcontract.Store) error {
 		// 金额统一走全站定点口径解析：validateRechargeReceiptFacts 已先校验，这里再
 		// 用同一入口取值，避免两处口径漂移或直接吃 exponent 写法。
 		amount, err := money.ParseFixed2(evidence.AmountRaw)
@@ -208,8 +155,19 @@ func (s *Service) recordPendingEvidence(evidence paymentcontract.EpayEvidence, r
 			Disposition:     gptdomain.ReceiptDispositionPendingEvidence,
 			AuditReason:     reason,
 		}
-		if err := recharge.CreateReceipt(&receipt); err != nil {
+		inserted, err := recharge.InsertPendingReceipt(&receipt)
+		if err != nil {
 			return err
+		}
+		if !inserted {
+			existing, err := recharge.GetReceiptByTrade(receipt.Provider, receipt.MerchantAccount, channelTradeNo)
+			if err != nil {
+				return err
+			}
+			if existing == nil {
+				return ErrRechargeAttemptConflict
+			}
+			return checkPendingEvidence(recharge, existing, evidence, amount.Decimal, receipt.Currency)
 		}
 		logger.Warnw("gpt_recharge_evidence_pending",
 			"gateway_order_no", strings.TrimSpace(evidence.GatewayOrderNo),
@@ -510,24 +468,36 @@ func isCompletedTradeStatus(status string) bool {
 	}
 }
 
-// pendingEvidenceConflict 核对"同号待核行"与本次可信证据是否逐项一致（缺陷 N09 / R01）。
-// 商户与渠道流水由查询键（provider + merchant + channel_trade_no）保证一致；网关单号、
-// 金额、币种必须逐项相符。同一条渠道流水对应两个本站网关号，说明两份证据互相矛盾：
-// 此时既不转正也不登记异常，原待核行原样保留交人工核对，任务、支付与订单状态都不推进。
-func pendingEvidenceConflict(pending *gptdomain.Receipt, evidence paymentcontract.EpayEvidence, amount decimal.Decimal, currency string) error {
-	if pending == nil {
-		return ErrRechargeReceiptInvalid
+// checkPendingEvidence 在任何记账写入前核对已锁定的待核行。待核通知和成功证据共用此裁决。
+// 相同证据可重放，存在矛盾时只写冲突标记，保留原始证据及归属状态。
+func checkPendingEvidence(store gptcontract.Store, pending *gptdomain.Receipt, evidence paymentcontract.EpayEvidence, amount decimal.Decimal, currency string) error {
+	if receiptEvidenceConflictMarked(pending) {
+		return ErrRechargeReceiptConflict
 	}
-	if strings.TrimSpace(pending.GatewayOrderNo) != strings.TrimSpace(evidence.GatewayOrderNo) {
-		return ErrRechargeReceiptInvalid
+	if pending == nil || pending.Disposition != gptdomain.ReceiptDispositionPendingEvidence {
+		return nil
 	}
-	if !pending.Amount.Decimal.Equal(amount) {
-		return ErrRechargeReceiptInvalid
+	if strings.TrimSpace(pending.GatewayOrderNo) == strings.TrimSpace(evidence.GatewayOrderNo) &&
+		pending.Amount.Decimal.Equal(amount) && strings.EqualFold(pending.Currency, currency) {
+		return nil
 	}
-	if !strings.EqualFold(pending.Currency, currency) {
-		return ErrRechargeReceiptInvalid
+	now := time.Now().UTC()
+	observed := money.FromDecimal(amount)
+	marked, err := store.MarkPendingReceiptConflict(pending.ID, &gptdomain.Receipt{
+		AuditReason:         conflictAuditReason(pending.AuditReason),
+		ConflictAmount:      &observed,
+		ConflictEvidenceRef: receiptConflictEvidenceRef(evidence, now),
+		UpdatedAt:           now,
+	})
+	if err != nil {
+		return err
 	}
-	return nil
+	if !marked {
+		return ErrRechargeAttemptConflict
+	}
+	logger.Errorw("gpt_recharge_pending_evidence_conflict", "receipt_id", pending.ID,
+		"pending_gateway_order_no", pending.GatewayOrderNo, "evidence_gateway_order_no", evidence.GatewayOrderNo)
+	return ErrRechargeReceiptConflict
 }
 
 func (s *Service) applyReceiptInTx(
@@ -631,42 +601,11 @@ func (s *Service) applyReceiptInTx(
 	// 冻结本单、返回无错误却始终不归属（缺陷 N09）。这里先把它摘出来单独核对：
 	// 只有金额与币种与本笔可信证据逐项一致才允许后续转正；不一致说明渠道对同一
 	// 交易号给了两种金额，待核行原样保留（可人工核对），本笔按待核冲突拒绝。
-	var pendingReceipt *gptdomain.Receipt
-	if existing != nil && receiptEvidenceConflictMarked(existing) {
-		// 持久冲突标记是硬闸：这行已被判过"同一交易号证据互相矛盾"，人工确认归属之前，
-		// 任何一侧的重放（回调 / 查单 / 孤儿扫描）都不得推进订单、也不得改写这行。
-		// 标记在库里，所以进程重启、换一条入口、隔天重放都逃不掉（缺陷 1A）。
-		logger.Warnw("gpt_recharge_receipt_conflict_blocked",
-			"order_no", parent.OrderNo,
-			"task_id", task.ID,
-			"receipt_id", existing.ID,
-			"trade_no", strings.TrimSpace(evidence.TradeNo),
-			"evidence_source", strings.TrimSpace(evidence.Source),
-		)
-		return nil, fmt.Errorf("%w: %w", paymentcontract.ErrRechargeEvidencePending, ErrRechargeReceiptConflict)
+	if err := checkPendingEvidence(rechargeStore, existing, evidence, amount, currency); err != nil {
+		return nil, err
 	}
+	var pendingReceipt *gptdomain.Receipt
 	if existing != nil && existing.Disposition == gptdomain.ReceiptDispositionPendingEvidence {
-		if conflict := pendingEvidenceConflict(existing, evidence, amount, currency); conflict != nil {
-			logger.Warnw("gpt_recharge_pending_evidence_conflict",
-				"order_no", parent.OrderNo,
-				"task_id", task.ID,
-				"receipt_id", existing.ID,
-				"trade_no", strings.TrimSpace(evidence.TradeNo),
-				"pending_gateway_order_no", strings.TrimSpace(existing.GatewayOrderNo),
-				"evidence_gateway_order_no", strings.TrimSpace(evidence.GatewayOrderNo),
-				"pending_amount", existing.Amount.String(),
-				"evidence_amount", amount.String(),
-			)
-			// 冲突结论必须落库：带着待核行 ID 与本次观测冒出事务，由调用方在回滚之后
-			// 单独提交（缺陷 1A——把冲突表达成纯 error 会被记账事务一起回滚掉）。
-			return nil, &receiptEvidenceConflict{
-				receiptID:   existing.ID,
-				amount:      amount,
-				evidenceRef: receiptConflictEvidenceRef(evidence, time.Now().UTC()),
-				auditReason: conflictAuditReason(existing.AuditReason),
-				cause:       conflict,
-			}
-		}
 		pendingReceipt = existing
 	}
 

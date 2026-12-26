@@ -104,7 +104,9 @@ type Store interface {
 
 	// CreateReceipt 在调用方事务内落库实收/异常款记录。
 	CreateReceipt(receipt *domain.Receipt) error
-	// GetReceiptByTrade 按收款渠道、商户号与渠道交易号查询实收记录；不存在返回 (nil, nil)。
+	// InsertPendingReceipt 尝试插入待核流水。唯一键已存在时返回 false，调用方须锁定并核对原行。
+	InsertPendingReceipt(receipt *domain.Receipt) (bool, error)
+	// GetReceiptByTrade 按商户和交易号查询收款行，在当前事务内锁定待核行。
 	GetReceiptByTrade(provider, merchantAccount, channelTradeNo string) (*domain.Receipt, error)
 	// PromotePendingReceipt 把同号的待核证据行原子转正为已归属实收（缺陷 N09）：
 	// 只在原行处置仍为 pending_evidence 时更新归属与处置，命中一行返回 true。
