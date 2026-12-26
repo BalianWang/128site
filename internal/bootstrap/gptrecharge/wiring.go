@@ -336,6 +336,7 @@ func New(c *container.Container) Handlers {
 			c.GptRechargePoll,
 			c.GptRechargePoll,
 			c.GptRechargePoll,
+			c.GptRechargeSession,
 		)
 	}
 	inventory := newRechargeInventory(c.ProductRepo, c.ProductSKURepo, c.CardSecretRepo)

@@ -2,7 +2,7 @@
 import { onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { gptRechargeAPI, type RechargeInventoryRow, type RechargeReceiptItem, type RechargeRequeryConclusion, type RechargeTaskItem } from '@/api/gptRecharge'
+import { gptRechargeAPI, type RechargeInventoryRow, type RechargeReceiptItem, type RechargeRequeryConclusion, type RechargeSessionReveal, type RechargeTaskItem } from '@/api/gptRecharge'
 import { adminAPI } from '@/api/admin'
 import type { AdminProduct } from '@/api/types'
 import { useAdminAuthStore } from '@/stores/auth'
@@ -130,10 +130,12 @@ const queryConclusion = ref<RechargeRequeryConclusion | null>(null)
 
 const detailOrder = ref<RechargeTaskItem | null>(null)
 const detailContact = ref('')
+const detailSession = ref<RechargeSessionReveal | null>(null)
 
 const openDetail = async (order: RechargeTaskItem) => {
   detailOrder.value = order
   detailContact.value = ''
+  detailSession.value = null
   actionError.value = ''
   try {
     const response = await gptRechargeAPI.getOrder(order.id)
@@ -150,6 +152,34 @@ const handleRevealContact = async (order: RechargeTaskItem) => {
   try {
     const response = await gptRechargeAPI.revealContact(order.id)
     detailContact.value = response.data.data?.contact || ''
+  } catch (error) {
+    actionError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    busyAction.value = null
+  }
+}
+
+// 会话脱敏查看：先弹二次确认，再带确认头请求；后端只回受控邮箱与掩码账号 / 指纹，
+// 令牌与密文原文不下发，每次查看都在后端留审计记录。
+const handleRevealSession = async (order: RechargeTaskItem) => {
+  if (busyAction.value) return
+  let confirmed = false
+  try {
+    confirmed = await confirmAction({
+      title: t('admin.gptRecharge.revealSession.title'),
+      description: [{ text: t('admin.gptRecharge.revealSession.warning'), tone: 'danger' }],
+      confirmText: t('admin.gptRecharge.revealSession.confirm'),
+      variant: 'destructive',
+    })
+  } catch {
+    return
+  }
+  if (!confirmed) return
+  busyAction.value = `session:${order.id}`
+  actionError.value = ''
+  try {
+    const response = await gptRechargeAPI.revealSession(order.id)
+    detailSession.value = response.data.data || null
   } catch (error) {
     actionError.value = error instanceof Error ? error.message : String(error)
   } finally {
@@ -937,6 +967,29 @@ onMounted(() => {
                 >
                   {{ t('admin.gptRecharge.actions.reveal') }}
                 </Button>
+              </div>
+            </div>
+            <div class="col-span-2">
+              <span class="text-muted-foreground">{{ t('admin.gptRecharge.detail.session') }}</span>
+              <div class="flex flex-wrap items-center gap-2">
+                <span>{{ detailSession?.email || detailOrder.session_email_masked || '-' }}</span>
+                <Button
+                  v-if="can(permissionKeys.sessionReveal)"
+                  size="xs"
+                  variant="outline"
+                  :disabled="busyAction !== null"
+                  @click="handleRevealSession(detailOrder)"
+                >
+                  {{ t('admin.gptRecharge.actions.revealSession') }}
+                </Button>
+              </div>
+              <div v-if="detailSession" class="mt-1 space-y-1 text-xs text-muted-foreground">
+                <div>{{ t('admin.gptRecharge.detail.sessionState') }}: {{ detailSession.session_state || '-' }}</div>
+                <div>{{ t('admin.gptRecharge.detail.sessionAccount') }}: {{ detailSession.account || '-' }}</div>
+                <div>{{ t('admin.gptRecharge.detail.sessionFingerprint') }}: {{ detailSession.evidence_fingerprint || '-' }}</div>
+              </div>
+              <div v-else-if="detailOrder.session_erased_at" class="mt-1 text-xs text-muted-foreground">
+                {{ t('admin.gptRecharge.detail.sessionErased') }}: {{ formatDate(detailOrder.session_erased_at) }}
               </div>
             </div>
           </div>

@@ -3,6 +3,7 @@ package contract
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // 会话解析与本地预校验错误哨兵。错误串只含受控类别与字段名，绝不拼接会话原文、
@@ -42,4 +43,25 @@ type Credential struct {
 	AccountID    string
 	AccessToken  string
 	SessionToken string
+}
+
+// SessionFact 后台列表批量回读的会话脱敏事实：只有状态、掩码邮箱、掩码账号与擦除时点，
+// 不携带完整邮箱、账号或任何凭据原文。
+type SessionFact struct {
+	OrderID       uint
+	State         string
+	EmailMasked   string
+	AccountMasked string
+	ErasedAt      *time.Time
+}
+
+// SessionReveal 后台二次确认审计后回读的单笔会话事实：仅邮箱为受控明文 PII，账号回掩码；
+// 令牌 / 密文原文一律不进响应。Revealable=false 表示密文已擦除或无绑定会话。
+type SessionReveal struct {
+	State       string
+	Email       string
+	AccountID   string
+	ErasedAt    *time.Time
+	Fingerprint string
+	Revealable  bool
 }

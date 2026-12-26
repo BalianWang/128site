@@ -282,3 +282,31 @@ func TestFinanceRoleSeedIncludesRefundDecision(t *testing.T) {
 		t.Fatalf("finance role seed missing policy %+v", want)
 	}
 }
+
+// TestRevealSessionSeedGrantedToRechargeRoles 会话脱敏查看端点必须落在持有订单只读权限的
+// 角色种子策略里（support / integration / finance），避免路由放开后 RBAC 漏授权或越权裸奔。
+func TestRevealSessionSeedGrantedToRechargeRoles(t *testing.T) {
+	want := Policy{Object: "/admin/gpt-recharge/orders/:id/reveal-session", Action: "POST"}
+	for _, role := range []string{"support", "integration", "finance"} {
+		var seed *RoleSeed
+		for i := range BuiltinRoleSeeds() {
+			if BuiltinRoleSeeds()[i].Role == role {
+				seed = &BuiltinRoleSeeds()[i]
+				break
+			}
+		}
+		if seed == nil {
+			t.Fatalf("%s role seed missing", role)
+		}
+		found := false
+		for _, p := range seed.Policies {
+			if p == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("%s role seed missing policy %+v", role, want)
+		}
+	}
+}

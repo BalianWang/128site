@@ -12,6 +12,8 @@ func TestRechargeSessionErrorKeysRegistered(t *testing.T) {
 		"error.recharge_session_not_attachable",
 		"error.recharge_session_expired",
 		"error.recharge_session_failed",
+		"error.recharge_session_confirm_required",
+		"error.recharge_session_already_erased",
 	}
 	locales := []string{LocaleZH, LocaleTW, LocaleEN}
 	for _, locale := range locales {

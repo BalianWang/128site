@@ -28,6 +28,7 @@ export const permissionKeys = {
   ordersRead: 'GET:/admin/gpt-recharge/orders',
   orderRead: 'GET:/admin/gpt-recharge/orders/:id',
   contactReveal: 'POST:/admin/gpt-recharge/orders/:id/contact',
+  sessionReveal: 'POST:/admin/gpt-recharge/orders/:id/reveal-session',
   orderQuery: 'POST:/admin/gpt-recharge/orders/:id/query',
   orderReview: 'POST:/admin/gpt-recharge/orders/:id/review',
   receiptsRead: 'GET:/admin/gpt-recharge/receipts',

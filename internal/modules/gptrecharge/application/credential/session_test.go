@@ -70,6 +70,22 @@ func (f *fakeSessionStore) GetSessionByOrderID(orderID uint) (*gptdomain.Session
 	return nil, nil
 }
 
+func (f *fakeSessionStore) ListSessionsByOrderIDs(orderIDs []uint) ([]*gptdomain.Session, error) {
+	byOrder := make(map[uint]*gptdomain.Session, len(orderIDs))
+	for _, s := range f.sessions {
+		if s.OrderID != nil {
+			byOrder[*s.OrderID] = s
+		}
+	}
+	out := make([]*gptdomain.Session, 0, len(orderIDs))
+	for _, id := range orderIDs {
+		if s, ok := byOrder[id]; ok {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
 func (f *fakeSessionStore) BindSessionToOrder(sessionID, orderID uint, now time.Time) (bool, error) {
 	for _, s := range f.sessions {
 		if s.ID != sessionID {

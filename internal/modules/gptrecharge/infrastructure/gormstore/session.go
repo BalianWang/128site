@@ -257,6 +257,20 @@ func (s *Store) SupersedeSessionForOrder(orderID uint, now time.Time) (bool, err
 	return result.RowsAffected == 1, nil
 }
 
+// ListSessionsByOrderIDs 按父订单 ID 批量回读会话行；供后台列表对齐脱敏事实。
+// 空入参返回 nil，不做任何查询。
+func (s *Store) ListSessionsByOrderIDs(orderIDs []uint) ([]*gptdomain.Session, error) {
+	if len(orderIDs) == 0 {
+		return nil, nil
+	}
+	var sessions []*gptdomain.Session
+	err := s.db.Where("order_id IN ?", orderIDs).Find(&sessions).Error
+	if err != nil {
+		return nil, err
+	}
+	return sessions, nil
+}
+
 // ListExpiredSessions 列出 attached / consumed 且已到期的会话，按主键升序、afterID 之后分页。
 // 已擦除 / 已到期终态（expired）不在扫描集合内。
 func (s *Store) ListExpiredSessions(now time.Time, afterID uint, limit int) ([]*gptdomain.Session, error) {

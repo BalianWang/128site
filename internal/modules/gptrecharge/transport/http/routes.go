@@ -41,6 +41,7 @@ func RegisterAdminRoutes(admin gin.IRoutes, handler *AdminHandler) {
 	admin.GET("/gpt-recharge/orders", handler.ListTasks)
 	admin.GET("/gpt-recharge/orders/:id", handler.GetTask)
 	admin.POST("/gpt-recharge/orders/:id/contact", handler.RevealContact)
+	admin.POST("/gpt-recharge/orders/:id/reveal-session", handler.RevealSession)
 	admin.POST("/gpt-recharge/orders/:id/query", handler.Query)
 	admin.POST("/gpt-recharge/orders/:id/review", handler.Review)
 	admin.GET("/gpt-recharge/receipts", handler.ListReceipts)

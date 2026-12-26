@@ -1068,6 +1068,7 @@ export const messages = {
           review: '复核登记',
           detail: '详情',
           reveal: '查看明文',
+          revealSession: '查看会话',
           beginRefund: '申请退款',
           confirmRefund: '确认退款',
           reversal: '冲正',
@@ -1077,6 +1078,16 @@ export const messages = {
         detail: {
           timeline: '处理时间线',
           frozenReason: '冻结原因',
+          session: '会话账号',
+          sessionState: '会话状态',
+          sessionAccount: '账号',
+          sessionFingerprint: '凭据指纹',
+          sessionErased: '已擦除',
+        },
+        revealSession: {
+          title: '确认查看会话凭据？',
+          warning: '本次查看将被记录到审计日志；会话信息仅用于核对订单，请勿对外泄露。',
+          confirm: '确认查看',
         },
         refund: {
           beginTitle: '确认申请原路退款？',
@@ -5978,6 +5989,7 @@ export const messages = {
           review: '複核登記',
           detail: '詳情',
           reveal: '查看明文',
+          revealSession: '查看會話',
           beginRefund: '申請退款',
           confirmRefund: '確認退款',
           reversal: '沖正',
@@ -5987,6 +5999,16 @@ export const messages = {
         detail: {
           timeline: '處理時間線',
           frozenReason: '凍結原因',
+          session: '會話帳號',
+          sessionState: '會話狀態',
+          sessionAccount: '帳號',
+          sessionFingerprint: '憑據指紋',
+          sessionErased: '已清除',
+        },
+        revealSession: {
+          title: '確認查看會話憑據？',
+          warning: '本次查看將記入審計日誌；會話資訊僅用於核對訂單，請勿對外洩露。',
+          confirm: '確認查看',
         },
         refund: {
           beginTitle: '確認申請原路退款？',
@@ -10887,6 +10909,7 @@ export const messages = {
           review: 'Review',
           detail: 'Details',
           reveal: 'Reveal',
+          revealSession: 'View session',
           beginRefund: 'Request refund',
           confirmRefund: 'Confirm refund',
           reversal: 'Reversal',
@@ -10896,6 +10919,16 @@ export const messages = {
         detail: {
           timeline: 'Timeline',
           frozenReason: 'Frozen reason',
+          session: 'Session account',
+          sessionState: 'Session state',
+          sessionAccount: 'Account',
+          sessionFingerprint: 'Credential fingerprint',
+          sessionErased: 'Erased',
+        },
+        revealSession: {
+          title: 'Reveal session credentials?',
+          warning: 'This view will be recorded in the audit log. Session details are only for order verification; do not share them externally.',
+          confirm: 'Reveal',
         },
         refund: {
           beginTitle: 'Confirm original-route refund?',

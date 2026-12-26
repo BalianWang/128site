@@ -26,6 +26,8 @@ type SessionStore interface {
 	GetSessionByRefDigest(refDigest string) (*gptdomain.Session, error)
 	// GetSessionByOrderID 按绑定订单 ID 查询会话；不存在返回 (nil, nil)。
 	GetSessionByOrderID(orderID uint) (*gptdomain.Session, error)
+	// ListSessionsByOrderIDs 按父订单 ID 批量回读会话行；后台列表对齐脱敏事实用。
+	ListSessionsByOrderIDs(orderIDs []uint) ([]*gptdomain.Session, error)
 	// BindSessionToOrder 条件绑定：仅 attached 且未绑单可绑定；命中一行返回 true。
 	BindSessionToOrder(sessionID, orderID uint, now time.Time) (bool, error)
 	// EraseSession 清空密文并置 erased；条件不命中返回 (false, ErrSessionNotAttachable)。
@@ -332,6 +334,81 @@ func (s *Service) EraseAfterSubmit(ctx context.Context, sessionID uint, reason s
 	}
 	// 幂等：已擦除行（条件不命中或状态终态）不报错。
 	return nil
+}
+
+// ListSessionFacts 后台列表批量回读会话脱敏事实：只取状态 / 掩码邮箱 / 掩码账号 / 擦除时点，
+// 令牌字段解密后立即丢弃，不带出调用方。批量查询失败向上返回，不静默降级为空表。
+func (s *Service) ListSessionFacts(ctx context.Context, orderIDs []uint) ([]gptcontract.SessionFact, error) {
+	rows, err := s.store.ListSessionsByOrderIDs(orderIDs)
+	if err != nil {
+		return nil, err
+	}
+	facts := make([]gptcontract.SessionFact, 0, len(rows))
+	for _, row := range rows {
+		if row == nil {
+			continue
+		}
+		fact := gptcontract.SessionFact{
+			State:    string(row.State),
+			ErasedAt: row.ErasedAt,
+		}
+		if row.OrderID != nil {
+			fact.OrderID = *row.OrderID
+		}
+		if email, account, ok := s.decryptIdentity(row); ok {
+			fact.EmailMasked = MaskEmail(email)
+			fact.AccountMasked = MaskAccountID(account)
+		}
+		facts = append(facts, fact)
+	}
+	return facts, nil
+}
+
+// RevealForAdmin 后台二次确认审计后只读单笔会话事实：仅邮箱为受控明文 PII，账号回掩码；
+// 密文缺失 / 已擦除返回 Revealable=false，由传输层判 410。解密失败归 ErrSessionNotFound，
+// 令牌原文不进返回值、不进日志。
+func (s *Service) RevealForAdmin(ctx context.Context, orderID uint) (gptcontract.SessionReveal, error) {
+	if orderID == 0 {
+		return gptcontract.SessionReveal{}, gptcontract.ErrSessionNotFound
+	}
+	row, err := s.store.GetSessionByOrderID(orderID)
+	if err != nil {
+		return gptcontract.SessionReveal{}, err
+	}
+	reveal := gptcontract.SessionReveal{}
+	if row != nil {
+		reveal.State = string(row.State)
+		reveal.ErasedAt = row.ErasedAt
+	}
+	if row == nil || row.PayloadCiphertext == "" || row.State == gptdomain.SessionErased || strings.TrimSpace(row.EraseReason) != "" {
+		return reveal, nil
+	}
+	email, account, ok := s.decryptIdentity(row)
+	if !ok {
+		return reveal, nil
+	}
+	reveal.Email = email
+	reveal.AccountID = MaskAccountID(account)
+	reveal.Fingerprint = gptcontract.EvidenceFingerprint(email)
+	reveal.Revealable = true
+	return reveal, nil
+}
+
+// decryptIdentity 解出会话密文内的邮箱与账号 ID；令牌字段解出后不保留。
+// 密文缺失 / 损坏返回 ok=false。
+func (s *Service) decryptIdentity(row *gptdomain.Session) (email, account string, ok bool) {
+	if row == nil || row.PayloadCiphertext == "" {
+		return "", "", false
+	}
+	plain, err := crypto.Decrypt(s.aesKey, row.PayloadCiphertext)
+	if err != nil {
+		return "", "", false
+	}
+	var payload sessionPayload
+	if err := json.Unmarshal([]byte(plain), &payload); err != nil {
+		return "", "", false
+	}
+	return payload.Email, payload.AccountID, true
 }
 
 // RefDigest 对外暴露 ref 带密钥摘要，供下单事务内按摘要定位会话（T6 消费）。
