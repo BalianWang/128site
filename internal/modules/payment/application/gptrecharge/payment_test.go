@@ -1374,3 +1374,67 @@ func TestRechargeCollectableFollowsChannelConfig(t *testing.T) {
 		}
 	})
 }
+
+// TestReviewS03AmbiguityKeepsOriginalAttempt 缺陷 N19 / S03：结果不明时必须保留原号。
+// 判成拒单会让这次尝试结束、下一次换一条新网关单号——那正是"第二笔可支付链接"的来源。
+// 本用例钉两件事：不明结果后尝试仍是同一条（未置失败），重试复用同一网关单号。
+func TestReviewS03AmbiguityKeepsOriginalAttempt(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+	creator := &fakeCreator{err: paymentcontract.ErrGatewayResponseInvalid}
+	svc := newTestService(db, defaultConfig(channelID), creator, nil)
+
+	start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
+	if err != nil {
+		t.Fatalf("ambiguous outcome must degrade to processing, not fail: %v", err)
+	}
+	if errors.Is(creator.err, paymentcontract.ErrRechargeCreateRejected) {
+		t.Fatal("fixture error must model ambiguity, not rejection")
+	}
+	if start.PayURL != "" || start.QRCode != "" {
+		t.Fatalf("ambiguous outcome must not hand out a link: %+v", start)
+	}
+	if !start.Processing {
+		t.Fatalf("ambiguous outcome must stay processing for later verification: %+v", start)
+	}
+	firstNo := creator.lastGatewayNo
+	if firstNo == "" {
+		t.Fatal("attempt must be created with an original gateway order no")
+	}
+	var attempts []paymentdomain.Payment
+	if err := db.Where("order_id = ?", orderID).Find(&attempts).Error; err != nil {
+		t.Fatalf("load attempts failed: %v", err)
+	}
+	if len(attempts) != 1 {
+		t.Fatalf("attempts=%d, want 1 (ambiguity must not create a second attempt)", len(attempts))
+	}
+	if attempts[0].Status == constants.PaymentStatusFailed {
+		t.Fatalf("ambiguous outcome must not end the attempt: %+v", attempts[0])
+	}
+
+	// 买家再点一次：复用同一条未决尝试，**不再外呼**——再呼一次就是第二个可支付入口。
+	creator.err = nil
+	creator.payURL = "https://epay.example.com/pay/second"
+	retry, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
+	if err != nil {
+		t.Fatalf("retry after ambiguity failed: %v", err)
+	}
+	if creator.calls != 1 {
+		t.Fatalf("creator calls=%d, want 1 (retry must not create a second payable link)", creator.calls)
+	}
+	if creator.lastGatewayNo != firstNo {
+		t.Fatalf("retry used a new gateway order no: first=%s retry=%s", firstNo, creator.lastGatewayNo)
+	}
+	if retry.PayURL != "" || retry.QRCode != "" {
+		t.Fatalf("retry must not invent a link: %+v", retry)
+	}
+	attempts = nil
+	if err := db.Where("order_id = ?", orderID).Find(&attempts).Error; err != nil {
+		t.Fatalf("reload attempts failed: %v", err)
+	}
+	if len(attempts) != 1 {
+		t.Fatalf("attempts=%d after retry, want 1 (a second payable link was created)", len(attempts))
+	}
+}

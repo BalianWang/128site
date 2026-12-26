@@ -213,3 +213,208 @@ func TestCreatePaymentV2DistinguishesRejectedFromUnparseable(t *testing.T) {
 		t.Fatalf("v2 failed code with trade no err=%v, want ErrResponseInvalid only", err)
 	}
 }
+
+func TestReleaseA5MissingCode(t *testing.T) {
+	newServer := func(body string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		}))
+	}
+	v1Cfg := func(server *httptest.Server) *Config {
+		cfg := &Config{
+			GatewayURL:  server.URL,
+			EpayVersion: VersionV1,
+			MerchantID:  "1001",
+			MerchantKey: "key-001",
+			NotifyURL:   "https://api.example.com/api/v1/payments/callback",
+			ReturnURL:   "https://shop.example.com/pay",
+			SignType:    epaySignTypeMD5,
+		}
+		cfg.Normalize()
+		return cfg
+	}
+	create := func(cfg *Config) error {
+		_, err := CreatePayment(context.Background(), cfg, CreateInput{
+			OrderNo:     "DJP-V1-REJ",
+			Amount:      "10.00",
+			Subject:     "测试订单",
+			ChannelType: constants.PaymentChannelTypeAlipay,
+			ClientIP:    "127.0.0.1",
+			NotifyURL:   cfg.NotifyURL,
+			ReturnURL:   cfg.ReturnURL,
+		})
+		return err
+	}
+
+	for _, body := range []string{`{}`, `{"code":null}`, `{"code":-1,"payurl":"https://example.test/pay"}`} {
+		sv := newServer(body)
+		err := create(v1Cfg(sv))
+		sv.Close()
+		if errors.Is(err, ErrGatewayRejected) || err == nil {
+			t.Errorf("ambiguous %s classified as %v", body, err)
+		}
+	}
+}
+
+// TestReviewS03CreateAmbiguityMatrix 缺陷 N19 / S03：只有"文档化失败标记 + 无回单号 +
+// 无任何支付凭据"才允许判成拒单（结束这次尝试、允许换号）；其余全部结果不明，必须保留
+// 原号查证。矩阵里每一条都是第四轮报告点名的响应形态。
+func TestReviewS03CreateAmbiguityMatrix(t *testing.T) {
+	server := func(body string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		}))
+	}
+	cfgFor := func(url string) *Config {
+		cfg := &Config{
+			GatewayURL:  url,
+			EpayVersion: VersionV1,
+			MerchantID:  "1001",
+			MerchantKey: "key-001",
+			NotifyURL:   "https://api.example.com/api/v1/payments/callback",
+			ReturnURL:   "https://shop.example.com/pay",
+			SignType:    epaySignTypeMD5,
+		}
+		cfg.Normalize()
+		return cfg
+	}
+	create := func(cfg *Config) error {
+		_, err := CreatePayment(context.Background(), cfg, CreateInput{
+			OrderNo:     "DJP-V1-S03",
+			Amount:      "10.00",
+			Subject:     "测试订单",
+			ChannelType: constants.PaymentChannelTypeAlipay,
+			ClientIP:    "127.0.0.1",
+			NotifyURL:   cfg.NotifyURL,
+			ReturnURL:   cfg.ReturnURL,
+		})
+		return err
+	}
+
+	cases := []struct {
+		name         string
+		body         string
+		wantRejected bool
+	}{
+		// 五种"结果不明"：都不能被判成拒单，否则会换号建出第二笔。
+		{"empty object", `{}`, false},
+		{"null code", `{"code":null}`, false},
+		{"failed code with payurl", `{"code":-1,"payurl":"https://example.test/pay"}`, false},
+		{"failed code with qrcode", `{"code":-1,"qrcode":"weixin://wxpay/bizpayurl?pr=x"}`, false},
+		{"unrecognized string code", `{"code":"E_UNKNOWN","msg":"???"}`, false},
+		// 契约可证实的未建单：ZPay 文档失败码（字符串 error）+ 无单号 + 无凭据。
+		{"documented string failure", `{"code":"error","msg":"签名错误"}`, true},
+		{"numeric failure without credential", `{"code":-1,"msg":"商户不可用"}`, true},
+	}
+	for _, tc := range cases {
+		srv := server(tc.body)
+		err := create(cfgFor(srv.URL))
+		srv.Close()
+		if tc.wantRejected {
+			if !errors.Is(err, ErrGatewayRejected) {
+				t.Fatalf("%s: err=%v, want ErrGatewayRejected", tc.name, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Fatalf("%s: unexpectedly accepted", tc.name)
+		}
+		if errors.Is(err, ErrGatewayRejected) {
+			t.Fatalf("%s: ambiguity classified as safe rejection: %v", tc.name, err)
+		}
+		if !errors.Is(err, ErrResponseInvalid) {
+			t.Fatalf("%s: err=%v, want ErrResponseInvalid (unknown outcome)", tc.name, err)
+		}
+	}
+
+	// 传输层失败（连不上 / 超时）同样只能是"结果不明"，不许落到拒单。
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closed.URL
+	closed.Close()
+	err := create(cfgFor(closedURL))
+	if err == nil || errors.Is(err, ErrGatewayRejected) {
+		t.Fatalf("transport failure classified as rejection: %v", err)
+	}
+	if !errors.Is(err, ErrRequestFailed) {
+		t.Fatalf("transport failure err=%v, want ErrRequestFailed", err)
+	}
+}
+
+// TestReviewS03V2AmbiguityMatrix 缺陷 7 / N19 复审补例（S03-O1）：v2 建单的默认方向同样必须
+// 是"结果不明"，不能沿用"无单号就当没建单"的否定式判据。这里把 v1 矩阵的六种响应形态在 v2
+// （成功码 0）上再跑一遍，并加一条 v2 成功态防过紧。断言用 t.Errorf 收集，一轮跑完整个矩阵。
+func TestReviewS03V2AmbiguityMatrix(t *testing.T) {
+	privateKeyPEM, publicKeyPEM := generateEpayRSAKeyPair(t)
+	server := func(body string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		}))
+	}
+	cfgFor := func(url string) *Config {
+		cfg := &Config{
+			GatewayURL:  url,
+			EpayVersion: VersionV2,
+			MerchantID:  "1002",
+			PrivateKey:  privateKeyPEM,
+			PublicKey:   publicKeyPEM,
+			NotifyURL:   "https://api.example.com/api/v1/payments/callback",
+			ReturnURL:   "https://shop.example.com/pay",
+			SignType:    epaySignTypeRSA,
+		}
+		cfg.Normalize()
+		return cfg
+	}
+	create := func(cfg *Config) error {
+		_, err := CreatePayment(context.Background(), cfg, CreateInput{
+			OrderNo:     "DJP-V2-S03",
+			Amount:      "10.00",
+			Subject:     "测试订单",
+			ChannelType: constants.PaymentChannelTypeWechat,
+			ClientIP:    "127.0.0.1",
+			NotifyURL:   cfg.NotifyURL,
+			ReturnURL:   cfg.ReturnURL,
+		})
+		return err
+	}
+
+	cases := []struct {
+		name         string
+		body         string
+		wantRejected bool
+		wantAccepted bool
+	}{
+		// 结果不明：都不能被判成拒单，否则会换号建出第二笔。
+		{"empty object", `{}`, false, false},
+		{"null code", `{"code":null}`, false, false},
+		{"failed code with payurl", `{"code":-1,"payurl":"https://example.test/pay"}`, false, false},
+		{"failed code with pay_info", `{"code":-1,"pay_info":{"qrcode":"weixin://x"}}`, false, false},
+		{"unrecognized string code", `{"code":"E_UNKNOWN","msg":"???"}`, false, false},
+		// 契约可证实的未建单：失败码 + 无单号 + 无支付凭据。
+		{"documented string failure", `{"code":"error","msg":"签名错误"}`, true, false},
+		{"numeric failure without credential", `{"code":-1,"msg":"商户不可用"}`, true, false},
+		// 防过紧：v2 成功码 0 + 单号 + 凭据仍必须被接受。
+		{"success", `{"code":0,"trade_no":"T-OK","payurl":"https://example.test/ok"}`, false, true},
+	}
+	for _, tc := range cases {
+		srv := server(tc.body)
+		err := create(cfgFor(srv.URL))
+		srv.Close()
+		switch {
+		case tc.wantRejected:
+			if !errors.Is(err, ErrGatewayRejected) {
+				t.Errorf("%s: err=%v, want ErrGatewayRejected", tc.name, err)
+			}
+		case tc.wantAccepted:
+			if err != nil {
+				t.Errorf("%s: err=%v, want accepted", tc.name, err)
+			}
+		default:
+			if !errors.Is(err, ErrResponseInvalid) || errors.Is(err, ErrGatewayRejected) {
+				t.Errorf("%s: err=%v, want ErrResponseInvalid only", tc.name, err)
+			}
+		}
+	}
+}

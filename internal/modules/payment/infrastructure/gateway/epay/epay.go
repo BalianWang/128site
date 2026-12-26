@@ -46,6 +46,13 @@ const (
 	epayDevicePC  = "pc"
 
 	epayHeaderAcceptLanguage = "zh-CN,zh;q=0.9,en;q=0.8"
+
+	// 建单响应的文档化成功值：v1 通用易支付为 code=1，v2 为 code=0。
+	epayCreateSuccessV1 = 1.0
+	epayCreateSuccessV2 = 0.0
+	// epayCreateFailureCode 是 ZPay 文档（docs/zpay开发文档.html 第 331 行）给出的失败码：
+	// {"code":"error","msg":"具体的错误信息"}——注意它是**字符串**，不是数字。
+	epayCreateFailureCode = "error"
 )
 
 var (
@@ -241,6 +248,88 @@ func (c *Config) Normalize() {
 	c.ExchangeRateConfig.NormalizeExchangeRate()
 }
 
+// classifyCreateResponse 是建单响应的**唯一**分类点（缺陷 N19 / S03）。它把响应收成三种
+// 结论，而不是让每个调用点自己比 code：
+//
+//   - 成功值（v1: code=1，v2: code=0，接受数字或数字字符串）；
+//   - 文档化失败标记（同版本下的其它数字、或字符串 "error"）——但**只有当响应既没有回单号、
+//     也没有任何支付凭据**（payurl / qrcode / img / urlscheme）时才算"契约可证实的未建单"；
+//   - 其余一律结果不明：code 缺失 / null / 空串 / 无法识别的字符串、失败码却带回单号或
+//     支付凭据（上游状态自相矛盾）、整个 body 不是对象。
+//
+// 关键在默认值方向：解析不出来就是"不知道"，不是"被拒单"。判成拒单会让调用方结束这次
+// 尝试、换号新建第二笔，而钱可能已经在原单上收走了（S03 前两次修复都栽在这里）。
+func classifyCreateResponse(raw map[string]interface{}, successValue float64, tradeNo string) error {
+	kind, msg := readCreateCode(raw, successValue)
+	switch kind {
+	case createCodeSuccess:
+		return nil
+	case createCodeFailure:
+		if strings.TrimSpace(tradeNo) == "" && !hasCreatePaymentCredential(raw) {
+			return fmt.Errorf("%w: %s", ErrGatewayRejected, msg)
+		}
+		return fmt.Errorf("%w: %s", ErrResponseInvalid, msg)
+	default:
+		return fmt.Errorf("%w: create response has no recognizable code", ErrResponseInvalid)
+	}
+}
+
+// createCodeKind 是 code 字段的分类结论。
+type createCodeKind int
+
+const (
+	// createCodeUnknown 缺失 / null / 空串 / 无法识别的字符串：既不是成功也不是可证实的失败。
+	createCodeUnknown createCodeKind = iota
+	createCodeSuccess
+	createCodeFailure
+)
+
+// readCreateCode 宽容解析 code：接受数字、数字字符串、字符串 "error" 与 null。返回分类与
+// 供错误信息使用的 msg（上游 msg 只进错误文本，不落库、不打日志原文）。
+func readCreateCode(raw map[string]interface{}, successValue float64) (createCodeKind, string) {
+	msg, _ := raw["msg"].(string)
+	value, ok := raw["code"]
+	if !ok {
+		return createCodeUnknown, msg
+	}
+	switch typed := value.(type) {
+	case float64:
+		if typed == successValue {
+			return createCodeSuccess, msg
+		}
+		return createCodeFailure, msg
+	case string:
+		text := strings.TrimSpace(typed)
+		if text == "" {
+			return createCodeUnknown, msg
+		}
+		if strings.EqualFold(text, epayCreateFailureCode) {
+			return createCodeFailure, msg
+		}
+		if number, err := strconv.ParseFloat(text, 64); err == nil {
+			if number == successValue {
+				return createCodeSuccess, msg
+			}
+			return createCodeFailure, msg
+		}
+		return createCodeUnknown, msg
+	default:
+		// null / bool / 数组 / 对象：无法判断这次到底建没建单。
+		return createCodeUnknown, msg
+	}
+}
+
+// hasCreatePaymentCredential 判断响应里是否已经出现任何能证明"上游生成了支付入口"的凭据。
+// 只看凭据是否存在，不看它是否可用：一旦存在，这次请求就绝不能再被判成"没建单"。
+func hasCreatePaymentCredential(raw map[string]interface{}) bool {
+	for _, key := range []string{"payurl", "qrcode", "img", "urlscheme", "pay_info"} {
+		if text, ok := raw[key].(string); ok && strings.TrimSpace(text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func createV1(ctx context.Context, cfg *Config, input CreateInput, payType string) (*CreateResult, error) {
 	if cfg.MerchantKey == "" {
 		return nil, ErrConfigInvalid
@@ -272,9 +361,10 @@ func createV1(ctx context.Context, cfg *Config, input CreateInput, payType strin
 	}
 
 	var raw map[string]interface{}
-	_ = json.Unmarshal(respBytes, &raw)
+	if err := json.Unmarshal(respBytes, &raw); err != nil {
+		return nil, ErrResponseInvalid
+	}
 	var resp struct {
-		Code      int    `json:"code"`
 		Msg       string `json:"msg"`
 		TradeNo   string `json:"trade_no"`
 		PayURL    string `json:"payurl"`
@@ -284,13 +374,8 @@ func createV1(ctx context.Context, cfg *Config, input CreateInput, payType strin
 	if err := json.Unmarshal(respBytes, &resp); err != nil {
 		return nil, ErrResponseInvalid
 	}
-	if resp.Code != 1 {
-		// 失败码 + 无回单号 = 契约可证实的"这次没建单"；带回单号（契约外）说明上游
-		// 状态自相矛盾，一律按结果不明处理（缺陷 N19）。
-		if strings.TrimSpace(resp.TradeNo) == "" {
-			return nil, fmt.Errorf("%w: %s", ErrGatewayRejected, resp.Msg)
-		}
-		return nil, fmt.Errorf("%w: %s", ErrResponseInvalid, resp.Msg)
+	if err := classifyCreateResponse(raw, epayCreateSuccessV1, resp.TradeNo); err != nil {
+		return nil, err
 	}
 	result := &CreateResult{
 		PayURL:  strings.TrimSpace(resp.PayURL),
@@ -407,9 +492,10 @@ func createV2(ctx context.Context, cfg *Config, input CreateInput, payType strin
 	}
 
 	var raw map[string]interface{}
-	_ = json.Unmarshal(respBytes, &raw)
+	if err := json.Unmarshal(respBytes, &raw); err != nil {
+		return nil, ErrResponseInvalid
+	}
 	var resp struct {
-		Code    int    `json:"code"`
 		Msg     string `json:"msg"`
 		TradeNo string `json:"trade_no"`
 		PayType string `json:"pay_type"`
@@ -418,12 +504,9 @@ func createV2(ctx context.Context, cfg *Config, input CreateInput, payType strin
 	if err := json.Unmarshal(respBytes, &resp); err != nil {
 		return nil, ErrResponseInvalid
 	}
-	if resp.Code != 0 {
-		// 同 v1：只有"失败码且无回单号"才算可证实的未建单。
-		if strings.TrimSpace(resp.TradeNo) == "" {
-			return nil, fmt.Errorf("%w: %s", ErrGatewayRejected, resp.Msg)
-		}
-		return nil, fmt.Errorf("%w: %s", ErrResponseInvalid, resp.Msg)
+	// v2 无厂商文档：标记值只认"解析得出、且不是成功值"的数字失败码，其余一律结果不明。
+	if err := classifyCreateResponse(raw, epayCreateSuccessV2, resp.TradeNo); err != nil {
+		return nil, err
 	}
 	result := &CreateResult{
 		TradeNo: strings.TrimSpace(resp.TradeNo),
