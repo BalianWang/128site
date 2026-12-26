@@ -176,6 +176,7 @@ type checkoutRequest struct {
 	SKUID      string `json:"sku_id"`
 	Contact    string `json:"contact"`
 	RequestKey string `json:"request_key"`
+	SessionRef string `json:"session_ref"`
 }
 
 // CreateOrder 专用充值下单；开售闸门未通过时拒绝新收款。
@@ -216,6 +217,7 @@ func (h *StorefrontHandler) CreateOrder(c *gin.Context) {
 		Contact:       strings.TrimSpace(req.Contact),
 		BrowserDigest: actor.BrowserDigest,
 		RequestKey:    requestKey,
+		SessionRef:    strings.TrimSpace(req.SessionRef),
 		ClientIP:      c.ClientIP(),
 	})
 	if err != nil {
@@ -422,6 +424,12 @@ func rechargeCheckoutRejection(err error) (key string, ok bool) {
 		errors.Is(err, orderapplication.ErrRechargeUnavailable),
 		errors.Is(err, orderapplication.ErrCardSecretInsufficient):
 		return "error.recharge_checkout_invalid", true
+	case errors.Is(err, orderapplication.ErrRechargeSessionUnusable):
+		// 会话不存在 / 已过期 / 已消费 / 已绑他单 / 浏览器或站点不一致，对外同一提示，
+		// 引导买家重新复制会话；不区分"存在但不可用"与"不存在"。
+		return "error.recharge_session_not_found", true
+	case errors.Is(err, orderapplication.ErrRechargeSessionRequired):
+		return "error.recharge_session_invalid", true
 	}
 	return "", false
 }

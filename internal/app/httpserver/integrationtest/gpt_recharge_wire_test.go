@@ -265,9 +265,13 @@ func TestRechargeWireThroughRealContainer(t *testing.T) {
 	// 1) 建立持单浏览器会话（安全 Cookie + CSRF 令牌）。
 	owner := f.wireBrowser(t)
 
+	// 1b) 真实提交会话：新单按 1:1 绑定回执 session_ref。
+	wireSessionRef := submitRechargeSession(t, f.engine, owner.cookie, owner.csrf)
+
 	// 2) 真实下单：body 为前端真实形状 sku_id + contact，带 Idempotency-Key。
 	skuID := seedWireSKUID(t)
-	createBody := `{"sku_id":"` + strconv.FormatUint(uint64(skuID), 10) + `","contact":"buyer@example.com"}`
+	createBody := fmt.Sprintf(`{"sku_id":"%s","contact":"buyer@example.com","session_ref":%q}`,
+		strconv.FormatUint(uint64(skuID), 10), wireSessionRef)
 	createRec, orderData := f.wireDo(t, &recs, owner, http.MethodPost, "/gpt-recharge/orders",
 		createBody, map[string]string{"Idempotency-Key": "rk-wire-1"})
 	require.Equal(t, http.StatusOK, createRec.outer)

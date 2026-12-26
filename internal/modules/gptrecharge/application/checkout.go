@@ -25,7 +25,10 @@ type CheckoutRequest struct {
 	Contact       string
 	BrowserDigest string
 	RequestKey    string
-	PendingSlot   string
+	// SessionRef 是买家会话回执引用；明文不参与回放身份比对，只在下单事务内
+	// 派生摘要定位会话行。
+	SessionRef  string
+	PendingSlot string
 }
 
 // Prepare 校验并归一化充值下单请求。
@@ -37,6 +40,7 @@ func Prepare(input gptcontract.CheckoutInput) (CheckoutRequest, error) {
 	browserDigest := strings.TrimSpace(input.BrowserDigest)
 	requestKey := strings.TrimSpace(input.RequestKey)
 	contact := strings.TrimSpace(input.Contact)
+	sessionRef := strings.TrimSpace(input.SessionRef)
 	if siteID == "" || browserDigest == "" || requestKey == "" || contact == "" {
 		return CheckoutRequest{}, ErrCheckoutInvalid
 	}
@@ -63,5 +67,6 @@ func Prepare(input gptcontract.CheckoutInput) (CheckoutRequest, error) {
 		Contact:       contact,
 		BrowserDigest: browserDigest,
 		RequestKey:    requestKey,
+		SessionRef:    sessionRef,
 	}, nil
 }

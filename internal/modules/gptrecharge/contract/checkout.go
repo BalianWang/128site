@@ -17,6 +17,9 @@ type CheckoutInput struct {
 	Contact       string
 	BrowserDigest string
 	RequestKey    string
+	// SessionRef 是买家会话提交后回执的随机引用；仅作为入参参与摘要派生，
+	// 不落库、不进日志或事件。明文 ref 不离开传输层与下单用例的入参。
+	SessionRef string
 	// ClientIP 由传输层用可信代理链解析出的客户端 IP（不接受请求体自报）：
 	// 风控与支付都依赖它，缺失会让风控参数为空、支付直接拒绝。
 	ClientIP string

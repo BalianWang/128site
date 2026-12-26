@@ -26,6 +26,7 @@ import (
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	productgormstore "github.com/dujiao-next/internal/modules/catalog/product/store/gormstore"
+	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
 
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/shared/jsonmap"
@@ -57,6 +58,7 @@ func setupRechargeCheckoutDB(t *testing.T) *gorm.DB {
 		&gptdomain.Task{},
 		&gptdomain.Receipt{},
 		&gptdomain.Event{},
+		&gptdomain.Session{},
 	); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
 	}
@@ -79,10 +81,17 @@ func newRechargeFixture(t *testing.T, expireMinutes int, risk orderriskcontract.
 
 // newRechargeFixtureWithSettings 与 newRechargeFixture 相同，但可注入站点设置服务，
 // 用于验证"官网币种被改成非 CNY 时整条收款链路停卖"（缺陷 N20）。
+// seedSessionRef 是夹具为每张新表预置的有效会话引用；下单链路按其带密钥摘要定位会话行。
+const seedSessionRef = "seed-ref-1"
+
+// seedSessionRef2 供同一夹具内第二张独立订单使用的第二条会话引用（1:1，不复用首单会话）。
+const seedSessionRef2 = "seed-ref-2"
+
 func newRechargeFixtureWithSettings(t *testing.T, expireMinutes int, risk orderriskcontract.Controller,
 	store ordercontract.Store, settings *settingsapp.Service) rechargeFixture {
 	t.Helper()
 	db := setupRechargeCheckoutDB(t)
+	seedFixtureSession(t, db)
 
 	product := productdomain.Product{
 		CategoryID:      1,
@@ -145,6 +154,38 @@ func newRechargeFixtureWithSettings(t *testing.T, expireMinutes int, risk orderr
 	}
 }
 
+// seedFixtureSession 在新夹具里预置一条有效会话，浏览器/站点与 checkoutInput 默认值对齐；
+// 摘要口径与下单事务内的 gpt 仓储一致（同一访客凭据密钥）。
+func seedFixtureSession(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	seedSession(t, db, seedSessionRef, "browser-digest-001")
+}
+
+// seedSession 预置一条指定引用与浏览器凭证的有效会话；需要独立会话的用例自行追加。
+func seedSession(t *testing.T, db *gorm.DB, ref, browserDigest string) {
+	t.Helper()
+	store := gptgormstore.New(db, "test-guest-credential-secret-with-32-bytes")
+	refDigest, err := store.SessionRefDigest(ref)
+	if err != nil {
+		t.Fatalf("session ref digest failed: %v", err)
+	}
+	now := time.Now()
+	session := gptdomain.Session{
+		TenantID:          "main.example.test",
+		RefDigest:         refDigest,
+		BrowserDigest:     browserDigest,
+		PayloadCiphertext: "seed-ciphertext",
+		EmailIndex:        "seed-index",
+		State:             gptdomain.SessionAttached,
+		ExpiresAt:         now.Add(gptdomain.SessionTTL),
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := db.Create(&session).Error; err != nil {
+		t.Fatalf("seed session failed: %v", err)
+	}
+}
+
 func (f rechargeFixture) addInternalCard(t *testing.T, skuCode string, fingerprint string) {
 	t.Helper()
 	sku := f.skus[skuCode]
@@ -172,6 +213,7 @@ func (f rechargeFixture) checkoutInput(skuCode, requestKey, contact string) gptc
 		Contact:       contact,
 		BrowserDigest: "browser-digest-001",
 		RequestKey:    requestKey,
+		SessionRef:    seedSessionRef,
 	}
 }
 
@@ -183,6 +225,7 @@ func (f rechargeFixture) checkoutInputByID(skuID uint, requestKey, contact strin
 		Contact:       contact,
 		BrowserDigest: "browser-digest-001",
 		RequestKey:    requestKey,
+		SessionRef:    seedSessionRef,
 	}
 }
 
@@ -368,7 +411,11 @@ func TestRechargeCheckout(t *testing.T) {
 		if _, err := f.svc.CreateRechargeOrder(f.checkoutInputByID(f.skus["PLUS"].ID, "req-slot-id-1", "buyer@example.com")); err != nil {
 			t.Fatalf("first plan checkout failed: %v", err)
 		}
-		if _, err := f.svc.CreateRechargeOrder(f.checkoutInputByID(f.skus["PRO20"].ID, "req-slot-id-2", "buyer@example.com")); err != nil {
+		// 第二张独立订单使用自己的会话（1:1 不复用首单会话）。
+		seedSession(t, f.db, seedSessionRef2, "browser-digest-001")
+		second := f.checkoutInputByID(f.skus["PRO20"].ID, "req-slot-id-2", "buyer@example.com")
+		second.SessionRef = seedSessionRef2
+		if _, err := f.svc.CreateRechargeOrder(second); err != nil {
 			t.Fatalf("second plan must not collide on slot, got %v", err)
 		}
 		if f.countTasks(t) != 2 {
@@ -920,8 +967,9 @@ func TestRechargeCheckoutSKUIdentity(t *testing.T) {
 			SiteID:        "main.example.test",
 			SKUID:         strconv.FormatUint(uint64(target.ID), 10),
 			Contact:       "buyer@example.com",
-			BrowserDigest: "browser-digest-id-1",
+			BrowserDigest: "browser-digest-001",
 			RequestKey:    "req-id-1",
+			SessionRef:    seedSessionRef,
 		}
 		order, err := f.svc.CreateRechargeOrder(in)
 		if err != nil {
@@ -978,6 +1026,7 @@ func TestRechargeCheckoutSKUIdentity(t *testing.T) {
 			Contact:       "buyer@example.com",
 			BrowserDigest: "browser-digest-id-2",
 			RequestKey:    "req-id-2",
+			SessionRef:    seedSessionRef,
 		}
 		if _, err := f.svc.CreateRechargeOrder(in); !errors.Is(err, ErrProductSKUInvalid) {
 			t.Fatalf("cross-product sku_id must be ErrProductSKUInvalid, got %v", err)
@@ -996,6 +1045,7 @@ func TestRechargeCheckoutSKUIdentity(t *testing.T) {
 			Contact:       "buyer@example.com",
 			BrowserDigest: "browser-digest-id-3",
 			RequestKey:    "req-id-3",
+			SessionRef:    seedSessionRef,
 		}
 		if _, err := f.svc.CreateRechargeOrder(in); !errors.Is(err, ErrProductSKUInvalid) {
 			t.Fatalf("unknown sku_id must be ErrProductSKUInvalid, got %v", err)
@@ -1014,6 +1064,7 @@ func TestRechargeCheckoutSKUIdentity(t *testing.T) {
 			Contact:       "buyer@example.com",
 			BrowserDigest: "browser-digest-id-4",
 			RequestKey:    "req-id-4",
+			SessionRef:    seedSessionRef,
 		}
 		if _, err := f.svc.CreateRechargeOrder(in); !errors.Is(err, ErrRechargeSKUUnsupported) {
 			t.Fatalf("non-numeric sku_id must be ErrRechargeSKUUnsupported, got %v", err)
@@ -1032,6 +1083,7 @@ func TestRechargeCheckoutSKUIdentity(t *testing.T) {
 			Contact:       "buyer@example.com",
 			BrowserDigest: "browser-digest-id-5",
 			RequestKey:    "req-id-5",
+			SessionRef:    seedSessionRef,
 		}
 		if _, err := f.svc.CreateRechargeOrder(in); !errors.Is(err, ErrRechargeSKUUnsupported) {
 			t.Fatalf("unsupported code must be ErrRechargeSKUUnsupported, got %v", err)

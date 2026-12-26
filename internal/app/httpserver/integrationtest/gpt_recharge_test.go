@@ -2,6 +2,7 @@ package integrationtest
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -149,6 +150,44 @@ func setupRechargeContainerCompliance(t *testing.T, acknowledgeCompliance bool) 
 		}))
 	}
 	return c
+}
+
+// rechargeSessionJWT 构造一段中段只带 exp 的无签名 JWT，供会话提交通过本地预校验（不验签）。
+func rechargeSessionJWT(t *testing.T, exp time.Time) string {
+	t.Helper()
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`))
+	claims, err := json.Marshal(map[string]any{"exp": exp.Unix(), "iat": exp.Add(-time.Minute).Unix()})
+	require.NoError(t, err)
+	payload := base64.RawURLEncoding.EncodeToString(claims)
+	return header + "." + payload + "."
+}
+
+// submitRechargeSession 经真实端点提交一条有效会话，返回回执 session_ref；
+// Cookie / CSRF 与下单请求一致，供新单按 1:1 绑定。
+func submitRechargeSession(t *testing.T, engine *gin.Engine, cookie, csrfToken string) string {
+	t.Helper()
+	jwt := rechargeSessionJWT(t, time.Now().Add(time.Hour))
+	nested := fmt.Sprintf(
+		`{"user":{"email":"buyer@example.com"},"account":{"id":"acct-1"},"accessToken":"%s","sessionToken":"sess-secret"}`,
+		jwt,
+	)
+	nestedJSON, err := json.Marshal(nested)
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/sessions", strings.NewReader(`{"session":`+string(nestedJSON)+`}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: gpthttp.AccessCookieName, Value: cookie})
+	req.Header.Set(csrf.TokenHeader, csrfToken)
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, "session submit body=%s", rec.Body.String())
+	var out struct {
+		Data struct {
+			SessionRef string `json:"session_ref"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	require.NotEmpty(t, out.Data.SessionRef)
+	return out.Data.SessionRef
 }
 
 func signTestAdminToken(t *testing.T, secret string, admin *admindomain.Admin, expiresAt time.Time) string {
@@ -721,7 +760,8 @@ func TestRechargeCheckoutThroughRealContainer(t *testing.T) {
 	require.NotEmpty(t, cookie)
 
 	// 2) 真实下单：带访问 Cookie、CSRF 头、Idempotency-Key、联系方式。
-	orderReq := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/orders", strings.NewReader(`{"sku":"PLUS","contact":"buyer@example.com"}`))
+	sessionRef := submitRechargeSession(t, engine, cookie, browserBody.Data.CSRFToken)
+	orderReq := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/orders", strings.NewReader(fmt.Sprintf(`{"sku":"PLUS","contact":"buyer@example.com","session_ref":%q}`, sessionRef)))
 	orderReq.Header.Set("Content-Type", "application/json")
 	orderReq.AddCookie(&http.Cookie{Name: gpthttp.AccessCookieName, Value: cookie})
 	orderReq.Header.Set(csrf.TokenHeader, browserBody.Data.CSRFToken)
@@ -884,7 +924,8 @@ func TestRechargeExpiredOrderSweptByReconcile(t *testing.T) {
 	}
 	require.NotEmpty(t, cookie)
 
-	orderReq := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/orders", strings.NewReader(`{"sku":"PLUS","contact":"buyer@example.com"}`))
+	sessionRef := submitRechargeSession(t, engine, cookie, browserBody.Data.CSRFToken)
+	orderReq := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/orders", strings.NewReader(fmt.Sprintf(`{"sku":"PLUS","contact":"buyer@example.com","session_ref":%q}`, sessionRef)))
 	orderReq.Header.Set("Content-Type", "application/json")
 	orderReq.AddCookie(&http.Cookie{Name: gpthttp.AccessCookieName, Value: cookie})
 	orderReq.Header.Set(csrf.TokenHeader, browserBody.Data.CSRFToken)
@@ -1219,7 +1260,8 @@ func TestRechargePayThroughRealContainerUsesSingleAttempt(t *testing.T) {
 	}
 	require.NotEmpty(t, cookie)
 
-	orderReq := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/orders", strings.NewReader(`{"sku":"PLUS","contact":"buyer@example.com"}`))
+	sessionRef := submitRechargeSession(t, engine, cookie, browserBody.Data.CSRFToken)
+	orderReq := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/orders", strings.NewReader(fmt.Sprintf(`{"sku":"PLUS","contact":"buyer@example.com","session_ref":%q}`, sessionRef)))
 	orderReq.Header.Set("Content-Type", "application/json")
 	orderReq.AddCookie(&http.Cookie{Name: gpthttp.AccessCookieName, Value: cookie})
 	orderReq.Header.Set(csrf.TokenHeader, browserBody.Data.CSRFToken)
@@ -1446,7 +1488,8 @@ func TestRechargeRecheckUsesChannelGatewayConfig(t *testing.T) {
 	}
 	require.NotEmpty(t, cookie)
 
-	orderReq := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/orders", strings.NewReader(`{"sku":"PLUS","contact":"buyer@example.com"}`))
+	sessionRef := submitRechargeSession(t, engine, cookie, browserBody.Data.CSRFToken)
+	orderReq := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/orders", strings.NewReader(fmt.Sprintf(`{"sku":"PLUS","contact":"buyer@example.com","session_ref":%q}`, sessionRef)))
 	orderReq.Header.Set("Content-Type", "application/json")
 	orderReq.AddCookie(&http.Cookie{Name: gpthttp.AccessCookieName, Value: cookie})
 	orderReq.Header.Set(csrf.TokenHeader, browserBody.Data.CSRFToken)

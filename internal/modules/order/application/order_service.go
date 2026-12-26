@@ -346,6 +346,9 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 		}
 		return nil, ErrRechargeCheckoutInvalid
 	}
+	if req.SessionRef == "" {
+		return nil, ErrRechargeSessionRequired
+	}
 
 	riskParams := orderCreateParams{
 		UserID:  0,
@@ -467,6 +470,21 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			return ErrRechargeCheckoutInvalid
 		}
 
+		// 2b) 新单路径：事务内校验会话可用（attached、未绑单、未过期、浏览器与站点归属），
+		// 再进入建单占卡；任一条件不成立整体回滚，不留父子单也不留占卡。明文 ref 只在这里
+		// 派生摘要，不写库、不进日志或事件。
+		refDigest, err := rechargeStore.SessionRefDigest(req.SessionRef)
+		if err != nil {
+			return err
+		}
+		session, err := rechargeStore.GetSessionByRefDigest(refDigest)
+		if err != nil {
+			return err
+		}
+		if !rechargeSessionUsable(session, req.SiteID, req.BrowserDigest, now) {
+			return ErrRechargeSessionUnusable
+		}
+
 		// 3) 占位：同站点/浏览器/套餐只允许一张未付单。
 		taskBySlot, err := rechargeStore.GetTaskByPendingSlot(req.SiteID, req.PendingSlot)
 		if err != nil {
@@ -581,6 +599,16 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			return ErrCardSecretInsufficient
 		}
 
+		// 会话与订单 1:1 绑定：CAS 仅命中 attached 且未绑单的会话行；绑定竞争失败整体回滚，
+		// 已建父子单与已占卡一并撤销。
+		bound, err := rechargeStore.BindSessionToOrder(session.ID, childOrder.ID, now)
+		if err != nil {
+			return err
+		}
+		if !bound {
+			return ErrRechargeSessionUnusable
+		}
+
 		// 6) 落库待付款任务。浏览器摘要绑定本设备；联系方式由充值仓储加密落库。
 		task := &gptdomain.Task{
 			TenantID:      req.SiteID,
@@ -629,6 +657,17 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 		}
 	}
 	return s.orderStore.GetByID(parent.ID)
+}
+
+// rechargeSessionUsable 校验下单会话五条件：attached、未绑单、未过期、浏览器凭证一致、
+// 同站点归属。不存在的会话同样落到 false——对外不区分"存在但不可用"与"不存在"。
+func rechargeSessionUsable(s *gptdomain.Session, siteID, browserDigest string, now time.Time) bool {
+	return s != nil &&
+		s.State == gptdomain.SessionAttached &&
+		s.OrderID == nil &&
+		s.ExpiresAt.After(now) &&
+		s.BrowserDigest == browserDigest &&
+		s.TenantID == siteID
 }
 
 // verifyRechargeReplay 复核同键在途任务对应的原单是否仍可返回。
