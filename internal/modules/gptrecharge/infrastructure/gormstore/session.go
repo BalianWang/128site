@@ -160,6 +160,30 @@ func (s *Store) EraseSession(sessionID uint, reason string, now time.Time) (bool
 	return true, nil
 }
 
+// ExpireSession TTL 到期回收：仅 attached/consumed 可命中，清空密文、置 expired、
+// erase_reason=expired、erased_at=now；状态已并发变化返回 (false, nil)。
+func (s *Store) ExpireSession(sessionID uint, now time.Time) (bool, error) {
+	if sessionID == 0 {
+		return false, nil
+	}
+	result := s.db.Model(&gptdomain.Session{}).
+		Where("id = ? AND state IN ?", sessionID, []string{
+			string(gptdomain.SessionAttached),
+			string(gptdomain.SessionConsumed),
+		}).
+		Updates(map[string]any{
+			"payload_ciphertext": "",
+			"state":              string(gptdomain.SessionExpired),
+			"erase_reason":       gptdomain.EraseReasonExpired,
+			"erased_at":          now,
+			"updated_at":         now,
+		})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
 // EraseSessionByOrderID 按绑定订单 ID 擦除会话凭据；语义同 EraseSession。
 func (s *Store) EraseSessionByOrderID(orderID uint, reason string, now time.Time) (bool, error) {
 	if orderID == 0 || strings.TrimSpace(reason) == "" {

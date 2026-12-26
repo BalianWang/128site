@@ -629,6 +629,83 @@ func TestListExpiredSessionsFiltersStateAndCursor(t *testing.T) {
 	require.Equal(t, expiredConsumed.ID, page[0].ID)
 }
 
+func TestExpireSessionCASClearsCiphertextOnlyForActive(t *testing.T) {
+	db := setupSessionDB(t)
+	store := newSessionStore(t, db)
+	now := time.Now().UTC()
+	past := now.Add(-time.Minute)
+
+	attached := seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-x", "b1", "ei-x", gptdomain.SessionAttached, past, nil})
+	consumed := seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-y", "b1", "ei-y", gptdomain.SessionConsumed, past, nil})
+	alreadyExpired := seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-z", "b1", "ei-z", gptdomain.SessionExpired, past, nil})
+	erased := seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-w", "b1", "ei-w", gptdomain.SessionErased, past, nil})
+
+	expired, err := store.ExpireSession(attached.ID, now)
+	require.NoError(t, err)
+	require.True(t, expired)
+	expired, err = store.ExpireSession(consumed.ID, now)
+	require.NoError(t, err)
+	require.True(t, expired)
+
+	for _, id := range []uint{attached.ID, consumed.ID} {
+		var row gptdomain.Session
+		require.NoError(t, db.First(&row, id).Error)
+		require.Equal(t, gptdomain.SessionExpired, row.State)
+		require.Equal(t, gptdomain.EraseReasonExpired, row.EraseReason)
+		require.Equal(t, "", row.PayloadCiphertext)
+		require.NotNil(t, row.ErasedAt)
+	}
+
+	// 已 expired / 已 erased 终态：CAS 不命中，返回 (false, nil)，行不被改写。
+	missed, err := store.ExpireSession(alreadyExpired.ID, now)
+	require.NoError(t, err)
+	require.False(t, missed)
+	var row gptdomain.Session
+	require.NoError(t, db.First(&row, alreadyExpired.ID).Error)
+	require.Equal(t, gptdomain.SessionExpired, row.State)
+	require.NotEqual(t, "", row.PayloadCiphertext)
+
+	missed, err = store.ExpireSession(erased.ID, now)
+	require.NoError(t, err)
+	require.False(t, missed)
+	var erasedRow gptdomain.Session
+	require.NoError(t, db.First(&erasedRow, erased.ID).Error)
+	require.Equal(t, gptdomain.SessionErased, erasedRow.State)
+	require.NotEqual(t, "", erasedRow.PayloadCiphertext)
+}
+
 func TestBindSessionToOrderRejectsNonAttached(t *testing.T) {
 	db := setupSessionDB(t)
 	store := newSessionStore(t, db)

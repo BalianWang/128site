@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dujiao-next/internal/logger"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 )
@@ -38,6 +39,8 @@ const (
 	stallTimeout = 30 * time.Minute
 	// heartbeatMaxAge 心跳最大允许年龄；超过即判定 Worker 失活。
 	heartbeatMaxAge = 3 * time.Minute
+	// sessionSweepPageSize 过期会话回收每页条数。
+	sessionSweepPageSize = 100
 )
 
 // ReconcileSubmitter 建单编排窄端口；实现为 SubmitService。
@@ -277,10 +280,47 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 		afterID = page[len(page)-1].ID
 	}
 
+	// 过期会话回收：TTL 到期只清零密文并置 expired，不推进履约任务、不退款、不放卡。
+	if err := s.sweepExpiredSessions(ctx, now); err != nil {
+		return err
+	}
+
 	// 心跳口径：整轮扫描失败（任一类列表查询返回错误）已在前面直接 return，不写心跳；
 	// 单项任务失败仅告警、不中断整轮，整轮走完后仍刷新心跳。写心跳失败不回滚已完成的补偿。
 	if err := s.coordinator.MarkAlive(ctx); err != nil {
 		s.alert("heartbeat_write_failed", nil, err)
+	}
+	return nil
+}
+
+// sweepExpiredSessions 回收 TTL 到期的会话：只清零密文并置 expired，不推进履约任务
+// 状态、不退款、不放卡。单条失败只累计告警、扫描继续；游标按主键升序分页，不重不漏。
+func (s *ReconcileService) sweepExpiredSessions(ctx context.Context, now time.Time) error {
+	afterID := uint(0)
+	for {
+		page, err := s.store.ListExpiredSessions(now, afterID, sessionSweepPageSize)
+		if err != nil {
+			return err
+		}
+		for _, session := range page {
+			afterID = session.ID
+			ok, err := s.store.ExpireSession(session.ID, now)
+			if err != nil {
+				s.alert("session_erase_failed", nil, err)
+				continue
+			}
+			if !ok {
+				// CAS 未命中：并发已擦除 / 状态变化，交给那一轮，不算失败。
+				continue
+			}
+			logger.Infow("gpt_recharge_session_expired",
+				"session_id", session.ID,
+				"tenant_id", session.TenantID,
+				"reason", gptdomain.EraseReasonExpired)
+		}
+		if len(page) < sessionSweepPageSize {
+			break
+		}
 	}
 	return nil
 }

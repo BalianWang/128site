@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	"github.com/dujiao-next/internal/crypto"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
@@ -213,7 +214,7 @@ func setupExpiredOrdersDB(t *testing.T) *gorm.DB {
 	}
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
-	if err := db.AutoMigrate(&gptdomain.Task{}, &gptdomain.Receipt{}, &gptdomain.Event{}, &orderdomain.Order{}, &orderdomain.OrderItem{}); err != nil {
+	if err := db.AutoMigrate(&gptdomain.Task{}, &gptdomain.Receipt{}, &gptdomain.Event{}, &gptdomain.Session{}, &orderdomain.Order{}, &orderdomain.OrderItem{}); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
 	}
 	return db
@@ -488,3 +489,225 @@ type fakeExpiredAuthCapability struct{ ready bool }
 func (f fakeExpiredAuthCapability) AuthorizationContractReady() bool { return f.ready }
 
 var _ gptcontract.AuthCapability = fakeExpiredAuthCapability{}
+
+type seedRechargeSessionSpec struct {
+	tenant      string
+	refDigest   string
+	state       gptdomain.SessionState
+	expiresAt   time.Time
+	orderID     *uint
+	eraseReason string
+	keepCipher  bool
+}
+
+// seedRechargeSession 造一条充值会话行；keepCipher 为 true 时用与仓储同一密钥加密留
+// 一份密文，否则落空密文（擦除 / 终态行的真实形态）。
+func seedRechargeSession(t *testing.T, db *gorm.DB, spec seedRechargeSessionSpec) *gptdomain.Session {
+	t.Helper()
+	now := time.Now().UTC()
+	session := &gptdomain.Session{
+		TenantID:      spec.tenant,
+		RefDigest:     spec.refDigest,
+		BrowserDigest: "browser-" + spec.refDigest,
+		EmailIndex:    "email-" + spec.refDigest,
+		State:         spec.state,
+		ExpiresAt:     spec.expiresAt,
+		OrderID:       spec.orderID,
+		EraseReason:   spec.eraseReason,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if spec.keepCipher {
+		plain := `{"email":"buyer@example.com","account_id":"acct-9","access_token":"tok-secret","session_token":"sess-secret"}`
+		ciphertext, err := crypto.Encrypt(crypto.DeriveKey("expired-scope-secret"), plain)
+		if err != nil {
+			t.Fatalf("encrypt session failed: %v", err)
+		}
+		session.PayloadCiphertext = ciphertext
+	}
+	if err := db.Create(session).Error; err != nil {
+		t.Fatalf("seed session %s failed: %v", spec.refDigest, err)
+	}
+	return session
+}
+
+// sessionSweepStore 包装真实仓储，统计过期会话扫描次数并记录被扫出的会话 ID 集合，
+// 供断言扫描口径（只扫 attached/consumed 且到期的行）。
+type sessionSweepStore struct {
+	gptcontract.Store
+	mu        sync.Mutex
+	listCalls int
+	sweptIDs  []uint
+}
+
+func (f *sessionSweepStore) ListExpiredSessions(now time.Time, afterID uint, limit int) ([]*gptdomain.Session, error) {
+	page, err := f.Store.ListExpiredSessions(now, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listCalls++
+	for _, s := range page {
+		f.sweptIDs = append(f.sweptIDs, s.ID)
+	}
+	return page, nil
+}
+
+func (f *sessionSweepStore) snapshot() (int, []uint) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.listCalls, append([]uint(nil), f.sweptIDs...)
+}
+
+// TestReconcileErasesExpiredSessions TTL 到期回收：只把 attached/consumed 且到期的会话
+// 密文清零并置 expired（erase_reason=expired）；未到期行密文保持；已 erased / 已 expired
+// 终态行不被扫出、不被改写。回收只清密文与置状态，不推进履约任务状态、不退款、不放卡。
+func TestReconcileErasesExpiredSessions(t *testing.T) {
+	ctx := context.Background()
+	db := setupExpiredOrdersDB(t)
+	now := time.Now().UTC()
+	past := now.Add(-time.Minute)
+	fresh := now.Add(10 * time.Minute)
+	store := gptgormstore.New(db, "expired-scope-secret")
+
+	expiredAttached := seedRechargeSession(t, db, seedRechargeSessionSpec{
+		tenant: "tenant-sweep", refDigest: "digest-attached", state: gptdomain.SessionAttached,
+		expiresAt: past, keepCipher: true,
+	})
+	expiredConsumed := seedRechargeSession(t, db, seedRechargeSessionSpec{
+		tenant: "tenant-sweep", refDigest: "digest-consumed", state: gptdomain.SessionConsumed,
+		expiresAt: past, keepCipher: true,
+	})
+	freshAttached := seedRechargeSession(t, db, seedRechargeSessionSpec{
+		tenant: "tenant-sweep", refDigest: "digest-fresh", state: gptdomain.SessionAttached,
+		expiresAt: fresh, keepCipher: true,
+	})
+	erased := seedRechargeSession(t, db, seedRechargeSessionSpec{
+		tenant: "tenant-sweep", refDigest: "digest-erased", state: gptdomain.SessionErased,
+		expiresAt: past, eraseReason: gptdomain.EraseReasonBuyerDestroyed,
+	})
+	alreadyExpired := seedRechargeSession(t, db, seedRechargeSessionSpec{
+		tenant: "tenant-sweep", refDigest: "digest-expired", state: gptdomain.SessionExpired,
+		expiresAt: past, eraseReason: gptdomain.EraseReasonExpired,
+	})
+
+	wrapped := &sessionSweepStore{Store: store}
+	alerts := &fakeExpiredAlerts{}
+	coord := &fakeExpiredCoordinator{}
+	svc := NewReconcileService(ReconcileOptions{
+		Store:          wrapped,
+		Coordinator:    coord,
+		Alerts:         alerts,
+		AuthCapability: fakeExpiredAuthCapability{ready: true},
+	})
+
+	if err := svc.Reconcile(ctx, now); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	loadSession := func(id uint) gptdomain.Session {
+		var got gptdomain.Session
+		if err := db.First(&got, id).Error; err != nil {
+			t.Fatalf("load session %d failed: %v", id, err)
+		}
+		return got
+	}
+
+	// 两条到期会话：密文清零、state=expired、erase_reason=expired、erased_at 落库。
+	for _, id := range []uint{expiredAttached.ID, expiredConsumed.ID} {
+		got := loadSession(id)
+		if got.State != gptdomain.SessionExpired {
+			t.Fatalf("session %d state=%s, want expired", id, got.State)
+		}
+		if got.EraseReason != gptdomain.EraseReasonExpired {
+			t.Fatalf("session %d erase_reason=%s, want expired", id, got.EraseReason)
+		}
+		if got.PayloadCiphertext != "" {
+			t.Fatalf("session %d ciphertext must be cleared", id)
+		}
+		if got.ErasedAt == nil {
+			t.Fatalf("session %d erased_at must be recorded", id)
+		}
+	}
+
+	// 未到期：密文保持，状态不动。
+	gotFresh := loadSession(freshAttached.ID)
+	if gotFresh.State != gptdomain.SessionAttached {
+		t.Fatalf("fresh session state=%s, want attached", gotFresh.State)
+	}
+	if gotFresh.PayloadCiphertext == "" || gotFresh.PayloadCiphertext != freshAttached.PayloadCiphertext {
+		t.Fatalf("fresh session ciphertext must be preserved")
+	}
+	if gotFresh.EraseReason != "" {
+		t.Fatalf("fresh session erase_reason=%s, want empty", gotFresh.EraseReason)
+	}
+
+	// 已 erased：终态不被扫出、不被改写。
+	gotErased := loadSession(erased.ID)
+	if gotErased.State != gptdomain.SessionErased || gotErased.EraseReason != gptdomain.EraseReasonBuyerDestroyed {
+		t.Fatalf("erased session mutated: %+v", gotErased)
+	}
+	// 已 expired：终态不被二次改写。
+	gotExpired := loadSession(alreadyExpired.ID)
+	if gotExpired.State != gptdomain.SessionExpired || gotExpired.EraseReason != gptdomain.EraseReasonExpired {
+		t.Fatalf("already-expired session mutated: %+v", gotExpired)
+	}
+
+	// 扫描集合只含两条到期行，按主键升序。
+	listCalls, swept := wrapped.snapshot()
+	if listCalls == 0 {
+		t.Fatal("ListExpiredSessions was never called")
+	}
+	if len(swept) != 2 || swept[0] != expiredAttached.ID || swept[1] != expiredConsumed.ID {
+		t.Fatalf("swept=%v, want [%d %d]", swept, expiredAttached.ID, expiredConsumed.ID)
+	}
+	if alerts.has("session_erase_failed") {
+		t.Fatalf("no failure expected, alerts=%v", alerts.kinds)
+	}
+	if coord.alive != 1 {
+		t.Fatalf("heartbeat writes=%d, want 1", coord.alive)
+	}
+}
+
+// TestReconcileSkipsErasedSessions 已擦除 / 已到期终态行不在过期扫描集合内：
+// 即使 expires_at 已过，ListExpiredSessions 也不得返回，回收不触碰这些行。
+func TestReconcileSkipsErasedSessions(t *testing.T) {
+	ctx := context.Background()
+	db := setupExpiredOrdersDB(t)
+	now := time.Now().UTC()
+	past := now.Add(-time.Minute)
+	store := gptgormstore.New(db, "expired-scope-secret")
+
+	due := seedRechargeSession(t, db, seedRechargeSessionSpec{
+		tenant: "tenant-skip", refDigest: "digest-due", state: gptdomain.SessionAttached,
+		expiresAt: past, keepCipher: true,
+	})
+	seedRechargeSession(t, db, seedRechargeSessionSpec{
+		tenant: "tenant-skip", refDigest: "digest-erased", state: gptdomain.SessionErased,
+		expiresAt: past, eraseReason: gptdomain.EraseReasonBuyerDestroyed,
+	})
+	seedRechargeSession(t, db, seedRechargeSessionSpec{
+		tenant: "tenant-skip", refDigest: "digest-expired", state: gptdomain.SessionExpired,
+		expiresAt: past, eraseReason: gptdomain.EraseReasonExpired,
+	})
+
+	wrapped := &sessionSweepStore{Store: store}
+	coord := &fakeExpiredCoordinator{}
+	svc := NewReconcileService(ReconcileOptions{
+		Store:          wrapped,
+		Coordinator:    coord,
+		AuthCapability: fakeExpiredAuthCapability{ready: true},
+	})
+	if err := svc.Reconcile(ctx, now); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	listCalls, swept := wrapped.snapshot()
+	if listCalls == 0 {
+		t.Fatal("ListExpiredSessions was never called")
+	}
+	if len(swept) != 1 || swept[0] != due.ID {
+		t.Fatalf("swept=%v, want only due session %d", swept, due.ID)
+	}
+}
