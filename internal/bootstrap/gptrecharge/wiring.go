@@ -545,13 +545,16 @@ func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, erro
 			price.GreaterThan(decimal.Zero) &&
 			available[sku.ID] > 0 &&
 			r.collectableOK(price)
+		if !saleable {
+			continue
+		}
 		items = append(items, gpthttp.PlanItem{
 			SKUID:    sku.ID,
 			SKUCode:  code,
 			Name:     code,
 			Price:    sku.PriceAmount.String(),
 			Currency: currency,
-			Saleable: saleable,
+			Saleable: true,
 		})
 	}
 	return items, nil
@@ -659,19 +662,18 @@ func (r *rechargeCards) ReservedRechargeCard(childID uint) (gptcontract.Reserved
 	if order == nil || len(order.Items) != 1 || order.Items[0].SKUID != card.SKUID {
 		return gptcontract.ReservedCard{}, ErrCardPlanMismatch
 	}
-	// 卡体前缀必须与订单不可变套餐编码一致：快照里的 sku_code → 保留前缀是固定映射，
+	// 套餐归属：预留卡前缀必须与订单不可变快照的套餐编码同属一个套餐（契约层单点映射）：
 	// 对不上说明预留卡不属于本单套餐（跨套餐发卡等于错发，缺陷 N04 外发前这道闸）。
-	// 该前缀同时给出本单套餐编码，供受理时核对上游回执的 plan_type。
-	skuCode := skuCodeOfItems(order.Items)
-	prefix, ok := cardsecretrecharge.PrefixForCode(skuCode)
-	if !ok || !strings.HasPrefix(plain, prefix) {
+	// 命中后返回的套餐码供受理时核对上游回执的 plan_type。
+	planCode, ok := gptcontract.MatchSKUPlan(skuCodeOfItems(order.Items), plain)
+	if !ok {
 		return gptcontract.ReservedCard{}, ErrCardPlanMismatch
 	}
 	return gptcontract.ReservedCard{
 		CardID:   card.ID,
 		SKUID:    card.SKUID,
 		CardKey:  plain,
-		PlanCode: strings.ToLower(strings.TrimSuffix(prefix, "-")),
+		PlanCode: planCode,
 	}, nil
 }
 

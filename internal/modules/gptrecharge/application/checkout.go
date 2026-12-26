@@ -12,6 +12,9 @@ var (
 	ErrCheckoutInvalid = errors.New("recharge checkout invalid")
 	// ErrCheckoutSKUUnsupported 套餐编码不在首发允许集合内。
 	ErrCheckoutSKUUnsupported = errors.New("recharge sku code unsupported")
+	// ErrSKUPlanMismatch 套餐编码无法解析到首发套餐（内部套餐映射口径不一致）。
+	// 纯元数据校验，不读卡密；文案不含任何卡密片段。
+	ErrSKUPlanMismatch = errors.New("recharge sku plan mismatch")
 )
 
 // CheckoutRequest 是校验归一化后的专用下单请求。
@@ -56,6 +59,10 @@ func Prepare(input gptcontract.CheckoutInput) (CheckoutRequest, error) {
 		normalized, ok := gptcontract.NormalizeSKUCode(code)
 		if !ok {
 			return CheckoutRequest{}, ErrCheckoutSKUUnsupported
+		}
+		// 元数据一致性：归一化后的套餐编码必须能解析到首发套餐码（不读卡密）。
+		if _, ok := gptcontract.PlanCodeFromSKU(normalized); !ok {
+			return CheckoutRequest{}, ErrSKUPlanMismatch
 		}
 		normalizedCode = normalized
 	}

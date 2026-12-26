@@ -415,6 +415,7 @@ func rechargeCheckoutRejection(err error) (key string, ok bool) {
 		errors.Is(err, application.ErrCheckoutSKUUnsupported),
 		errors.Is(err, orderapplication.ErrRechargeCheckoutInvalid),
 		errors.Is(err, orderapplication.ErrRechargeSKUUnsupported),
+		errors.Is(err, orderapplication.ErrRechargePlanMismatch),
 		// 跨商品 / 未知 SKU 与商品不可售都是买家换个套餐或稍后再试就能纠正的输入问题，
 		// 归 4xx；只有真正的持久化/装配故障才算服务端错误。
 		errors.Is(err, orderapplication.ErrProductSKUInvalid),

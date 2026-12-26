@@ -272,3 +272,32 @@ func TestReviewCheckout(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestPlansCatalogTightensToSaleableItems 锁定目录路由口径：目录适配器已按库存余量、
+// 价格为正、收款资格收紧过滤，路由层原样透传可售条目；收紧后的空目录回空 plans。
+func TestPlansCatalogTightensToSaleableItems(t *testing.T) {
+	plans := &fakePlanCatalog{items: []PlanItem{
+		{SKUID: 11, SKUCode: "PLUS", Name: "PLUS", Price: "199.00", Currency: "CNY", Saleable: true},
+	}}
+	router := newContractRouter(nil, fakeSaleGate{}, plans)
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/gpt-recharge/plans", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	data := decodeContractBody(t, rec)
+	raw, _ := data["plans"].([]any)
+	if len(raw) != 1 {
+		t.Fatalf("plans len=%d, want 1, body=%s", len(raw), rec.Body.String())
+	}
+
+	empty := &fakePlanCatalog{items: nil}
+	emptyRouter := newContractRouter(nil, fakeSaleGate{}, empty)
+	rec2 := httptest.NewRecorder()
+	emptyRouter.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/gpt-recharge/plans", nil))
+	data2 := decodeContractBody(t, rec2)
+	if raw2, _ := data2["plans"].([]any); len(raw2) != 0 {
+		t.Fatalf("empty catalog must return no plans, body=%s", rec2.Body.String())
+	}
+}

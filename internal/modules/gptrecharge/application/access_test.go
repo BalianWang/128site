@@ -3,6 +3,7 @@ package application_test
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -996,5 +997,40 @@ func TestRecoveryRejectsGuessingWithoutConsumptionRecord(t *testing.T) {
 	// 该设备从未用任何找回码做过转移（没有 consumed 记录）。
 	if got, err := svc.RecoverBound(contact, "any-code", deviceA); err == nil {
 		t.Fatalf("recovered order %d without any consumption record", got.OrderID)
+	}
+}
+
+// TestPrepareResolvesSupportedSKUPlan 锁定下单前的元数据一致性校验：首发套餐编码
+// 归一化后必须能解析到套餐码；纯元数据校验，不读卡密，哨兵文案不含任何卡密片段。
+func TestPrepareResolvesSupportedSKUPlan(t *testing.T) {
+	base := gptcontract.CheckoutInput{
+		SiteID:        "main.example.test",
+		Contact:       "buyer@example.test",
+		BrowserDigest: "device-digest",
+		RequestKey:    "request-key-1",
+		SessionRef:    "session-ref",
+	}
+
+	withCode := base
+	withCode.SKU = "  pro20 "
+	req, err := gptapplication.Prepare(withCode)
+	if err != nil {
+		t.Fatalf("supported SKU must prepare: %v", err)
+	}
+	if req.SKU != "PRO20" {
+		t.Fatalf("normalized SKU = %q, want PRO20", req.SKU)
+	}
+
+	unsupported := base
+	unsupported.SKU = "FOO"
+	if _, err := gptapplication.Prepare(unsupported); !errors.Is(err, gptapplication.ErrCheckoutSKUUnsupported) {
+		t.Fatalf("err=%v, want ErrCheckoutSKUUnsupported", err)
+	}
+
+	// 哨兵文案不得携带任何卡密前缀 / 片段。
+	for _, prefix := range []string{"PLUS-", "PRO5-", "PRO20-", "PRO50-"} {
+		if strings.Contains(gptapplication.ErrSKUPlanMismatch.Error(), prefix) {
+			t.Fatalf("sentinel text leaks card prefix %q", prefix)
+		}
 	}
 }

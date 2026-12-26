@@ -351,8 +351,11 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 
 	req, err := gptapplication.Prepare(input)
 	if err != nil {
-		if errors.Is(err, gptapplication.ErrCheckoutSKUUnsupported) {
+		switch {
+		case errors.Is(err, gptapplication.ErrCheckoutSKUUnsupported):
 			return nil, ErrRechargeSKUUnsupported
+		case errors.Is(err, gptapplication.ErrSKUPlanMismatch):
+			return nil, ErrRechargePlanMismatch
 		}
 		return nil, ErrRechargeCheckoutInvalid
 	}

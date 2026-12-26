@@ -45,6 +45,7 @@ var (
 	ErrRechargeProductNotConfigured = errors.New("recharge product not configured")
 	ErrRechargeCheckoutInvalid      = errors.New("recharge checkout invalid")
 	ErrRechargeSKUUnsupported       = errors.New("recharge sku code unsupported")
+	ErrRechargePlanMismatch         = errors.New("recharge sku plan mismatch")
 	ErrRechargeSlotConflict         = errors.New("recharge pending slot conflict")
 	ErrRechargeTxAdapterMissing     = errors.New("recharge transaction adapter missing")
 	ErrRechargeTaskMissing          = errors.New("recharge task missing")

@@ -81,6 +81,7 @@ func TestMapOrderErrorClassification(t *testing.T) {
 		{"sku_unsupported", application.ErrCheckoutSKUUnsupported, 400},
 		{"order_slot_conflict", orderapplication.ErrRechargeSlotConflict, 400},
 		{"order_checkout_invalid", orderapplication.ErrRechargeCheckoutInvalid, 400},
+		{"order_plan_mismatch", orderapplication.ErrRechargePlanMismatch, 400},
 		{"card_secret_insufficient", orderapplication.ErrCardSecretInsufficient, 400},
 		{"product_sku_invalid", orderapplication.ErrProductSKUInvalid, 400},
 		{"product_not_available", orderapplication.ErrProductNotAvailable, 400},
