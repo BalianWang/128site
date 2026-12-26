@@ -16,6 +16,7 @@ import (
 // 供失败前置校验（落库前拒绝）与归属双条件断言使用。
 type fakeSessionStore struct {
 	sessions    []*gptdomain.Session
+	tasks       map[uint]*gptdomain.Task
 	createCalls int
 	bindCalls   int
 	eraseCalls  int
@@ -81,6 +82,17 @@ func (f *fakeSessionStore) EraseSession(sessionID uint, reason string, now time.
 	return false, gptcontract.ErrSessionNotAttachable
 }
 
+func (f *fakeSessionStore) GetTaskByParentOrderID(parentOrderID uint) (*gptdomain.Task, error) {
+	if f.tasks == nil {
+		return nil, nil
+	}
+	task, ok := f.tasks[parentOrderID]
+	if !ok {
+		return nil, nil
+	}
+	return task, nil
+}
+
 func (f *fakeSessionStore) SessionRefDigest(ref string) (string, error) {
 	return "digest:" + strings.TrimSpace(ref), nil
 }
@@ -104,6 +116,15 @@ func newTestService(store credential.SessionStore, now time.Time) *credential.Se
 		AESSecret: "test-aes-secret",
 		Now:       func() time.Time { return now },
 	})
+}
+
+// newFakeStore 预置订单 9001、9002 归属当前 actor（tenant 1 / browser owner），
+// 其余订单无任务行。
+func newFakeStore() *fakeSessionStore {
+	return &fakeSessionStore{tasks: map[uint]*gptdomain.Task{
+		9001: {TenantID: "1", BrowserDigest: "owner"},
+		9002: {TenantID: "1", BrowserDigest: "owner"},
+	}}
 }
 
 // leakingSessionRaw 构造一段含受控凭据原文的会话 JSON；断言只检查原文不进
@@ -229,7 +250,7 @@ func TestDestroyRequiresSameBrowser(t *testing.T) {
 
 func TestAttachToOrderBindsAttachedUnboundSession(t *testing.T) {
 	now := time.Now().UTC()
-	store := &fakeSessionStore{}
+	store := newFakeStore()
 	svc := newTestService(store, now)
 	res, err := svc.Submit(context.Background(), "1", "owner", leakingSessionRaw(t, now))
 	if err != nil {
@@ -250,7 +271,7 @@ func TestAttachToOrderBindsAttachedUnboundSession(t *testing.T) {
 
 func TestAttachToOrderRejectsForeignBrowser(t *testing.T) {
 	now := time.Now().UTC()
-	store := &fakeSessionStore{}
+	store := newFakeStore()
 	svc := newTestService(store, now)
 	res, err := svc.Submit(context.Background(), "1", "owner", leakingSessionRaw(t, now))
 	if err != nil {
@@ -268,7 +289,7 @@ func TestAttachToOrderRejectsForeignBrowser(t *testing.T) {
 
 func TestAttachToOrderRejectsAlreadyBoundSession(t *testing.T) {
 	now := time.Now().UTC()
-	store := &fakeSessionStore{}
+	store := newFakeStore()
 	svc := newTestService(store, now)
 	res, err := svc.Submit(context.Background(), "1", "owner", leakingSessionRaw(t, now))
 	if err != nil {
@@ -281,6 +302,55 @@ func TestAttachToOrderRejectsAlreadyBoundSession(t *testing.T) {
 	err = svc.AttachToOrder(context.Background(), "1", 9002, res.SessionRef, "owner")
 	if !errors.Is(err, gptcontract.ErrSessionOrderConflict) {
 		t.Fatalf("err = %v, want ErrSessionOrderConflict", err)
+	}
+}
+
+// S1：目标订单归属其他买家时，持自有有效 Cookie 也不可把会话绑到他人订单，
+// 订单行不产生绑定。
+func TestAttachToOrderRejectsOrderOwnedByAnotherBuyer(t *testing.T) {
+	now := time.Now().UTC()
+	store := newFakeStore()
+	store.tasks[9003] = &gptdomain.Task{TenantID: "2", BrowserDigest: "other"}
+	svc := newTestService(store, now)
+	res, err := svc.Submit(context.Background(), "1", "owner", leakingSessionRaw(t, now))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+
+	err = svc.AttachToOrder(context.Background(), "1", 9003, res.SessionRef, "owner")
+	if !errors.Is(err, gptcontract.ErrSessionNotFound) {
+		t.Fatalf("err = %v, want ErrSessionNotFound", err)
+	}
+	if store.bindCalls != 0 {
+		t.Fatal("跨买家订单不得产生绑定")
+	}
+	row := store.byID(1)
+	if row.OrderID != nil {
+		t.Fatal("会话行不得被绑定")
+	}
+}
+
+// S3：会话已过本地 TTL 不可补交绑定；过期判定在绑定之前，不产生绑定行。
+func TestAttachToOrderRejectsExpiredSession(t *testing.T) {
+	now := time.Now().UTC()
+	store := newFakeStore()
+	svc := newTestService(store, now)
+	res, err := svc.Submit(context.Background(), "1", "owner", leakingSessionRaw(t, now))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	row := store.byID(1)
+	row.ExpiresAt = now.Add(-time.Minute)
+
+	err = svc.AttachToOrder(context.Background(), "1", 9001, res.SessionRef, "owner")
+	if !errors.Is(err, gptcontract.ErrSessionNotAttachable) {
+		t.Fatalf("err = %v, want ErrSessionNotAttachable", err)
+	}
+	if store.bindCalls != 0 {
+		t.Fatal("过期会话不得产生绑定")
+	}
+	if row.OrderID != nil {
+		t.Fatal("会话行不得被绑定")
 	}
 }
 

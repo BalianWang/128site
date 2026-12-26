@@ -142,10 +142,10 @@ func (h *SessionHandler) mapSessionError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, gptcontract.ErrSessionNotFound):
 		ginutil.RespondError(c, response.CodeNotFound, "error.recharge_session_not_found", nil)
-	case errors.Is(err, gptcontract.ErrSessionOrderConflict),
-		errors.Is(err, gptcontract.ErrSessionNotAttachable):
+	case errors.Is(err, gptcontract.ErrSessionOrderConflict):
 		ginutil.RespondError(c, response.CodeConflict, "error.recharge_session_conflict", nil)
-	case errors.Is(err, gptcontract.ErrSessionAccessTokenExpired):
+	case errors.Is(err, gptcontract.ErrSessionNotAttachable),
+		errors.Is(err, gptcontract.ErrSessionAccessTokenExpired):
 		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_session_expired", nil)
 	case errors.Is(err, gptcontract.ErrSessionMalformed),
 		errors.Is(err, gptcontract.ErrSessionMissingField),

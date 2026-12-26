@@ -30,6 +30,8 @@ type SessionStore interface {
 	BindSessionToOrder(sessionID, orderID uint, now time.Time) (bool, error)
 	// EraseSession 清空密文并置 erased；条件不命中返回 (false, ErrSessionNotAttachable)。
 	EraseSession(sessionID uint, reason string, now time.Time) (bool, error)
+	// GetTaskByParentOrderID 按父订单 ID 读取任务归属；不存在返回 (nil, nil)。
+	GetTaskByParentOrderID(parentOrderID uint) (*gptdomain.Task, error)
 	// SessionRefDigest 计算 ref 带密钥摘要；明文 ref 不落库、不可反查。
 	SessionRefDigest(ref string) (string, error)
 	// SessionEmailIndex 计算邮箱带密钥检索索引（小写去空格归一化）。
@@ -202,10 +204,23 @@ func (s *Service) AttachToOrder(ctx context.Context, tenantID string, orderID ui
 	if session == nil || session.TenantID != tenantID || session.BrowserDigest != browserDigest {
 		return gptcontract.ErrSessionNotFound
 	}
+	// 目标订单归属双校验：会话与订单必须同属当前 actor，跨买家订单不可绑定；
+	// 订单不存在与不属于当前买家统一归 ErrSessionNotFound，不探测存在性。
+	task, err := s.store.GetTaskByParentOrderID(orderID)
+	if err != nil {
+		return err
+	}
+	if task == nil || task.TenantID != tenantID || task.BrowserDigest != browserDigest {
+		return gptcontract.ErrSessionNotFound
+	}
+	now := s.now()
 	if session.State != gptdomain.SessionAttached || session.OrderID != nil {
 		return gptcontract.ErrSessionOrderConflict
 	}
-	ok, err := s.store.BindSessionToOrder(session.ID, orderID, s.now())
+	if !session.ExpiresAt.After(now) {
+		return gptcontract.ErrSessionNotAttachable
+	}
+	ok, err := s.store.BindSessionToOrder(session.ID, orderID, now)
 	if err != nil {
 		return err
 	}
