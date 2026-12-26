@@ -720,18 +720,22 @@ func (s *Service) applyReceiptInTx(
 					return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
 						evidence, amount, currency, constants.PaymentExceptionSupersededSucceeded, false, false, existing)
 				}
+				// 已有同号待核行时必须把**核对过的原行**传下去：它要按条件更新转成异常款并
+				// 绑定原支付与父单；传 nil 会另起一行、撞唯一索引，原行永远停在待核且进不了
+				// 异常款（缺陷 1B / S05）。没有待核行（existing == nil）时 pendingReceipt 为
+				// nil，仍按新建异常行处理。
 				if !amount.Equal(lockedPayment.Amount.Decimal) {
 					code := constants.PaymentExceptionRechargeAmountMismatch
 					if amount.LessThan(lockedPayment.Amount.Decimal) {
 						code = constants.PaymentExceptionUnderpaidSucceeded
 					}
 					return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
-						evidence, amount, currency, code, true, false, nil)
+						evidence, amount, currency, code, true, false, pendingReceipt)
 				}
 				if ref := boundChannelRef(lockedPayment); ref != "" &&
 					ref != strings.TrimSpace(evidence.TradeNo) {
 					return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
-						evidence, amount, currency, constants.PaymentExceptionRechargeFrozen, true, false, nil)
+						evidence, amount, currency, constants.PaymentExceptionRechargeFrozen, true, false, pendingReceipt)
 				}
 				return s.recordAttributed(tx, rechargeStore, lockedPayment, parent, lockedChild, task,
 					evidence, amount, currency, pendingReceipt)

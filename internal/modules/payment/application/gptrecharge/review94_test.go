@@ -95,6 +95,26 @@ func TestReleaseA5ConflictReplay(t *testing.T) {
 	assertOrderUnpaid(t, db, id)
 }
 
+func TestReleaseA5PendingOrphanUnderpayment(t *testing.T) {
+	f := newOrphanScanFixture(t, "RGP-A")
+	ctx := context.Background()
+	a := localReceipt("RGP-A", "TS", "90.00")
+	a.Status = "TRADE_FINISHED"
+	if _, err := f.svc.ApplyRechargeReceipt(ctx, a); err == nil {
+		t.Fatal("unexpected success")
+	}
+	r := loadTestReceipt(t, f.db, "TS")
+	if r == nil || r.Disposition != g.ReceiptDispositionPendingEvidence {
+		t.Fatal("missing pending")
+	}
+	_, err := f.svc.ApplyRechargeReceipt(ctx, localReceipt("RGP-A", "TS", "90.00"))
+	after := loadTestReceipt(t, f.db, "TS")
+	if after == nil || after.ID != r.ID || after.Disposition != g.ReceiptDispositionException || after.PaymentID == nil || *after.PaymentID != f.paymentID {
+		t.Fatalf("expected bound exception, err=%v receipt=%+v", err, after)
+	}
+	assertOrderUnpaid(t, f.db, f.orderID)
+}
+
 // TestReviewS01ConflictMarkSurvivesRestart 缺陷 1A 复审补例：冲突结论必须在库里。
 // 换一个全新的 Service 实例（等同进程重启 / 换一条证据入口）重放 A 侧证据，仍必须被拒，
 // 行不得归属、订单不得推进——标记若只存在于内存或只存在于当次调用的错误里，本用例必红。
@@ -171,6 +191,40 @@ func TestReviewS01ConflictBlocksAlternatingReplay(t *testing.T) {
 	assertOrderUnpaid(t, db, id)
 }
 
+// TestReviewS05PendingOrphanTradeNoMismatch 缺陷 1B 复审补例：存量态里已有同号待核行，
+// 本次可信证据金额相符但"原交易号已被改成另一条流水"——同样要把核对过的原行转成异常款
+// （冻结差异），而不是另起一行撞唯一索引、把原行永远留在待核。
+func TestReviewS05PendingOrphanTradeNoMismatch(t *testing.T) {
+	f := newOrphanScanFixture(t, "RGP-A")
+	ctx := context.Background()
+	// 金额与本笔应付一致（100）：本用例只隔离"原交易号被改成另一条流水"这一分支。
+	pending := localReceipt("RGP-A", "TS", "100.00")
+	pending.Status = "TRADE_FINISHED"
+	if _, err := f.svc.ApplyRechargeReceipt(ctx, pending); err == nil {
+		t.Fatal("unexpected success")
+	}
+	row := loadTestReceipt(t, f.db, "TS")
+	if row == nil || row.Disposition != g.ReceiptDispositionPendingEvidence {
+		t.Fatalf("missing pending: %+v", row)
+	}
+	// 该笔支付已绑定另一条渠道流水号：再收到 TS 的实收证据时只能冻结差异、登记异常。
+	if err := f.db.Exec("UPDATE payments SET provider_ref = ? WHERE id = ?", "T-BOUND", f.paymentID).Error; err != nil {
+		t.Fatalf("bind channel ref: %v", err)
+	}
+	if _, err := f.svc.ApplyRechargeReceipt(ctx, localReceipt("RGP-A", "TS", "100.00")); err != nil {
+		t.Fatalf("trade no mismatch must be recorded, not rejected: %v", err)
+	}
+	after := loadTestReceipt(t, f.db, "TS")
+	if after == nil || after.ID != row.ID || after.Disposition != g.ReceiptDispositionException ||
+		after.PaymentID == nil || *after.PaymentID != f.paymentID {
+		t.Fatalf("pending row must be promoted to a bound exception: %+v", after)
+	}
+	if after.Amount.String() != "100.00" {
+		t.Fatalf("promotion must not rewrite the audited amount: %s", after.Amount.String())
+	}
+	assertOrderUnpaid(t, f.db, f.orderID)
+}
+
 // TestReviewS01ConflictKeepsOriginalAuditReason 缺陷 1A 复审补例（F3）：冲突落标必须保留
 // "原待核落因 -> evidence_conflict" 的完整因果链，与转异常路径（promotedAuditReason）同口径。
 // 只写标记、丢掉原落因时本用例必红——那会让复核者看不出当初为什么待核。
@@ -199,7 +253,11 @@ func TestReviewS01ConflictKeepsOriginalAuditReason(t *testing.T) {
 		t.Fatalf("conflict must keep the causal chain: got %q want %q", marked.AuditReason, want)
 	}
 }
-PLACEHOLDER_NEWS05
+
+// TestReviewS05UnderpaymentMarksPaymentPaid 缺陷 1B 复审补例（S05-O1）：欠付差异转异常款时，
+// 支付行必须同时落"已实收"事实（success + 首笔渠道流水 + paid_at）。把该标记退成 false 会让
+// 钱到了而支付行仍是待付，退款与对账都找不到这笔钱，异常款也失去可退依据。
+func TestReviewS05UnderpaymentMarksPaymentPaid(t *testing.T) {
 	f := newOrphanScanFixture(t, "RGP-A")
 	ctx := context.Background()
 	a := localReceipt("RGP-A", "TS", "90.00")
