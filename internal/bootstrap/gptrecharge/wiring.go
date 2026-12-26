@@ -148,6 +148,7 @@ func Assemble(c *container.Container) error {
 		Cards:    cards,
 		Gate:     coordinator,
 		Alerts:   alerts,
+		Sessions: sessionSvc,
 	})
 
 	// 孤儿收款行回收：支付已标记成功但未产生归属收款行的记录（歧义恢复、回调丢失）

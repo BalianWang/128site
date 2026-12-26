@@ -25,9 +25,19 @@ var (
 
 // 订阅核验子状态（merchant-api.md subscription_verification_state）。
 const (
+	verificationStatePending        = "pending"
+	verificationStateChecking       = "checking"
 	verificationStateNeedsAttention = "needs_attention"
 	verificationStateFailed         = "failed"
 )
+
+// verificationSubstateWhitelist 是核验子状态受控取值集合；其余取值一律按无法识别转人工。
+var verificationSubstateWhitelist = []string{
+	verificationStatePending,
+	verificationStateChecking,
+	verificationStateNeedsAttention,
+	verificationStateFailed,
+}
 
 // ErrReviewInvalid 复用合同层复核拒绝哨兵，传输层按 400 映射。
 var ErrReviewInvalid = gptcontract.ErrReviewInvalid
@@ -44,6 +54,9 @@ type PollOptions struct {
 	Cards    gptcontract.RechargeCardSource
 	Gate     RechargeSlotGate
 	Alerts   gptcontract.AlertSink
+	// Sessions 会话凭据端口；仅用于查询结局后的兜底擦除。未注入时降级到
+	// Store.EraseSessionByOrderID（订单维度幂等擦除），与提交链路双路口径一致。
+	Sessions gptcontract.SessionCredentialSource
 	Now      func() time.Time
 }
 
@@ -54,6 +67,7 @@ type PollService struct {
 	cards    gptcontract.RechargeCardSource
 	gate     RechargeSlotGate
 	alerts   gptcontract.AlertSink
+	sessions gptcontract.SessionCredentialSource
 	now      func() time.Time
 }
 
@@ -71,6 +85,7 @@ func NewPollService(opts PollOptions) *PollService {
 		cards:    opts.Cards,
 		gate:     opts.Gate,
 		alerts:   opts.Alerts,
+		sessions: opts.Sessions,
 		now:      now,
 	}
 }
@@ -130,9 +145,9 @@ func (s *PollService) Poll(ctx context.Context, taskID uint, attempt uint64) err
 	// 同 UUID 多条结论不一致：不按到达顺序择一核销，转人工核对（缺陷 21）。
 	result, conflict := pickConsistentResult(matched)
 	if conflict {
-		return s.markReview(task, "result_conflict", uuid, now)
+		return s.markReviewErase(ctx, task, "result_conflict", uuid, now)
 	}
-	return s.dispatch(task, result, now)
+	return s.dispatch(ctx, task, result, now)
 }
 
 // ApplyResults 按**请求侧白名单**分流批量查询结果（缺陷 21）。
@@ -141,7 +156,7 @@ func (s *PollService) Poll(ctx context.Context, taskID uint, attempt uint64) err
 // 代次, 商户) 给出的期望，响应里的 UUID 不在其中即视为串单 / 迟到回包，只告警不推进，
 // 绝不做全局 UUID 反查。同一 UUID 出现多条且结论不一致时整条转人工，不按到达顺序取
 // 首条——否则"成败"取决于上游结果顺序。漏项保持原状，由下一轮继续查询。
-func (s *PollService) ApplyResults(_ context.Context, expected []gptcontract.QueryExpectation, results []gptcontract.Result) error {
+func (s *PollService) ApplyResults(ctx context.Context, expected []gptcontract.QueryExpectation, results []gptcontract.Result) error {
 	now := s.now().UTC()
 	allow := make(map[string]gptcontract.QueryExpectation, len(expected))
 	for _, exp := range expected {
@@ -187,7 +202,7 @@ func (s *PollService) ApplyResults(_ context.Context, expected []gptcontract.Que
 			s.alert("result_stale_batch", task, uuid)
 			continue
 		}
-		if err := s.dispatch(task, result, now); err != nil {
+		if err := s.dispatch(ctx, task, result, now); err != nil {
 			s.alert("apply_dispatch_failed", task, gptcontract.SafeErrorDetail(err))
 		}
 	}
@@ -387,44 +402,149 @@ func settleAttributionGap(task *gptdomain.Task, card gptcontract.ReservedCard, r
 	return ""
 }
 
-// dispatch 按上游状态分流：可交付落账；待核验 / 失败 / 未知转人工；中间态继续轮询。
-// 状态分类口径以 contract/merchant.go 的 IsInProgress / NeedsManualReview 为准，
-// 应用层不另行罗列中间态状态串。
-func (s *PollService) dispatch(task *gptdomain.Task, result gptcontract.Result, now time.Time) error {
+// dispatch 按上游状态两级分流：先读一级 status，仅 pending_verification 再读核验子状态。
+// 可交付落账；待核验继续轮询；其余转人工。状态分类口径以 contract/merchant.go 的
+// IsDeliverable / IsInProgress 为准，应用层不另行罗列中间态状态串。
+//
+// 两种 payment_confirmed 都不单独决定去向：success 但未确认转人工，pending_verification
+// 完全由核验子状态分流。待核验与轮询期间不退款、不重充、不放卡、不核销。
+func (s *PollService) dispatch(ctx context.Context, task *gptdomain.Task, result gptcontract.Result, now time.Time) error {
 	switch {
 	case result.IsDeliverable():
-		return s.Settle(task.ID, uint64(task.AttemptNo), result)
+		if err := s.Settle(task.ID, uint64(task.AttemptNo), result); err != nil {
+			return err
+		}
+		// 明确成功结局：兜底擦除绑定会话凭据（consumed）；擦除是善后动作，失败只告警。
+		s.eraseBoundSession(ctx, task, gptdomain.EraseReasonConsumed)
+		return nil
 
 	case result.Status == gptcontract.MerchantStatusSuccess:
-		// 成功但支付未确认：不得落账，转人工核实，不按失败退款或重复充值。
-		return s.markReview(task, "success_unconfirmed", result.UpstreamUUID, now)
+		// 成功但支付未确认：含义不明，冻结人工；不退款、不重充、不放卡。
+		return s.markReviewErase(ctx, task, "verification_ambiguous", result.UpstreamUUID, now)
 
 	case result.Status == gptcontract.MerchantStatusPendingVerification:
-		if result.VerificationState == verificationStateNeedsAttention ||
-			result.VerificationState == verificationStateFailed {
-			// 核验子状态已由上面的门槛收敛到受控集合（needs_attention / failed），
-			// 只有这两个值能进入冻结原因，因此此处拼接不引入上游自由文本（缺陷 N18）。
-			return s.markReview(task, "verification:"+result.VerificationState, result.UpstreamUUID, now)
-		}
-		// 仍在自动核验：processing → verification 停留，继续轮询。
+		return s.dispatchPendingVerification(ctx, task, result, now)
+
+	case result.IsInProgress():
+		// 排队 / 处理 / 核验中：继续轮询，不改任务事实、不放卡、不退款。
+		return nil
+
+	case result.Status == gptcontract.MerchantStatusFailed:
+		return s.dispatchFailed(ctx, task, result, now)
+
+	default:
+		return s.markReviewErase(ctx, task, "unknown:"+gptcontract.UpstreamStatusToken(result.Status), result.UpstreamUUID, now)
+	}
+}
+
+// dispatchPendingVerification 按核验子状态分流：pending / checking 继续查询原单并退避；
+// needs_attention / failed / 缺失 / 无法识别一律转人工核实。本分支不看 payment_confirmed。
+func (s *PollService) dispatchPendingVerification(ctx context.Context, task *gptdomain.Task, result gptcontract.Result, now time.Time) error {
+	switch result.VerificationState {
+	case verificationStatePending, verificationStateChecking:
+		// 仍在自动核验：processing → verification 停留，继续轮询；无其他副作用。
 		if task.Status == gptdomain.StatusProcessing {
 			_, _ = s.store.Claim(task.ID, task.Version, gptdomain.StatusProcessing, gptdomain.StatusVerification, now)
 		}
 		return nil
-
-	case result.IsInProgress():
-		return nil
-
-	case result.NeedsManualReview():
-		// 未知状态与失败原因都是上游自由文本：只落受控码，原文不进事件 / 告警 / 冻结原因（缺陷 N18）。
-		reason := "unknown:" + gptcontract.UpstreamStatusToken(result.Status)
-		if result.Status == gptcontract.MerchantStatusFailed {
-			reason = "failed:" + gptcontract.UpstreamFailureReasonToken(result.FailureReason)
-		}
-		return s.markReview(task, reason, result.UpstreamUUID, now)
-
 	default:
-		return s.markReview(task, "unknown:"+gptcontract.UpstreamStatusToken(result.Status), result.UpstreamUUID, now)
+		// 受控集合之外的取值（含空串、拼写变体）按无法识别转人工；原文不进冻结原因。
+		token := gptcontract.UpstreamEnumToken(result.VerificationState, verificationSubstateWhitelist, gptcontract.UpstreamTokenUnrecognized)
+		return s.markReviewErase(ctx, task, "verification:"+token, result.UpstreamUUID, now)
+	}
+}
+
+// dispatchFailed 上游明确失败：落证据转人工；卡按失败分类处置——仅卡不可用类隔离，
+// 其余保持预占。不自动退款、不自动换卡；退款只能由财务 BeginRefund 裁决后发起。
+func (s *PollService) dispatchFailed(ctx context.Context, task *gptdomain.Task, result gptcontract.Result, now time.Time) error {
+	class := gptdomain.ClassifyUpstreamFailure(0, upstreamFailureCode(result.FailureReason))
+	if class.CardRule() == gptdomain.CardIsolate {
+		s.isolateReservedCard(task)
+	}
+	// 冻结原因只留受控类别 + 不可逆指纹，上游失败原文不落库（缺陷 N18）。
+	reason := "upstream_failed:" + gptcontract.UpstreamFailureReasonToken(result.FailureReason)
+	return s.markReviewErase(ctx, task, reason, result.UpstreamUUID, now)
+}
+
+// upstreamFailureCode 从失败原因文本中提取上游业务码；无法解析返回 0（归入 unknown，保持预占）。
+// 失败原因可能是纯码（"40902"）或带前缀（"code=40902"），只提取首个数字段，不回显原文。
+func upstreamFailureCode(reason string) int {
+	reason = strings.TrimSpace(reason)
+	if code, err := strconv.Atoi(reason); err == nil {
+		return code
+	}
+	start := -1
+	for i := 0; i < len(reason); i++ {
+		if reason[i] >= '0' && reason[i] <= '9' {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			break
+		}
+	}
+	if start < 0 {
+		return 0
+	}
+	end := start
+	for end < len(reason) && reason[end] >= '0' && reason[end] <= '9' {
+		end++
+	}
+	code, _ := strconv.Atoi(reason[start:end])
+	return code
+}
+
+// isolateReservedCard 把本子单预留卡标记为风险隔离；端口缺失、无卡或卡已不持有本子单时
+// 只告警，不阻断失败留证（冻结事实已落库，卡隔离由人工跟进）。
+func (s *PollService) isolateReservedCard(task *gptdomain.Task) {
+	if s.cards == nil || task.ChildOrderID == 0 {
+		return
+	}
+	card, err := s.cards.ReservedRechargeCard(task.ChildOrderID)
+	if err != nil {
+		s.alert("card_isolate_failed", task, gptcontract.SafeErrorDetail(err))
+		return
+	}
+	if card.CardID == 0 {
+		return
+	}
+	if err := s.cards.IsolateReservedCard(task.ChildOrderID, card.CardID); err != nil {
+		s.alert("card_isolate_failed", task, "reserved card quarantine failed")
+	}
+}
+
+// markReviewErase 转人工并在 CAS 命中后兜底擦除绑定会话（manual_review）；CAS 未命中
+// 说明任务已被并发推进，不重复擦除。
+func (s *PollService) markReviewErase(ctx context.Context, task *gptdomain.Task, reason, evidenceRef string, now time.Time) error {
+	err := s.markReview(task, reason, evidenceRef, now)
+	if err == nil {
+		s.eraseBoundSession(ctx, task, gptdomain.EraseReasonManualReview)
+	}
+	return err
+}
+
+// eraseBoundSession 查询结局后的兜底擦除：仅当绑定会话密文仍非空时执行。
+// 会话行缺失 / 已擦除 / 密文已清空为 no-op；擦除失败只告警，不回滚已落的结局事实。
+func (s *PollService) eraseBoundSession(ctx context.Context, task *gptdomain.Task, reason string) {
+	if task == nil || task.ParentOrderID == nil {
+		return
+	}
+	session, err := s.store.GetSessionByOrderID(*task.ParentOrderID)
+	if err != nil {
+		s.alert("session_erase_failed", task, "session lookup failed")
+		return
+	}
+	if session == nil || strings.TrimSpace(session.PayloadCiphertext) == "" {
+		return
+	}
+	if s.sessions != nil {
+		if err := s.sessions.EraseAfterSubmit(ctx, session.ID, reason); err != nil {
+			s.alert("session_erase_failed", task, "erase after query failed")
+		}
+		return
+	}
+	if _, err := s.store.EraseSessionByOrderID(*task.ParentOrderID, reason, s.now()); err != nil {
+		s.alert("session_erase_failed", task, "erase after query failed")
 	}
 }
 

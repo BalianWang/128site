@@ -136,7 +136,7 @@ func TestReviewBatchIdenticalDuplicatesAccepted(t *testing.T) {
 		t.Fatalf("apply results failed: %v", err)
 	}
 	after := reloadPollTask(t, db, task.ID)
-	if after.Status != gptdomain.StatusManualReview || !strings.HasPrefix(after.FrozenReason, "failed:unclassified:") {
+	if after.Status != gptdomain.StatusManualReview || !strings.HasPrefix(after.FrozenReason, "upstream_failed:unclassified:") {
 		t.Fatalf("identical duplicates must dispatch once, got status=%s frozen=%q", after.Status, after.FrozenReason)
 	}
 	if strings.Contains(after.FrozenReason, "boom") {

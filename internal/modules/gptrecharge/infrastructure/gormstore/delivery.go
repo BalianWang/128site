@@ -68,6 +68,11 @@ func (s *Store) Settle(taskID uint, expectedVersion uint64, attemptNo int, resul
 			strings.TrimSpace(*task.UpstreamUUID) != strings.TrimSpace(result.UpstreamUUID) {
 			return nil
 		}
+		// 六条件之三、四：上游必须明确成功且支付已确认。IsDeliverable() 为真之后在事务内
+		// 再复核一遍，绕过应用层直接调用落账事务同样不得核销 / 落交付。
+		if strings.TrimSpace(result.Status) != gptcontract.MerchantStatusSuccess || !result.PaymentConfirmed {
+			return nil
+		}
 		if task.ParentOrderID == nil || task.ChildOrderID == 0 {
 			return nil
 		}
