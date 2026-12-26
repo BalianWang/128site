@@ -60,3 +60,24 @@ func TestRefundEligibleDerivedFromTransitionTable(t *testing.T) {
 		}
 	}
 }
+
+// TestPendingPaymentQueuedEdgeIsSoleNewTransition 付款确认后只新增
+// pending_payment → queued 一条边；processing / refund_pending / succeeded 等
+// 旁路一律不允许，且 pending_payment 的退款资格派生不因这条新边变化。
+func TestPendingPaymentQueuedEdgeIsSoleNewTransition(t *testing.T) {
+	if !CanTransition(StatusPendingPayment, StatusQueued) {
+		t.Error("pending_payment -> queued must be allowed")
+	}
+	for _, blocked := range []Status{
+		StatusProcessing, StatusRefundPending, StatusSucceeded,
+		StatusManualReview, StatusSubmitting, StatusVerification,
+	} {
+		if CanTransition(StatusPendingPayment, blocked) {
+			t.Errorf("pending_payment -> %s must be rejected", blocked)
+		}
+	}
+	// 新边目标不是 refund_pending：pending_payment 仍不可发起退款。
+	if CanRequestRefund(StatusPendingPayment) {
+		t.Error("pending_payment must stay not refund eligible")
+	}
+}

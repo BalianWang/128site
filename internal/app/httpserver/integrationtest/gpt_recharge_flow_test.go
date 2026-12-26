@@ -147,6 +147,7 @@ func flowTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
 		&gptdomain.Task{},
 		&gptdomain.Receipt{},
 		&gptdomain.Event{},
+		&gptdomain.Session{},
 	))
 	return db, second
 }

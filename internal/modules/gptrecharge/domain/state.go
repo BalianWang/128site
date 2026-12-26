@@ -37,6 +37,7 @@ const ReceiptAuditReasonEvidenceConflict = "evidence_conflict"
 var transitions = map[Status]map[Status]struct{}{
 	StatusPendingPayment: {
 		StatusAwaitingAuth: {},
+		StatusQueued:       {},
 		StatusClosed:       {},
 	},
 	StatusAwaitingAuth: {

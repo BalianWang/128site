@@ -188,6 +188,13 @@ func Assemble(c *container.Container) error {
 		return errors.New("gpt recharge: orphan receipt recovery must not be nil")
 	}
 
+	// 收款服务在集成容器内先行构建，协调器与告警哨兵在此补齐：付款确认且会话可用时
+	// 归属事务提交后由它投递建单消息，会话不可用时由它落告警。
+	if c.GptRechargeService != nil {
+		c.GptRechargeService.AttachRechargeQueue(coordinator)
+		c.GptRechargeService.AttachRechargeAlerts(alerts)
+	}
+
 	c.GptRechargeStore = store
 	c.GptRechargeCoordinator = coordinator
 	c.GptRechargeAccess = access
