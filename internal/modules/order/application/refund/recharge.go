@@ -52,7 +52,9 @@ type RechargeRefundOptions struct {
 	OrderStore ordercontract.Store
 	Payments   rechargePaymentReader
 	Settings   *settingsapp.Service
-	Now        func() time.Time
+	// Sessions 退款认领成功后尽力而为擦除绑定会话的窄端口；nil 表示未装配，跳过擦除。
+	Sessions gptcontract.SessionEraser
+	Now      func() time.Time
 }
 
 // RechargeRefundService 编排充值订单的财务审核、原路退款、外部冲正登记与未决退款解冻。
@@ -61,6 +63,7 @@ type RechargeRefundService struct {
 	orderStore ordercontract.Store
 	payments   rechargePaymentReader
 	settings   *settingsapp.Service
+	sessions   gptcontract.SessionEraser
 	now        func() time.Time
 	// fallbackWarn 只告警一次"未装配事务内支付读取"，避免每次退款都刷日志。
 	fallbackWarn sync.Once
@@ -76,6 +79,7 @@ func NewRechargeRefundService(opts RechargeRefundOptions) *RechargeRefundService
 		orderStore: opts.OrderStore,
 		payments:   opts.Payments,
 		settings:   opts.Settings,
+		sessions:   opts.Sessions,
 		now:        now,
 	}
 }
@@ -91,6 +95,7 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 	// 放进事务里同样会在单连接池下自锁（缺陷 N15 / R03）。
 	refundCfg := s.refundConfig()
 	var requestNo string
+	var task *gptdomain.Task
 
 	err := s.orderStore.WithinTransaction(func(tx ordercontract.Transaction) error {
 		rechargePort, ok := any(tx).(gptcontract.RechargeTx)
@@ -162,7 +167,6 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 			return gptcontract.ErrRefundAlreadyPending
 		}
 
-		var task *gptdomain.Task
 		order := parentOrder
 		// 异常款不冲订单、不动任务；仅已归属正常实收进入退款审核链路。
 		if receipt.Disposition == gptdomain.ReceiptDispositionAttributed {
@@ -198,7 +202,41 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 	if err != nil {
 		return "", err
 	}
+	// 退款认领已随事务提交：此后再尽力而为擦除绑定会话。擦除失败不回滚退款事务、
+	// 不影响已落账的认领结果（密文清理是善后，不是账务事实）。
+	if s.sessions != nil && task != nil && task.ChildOrderID != 0 {
+		s.eraseRefundedSession(task.ChildOrderID)
+	}
 	return requestNo, nil
+}
+
+// eraseRefundedSession 按子单 ID 尽力而为擦除会话，原因记 refunded；未绑定 / 已终态幂等跳过。
+func (s *RechargeRefundService) eraseRefundedSession(orderID uint) {
+	if orderID == 0 {
+		return
+	}
+	session, err := s.sessions.GetSessionByOrderID(orderID)
+	if err != nil {
+		logger.Warnw("session_erase_failed",
+			"order_id", orderID, "reason", gptdomain.EraseReasonRefunded, "error", err)
+		return
+	}
+	if session == nil {
+		return
+	}
+	ok, err := s.sessions.EraseSessionByOrderID(orderID, gptdomain.EraseReasonRefunded, s.now())
+	if err != nil {
+		logger.Warnw("session_erase_failed",
+			"order_id", orderID, "reason", gptdomain.EraseReasonRefunded, "error", err)
+		return
+	}
+	if !ok {
+		return
+	}
+	logger.Infow("gpt_recharge_session_erased",
+		"session_id", session.ID,
+		"order_id", orderID,
+		"reason", gptdomain.EraseReasonRefunded)
 }
 
 // ConfirmRefund 财务凭渠道凭证核实原路退款到账后幂等落账：写退款账本、传播子单状态、

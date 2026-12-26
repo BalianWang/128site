@@ -51,6 +51,7 @@ func setupRechargeRefundDB(t *testing.T) *gorm.DB {
 		&gptdomain.Task{},
 		&gptdomain.Receipt{},
 		&gptdomain.Event{},
+		&gptdomain.Session{},
 		&cardsecretdomain.Secret{},
 	); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
@@ -68,6 +69,7 @@ func newRechargeRefundFixture(t *testing.T, db *gorm.DB) *rechargeRefundFixture 
 	svc := NewRechargeRefundService(RechargeRefundOptions{
 		OrderStore: orderStore,
 		Payments:   paymentStore,
+		Sessions:   gptgormstore.New(db, testRechargeRefundSecret),
 		Now:        func() time.Time { return time.Now().UTC().Truncate(time.Second) },
 	})
 	return &rechargeRefundFixture{db: db, svc: svc, orderStore: orderStore, payments: paymentStore}
@@ -318,6 +320,56 @@ func TestRechargeRefundBuyerPaidFeeRefundsGross(t *testing.T) {
 	refreshedTask := loadTask(t, db, task.ID)
 	if refreshedTask.Status != gptdomain.StatusClosed {
 		t.Fatalf("task status=%s, want closed", refreshedTask.Status)
+	}
+}
+
+// TestRechargeRefundErasesBoundSession BeginRefund 认领成功后，绑定到子单的会话立即擦除，
+// 原因 refunded；退款事务与认领结果不被擦除动作影响。
+func TestRechargeRefundErasesBoundSession(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		PaymentAmount: decimal.NewFromInt(102),
+		FeeAmount:     decimal.NewFromInt(2),
+		FeePolicy:     constants.PaymentFeePolicyCustomerSurcharge,
+		ReceiptAmount: decimal.NewFromInt(102),
+	})
+
+	session := gptdomain.Session{
+		TenantID:          "test-tenant",
+		RefDigest:         "digest-erase-refund",
+		BrowserDigest:     "digest",
+		PayloadCiphertext: "seed-ciphertext",
+		EmailIndex:        "seed-index",
+		State:             gptdomain.SessionAttached,
+		OrderID:           &task.ChildOrderID,
+		ExpiresAt:         time.Now().Add(10 * time.Minute),
+		CreatedAt:         time.Now(),
+		UpdatedAt:         time.Now(),
+	}
+	if err := db.Create(&session).Error; err != nil {
+		t.Fatalf("seed session failed: %v", err)
+	}
+
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatalf("begin refund failed: %v", err)
+	}
+
+	var got gptdomain.Session
+	if err := db.First(&got, session.ID).Error; err != nil {
+		t.Fatalf("load session failed: %v", err)
+	}
+	if got.State != gptdomain.SessionErased {
+		t.Fatalf("session state=%s, want erased", got.State)
+	}
+	if got.EraseReason != gptdomain.EraseReasonRefunded {
+		t.Fatalf("erase_reason=%s, want %s", got.EraseReason, gptdomain.EraseReasonRefunded)
+	}
+	if got.PayloadCiphertext != "" {
+		t.Fatalf("session ciphertext must be cleared after erase")
+	}
+	if got.ErasedAt == nil {
+		t.Fatalf("session erased_at must be recorded")
 	}
 }
 

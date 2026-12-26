@@ -177,7 +177,12 @@ func Assemble(c *container.Container) error {
 		OrderStore: c.OrderStore,
 		Payments:   c.PaymentStore,
 		Settings:   c.SettingService,
+		Sessions:   store,
 	})
+	// 订单取消 / 超时关单后尽力而为擦除绑定会话；擦除失败不阻断关单结果。
+	if c.OrderService != nil {
+		c.OrderService.SetRechargeSessionEraser(store)
+	}
 
 	// 启动期非空断言：协调器 / 版本解析器 / 闸门任一缺失即拒绝装配，
 	// 禁止运行时静默 nil。心跳新鲜度由 ReadyForSale 在入口处 fail-closed 判断。

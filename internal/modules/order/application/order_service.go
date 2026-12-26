@@ -62,6 +62,7 @@ type OrderService struct {
 	expireMinutes           int
 	rechargeExpiryChecker   RechargeExpiryChecker
 	rechargeCollectability  RechargeCollectability
+	rechargeSessionEraser   gptcontract.SessionEraser
 }
 
 type OrderMemberLevelService interface {
@@ -155,6 +156,15 @@ func (s *OrderService) SetRechargeExpiryChecker(svc RechargeExpiryChecker) {
 		return
 	}
 	s.rechargeExpiryChecker = svc
+}
+
+// SetRechargeSessionEraser 注入关单后尽力而为擦除绑定会话的窄端口。
+// 擦除是密文善后：失败只记告警，不回滚或阻断订单关单结果；未装配时跳过擦除。
+func (s *OrderService) SetRechargeSessionEraser(eraser gptcontract.SessionEraser) {
+	if s == nil {
+		return
+	}
+	s.rechargeSessionEraser = eraser
 }
 
 // RechargeProductID 返回装配注入的充值专用商品 ID；0 表示未配置。

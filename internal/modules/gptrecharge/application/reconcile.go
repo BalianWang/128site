@@ -169,6 +169,14 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 				}
 				if err := s.expired.CancelExpiredOrder(ctx, item.ParentOrderID); err != nil {
 					s.alert("expired_order_cancel_failed", nil, err)
+					continue
+				}
+				// 关单成功后尽力而为擦除绑定会话：密文清理是尽力而为的善后，失败只告警，
+				// 不回滚关单结果、也不中断本页扫描。会话绑定在子单上，按任务子单 ID 定位。
+				if task, err := s.store.GetTaskByID(item.TaskID); err != nil {
+					s.alert("session_erase_failed", nil, err)
+				} else if task != nil {
+					s.eraseBoundSession(task.ChildOrderID, gptdomain.EraseReasonOrderCancelled)
 				}
 			}
 			if len(page) < reconcilePageSize {
@@ -291,6 +299,37 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 		s.alert("heartbeat_write_failed", nil, err)
 	}
 	return nil
+}
+
+// eraseBoundSession 按绑定订单 ID 尽力而为擦除会话密文（超时/取消/退款等业务结局的
+// 善后钩子）。擦除只清密文与置 erased，不推进履约任务；失败只记 session_erase_failed
+// 告警，绝不回滚或阻断调用方的业务动作。已终态（erased/expired 终态）幂等跳过。
+// 日志事件只带 session_id/order_id/reason，不带 ref、token 或邮箱。
+func (s *ReconcileService) eraseBoundSession(orderID uint, reason string) {
+	if orderID == 0 {
+		return
+	}
+	session, err := s.store.GetSessionByOrderID(orderID)
+	if err != nil {
+		s.alert("session_erase_failed", nil, err)
+		return
+	}
+	if session == nil {
+		return
+	}
+	ok, err := s.store.EraseSessionByOrderID(orderID, reason, s.now())
+	if err != nil {
+		s.alert("session_erase_failed", nil, err)
+		return
+	}
+	if !ok {
+		// CAS 未命中：并发已擦除 / 状态终态，交给那一轮，不算失败。
+		return
+	}
+	logger.Infow("gpt_recharge_session_erased",
+		"session_id", session.ID,
+		"order_id", orderID,
+		"reason", reason)
 }
 
 // sweepExpiredSessions 回收 TTL 到期的会话：只清零密文并置 expired，不推进履约任务

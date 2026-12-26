@@ -324,6 +324,15 @@ type RechargeTx interface {
 	Recharge() Store
 }
 
+// SessionEraser 是订单取消/关闭与退款路径在业务动作成功后，尽力而为擦除绑定会话
+// 凭据的窄端口。实现为 gpt 仓储；擦除是善后清理，失败不得回滚或阻断调用方事务与结果。
+type SessionEraser interface {
+	// GetSessionByOrderID 按绑定订单 ID 查询会话；不存在返回 (nil, nil)。
+	GetSessionByOrderID(orderID uint) (*domain.Session, error)
+	// EraseSessionByOrderID 按绑定订单 ID 擦除；未绑定 / 已终态幂等返回 (false, nil)。
+	EraseSessionByOrderID(orderID uint, reason string, now time.Time) (bool, error)
+}
+
 // ErrSettleConflict 落账事务内任务 CAS 未命中（并发推进 / 旧代次 / 已被冻结）：
 // 已发生的写操作必须随事务回滚，调用方按冲突重查，不得当成"无需处理"。
 // 任务冻结原因：落库为审计事实，按来源区分，后台据此人工复核。

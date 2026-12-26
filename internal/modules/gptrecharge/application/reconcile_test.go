@@ -376,6 +376,64 @@ func TestReconcileCancelsExpiredPendingParents(t *testing.T) {
 	}
 }
 
+// TestExpiredPendingOrderErasesSession 超时关闭成功后，绑定到该充值单的会话必须立即
+// 擦除：密文清零、state=erased、erase_reason=order_cancelled。擦除是尽力而为的清理，
+// 失败不阻断关单扫描；已终态会话幂等跳过。
+func TestExpiredPendingOrderErasesSession(t *testing.T) {
+	ctx := context.Background()
+	db := setupExpiredOrdersDB(t)
+	now := time.Now().UTC()
+	store := gptgormstore.New(db, "expired-scope-secret")
+
+	expired, task := seedExpiredRechargeOrder(t, db, "ORD-ERASE", now.Add(-5*time.Minute), constants.OrderStatusPendingPayment)
+	bound := seedRechargeSession(t, db, seedRechargeSessionSpec{
+		tenant: "tenant-erase", refDigest: "digest-erase-bound", state: gptdomain.SessionAttached,
+		expiresAt: now.Add(10 * time.Minute), orderID: &task.ChildOrderID, keepCipher: true,
+	})
+
+	canceller := &fakeExpiredCanceller{}
+	alerts := &fakeExpiredAlerts{}
+	coord := &fakeExpiredCoordinator{}
+	svc := NewReconcileService(ReconcileOptions{
+		Store:          store,
+		Coordinator:    coord,
+		Alerts:         alerts,
+		ExpiredOrders:  canceller,
+		AuthCapability: fakeExpiredAuthCapability{ready: true},
+	})
+
+	if err := svc.Reconcile(ctx, now); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	called := canceller.snapshot()
+	if len(called) != 1 || called[0] != expired.ID {
+		t.Fatalf("canceled=%v, want only expired parent %d", called, expired.ID)
+	}
+
+	var got gptdomain.Session
+	if err := db.First(&got, bound.ID).Error; err != nil {
+		t.Fatalf("load erased session failed: %v", err)
+	}
+	if got.State != gptdomain.SessionErased {
+		t.Fatalf("session state=%s, want erased", got.State)
+	}
+	if got.EraseReason != gptdomain.EraseReasonOrderCancelled {
+		t.Fatalf("session erase_reason=%s, want %s", got.EraseReason, gptdomain.EraseReasonOrderCancelled)
+	}
+	if got.PayloadCiphertext != "" {
+		t.Fatalf("session ciphertext must be cleared after erase")
+	}
+	if got.ErasedAt == nil {
+		t.Fatalf("session erased_at must be recorded")
+	}
+	if alerts.has("session_erase_failed") {
+		t.Fatalf("no erase failure expected, alerts=%v", alerts.kinds)
+	}
+	if coord.alive != 1 {
+		t.Fatalf("heartbeat writes=%d, want 1", coord.alive)
+	}
+}
+
 // TestReconcileExpiredCancelFailureDoesNotAbortRound 单项取消失败只告警：其它回收项
 // 与心跳必须照常完成，下一轮再重试（取消是幂等的）。
 func TestReconcileExpiredCancelFailureDoesNotAbortRound(t *testing.T) {

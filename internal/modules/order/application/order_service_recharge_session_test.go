@@ -15,6 +15,7 @@ import (
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	ordergormstore "github.com/dujiao-next/internal/modules/order/infrastructure/gormstore"
+	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 	promotioncontract "github.com/dujiao-next/internal/modules/promotion/contract"
 	promotiondomain "github.com/dujiao-next/internal/modules/promotion/domain"
 	"github.com/dujiao-next/internal/shared/jsonmap"
@@ -62,6 +63,7 @@ func setupWBRechargeFixtureWithRechargeStore(t *testing.T, name string, recharge
 		&gptdomain.Receipt{},
 		&gptdomain.Event{},
 		&gptdomain.Session{},
+		&paymentdomain.Payment{},
 	); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
 	}
@@ -419,6 +421,76 @@ func TestReplayHitIgnoresMissingSessionRef(t *testing.T) {
 	if cards := f.reservedCards(t); len(cards) != 1 {
 		t.Fatalf("replay must not reserve another card, got %d", len(cards))
 	}
+}
+
+// TestCancelOrderErasesBoundSession 买家主动取消充值单后，绑定会话立即擦除，原因
+// buyer_destroyed；关单结果不受擦除影响（密文清理是尽力而为的善后）。
+func TestCancelOrderErasesBoundSession(t *testing.T) {
+	f := setupWBRechargeFixture(t, "buyer-cancel-erase")
+	f.addCard(t, "PLUS", "fp-wb-cancel-erase")
+	const sessionRef = "t-ref-cancel-erase"
+	f.seedSession(t, sessionRef, "browser-wb-1", time.Now().Add(gptdomain.SessionTTL))
+	f.svc.SetRechargeSessionEraser(gptgormstore.New(f.db, wbSessionSecret))
+
+	order, err := f.svc.CreateRechargeOrder(f.checkout("PLUS", "req-wb-cancel-erase", "buyer@example.com", "browser-wb-1", sessionRef))
+	if err != nil {
+		t.Fatalf("checkout failed: %v", err)
+	}
+
+	canceled, err := f.svc.CancelOrder(order.ID, order.UserID)
+	if err != nil {
+		t.Fatalf("cancel order failed: %v", err)
+	}
+	if canceled.Status != constants.OrderStatusCanceled {
+		t.Fatalf("order status=%s, want canceled", canceled.Status)
+	}
+
+	session := f.sessionByRef(t, sessionRef)
+	if session.State != gptdomain.SessionErased {
+		t.Fatalf("session state=%s, want erased", session.State)
+	}
+	if session.EraseReason != gptdomain.EraseReasonBuyerDestroyed {
+		t.Fatalf("erase_reason=%s, want %s", session.EraseReason, gptdomain.EraseReasonBuyerDestroyed)
+	}
+	if session.PayloadCiphertext != "" {
+		t.Fatalf("session ciphertext must be cleared after erase")
+	}
+	if session.ErasedAt == nil {
+		t.Fatalf("session erased_at must be recorded")
+	}
+}
+
+// TestCancelOrderEraseFailureDoesNotBlock 擦除失败只告警，不得阻断买家取消：关单照常成功。
+func TestCancelOrderEraseFailureDoesNotBlock(t *testing.T) {
+	f := setupWBRechargeFixture(t, "cancel-erase-fail")
+	f.addCard(t, "PLUS", "fp-wb-cancel-fail")
+	const sessionRef = "t-ref-cancel-fail"
+	f.seedSession(t, sessionRef, "browser-wb-1", time.Now().Add(gptdomain.SessionTTL))
+	f.svc.SetRechargeSessionEraser(failingSessionEraser{})
+
+	order, err := f.svc.CreateRechargeOrder(f.checkout("PLUS", "req-wb-cancel-fail", "buyer@example.com", "browser-wb-1", sessionRef))
+	if err != nil {
+		t.Fatalf("checkout failed: %v", err)
+	}
+
+	canceled, err := f.svc.CancelOrder(order.ID, order.UserID)
+	if err != nil {
+		t.Fatalf("cancel must not be blocked by erase failure, got %v", err)
+	}
+	if canceled.Status != constants.OrderStatusCanceled {
+		t.Fatalf("order status=%s, want canceled", canceled.Status)
+	}
+}
+
+// failingSessionEraser 擦除读取即失败的替身，用于验证善后擦除不阻断关单结果。
+type failingSessionEraser struct{}
+
+func (failingSessionEraser) GetSessionByOrderID(uint) (*gptdomain.Session, error) {
+	return nil, errors.New("session store unavailable")
+}
+
+func (failingSessionEraser) EraseSessionByOrderID(uint, string, time.Time) (bool, error) {
+	return false, nil
 }
 
 // conflictBindRechargeStore 包装真实 gpt 仓储，仅把绑定方法替换为 CAS 竞争失败，

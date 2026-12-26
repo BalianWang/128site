@@ -255,6 +255,53 @@ func (s *OrderService) cancelRechargeOrderInTx(tx ordercontract.Transaction, par
 	return nil
 }
 
+// eraseBoundRechargeSession 关单后尽力而为擦除绑定会话（买家取消 / 超时关闭善后）。
+// 会话绑定在子单上：先取该父单的子单，再按子单 ID 擦除。擦除是密文清理，失败只记
+// session_erase_failed 日志，绝不回滚或阻断已提交的关单结果。
+func (s *OrderService) eraseBoundRechargeSession(parentID uint, reason string) {
+	if s.rechargeSessionEraser == nil || parentID == 0 {
+		return
+	}
+	children, err := s.orderStore.ListChildren(parentID)
+	if err != nil {
+		logger.Warnw("session_erase_failed",
+			"order_id", parentID, "reason", reason, "error", err)
+		return
+	}
+	for _, child := range children {
+		s.eraseBoundRechargeOrder(child.ID, reason)
+	}
+}
+
+// eraseBoundRechargeOrder 按绑定订单 ID 擦除单条会话；已终态 / 未绑定幂等跳过。
+func (s *OrderService) eraseBoundRechargeOrder(orderID uint, reason string) {
+	if orderID == 0 {
+		return
+	}
+	session, err := s.rechargeSessionEraser.GetSessionByOrderID(orderID)
+	if err != nil {
+		logger.Warnw("session_erase_failed",
+			"order_id", orderID, "reason", reason, "error", err)
+		return
+	}
+	if session == nil {
+		return
+	}
+	ok, err := s.rechargeSessionEraser.EraseSessionByOrderID(orderID, reason, time.Now())
+	if err != nil {
+		logger.Warnw("session_erase_failed",
+			"order_id", orderID, "reason", reason, "error", err)
+		return
+	}
+	if !ok {
+		return
+	}
+	logger.Infow("gpt_recharge_session_erased",
+		"session_id", session.ID,
+		"order_id", orderID,
+		"reason", reason)
+}
+
 // CancelOrder 用户取消订单
 func (s *OrderService) CancelOrder(orderID uint, userID uint) (*orderdomain.Order, error) {
 	order, err := s.orderStore.GetByIDAndUser(orderID, userID)
@@ -273,6 +320,9 @@ func (s *OrderService) CancelOrder(orderID uint, userID uint) (*orderdomain.Orde
 			return nil, err
 		}
 		return nil, ErrOrderUpdateFailed
+	}
+	if order.BizType == constants.FulfillmentTypeGPTRecharge {
+		s.eraseBoundRechargeSession(order.ID, gptdomain.EraseReasonBuyerDestroyed)
 	}
 	if s.affiliateSvc != nil {
 		if err := s.affiliateSvc.HandleOrderCanceled(order.ID, "order_canceled_by_user"); err != nil {
@@ -601,6 +651,9 @@ func (s *OrderService) CancelExpiredOrder(ctx context.Context, orderID uint) (*o
 	}
 	if err := s.cancelOrderWithChildren(order, true); err != nil {
 		return nil, err
+	}
+	if order.BizType == constants.FulfillmentTypeGPTRecharge {
+		s.eraseBoundRechargeSession(order.ID, gptdomain.EraseReasonOrderCancelled)
 	}
 	if s.affiliateSvc != nil {
 		if err := s.affiliateSvc.HandleOrderCanceled(order.ID, "order_expired_canceled"); err != nil {
