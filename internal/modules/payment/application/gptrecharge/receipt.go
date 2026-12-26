@@ -658,7 +658,7 @@ func (s *Service) applyReceiptInTx(
 		// 金额或币种，只说明这条异常流水自身的事实不稳定，不足以证明主款有风险。差异
 		// 金额与来源单独留在该异常行上，任务与主款都不动（缺陷 N10）。主款（attributed）
 		// 自身金额冲突仍在下面按原路冻结。
-		if existing.Disposition == gptdomain.ReceiptDispositionException {
+		if receiptSelfConflictApplies(existing.Disposition) {
 			return s.recordReceiptAmountConflict(rechargeStore, lockedPayment, parent, evidence, amount, currency, existing)
 		}
 		if !existing.Amount.Decimal.Equal(amount) || !strings.EqualFold(existing.Currency, currency) {
@@ -699,6 +699,15 @@ func (s *Service) applyReceiptInTx(
 		return s.recordAttributed(tx, rechargeStore, lockedPayment, parent, lockedChild, task,
 			evidence, amount, currency, pendingReceipt)
 	}
+}
+
+// receiptSelfConflictApplies 判定"既有实收行自身金额/币种与本次证据不符"这条短路是否适用于
+// 该处置：只有异常/重复款行可以自证差异——差异金额与来源只落在这条行上，任务与主款都不动
+// （缺陷 N10）。attributed 行走下面按原路冻结主款；pending_evidence 在更早处已被摘出、按
+// 证据逐项核对后转正，本就不该到达这里。抽成函数是为了让这条防御边界能被单测钉住
+// （N10 复审 O6：放宽成 role != attributed 时没有任何用例会红）。
+func receiptSelfConflictApplies(disposition string) bool {
+	return disposition == gptdomain.ReceiptDispositionException
 }
 
 // boundChannelRef 返回这条支付真正绑定过的渠道流水号。

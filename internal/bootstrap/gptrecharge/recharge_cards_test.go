@@ -773,3 +773,31 @@ func TestRechargePlanCatalogRequiresCollectableChannelAndCurrency(t *testing.T) 
 		}
 	})
 }
+
+// TestRechargeCardsQuarantinedReservationViaRealRepository 缺陷 N14 复审 O6（M2 补例）：
+// 上一条用例走替身，替身的可发视图自己就过滤了隔离卡，所以"真实仓储丢掉隔离过滤"（M2）
+// 它不会红。这里用真实 gorm 仓储把子单的预留卡标成隔离：发卡必须报"卡被隔离"，
+// 既不能把隔离卡分出去，也不能误报成缺卡。
+func TestRechargeCardsQuarantinedReservationViaRealRepository(t *testing.T) {
+	db := openCardTestDB(t)
+	policy := testCardPolicy()
+	_, skuID, rows := importRechargeCards(t, db, policy, []string{"PLUS-DDDD-EEEE-4444"})
+	childID := uint(9701)
+	now := time.Now().UTC()
+	if err := db.Model(&cardsecretdomain.Secret{}).Where("id = ?", rows[0].ID).Updates(map[string]any{
+		"order_id":       childID,
+		"status":         cardsecretdomain.StatusReserved,
+		"quarantined_at": now,
+	}).Error; err != nil {
+		t.Fatalf("seed reserved quarantined card failed: %v", err)
+	}
+
+	cards := &rechargeCards{
+		secrets: cardsecretgormstore.NewRechargeStore(db),
+		policy:  policy,
+		orders:  stubChildOrders{order: childOrderWithSKU(skuID)},
+	}
+	if _, err := cards.ReservedRechargeCard(childID); !errors.Is(err, gptcontract.ErrReservedCardQuarantined) {
+		t.Fatalf("quarantined reservation from real store must report quarantined, got %v", err)
+	}
+}

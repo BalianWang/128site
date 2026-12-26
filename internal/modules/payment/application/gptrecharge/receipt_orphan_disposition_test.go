@@ -335,3 +335,23 @@ func TestOrphanScanCoversEverySettledDisposition(t *testing.T) {
 		t.Fatalf("pending_evidence must stay scannable and never be registered as disposed")
 	}
 }
+
+// TestReceiptSelfConflictBoundaryIsExceptionOnly 缺陷 N10 复审 O6：
+// "异常/重复款行自证差异"这条短路必须只对 exception 生效。放宽成"非 attributed"时
+// pending_evidence 也会被误送进来——该处置在更早处已被摘出转正，走到这里只会把
+// 一条待核行当成主款差异处理。此前没有任何用例能区分这两种写法（M3 打不红）。
+func TestReceiptSelfConflictBoundaryIsExceptionOnly(t *testing.T) {
+	cases := []struct {
+		disposition string
+		want        bool
+	}{
+		{gptdomain.ReceiptDispositionException, true},
+		{gptdomain.ReceiptDispositionAttributed, false},
+		{gptdomain.ReceiptDispositionPendingEvidence, false},
+	}
+	for _, tc := range cases {
+		if got := receiptSelfConflictApplies(tc.disposition); got != tc.want {
+			t.Fatalf("disposition %q: receiptSelfConflictApplies=%v, want %v", tc.disposition, got, tc.want)
+		}
+	}
+}
