@@ -252,7 +252,7 @@ func (c *Config) Normalize() {
 // 结论，而不是让每个调用点自己比 code：
 //
 //   - 成功值（v1: code=1，v2: code=0，接受数字或数字字符串）；
-//   - 文档化失败标记（同版本下的其它数字、或字符串 "error"）——但**只有当响应既没有回单号、
+//   - 文档化失败标记（同版本下的其它数字、或字符串 "error"）——但**只有当响应既没有回单号或 ZPay 内部订单号、
 //     也没有任何支付凭据**（payurl / qrcode / img / urlscheme）时才算"契约可证实的未建单"；
 //   - 其余一律结果不明：code 缺失 / null / 空串 / 无法识别的字符串、失败码却带回单号或
 //     支付凭据（上游状态自相矛盾）、整个 body 不是对象。
@@ -265,7 +265,7 @@ func classifyCreateResponse(raw map[string]interface{}, successValue float64, tr
 	case createCodeSuccess:
 		return nil
 	case createCodeFailure:
-		if strings.TrimSpace(tradeNo) == "" && !hasCreatePaymentCredential(raw) {
+		if strings.TrimSpace(tradeNo) == "" && !hasCreateOrderEvidence(raw) {
 			return fmt.Errorf("%w: %s", ErrGatewayRejected, msg)
 		}
 		return fmt.Errorf("%w: %s", ErrResponseInvalid, msg)
@@ -319,11 +319,15 @@ func readCreateCode(raw map[string]interface{}, successValue float64) (createCod
 	}
 }
 
-// hasCreatePaymentCredential 判断响应里是否已经出现任何能证明"上游生成了支付入口"的凭据。
-// 只看凭据是否存在，不看它是否可用：一旦存在，这次请求就绝不能再被判成"没建单"。
-func hasCreatePaymentCredential(raw map[string]interface{}) bool {
-	for _, key := range []string{"payurl", "qrcode", "img", "urlscheme", "pay_info"} {
-		if text, ok := raw[key].(string); ok && strings.TrimSpace(text) != "" {
+// hasCreateOrderEvidence 检查 ZPay 内部订单号和支付凭据。非空字段即使类型异常，
+// 也不能据此认定未建单，须保留原网关单号查证。
+func hasCreateOrderEvidence(raw map[string]interface{}) bool {
+	for _, key := range []string{"O_id", "payurl", "qrcode", "img", "urlscheme", "pay_info"} {
+		value := raw[key]
+		if value == nil {
+			continue
+		}
+		if text, ok := value.(string); !ok || strings.TrimSpace(text) != "" {
 			return true
 		}
 	}

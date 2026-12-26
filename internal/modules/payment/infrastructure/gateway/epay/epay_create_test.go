@@ -298,9 +298,11 @@ func TestReviewS03CreateAmbiguityMatrix(t *testing.T) {
 		body         string
 		wantRejected bool
 	}{
-		// 五种"结果不明"：都不能被判成拒单，否则会换号建出第二笔。
+		// "结果不明"：都不能被判成拒单，否则会换号建出第二笔。
 		{"empty object", `{}`, false},
 		{"null code", `{"code":null}`, false},
+		{"ZPay internal order ID", `{"code":"error","O_id":"123456"}`, false},
+		{"numeric internal order ID", `{"code":-1,"O_id":123456}`, false},
 		{"failed code with payurl", `{"code":-1,"payurl":"https://example.test/pay"}`, false},
 		{"failed code with qrcode", `{"code":-1,"qrcode":"weixin://wxpay/bizpayurl?pr=x"}`, false},
 		{"unrecognized string code", `{"code":"E_UNKNOWN","msg":"???"}`, false},
@@ -389,6 +391,7 @@ func TestReviewS03V2AmbiguityMatrix(t *testing.T) {
 		// 结果不明：都不能被判成拒单，否则会换号建出第二笔。
 		{"empty object", `{}`, false, false},
 		{"null code", `{"code":null}`, false, false},
+		{"ZPay internal order ID", `{"code":-1,"O_id":"123456"}`, false, false},
 		{"failed code with payurl", `{"code":-1,"payurl":"https://example.test/pay"}`, false, false},
 		{"failed code with pay_info", `{"code":-1,"pay_info":{"qrcode":"weixin://x"}}`, false, false},
 		{"unrecognized string code", `{"code":"E_UNKNOWN","msg":"???"}`, false, false},
@@ -415,6 +418,49 @@ func TestReviewS03V2AmbiguityMatrix(t *testing.T) {
 			if !errors.Is(err, ErrResponseInvalid) || errors.Is(err, ErrGatewayRejected) {
 				t.Errorf("%s: err=%v, want ErrResponseInvalid only", tc.name, err)
 			}
+		}
+	}
+}
+
+func TestReviewF30InternalID(t *testing.T) {
+	newServer := func(body string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(body))
+		}))
+	}
+	v1Cfg := func(server *httptest.Server) *Config {
+		cfg := &Config{
+			GatewayURL:  server.URL,
+			EpayVersion: VersionV1,
+			MerchantID:  "1001",
+			MerchantKey: "key-001",
+			NotifyURL:   "https://api.example.com/api/v1/payments/callback",
+			ReturnURL:   "https://shop.example.com/pay",
+			SignType:    epaySignTypeMD5,
+		}
+		cfg.Normalize()
+		return cfg
+	}
+	create := func(cfg *Config) error {
+		_, err := CreatePayment(context.Background(), cfg, CreateInput{
+			OrderNo:     "DJP-V1-REJ",
+			Amount:      "10.00",
+			Subject:     "测试订单",
+			ChannelType: constants.PaymentChannelTypeAlipay,
+			ClientIP:    "127.0.0.1",
+			NotifyURL:   cfg.NotifyURL,
+			ReturnURL:   cfg.ReturnURL,
+		})
+		return err
+	}
+
+	for _, body := range []string{`{"code":"error","O_id":"123456"}`} {
+		sv := newServer(body)
+		err := create(v1Cfg(sv))
+		sv.Close()
+		if errors.Is(err, ErrGatewayRejected) || err == nil {
+			t.Errorf("ambiguous %s classified as %v", body, err)
 		}
 	}
 }
