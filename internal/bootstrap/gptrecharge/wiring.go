@@ -113,6 +113,7 @@ func Assemble(c *container.Container) error {
 	// 买家会话凭据服务：提交 / 销毁 / 补交绑定；密文与带密钥摘要口径与任务仓储同源。
 	sessionSvc := gptcredential.NewService(gptcredential.Options{
 		Store:     store,
+		Queue:     coordinator,
 		AESSecret: cfg.AESSecret,
 	})
 

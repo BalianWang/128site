@@ -20,7 +20,12 @@ export type RechargeViewState = 'loading' | 'recover' | 'detail' | 'empty' | 'er
  * 会产生"买家动作失败提示"的动作（缺陷 N21）。
  * 找回已有 `recoverError`，故不重复纳入。
  */
-export type RechargeActionKey = 'pay' | 'recheck' | 'issue_recovery_code'
+export type RechargeActionKey =
+  | 'pay'
+  | 'recheck'
+  | 'issue_recovery_code'
+  | 'attach_session'
+  | 'destroy_session'
 
 /**
  * 后端动作词表（与后端 allowed_actions 逐字对齐）。
@@ -31,6 +36,8 @@ export const RECHARGE_ACTIONS = [
   'pay',
   'recheck',
   'issue_recovery_code',
+  'attach_session',
+  'destroy_session',
 ] as const
 
 export type RechargeAction = (typeof RECHARGE_ACTIONS)[number]
@@ -83,6 +90,9 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   const recoverForm = ref({ contact: '', code: '' })
   const recoveryCode = ref('')
   const copied = ref(false)
+  /** 本页提交过的会话引用：只存组件内存，不进 storage / URL / console；凭据原文不落库到本地。 */
+  const sessionText = ref('')
+  const sessionRef = ref('')
   /** 网关只给二维码时展示的支付码内容；空串表示当前没有二维码入口。 */
   const payQRCode = ref('')
   /** 发起支付后的中性提示（如"处理中"）。与订单级 error 分离：刷新订单会清 error。 */
@@ -127,6 +137,9 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     const allowed = order.value?.allowed_actions ?? []
     return allowed.includes(action)
   }
+
+  /** 销毁入口仅在本页持有会话引用时可点；后端动作词表再按订单状态把关。 */
+  const canDestroy = computed(() => can('destroy_session') && Boolean(sessionRef.value))
 
   // 展示口径唯一：币种符号与千分位都交给 utils/money，wrapper 不自己拼接
   const formatMoney = (amount?: string, currency?: string) => formatMoneyOrDash(amount, currency, locale)
@@ -304,6 +317,59 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     }
   }
 
+  /**
+   * 补交会话：先提交新会话（回执只回引用），再绑定到当前订单。
+   * 服务端复核订单状态与冻结原因；不合法的目标由后端拒绝，前端不复制状态白名单。
+   * 成功后清空本地粘贴内容与引用，凭据副本不留在组件内存。
+   */
+  const handleAttach = async () => {
+    if (!order.value) return
+    const raw = sessionText.value.trim()
+    if (!raw) {
+      actionError.value = t('gptRecharge.sessionExpired')
+      lastFailedAction.value = 'attach_session'
+      return
+    }
+    acting.value = true
+    beginAction()
+    try {
+      const sessionResponse = await api.submitSession(raw)
+      const sessionData = sessionResponse.data?.data ?? {}
+      const ref = typeof sessionData.session_ref === 'string' ? sessionData.session_ref.trim() : ''
+      if (!ref) {
+        failAction('attach_session', new Error(t('gptRecharge.errors.generic')))
+        return
+      }
+      sessionRef.value = ref
+      sessionText.value = ''
+      await api.attachOrderSession(order.value.order_no, ref)
+      await reloadCurrent()
+    } catch (err: any) {
+      // 补交未推进：本次引用不留内存，避免后续销毁误触旧单。
+      sessionRef.value = ''
+      failAction('attach_session', err)
+    } finally {
+      acting.value = false
+    }
+  }
+
+  /** 销毁本页提交过的会话凭据；后端按订单归属复核，不接受跨浏览器引用。 */
+  const handleDestroy = async () => {
+    if (!order.value || !sessionRef.value) return
+    acting.value = true
+    beginAction()
+    try {
+      await api.destroySession(sessionRef.value)
+      sessionRef.value = ''
+      sessionText.value = ''
+      await reloadCurrent()
+    } catch (err: any) {
+      failAction('destroy_session', err)
+    } finally {
+      acting.value = false
+    }
+  }
+
   /** 重试出口：按失败时记下的动作原样再发一次，买家不必自己找按钮。 */
   const retryLastAction = async (): Promise<void> => {
     const key = lastFailedAction.value
@@ -317,6 +383,8 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     }
     if (key === 'pay') return handlePay()
     if (key === 'recheck') return handleRecheck()
+    if (key === 'attach_session') return handleAttach()
+    if (key === 'destroy_session') return handleDestroy()
     return handleIssueRecoveryCode()
   }
 
@@ -332,6 +400,9 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     recoverForm,
     recoveryCode,
     copied,
+    sessionText,
+    sessionRef,
+    canDestroy,
     payQRCode,
     payNotice,
     isPaid,
@@ -348,6 +419,8 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     handlePay,
     handleRecheck,
     handleIssueRecoveryCode,
+    handleAttach,
+    handleDestroy,
     retryLastAction,
     stopPolling,
   }

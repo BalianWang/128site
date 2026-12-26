@@ -211,6 +211,52 @@ func (s *Store) EraseSessionByOrderID(orderID uint, reason string, now time.Time
 	return true, nil
 }
 
+// SupersedeSessionForOrder 释放目标订单旧会话绑单，给补交的新行腾出 1:1 绑定位：
+// 旧行未擦除（attached / consumed）时按 superseded 擦除（清密文、置 erased、写 erased_at），
+// 已擦除 / 已到期终态行只释放 order_id；未命中返回 (false, nil)。
+func (s *Store) SupersedeSessionForOrder(orderID uint, now time.Time) (bool, error) {
+	if orderID == 0 {
+		return false, nil
+	}
+	var session gptdomain.Session
+	if err := s.db.Where("order_id = ?", orderID).First(&session).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if session.State == gptdomain.SessionAttached || session.State == gptdomain.SessionConsumed {
+		result := s.db.Model(&gptdomain.Session{}).
+			Where("id = ? AND state IN ?", session.ID, []string{
+				string(gptdomain.SessionAttached),
+				string(gptdomain.SessionConsumed),
+			}).
+			Updates(map[string]any{
+				"payload_ciphertext": "",
+				"state":              string(gptdomain.SessionErased),
+				"erased_at":          now,
+				"erase_reason":       gptdomain.EraseReasonSuperseded,
+				"order_id":           nil,
+				"updated_at":         now,
+			})
+		if result.Error != nil {
+			return false, result.Error
+		}
+		if result.RowsAffected != 1 {
+			return false, nil
+		}
+		return true, nil
+	}
+	// 已擦除 / 已到期终态行：密文早已清空，只释放绑单位，不覆盖既有擦除原因。
+	result := s.db.Model(&gptdomain.Session{}).
+		Where("id = ?", session.ID).
+		Update("order_id", nil)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
 // ListExpiredSessions 列出 attached / consumed 且已到期的会话，按主键升序、afterID 之后分页。
 // 已擦除 / 已到期终态（expired）不在扫描集合内。
 func (s *Store) ListExpiredSessions(now time.Time, afterID uint, limit int) ([]*gptdomain.Session, error) {

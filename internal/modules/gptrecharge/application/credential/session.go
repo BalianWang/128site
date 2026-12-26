@@ -32,6 +32,13 @@ type SessionStore interface {
 	EraseSession(sessionID uint, reason string, now time.Time) (bool, error)
 	// GetTaskByParentOrderID 按父订单 ID 读取任务归属；不存在返回 (nil, nil)。
 	GetTaskByParentOrderID(parentOrderID uint) (*gptdomain.Task, error)
+	// Claim 按版本 + 原状态 CAS 推进任务状态；条件不命中返回 (false, nil)。
+	Claim(id uint, version uint64, from, to gptdomain.Status, now time.Time) (bool, error)
+	// ResumeExpiredReview 会话过期类人工复核单受控恢复：manual_review → awaiting_auth，
+	// 清冻结原因；条件不命中返回 (false, nil)。
+	ResumeExpiredReview(id uint, version uint64, now time.Time) (bool, error)
+	// SupersedeSessionForOrder 释放订单旧会话绑单（未擦除按 superseded 擦除），为新行让位。
+	SupersedeSessionForOrder(orderID uint, now time.Time) (bool, error)
 	// SessionRefDigest 计算 ref 带密钥摘要；明文 ref 不落库、不可反查。
 	SessionRefDigest(ref string) (string, error)
 	// SessionEmailIndex 计算邮箱带密钥检索索引（小写去空格归一化）。
@@ -41,6 +48,8 @@ type SessionStore interface {
 // Options 是凭据服务的构造参数。
 type Options struct {
 	Store SessionStore
+	// Queue 补交推进成功后的入队端口；仅 CAS 命中后投递一次。
+	Queue gptcontract.RechargeTaskQueue
 	// AESSecret 派生 AES-256-GCM 密钥；索引密钥由仓储侧持有，服务不经手。
 	AESSecret string
 	Now       func() time.Time
@@ -57,6 +66,7 @@ type Result struct {
 // Service 编排买家会话的提交、销毁、补交绑定与提交边界凭据读取 / 擦除。
 type Service struct {
 	store  SessionStore
+	queue  gptcontract.RechargeTaskQueue
 	aesKey []byte
 	now    func() time.Time
 }
@@ -72,6 +82,7 @@ func NewService(opts Options) *Service {
 	}
 	return &Service{
 		store:  opts.Store,
+		queue:  opts.Queue,
 		aesKey: crypto.DeriveKey(strings.TrimSpace(opts.AESSecret)),
 		now:    now,
 	}
@@ -184,8 +195,13 @@ func (s *Service) Destroy(ctx context.Context, tenantID, ref, browserDigest stri
 	return nil
 }
 
-// AttachToOrder 把已提交、未绑单的会话绑定到目标订单。
-// 本任务只做归属校验与 1:1 绑定；任务状态推进（awaiting_auth → queued）留给 T7/T17 接线。
+// AttachToOrder 把已提交、未绑单的会话绑定到目标订单，并按合法边把任务推进到 queued：
+//   - awaiting_auth（未冻结）：awaiting_auth → queued；
+//   - manual_review 且冻结原因为会话过期类：manual_review → awaiting_auth → queued，清冻结原因。
+//
+// 其余目标（queued / submitting / processing / verification / 终态，以及 manual_review 下
+// 结局不明、卡不可用、业务拒绝、协议错误、冲突、错卡、歧义、upstream_failed:* 等任何非会话
+// 过期冻结）一律拒绝。CAS 未命中不入队；入队只在 CAS 成功后投递一次。
 func (s *Service) AttachToOrder(ctx context.Context, tenantID string, orderID uint, ref, browserDigest string) error {
 	tenantID = strings.TrimSpace(tenantID)
 	browserDigest = strings.TrimSpace(browserDigest)
@@ -220,12 +236,50 @@ func (s *Service) AttachToOrder(ctx context.Context, tenantID string, orderID ui
 	if !session.ExpiresAt.After(now) {
 		return gptcontract.ErrSessionNotAttachable
 	}
-	ok, err := s.store.BindSessionToOrder(session.ID, orderID, now)
+
+	// 目标可补交判定：只有未冻结的待授权单，或会话过期类冻结的人工复核单可以被重新推出。
+	// 待授权单一旦带冻结原因即视为在途冻结，fail-closed 拒绝，不放行补交。
+	recoverable := task.Status == gptdomain.StatusManualReview && gptdomain.IsSessionExpiredReason(task.FrozenReason)
+	unfrozenAuth := task.Status == gptdomain.StatusAwaitingAuth && task.FrozenReason == ""
+	if !unfrozenAuth && !recoverable {
+		return gptcontract.ErrSessionNotAttachable
+	}
+
+	// 释放旧会话绑单（换号 / 恢复）：旧行未擦除按 superseded 擦除，已擦除行只让位。
+	if _, err := s.store.SupersedeSessionForOrder(orderID, now); err != nil {
+		return err
+	}
+	bound, err := s.store.BindSessionToOrder(session.ID, orderID, now)
 	if err != nil {
 		return err
 	}
-	if !ok {
+	if !bound {
 		return gptcontract.ErrSessionOrderConflict
+	}
+
+	// 任务状态推进：CAS 命中才入队；任一步未命中一律拒绝，不投递、不重复推进。
+	version := task.Version
+	if recoverable {
+		resumed, err := s.store.ResumeExpiredReview(task.ID, version, now)
+		if err != nil {
+			return err
+		}
+		if !resumed {
+			return gptcontract.ErrSessionNotAttachable
+		}
+		version++
+	}
+	queued, err := s.store.Claim(task.ID, version, gptdomain.StatusAwaitingAuth, gptdomain.StatusQueued, now)
+	if err != nil {
+		return err
+	}
+	if !queued {
+		return gptcontract.ErrSessionNotAttachable
+	}
+	if s.queue != nil {
+		if err := s.queue.EnqueueSubmit(task.ID, task.AttemptNo, 0); err != nil {
+			return err
+		}
 	}
 	return nil
 }

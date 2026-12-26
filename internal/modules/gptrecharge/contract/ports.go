@@ -91,6 +91,15 @@ type Store interface {
 	// 版本或当前状态不匹配、迁移不被状态机允许时返回 (false, nil)。
 	Claim(id uint, version uint64, from, to domain.Status, now time.Time) (bool, error)
 
+	// ResumeExpiredReview 会话过期类人工复核单的受控恢复：复核版本 / 原状态（manual_review）
+	// 与冻结原因（FrozenReasonSessionExpired）后，清冻结原因回到 awaiting_auth；
+	// 条件不命中返回 (false, nil)。不推进提交代次、不清空在途授权材料。
+	ResumeExpiredReview(id uint, expectedVersion uint64, now time.Time) (bool, error)
+
+	// SupersedeSessionForOrder 释放目标订单旧会话绑单：旧行未擦除时按 superseded 擦除
+	// （清密文、置 erased、写 erased_at），已擦除行只释放 order_id；命中一行返回 true。
+	SupersedeSessionForOrder(orderID uint, now time.Time) (bool, error)
+
 	// CreateTask 在调用方事务内落库待付款任务。
 	CreateTask(task *domain.Task) error
 	// GetTaskByRequestKey 按站点 + 购买请求键查询任务；不存在返回 (nil, nil)。

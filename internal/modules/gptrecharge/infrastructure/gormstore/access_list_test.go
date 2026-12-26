@@ -744,3 +744,55 @@ func TestBindSessionToOrderRejectsNonAttached(t *testing.T) {
 	require.NoError(t, db.First(&row, session.ID).Error)
 	require.Nil(t, row.OrderID)
 }
+
+func TestSupersedeSessionForOrderReleasesBindingAndErasesActive(t *testing.T) {
+	db := setupSessionDB(t)
+	store := newSessionStore(t, db)
+	now := time.Now().UTC()
+
+	active := seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-sup-1", "b1", "ei-sup-1", gptdomain.SessionAttached, now.Add(gptdomain.SessionTTL), ptr(uint(4001))})
+	erased := seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-sup-2", "b1", "ei-sup-2", gptdomain.SessionConsumed, now.Add(gptdomain.SessionTTL), ptr(uint(4002))})
+	// 先把 4002 行擦除原因固定为 manual_review，验证已擦除行不会被改写。
+	_, eraseErr := store.EraseSessionByOrderID(4002, gptdomain.EraseReasonManualReview, now)
+	require.NoError(t, eraseErr)
+
+	hit, err := store.SupersedeSessionForOrder(4001, now)
+	require.NoError(t, err)
+	require.True(t, hit)
+	var activeRow gptdomain.Session
+	require.NoError(t, db.First(&activeRow, active.ID).Error)
+	require.Equal(t, gptdomain.SessionErased, activeRow.State)
+	require.Equal(t, gptdomain.EraseReasonSuperseded, activeRow.EraseReason)
+	require.Equal(t, "", activeRow.PayloadCiphertext)
+	require.Nil(t, activeRow.OrderID)
+
+	// 已擦除行只释放绑单位，不改写既有擦除原因。
+	hitAgain, err := store.SupersedeSessionForOrder(4002, now)
+	require.NoError(t, err)
+	require.True(t, hitAgain)
+	var erasedRow gptdomain.Session
+	require.NoError(t, db.First(&erasedRow, erased.ID).Error)
+	require.Equal(t, gptdomain.EraseReasonManualReview, erasedRow.EraseReason)
+	require.Nil(t, erasedRow.OrderID)
+
+	// 未命中订单幂等 no-op。
+	miss, err := store.SupersedeSessionForOrder(4003, now)
+	require.NoError(t, err)
+	require.False(t, miss)
+}

@@ -12,15 +12,34 @@ import (
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 )
 
+// fakeQueue 是入队端口的内存替身：记录任务 ID 与代次，供断言"CAS 成功后仅入队一次"。
+type fakeQueue struct {
+	enqueued   []uint
+	attemptNo  []int
+	enqueueErr error
+}
+
+func (f *fakeQueue) EnqueueSubmit(taskID uint, attempt int, _ time.Duration) error {
+	f.enqueued = append(f.enqueued, taskID)
+	f.attemptNo = append(f.attemptNo, attempt)
+	return f.enqueueErr
+}
+
+func (f *fakeQueue) EnqueueQuery(_ uint, _ int, _ time.Duration) error { return nil }
+func (f *fakeQueue) EnqueueReconcile() error                           { return nil }
+
 // fakeSessionStore 是凭据服务持久化窄端口的内存替身：记录调用次数与写入行，
 // 供失败前置校验（落库前拒绝）与归属双条件断言使用。
 type fakeSessionStore struct {
-	sessions    []*gptdomain.Session
-	tasks       map[uint]*gptdomain.Task
-	createCalls int
-	bindCalls   int
-	eraseCalls  int
-	nextID      uint
+	sessions     []*gptdomain.Session
+	tasks        map[uint]*gptdomain.Task
+	createCalls  int
+	bindCalls    int
+	eraseCalls   int
+	claimCalls   int
+	resumeCalls  int
+	releaseCalls int
+	nextID       uint
 }
 
 func (f *fakeSessionStore) CreateSession(session *gptdomain.Session) error {
@@ -93,6 +112,52 @@ func (f *fakeSessionStore) GetTaskByParentOrderID(parentOrderID uint) (*gptdomai
 	return task, nil
 }
 
+// Claim 内存 CAS：按版本 + 原状态复核，命中后推进状态与版本。
+func (f *fakeSessionStore) Claim(id uint, version uint64, from, to gptdomain.Status, _ time.Time) (bool, error) {
+	task, ok := f.tasks[id]
+	if !ok || task.Version != version || task.Status != from {
+		return false, nil
+	}
+	task.Status = to
+	task.Version = version + 1
+	f.claimCalls++
+	return true, nil
+}
+
+// ResumeExpiredReview 内存 CAS：仅 manual_review 且冻结原因为会话过期类时，
+// 清冻结原因回到 awaiting_auth。
+func (f *fakeSessionStore) ResumeExpiredReview(id uint, version uint64, _ time.Time) (bool, error) {
+	task, ok := f.tasks[id]
+	if !ok || task.Version != version || task.Status != gptdomain.StatusManualReview ||
+		task.FrozenReason != gptdomain.FrozenReasonSessionExpired {
+		return false, nil
+	}
+	task.Status = gptdomain.StatusAwaitingAuth
+	task.FrozenReason = ""
+	task.Version = version + 1
+	f.resumeCalls++
+	return true, nil
+}
+
+// SupersedeSessionForOrder 内存替身：释放旧会话绑单；未擦除的旧行按 superseded 擦除。
+func (f *fakeSessionStore) SupersedeSessionForOrder(orderID uint, now time.Time) (bool, error) {
+	for _, s := range f.sessions {
+		if s.OrderID == nil || *s.OrderID != orderID {
+			continue
+		}
+		if s.State != gptdomain.SessionErased {
+			s.PayloadCiphertext = ""
+			s.State = gptdomain.SessionErased
+			s.ErasedAt = &now
+			s.EraseReason = gptdomain.EraseReasonSuperseded
+		}
+		s.OrderID = nil
+		f.releaseCalls++
+		return true, nil
+	}
+	return false, nil
+}
+
 func (f *fakeSessionStore) SessionRefDigest(ref string) (string, error) {
 	return "digest:" + strings.TrimSpace(ref), nil
 }
@@ -118,12 +183,21 @@ func newTestService(store credential.SessionStore, now time.Time) *credential.Se
 	})
 }
 
+func newTestServiceWithQueue(store credential.SessionStore, queue *fakeQueue, now time.Time) *credential.Service {
+	return credential.NewService(credential.Options{
+		Store:     store,
+		Queue:     queue,
+		AESSecret: "test-aes-secret",
+		Now:       func() time.Time { return now },
+	})
+}
+
 // newFakeStore 预置订单 9001、9002 归属当前 actor（tenant 1 / browser owner），
-// 其余订单无任务行。
+// 其余订单无任务行；待授权态是补交/换号的合法目标。
 func newFakeStore() *fakeSessionStore {
 	return &fakeSessionStore{tasks: map[uint]*gptdomain.Task{
-		9001: {TenantID: "1", BrowserDigest: "owner"},
-		9002: {TenantID: "1", BrowserDigest: "owner"},
+		9001: {ID: 9001, TenantID: "1", BrowserDigest: "owner", Status: gptdomain.StatusAwaitingAuth},
+		9002: {ID: 9002, TenantID: "1", BrowserDigest: "owner", Status: gptdomain.StatusAwaitingAuth},
 	}}
 }
 
@@ -420,5 +494,118 @@ func TestSubmitErrorDoesNotLeakCredential(t *testing.T) {
 	msg := err.Error()
 	if strings.Contains(msg, "leak-access-token") || strings.Contains(msg, "leak-session-token") {
 		t.Fatalf("错误串泄露凭据原文: %v", msg)
+	}
+}
+
+// T17：待授权任务补交新会话后，CAS 成功推进到 queued 并仅入队一次。
+func TestAttachToOrderRequeriesAwaitingAuthTask(t *testing.T) {
+	now := time.Now().UTC()
+	store := newFakeStore()
+	queue := &fakeQueue{}
+	svc := newTestServiceWithQueue(store, queue, now)
+	res, err := svc.Submit(context.Background(), "1", "owner", leakingSessionRaw(t, now))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	if err := svc.AttachToOrder(context.Background(), "1", 9001, res.SessionRef, "owner"); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	task := store.tasks[9001]
+	if task.Status != gptdomain.StatusQueued {
+		t.Fatalf("status = %q, want queued", task.Status)
+	}
+	if len(queue.enqueued) != 1 || queue.enqueued[0] != task.ID {
+		t.Fatalf("enqueue = %v, want 1x task %d", queue.enqueued, task.ID)
+	}
+	if queue.attemptNo[0] != task.AttemptNo {
+		t.Fatalf("attempt = %d, want %d", queue.attemptNo[0], task.AttemptNo)
+	}
+	row := store.byID(1)
+	if row.OrderID == nil || *row.OrderID != 9001 {
+		t.Fatalf("绑定订单 ID = %v", row.OrderID)
+	}
+}
+
+// T17：会话过期类冻结的人工复核单，补交后经合法边 manual_review → awaiting_auth → queued，
+// 冻结原因清空，仅入队一次；结局不明 / 其他可裁决失败一律不得重新推出。
+func TestAttachToOrderRecoversFromSessionExpiredManualReview(t *testing.T) {
+	now := time.Now().UTC()
+	store := newFakeStore()
+	store.tasks[9002].Status = gptdomain.StatusManualReview
+	store.tasks[9002].FrozenReason = gptdomain.FrozenReasonSessionExpired
+	queue := &fakeQueue{}
+	svc := newTestServiceWithQueue(store, queue, now)
+	res, err := svc.Submit(context.Background(), "1", "owner", leakingSessionRaw(t, now))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	if err := svc.AttachToOrder(context.Background(), "1", 9002, res.SessionRef, "owner"); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	task := store.tasks[9002]
+	if task.Status != gptdomain.StatusQueued {
+		t.Fatalf("status = %q, want queued", task.Status)
+	}
+	if task.FrozenReason != "" {
+		t.Fatalf("frozen_reason = %q, want cleared", task.FrozenReason)
+	}
+	if store.resumeCalls != 1 {
+		t.Fatalf("ResumeExpiredReview 调用次数 = %d, want 1", store.resumeCalls)
+	}
+	if len(queue.enqueued) != 1 || queue.enqueued[0] != task.ID {
+		t.Fatalf("enqueue = %v, want 1x task %d", queue.enqueued, task.ID)
+	}
+}
+
+// T17 防线：queued / submitting / processing / verification / 终态，以及 manual_review 下
+// 除会话过期类以外的所有冻结原因（结局不明、卡不可用、业务拒绝、协议错误、冲突、错卡、歧义、
+// upstream_failed:*）一律拒绝；拒绝路径不得绑定、不得入队、不得改动任务事实。
+func TestAttachToOrderRejectsFrozenTargetTask(t *testing.T) {
+	now := time.Now().UTC()
+	cases := []struct {
+		status gptdomain.Status
+		reason string
+	}{
+		{gptdomain.StatusQueued, ""},
+		{gptdomain.StatusSubmitting, ""},
+		{gptdomain.StatusProcessing, ""},
+		{gptdomain.StatusVerification, ""},
+		{gptdomain.StatusRefundPending, ""},
+		{gptdomain.StatusSucceeded, ""},
+		{gptdomain.StatusClosed, ""},
+		{gptdomain.StatusManualReview, "upstream_unknown"},
+		{gptdomain.StatusManualReview, "failure_card_unusable"},
+		{gptdomain.StatusManualReview, "failure_business_rejected"},
+		{gptdomain.StatusManualReview, "failure_protocol"},
+		{gptdomain.StatusManualReview, "result_conflict"},
+		{gptdomain.StatusManualReview, "card_key_mismatch"},
+		{gptdomain.StatusManualReview, "verification_ambiguous"},
+		{gptdomain.StatusManualReview, "upstream_failed:unclassified:abc123"},
+		{gptdomain.StatusManualReview, ""},
+		{gptdomain.StatusAwaitingAuth, "failure_session_expired"},
+		{gptdomain.StatusAwaitingAuth, "upstream_unknown"},
+	}
+	for _, tc := range cases {
+		store := newFakeStore()
+		store.tasks[9001].Status = tc.status
+		store.tasks[9001].FrozenReason = tc.reason
+		queue := &fakeQueue{}
+		svc := newTestServiceWithQueue(store, queue, now)
+		res, err := svc.Submit(context.Background(), "1", "owner", leakingSessionRaw(t, now))
+		if err != nil {
+			t.Fatalf("%s/%s: submit: %v", tc.status, tc.reason, err)
+		}
+		bindBefore := store.bindCalls
+		err = svc.AttachToOrder(context.Background(), "1", 9001, res.SessionRef, "owner")
+		if !errors.Is(err, gptcontract.ErrSessionNotAttachable) {
+			t.Errorf("%s/%s: err = %v, want ErrSessionNotAttachable", tc.status, tc.reason, err)
+		}
+		if store.bindCalls != bindBefore || len(queue.enqueued) != 0 {
+			t.Errorf("%s/%s: 拒绝路径不得绑定/入队（bind=%d enqueue=%d）", tc.status, tc.reason, store.bindCalls, len(queue.enqueued))
+		}
+		reloaded := store.tasks[9001]
+		if reloaded.Status != tc.status || reloaded.FrozenReason != tc.reason {
+			t.Errorf("%s/%s: 任务事实被改动: status=%q reason=%q", tc.status, tc.reason, reloaded.Status, reloaded.FrozenReason)
+		}
 	}
 }

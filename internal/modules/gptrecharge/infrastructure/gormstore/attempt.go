@@ -443,6 +443,58 @@ func (s *Store) RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now tim
 	return advanced, nil
 }
 
+// ResumeExpiredReview 会话过期类人工复核单的受控恢复：复核版本 / 原状态（manual_review）
+// 与冻结原因（FrozenReasonSessionExpired）后，清冻结原因回到 awaiting_auth。
+// 条件不命中返回 (false, nil)；不推进提交代次、不清空在途授权材料。
+func (s *Store) ResumeExpiredReview(id uint, expectedVersion uint64, now time.Time) (bool, error) {
+	if id == 0 {
+		return false, nil
+	}
+	resumed := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var task gptdomain.Task
+		if err := tx.Where("deleted_at IS NULL").First(&task, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		result := tx.Model(&gptdomain.Task{}).
+			Where("id = ? AND version = ? AND status = ? AND frozen_reason = ? AND deleted_at IS NULL",
+				id, expectedVersion, string(gptdomain.StatusManualReview), gptdomain.FrozenReasonSessionExpired).
+			Updates(map[string]any{
+				"status":        string(gptdomain.StatusAwaitingAuth),
+				"frozen_reason": "",
+				"version":       expectedVersion + 1,
+				"updated_at":    now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return nil
+		}
+		event := gptdomain.Event{
+			TaskID:     id,
+			AttemptNo:  task.AttemptNo,
+			Event:      "resume_after_session_expired",
+			FromStatus: gptdomain.StatusManualReview,
+			ToStatus:   gptdomain.StatusAwaitingAuth,
+			Operator:   "customer",
+			At:         now,
+		}
+		if err := tx.Create(&event).Error; err != nil {
+			return err
+		}
+		resumed = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return resumed, nil
+}
+
 // acceptedEvidenceEvent 受理引用证据的事件名。与 late_evidence 分开取名，是为了让
 // "迟到的受理回包"与"本代次受理异常现场"在审计里可区分，查询时一并认。
 const acceptedEvidenceEvent = "accepted_evidence"

@@ -266,6 +266,15 @@ const handleSubmit = async () => {
       error.value = t('gptRecharge.errors.generic')
     }
   } catch (err: any) {
+    // 下单失败：清掉"凭据已保存"的成功提示；未绑单的会话引用主动销毁，不留可复用凭据。
+    notice.value = ''
+    if (sessionRef) {
+      try {
+        await gptRechargeAPI.destroySession(sessionRef)
+      } catch {
+        // 销毁失败不覆盖下单错误；会话按自身 TTL 到期回收。
+      }
+    }
     error.value = resolveErrorMessage(err)
   } finally {
     submitting.value = false

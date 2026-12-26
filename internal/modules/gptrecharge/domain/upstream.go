@@ -115,6 +115,15 @@ var refundDecisionEligibleReasons = map[string]struct{}{
 	"failure_" + string(FailureProtocol):         {},
 }
 
+// FrozenReasonSessionExpired 会话过期类失败的冻结原因字面量（提交侧落库、补交侧复校逐字共用）。
+const FrozenReasonSessionExpired = "failure_" + string(FailureSessionExpired)
+
+// IsSessionExpiredReason 判断冻结原因是否属于会话过期类（人工复核单允许被补交恢复）。
+// 仅逐字命中该原因；结局不明（upstream_unknown / upstream_failed:*）与其它可裁决失败一律返回 false。
+func IsSessionExpiredReason(reason string) bool {
+	return reason == FrozenReasonSessionExpired
+}
+
 // RefundDecisionEligibleReason 判断冻结原因是否属于可裁决退款的明确失败类别。
 // 这是裁决资格的唯一白名单事实源，登记、仓储复校与认领三处共用。
 func RefundDecisionEligibleReason(frozenReason string) bool {

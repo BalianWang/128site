@@ -91,8 +91,15 @@
           <AlertDescription>{{ t('gptRecharge.orderClosed') }}</AlertDescription>
         </Alert>
 
+        <Alert
+          v-if="stageKey === 'gptRecharge.stage.manual_review' || stageKey === 'gptRecharge.stage.refund_pending'"
+          class="mt-6"
+        >
+          <AlertDescription>{{ t('gptRecharge.reviewTip') }}</AlertDescription>
+        </Alert>
+
         <!-- 动作级失败提示（缺陷 N21）：详情已渲染时订单级 error 不会显示，
-             支付 / 重新查询 / 发找回码 / 更换账号失败必须在这里给回执和重试出口。 -->
+             支付 / 重新查询 / 发找回码 / 补交 / 销毁凭据失败必须在这里给回执和重试出口。 -->
         <Alert v-if="actionError" variant="destructive" class="mt-6">
           <AlertDescription>
             <div class="flex flex-wrap items-center justify-between gap-3">
@@ -147,6 +154,34 @@
           </Button>
         </div>
 
+        <!-- 补交会话：待授权 / 会话过期类人工复核单，由后端动作词表放行；其余冻结态不渲染。 -->
+        <section v-if="can('attach_session')" class="theme-float mt-6 rounded-[22px] bg-card p-5 md:p-6">
+          <h2 class="mb-2 text-base font-bold">{{ t('gptRecharge.attachTitle') }}</h2>
+          <p class="mb-3 text-xs text-muted-foreground">{{ t('gptRecharge.attachHint') }}</p>
+          <Textarea
+            v-model="sessionText"
+            class="min-h-[120px]"
+            autocomplete="off"
+            spellcheck="false"
+            :placeholder="t('gptRecharge.sessionPlaceholder')"
+            :disabled="acting"
+          />
+          <div class="mt-4 flex flex-wrap items-center gap-3">
+            <Button class="font-bold" :disabled="acting" @click="handleAttach">
+              {{ acting ? t('gptRecharge.buying') : t('gptRecharge.attachButton') }}
+            </Button>
+            <Button
+              v-if="canDestroy"
+              type="button"
+              variant="outline"
+              :disabled="acting"
+              @click="handleDestroy"
+            >
+              {{ t('gptRecharge.destroyButton') }}
+            </Button>
+          </div>
+        </section>
+
         <!-- 网关尚未给出可用入口时的中性提示（不走订单级 error，刷新订单不会把它清掉） -->
         <div
           v-if="payNotice"
@@ -177,6 +212,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { usePageSeo } from '../composables/usePageSeo'
 import { useRechargeOrder } from '../composables/useRechargeOrder'
 import { gptRechargeAPI } from '../api'
@@ -206,6 +242,8 @@ const {
   recoverForm,
   recoveryCode,
   copied,
+  sessionText,
+  canDestroy,
   payQRCode,
   payNotice,
   isClosed,
@@ -220,6 +258,8 @@ const {
   handlePay,
   handleRecheck,
   handleIssueRecoveryCode,
+  handleAttach,
+  handleDestroy,
   retryLastAction,
   stopPolling,
 } = useRechargeOrder({

@@ -610,3 +610,85 @@ func TestClaimSubmitAcceptsSessionBoundTask(t *testing.T) {
 		t.Fatalf("status=%s, want submitting", reloaded.Status)
 	}
 }
+
+func seedResumeTask(t *testing.T, db *gorm.DB, status gptdomain.Status, reason string, version uint64, requestKey string, childOrder uint) gptdomain.Task {
+	t.Helper()
+	now := time.Now().UTC()
+	task := gptdomain.Task{
+		TenantID:      "main.example.test",
+		ParentOrderID: ptr(uint(3401)),
+		ChildOrderID:  childOrder,
+		RequestKey:    requestKey,
+		Status:        status,
+		FrozenReason:  reason,
+		Version:       version,
+		BrowserDigest: "digest-A",
+		Contact:       "buyer@example.com",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := db.Create(&task).Error; err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+	return task
+}
+
+func TestResumeExpiredReviewClearsFrozenReasonAndAdvancesVersion(t *testing.T) {
+	now := time.Now().UTC()
+	db := setupAttemptDB(t)
+	store := gptgormstore.New(db, attemptTestSecret)
+
+	task := seedResumeTask(t, db, gptdomain.StatusManualReview, gptdomain.FrozenReasonSessionExpired, 2, "req-resume-1", 3402)
+
+	ok, err := store.ResumeExpiredReview(task.ID, 2, now)
+	if err != nil || !ok {
+		t.Fatalf("resume: ok=%v err=%v", ok, err)
+	}
+	reloaded := reloadAttemptTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusAwaitingAuth {
+		t.Fatalf("status=%s, want awaiting_auth", reloaded.Status)
+	}
+	if reloaded.FrozenReason != "" {
+		t.Fatalf("frozen_reason=%q, want cleared", reloaded.FrozenReason)
+	}
+	if reloaded.Version != 3 {
+		t.Fatalf("version=%d, want 3", reloaded.Version)
+	}
+	var events int64
+	db.Model(&gptdomain.Event{}).Where("task_id = ?", task.ID).Count(&events)
+	if events != 1 {
+		t.Fatalf("events=%d, want 1", events)
+	}
+}
+
+func TestResumeExpiredReviewRejectsMismatch(t *testing.T) {
+	now := time.Now().UTC()
+	db := setupAttemptDB(t)
+	store := gptgormstore.New(db, attemptTestSecret)
+
+	cases := []struct {
+		name   string
+		status gptdomain.Status
+		reason string
+		seedV  uint64
+	}{
+		{"other frozen reason", gptdomain.StatusManualReview, "upstream_unknown", 0},
+		{"stale version", gptdomain.StatusManualReview, gptdomain.FrozenReasonSessionExpired, 1},
+		{"wrong status", gptdomain.StatusAwaitingAuth, gptdomain.FrozenReasonSessionExpired, 0},
+	}
+	for i, tc := range cases {
+		task := seedResumeTask(t, db, tc.status, tc.reason, tc.seedV, "req-resume-"+tc.name, 3410+uint(i))
+		ok, err := store.ResumeExpiredReview(task.ID, 0, now)
+		if err != nil {
+			t.Errorf("%s: err=%v", tc.name, err)
+			continue
+		}
+		if ok {
+			t.Errorf("%s: should miss CAS", tc.name)
+		}
+		reloaded := reloadAttemptTask(t, db, task.ID)
+		if reloaded.Status != tc.status || reloaded.FrozenReason != tc.reason {
+			t.Errorf("%s: task changed: status=%s reason=%q", tc.name, reloaded.Status, reloaded.FrozenReason)
+		}
+	}
+}

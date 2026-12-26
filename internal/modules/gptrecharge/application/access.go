@@ -242,7 +242,7 @@ func (s *Service) ReadOrder(orderID uint, actor gptcontract.Actor) (gptcontract.
 	summary.ExpiresAt = snapshot.ExpiresAt
 	summary.ContactMasked = s.maskedContact(task)
 	summary.TargetMasked = maskedLabel(task.TargetAccountID)
-	summary.AllowedActions = allowedActions(task.Status, task.FrozenReason != "", summary.PaymentStatus)
+	summary.AllowedActions = allowedActions(task.Status, task.FrozenReason, summary.PaymentStatus)
 	return summary, nil
 }
 
@@ -422,9 +422,15 @@ func recoveryIssuable(task *gptdomain.Task) bool {
 
 // allowedActions 按任务状态派生前端可用能力词表；冻结单不提供任何动作。
 // 词表与前端按钮门控一一对应：待付可发起支付 / 保存找回码 / 查单；等待授权可找回码、
-// 预览授权、确认授权、安全换号与查单；其余在途 / 人工 / 退款中状态仅可查单；终态为空。
-func allowedActions(status gptdomain.Status, frozen bool, paymentStatus string) []string {
-	if frozen {
+// 预览授权、确认授权、安全换号、补交会话、销毁凭据与查单；会话过期类人工复核单仅可补交；
+// 其余在途 / 人工 / 退款中状态仅可查单；终态为空。
+func allowedActions(status gptdomain.Status, frozenReason string, paymentStatus string) []string {
+	if frozenReason != "" {
+		// 会话过期类人工复核单允许补交恢复；结局不明、卡不可用、业务拒绝、协议错误、
+		// 证据冲突、错卡、歧义等其它冻结一律不给动作，禁止把冻结单重新推出。
+		if status == gptdomain.StatusManualReview && gptdomain.IsSessionExpiredReason(frozenReason) {
+			return []string{"attach_session"}
+		}
 		return []string{}
 	}
 	switch status {
@@ -436,7 +442,7 @@ func allowedActions(status gptdomain.Status, frozen bool, paymentStatus string) 
 		}
 		return []string{"pay", "issue_recovery_code", "recheck"}
 	case gptdomain.StatusAwaitingAuth:
-		return []string{"issue_recovery_code", "preview_grant", "confirm_grant", "change_account", "recheck"}
+		return []string{"issue_recovery_code", "preview_grant", "confirm_grant", "change_account", "recheck", "attach_session", "destroy_session"}
 	case gptdomain.StatusQueued, gptdomain.StatusSubmitting, gptdomain.StatusProcessing,
 		gptdomain.StatusVerification, gptdomain.StatusManualReview, gptdomain.StatusRefundPending:
 		return []string{"recheck"}

@@ -201,6 +201,10 @@ export function createGptRechargeAPI(http: RechargeHttp) {
         submitSession: (session: string) =>
             write('/gpt-recharge/sessions', { session }),
 
+        /** 补交会话：把既有未绑单会话绑定到订单；服务端校验状态后推进排队。 */
+        attachOrderSession: (orderNo: string, sessionRef: string) =>
+            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/session`, { session_ref: sessionRef }),
+
         /** 买家主动销毁当前浏览器持有的会话；成功返回 204，不回显任何凭据。 */
         destroySession: (sessionRef: string) =>
             writeDelete(`/gpt-recharge/sessions/${encodeURIComponent(sessionRef)}`),

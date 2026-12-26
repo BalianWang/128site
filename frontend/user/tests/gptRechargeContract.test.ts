@@ -1,9 +1,7 @@
 /**
- * 契约黄金用例： is the snake_case field names copied verbatim from the ruling,
- * no invented fields. Covers: plans unwrapped from data.data.plans; order summary
- * parsing / missing tolerance; empty allowed_actions renders no action;
- * recovery-code empty body; failures surface as visible errors and are retryable.
- * No sleep, no order dependency.
+ * 契约黄金用例：snake_case 字段名逐条照录裁定，不自造字段。
+ * 覆盖：plans 从 data.data.plans 解包；订单摘要解析与缺失容错；allowed_actions 为空不渲染动作；
+ * 找回码空体；失败可见且可重试。无 sleep、无订单依赖。
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
