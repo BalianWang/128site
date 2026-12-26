@@ -12,6 +12,9 @@
         <Alert v-if="error" variant="destructive" class="mb-6">
           <AlertDescription>{{ error }}</AlertDescription>
         </Alert>
+        <Alert v-if="notice" class="mb-6">
+          <AlertDescription>{{ notice }}</AlertDescription>
+        </Alert>
 
         <p class="mb-4 text-sm font-semibold">{{ t('gptRecharge.plansTitle') }}</p>
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -40,8 +43,37 @@
             :placeholder="t('gptRecharge.contactPlaceholder')"
             :disabled="submitting"
           />
+
+          <label class="mb-2 mt-5 block text-sm font-semibold">{{ t('gptRecharge.sessionLabel') }}</label>
+          <p class="mb-2 text-xs text-muted-foreground">{{ t('gptRecharge.sessionHint') }}</p>
+          <Textarea
+            v-model="sessionText"
+            class="min-h-[120px]"
+            autocomplete="off"
+            spellcheck="false"
+            :placeholder="t('gptRecharge.sessionPlaceholder')"
+            :disabled="submitting"
+          />
+
+          <label class="mt-5 flex flex-wrap items-start gap-3 text-sm">
+            <Checkbox v-model="consented" class="mt-1" :disabled="submitting" />
+            <span>
+              <span class="font-semibold">{{ t('gptRecharge.consentCheck') }}</span>
+              <ul class="mt-2 list-disc space-y-1 pl-5 text-muted-foreground">
+                <li>{{ t('gptRecharge.consentPoint1') }}</li>
+                <li>{{ t('gptRecharge.consentPoint2') }}</li>
+                <li>{{ t('gptRecharge.consentPoint3') }}</li>
+                <li>{{ t('gptRecharge.consentPoint4') }}</li>
+              </ul>
+            </span>
+          </label>
+
           <div class="mt-5 flex flex-wrap items-center gap-3">
-            <Button class="font-bold" :disabled="submitting || plans.every(p => !p.saleable)" @click="handleSubmit">
+            <Button
+              class="font-bold"
+              :disabled="submitDisabled"
+              @click="handleSubmit"
+            >
               {{ submitting ? t('gptRecharge.buying') : t('gptRecharge.buyButton') }}
             </Button>
             <span v-if="saleClosed" class="text-sm text-muted-foreground">{{ t('gptRecharge.saleClosed') }}</span>
@@ -62,7 +94,9 @@ import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { usePageSeo } from '../composables/usePageSeo'
 import { gptRechargeAPI, parsePlanCatalog, type RechargePlanItem } from '../api'
 import {
@@ -90,11 +124,25 @@ const submitting = ref(false)
 // 避免下单时把 string | number 混着传给 createOrder。
 const selectedId = ref<string | null>(null)
 const contact = ref('')
+// 会话凭据只存组件内存：不写 localStorage / sessionStorage / Cookie，不进 URL。
+const sessionText = ref('')
+const consented = ref(false)
 const error = ref('')
+const notice = ref('')
 const requestKey = ref<RechargeCheckoutKey | null>(null)
 
 const saleClosed = computed(
   () => plans.value.length > 0 && plans.value.every((plan) => !plan.saleable),
+)
+
+const submitDisabled = computed(
+  () =>
+    submitting.value ||
+    selectedId.value === null ||
+    !contact.value.trim() ||
+    !sessionText.value.trim() ||
+    !consented.value ||
+    plans.value.every((p) => !p.saleable),
 )
 
 const resolveErrorMessage = (err: any): string => {
@@ -102,6 +150,39 @@ const resolveErrorMessage = (err: any): string => {
   if (status === 429) return t('gptRecharge.errors.rateLimited')
   if (err?.name === 'AbortError') return t('gptRecharge.errors.network')
   return err?.message || t('gptRecharge.errors.generic')
+}
+
+/** base64url → 字符串；补全缺失填充，兼容 URL Safe 字符。 */
+function decodeBase64Url(segment: string): string {
+  const normalized = segment.replace(/-/g, '+').replace(/_/g, '/')
+  const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=')
+  return atob(padded)
+}
+
+/**
+ * 本地预校验：空、非 JSON、accessToken 缺 exp / exp 不可解析 / 已过期，
+ * 一律按「会话已过期，请重新复制」处理；不回显整段 JSON 或任何字段。
+ */
+function sessionExpired(raw: string): boolean {
+  let root: any
+  try {
+    root = JSON.parse(raw)
+  } catch {
+    return true
+  }
+  if (!root || typeof root !== 'object') return true
+  const accessToken = String(typeof root.accessToken === 'string' ? root.accessToken : '')
+  const parts = accessToken.split('.')
+  if (parts.length !== 3) return true
+  let claims: any
+  try {
+    claims = JSON.parse(decodeBase64Url(parts[1] ?? ''))
+  } catch {
+    return true
+  }
+  const exp = Number(claims?.exp)
+  if (!Number.isFinite(exp)) return true
+  return exp <= Math.floor(Date.now() / 1000)
 }
 
 const loadPlans = async () => {
@@ -133,21 +214,46 @@ const newRequestKey = (): string => {
 
 const handleSubmit = async () => {
   error.value = ''
-  if (!contact.value.trim()) {
-    error.value = t('gptRecharge.contactRequired')
-    return
-  }
-  if (selectedId.value === null) {
+  notice.value = ''
+  const planId = selectedId.value
+  if (planId === null) {
     error.value = t('gptRecharge.selectPlan')
     return
   }
+  const contactTrimmed = contact.value.trim()
+  if (!contactTrimmed) {
+    error.value = t('gptRecharge.contactRequired')
+    return
+  }
+  if (!sessionText.value.trim() || sessionExpired(sessionText.value.trim())) {
+    error.value = t('gptRecharge.sessionExpired')
+    return
+  }
+  if (!consented.value) {
+    error.value = t('gptRecharge.consentRequired')
+    return
+  }
   submitting.value = true
+  // 凭据原文只在本次提交周期内停留于内存；提交成功后立即清空本地输入与变量。
+  const submittedSession = sessionText.value.trim()
+  let sessionRef = ''
   try {
+    const sessionResponse = await gptRechargeAPI.submitSession(submittedSession)
+    const sessionData = sessionResponse.data?.data ?? {}
+    sessionRef = typeof sessionData.session_ref === 'string' ? sessionData.session_ref.trim() : ''
+    if (!sessionRef) {
+      error.value = t('gptRecharge.errors.generic')
+      return
+    }
+    notice.value = t('gptRecharge.sessionSavedTip')
+    // 后端已加密落库：本地立即清除粘贴内容，不再保留凭据副本。
+    sessionText.value = ''
+
     // 意图（套餐 + 联系方式）未变才复用键：双击 / 网络重试只占一次卡；换了任一项就换新键。
-    const intent = rechargeIntentFingerprint(selectedId.value, contact.value)
+    const intent = rechargeIntentFingerprint(planId, contactTrimmed)
     requestKey.value = resolveCheckoutRequestKey(requestKey.value, intent, newRequestKey)
     const response = await gptRechargeAPI.createOrder(
-      { sku_id: selectedId.value, contact: contact.value.trim() },
+      { sku_id: planId, contact: contactTrimmed, session_ref: sessionRef },
       requestKey.value.requestKey,
     )
     const data = response.data.data || {}

@@ -1845,6 +1845,17 @@
     "selectPlan": "Please choose a plan first",
     "buyButton": "Pay with Alipay",
     "buying": "Creating order…",
+    "sessionLabel": "Session credentials",
+    "sessionHint": "Open chatgpt.com/api/auth/session and paste the entire JSON below",
+    "sessionPlaceholder": "Paste the entire session JSON",
+    "sessionExpired": "Session expired, please copy again",
+    "consentCheck": "I have read and agree to the authorization terms above",
+    "consentPoint1": "Used only for this recharge",
+    "consentPoint2": "Credentials are kept for at most 30 minutes",
+    "consentPoint3": "Refunds follow the instructions on this page if the recharge fails",
+    "consentPoint4": "Credentials are submitted to the upstream service provider",
+    "consentRequired": "Please read and check the authorization terms first",
+    "sessionSavedTip": "Credentials are encrypted and stored, valid for 30 minutes",
     "saleClosed": "Sales are paused right now; ordering is unavailable",
     "payButton": "Pay now",
     "paying": "Starting payment…",
@@ -1867,11 +1878,6 @@
     "accessDenied": "You cannot view this order. Please recover it through the recovery flow",
     "notFound": "No matching recharge order found",
     "orderClosed": "This order is closed",
-    "grantTitle": "Confirm the target account",
-    "targetPreview": "Target account",
-    "previewButton": "Preview target account",
-    "confirmGrant": "Confirm authorization and recharge",
-    "changeAccount": "Change account",
     "recoveryCodeTitle": "Save your recovery code",
     "recoveryCodeHint": "The recovery code is shown only once. Copy and save it now",
     "copy": "Copy",
@@ -1902,9 +1908,6 @@
       "refunded": "Refunded",
       "canceled": "Canceled",
       "unknown": "Payment status unknown"
-    },
-    "refLabel": "Authorization reference",
-    "refPlaceholder": "Paste the authorization reference from the upstream authorization page",
-    "refRequired": "Please enter the authorization reference"
+    }
   }
 }

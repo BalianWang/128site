@@ -164,46 +164,6 @@
           <p class="mt-3 text-xs break-all text-muted-foreground">{{ payQRCode }}</p>
         </div>
 
-        <!-- 授权 / 目标账号确认 -->
-        <section
-          v-if="can('preview_grant') || can('confirm_grant') || can('change_account')"
-          class="theme-float mt-6 rounded-[22px] bg-card p-5 md:p-6"
-        >
-          <h2 class="mb-3 text-base font-bold">{{ t('gptRecharge.grantTitle') }}</h2>
-          <div v-if="grantTarget" class="mb-3 text-sm">
-            {{ t('gptRecharge.targetPreview') }}：<span class="font-semibold">{{ grantTarget }}</span>
-          </div>
-          <div v-if="can('preview_grant')" class="mb-4 max-w-xl">
-            <Label class="mb-2 block text-sm font-semibold">{{ t('gptRecharge.refLabel') }}</Label>
-            <Input
-              v-model="grantRef"
-              type="text"
-              class="h-11"
-              :placeholder="t('gptRecharge.refPlaceholder')"
-              :disabled="acting"
-            />
-          </div>
-          <Alert v-if="grantError" variant="destructive" class="mb-4">
-            <AlertDescription>{{ grantError }}</AlertDescription>
-          </Alert>
-          <div class="flex flex-wrap gap-3">
-            <Button
-              v-if="can('preview_grant')"
-              type="button"
-              variant="outline"
-              :disabled="acting || !grantRef.trim()"
-              @click="handlePreviewGrant"
-            >
-              {{ t('gptRecharge.previewButton') }}
-            </Button>
-            <Button v-if="can('confirm_grant')" type="button" :disabled="acting || !grantTarget" @click="handleConfirmGrant">
-              {{ t('gptRecharge.confirmGrant') }}
-            </Button>
-            <Button v-if="can('change_account')" type="button" variant="outline" :disabled="acting" @click="handleChangeAccount">
-              {{ t('gptRecharge.changeAccount') }}
-            </Button>
-          </div>
-        </section>
       </template>
     </div>
   </div>
@@ -217,7 +177,6 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import { usePageSeo } from '../composables/usePageSeo'
 import { useRechargeOrder } from '../composables/useRechargeOrder'
 import { gptRechargeAPI } from '../api'
@@ -246,9 +205,6 @@ const {
   recoverError,
   recoverForm,
   recoveryCode,
-  grantTarget,
-  grantRef,
-  grantError,
   copied,
   payQRCode,
   payNotice,
@@ -264,9 +220,6 @@ const {
   handlePay,
   handleRecheck,
   handleIssueRecoveryCode,
-  handlePreviewGrant,
-  handleConfirmGrant,
-  handleChangeAccount,
   retryLastAction,
   stopPolling,
 } = useRechargeOrder({

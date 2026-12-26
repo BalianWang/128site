@@ -10,8 +10,7 @@ export { parsePlanCatalog } from './gptRecharge.ts'
 export type {
   RechargePlanItem,
   RechargeOrderSummary,
-  RechargeChallenge,
-  RechargeGrantPreview,
+  RechargeSessionResult,
   GptRechargeAPI,
 } from './gptRecharge.ts'
 
