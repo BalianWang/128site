@@ -85,13 +85,37 @@ func fixturePresence(raw string) string {
 // 触发 "table orders already exists" 的随机失败（实测约 1/5 概率）。
 var flowDBSeq atomic.Uint64
 
+// ensureFlowSchema 在真实 PostgreSQL 上为单个夹具建独立 schema；schema 名由本进程
+// 自增序号生成，不含外部输入，直接拼进 DDL 不会引入注入面。
+func ensureFlowSchema(pgDSN, schema string) error {
+	base, err := gorm.Open(postgres.Open(pgDSN), &gorm.Config{})
+	if err != nil {
+		return err
+	}
+	if err := base.Exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE").Error; err != nil {
+		return err
+	}
+	if err := base.Exec("CREATE SCHEMA " + schema).Error; err != nil {
+		return err
+	}
+	sqlDB, err := base.DB()
+	if err != nil {
+		return err
+	}
+	return sqlDB.Close()
+}
+
 func flowTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
 	t.Helper()
 	pgDSN := strings.TrimSpace(os.Getenv("GPT_RECHARGE_TEST_PG_DSN"))
 	var dialector gorm.Dialector
 	var dsn string
 	if pgDSN != "" {
-		dialector = postgres.Open(pgDSN)
+		// 并行子测试共用一个 PostgreSQL 库时必须隔离 schema，否则各自的 AutoMigrate
+		// 会在 pg_class/pg_type 上撞车（duplicate key ... relname_nsp_index）。
+		schema := fmt.Sprintf("flow_%d", flowDBSeq.Add(1))
+		require.NoError(t, ensureFlowSchema(pgDSN, schema))
+		dialector = postgres.Open(pgDSN + " search_path=" + schema)
 	} else {
 		dsn = fmt.Sprintf("file:gpt_flow_%d?mode=memory&cache=shared&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)", flowDBSeq.Add(1))
 		dialector = sqlite.Open(dsn)
