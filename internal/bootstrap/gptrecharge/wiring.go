@@ -119,17 +119,6 @@ func Assemble(c *container.Container) error {
 
 	// 确认即投建单、受理即投查询：两条即时通道复用同一个协调器，省掉一次分钟级空档，
 	// 短授权窗口才赶得上（缺陷 38）。
-	authorize := gptapplication.NewAuthorizeService(gptapplication.AuthorizeOptions{
-		Store:        store,
-		Merchant:     merchantClient,
-		Reader:       reader,
-		Queue:        coordinator,
-		Alerts:       alerts,
-		AESSecret:    cfg.AESSecret,
-		IndexSecret:  cfg.ContactIndexSecret,
-		ChallengeTTL: time.Duration(cfg.ChallengeTTLMinutes) * time.Minute,
-	})
-
 	submit := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
 		Store:       store,
 		Merchant:    merchantClient,
@@ -207,7 +196,6 @@ func Assemble(c *container.Container) error {
 	c.GptRechargeCoordinator = coordinator
 	c.GptRechargeAccess = access
 	c.GptRechargeSession = sessionSvc
-	c.GptRechargeAuthorize = authorize
 	c.GptRechargeSubmit = submit
 	c.GptRechargePoll = poll
 	c.GptRechargeReconcile = reconcile
@@ -334,8 +322,6 @@ func New(c *container.Container) Handlers {
 			accessHandler,
 			c.OrderService,
 			c.GptRechargeService,
-			c.GptRechargeAuthorize,
-			c.GptRechargeSubmit,
 			c.GptRechargeReconcile,
 			plans,
 			resolver,

@@ -33,20 +33,6 @@ type RechargePaymentService interface {
 	RecheckRechargePaymentByOrder(ctx context.Context, orderID uint, browserDigest []byte) error
 }
 
-// AuthorizeService 授权编排用例窄端口。
-type AuthorizeService interface {
-	StartAuthorization(ctx context.Context, orderID uint, actor gptcontract.Actor) (gptcontract.Challenge, error)
-	PreviewGrant(ctx context.Context, orderID uint, actor gptcontract.Actor, challengeID, ref string) (gptcontract.MaskedTarget, error)
-	ConfirmGrant(ctx context.Context, orderID uint, actor gptcontract.Actor, challengeID string) error
-}
-
-// ChangeAccountService 安全换号用例窄端口。parentOrderID 为充值父订单 ID，
-// 任务由应用层按父订单定位；actor 为访问主体，归属双校验在服务层完成；
-// 证据布尔由服务端复核本地事实生成。
-type ChangeAccountService interface {
-	RequestAccountChange(ctx context.Context, parentOrderID uint, actor gptcontract.Actor) error
-}
-
 // SaleGate 开售闸门；下单 / 发起支付前必须通过。
 type SaleGate interface {
 	ReadyForSale(ctx context.Context) error
@@ -80,15 +66,13 @@ type OrderResolver interface {
 
 // StorefrontHandler 订阅充值前台入口。
 type StorefrontHandler struct {
-	access    *Handler
-	orders    CheckoutOrderService
-	payments  RechargePaymentService
-	authorize AuthorizeService
-	changes   ChangeAccountService
-	gate      SaleGate
-	plans     PlanCatalog
-	resolver  OrderResolver
-	secret    string
+	access   *Handler
+	orders   CheckoutOrderService
+	payments RechargePaymentService
+	gate     SaleGate
+	plans    PlanCatalog
+	resolver OrderResolver
+	secret   string
 }
 
 // NewStorefrontHandler 构造前台处理器；各服务缺省时对应入口按停卖拒绝。
@@ -96,23 +80,19 @@ func NewStorefrontHandler(
 	access *Handler,
 	orders CheckoutOrderService,
 	payments RechargePaymentService,
-	authorize AuthorizeService,
-	changes ChangeAccountService,
 	gate SaleGate,
 	plans PlanCatalog,
 	resolver OrderResolver,
 	secret string,
 ) *StorefrontHandler {
 	return &StorefrontHandler{
-		access:    access,
-		orders:    orders,
-		payments:  payments,
-		authorize: authorize,
-		changes:   changes,
-		gate:      gate,
-		plans:     plans,
-		resolver:  resolver,
-		secret:    secret,
+		access:   access,
+		orders:   orders,
+		payments: payments,
+		gate:     gate,
+		plans:    plans,
+		resolver: resolver,
+		secret:   secret,
 	}
 }
 
@@ -294,105 +274,6 @@ func (h *StorefrontHandler) Recheck(c *gin.Context) {
 	response.Success(c, gin.H{"rechecked": true})
 }
 
-// Challenge 签发一次性授权挑战。
-func (h *StorefrontHandler) Challenge(c *gin.Context) {
-	if h.authorize == nil {
-		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
-		return
-	}
-	order, ok := h.resolveOrder(c)
-	if !ok {
-		return
-	}
-	actor, ok := requireActor(c, defaultSiteID)
-	if !ok {
-		return
-	}
-	challenge, err := h.authorize.StartAuthorization(c.Request.Context(), order.ID, actor)
-	if err != nil {
-		h.mapAuthorizeError(c, err)
-		return
-	}
-	response.Success(c, challenge)
-}
-
-// PreviewGrant 预览授权目标。
-func (h *StorefrontHandler) PreviewGrant(c *gin.Context) {
-	if h.authorize == nil {
-		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
-		return
-	}
-	order, ok := h.resolveOrder(c)
-	if !ok {
-		return
-	}
-	// 预览必须携带最近一次 challenge 签发的 challenge_id：预览与确认绑定同一个挑战，
-	// 重签后旧挑战的迟到预览不得写进新挑战上下文（缺陷 20）。
-	var req struct {
-		Ref         string `json:"ref"`
-		ChallengeID string `json:"challenge_id"`
-	}
-	_ = c.ShouldBindJSON(&req)
-	actor, ok := requireActor(c, defaultSiteID)
-	if !ok {
-		return
-	}
-	target, err := h.authorize.PreviewGrant(c.Request.Context(), order.ID, actor,
-		strings.TrimSpace(req.ChallengeID), strings.TrimSpace(req.Ref))
-	if err != nil {
-		h.mapAuthorizeError(c, err)
-		return
-	}
-	response.Success(c, target)
-}
-
-// ConfirmGrant 确认授权并入队。
-func (h *StorefrontHandler) ConfirmGrant(c *gin.Context) {
-	if h.authorize == nil {
-		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
-		return
-	}
-	order, ok := h.resolveOrder(c)
-	if !ok {
-		return
-	}
-	var req struct {
-		ChallengeID string `json:"challenge_id"`
-	}
-	_ = c.ShouldBindJSON(&req)
-	actor, ok := requireActor(c, defaultSiteID)
-	if !ok {
-		return
-	}
-	if err := h.authorize.ConfirmGrant(c.Request.Context(), order.ID, actor, strings.TrimSpace(req.ChallengeID)); err != nil {
-		h.mapAuthorizeError(c, err)
-		return
-	}
-	response.Success(c, gin.H{"confirmed": true})
-}
-
-// ChangeAccount 提交安全换号请求。任务按父订单定位，证据布尔由服务端复核本地事实生成，
-// 不接受前端传入的自证标记。
-func (h *StorefrontHandler) ChangeAccount(c *gin.Context) {
-	if h.changes == nil {
-		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
-		return
-	}
-	order, ok := h.resolveOrder(c)
-	if !ok {
-		return
-	}
-	actor, ok := requireActor(c, defaultSiteID)
-	if !ok {
-		return
-	}
-	if err := h.changes.RequestAccountChange(c.Request.Context(), order.ID, actor); err != nil {
-		h.mapAuthorizeError(c, err)
-		return
-	}
-	response.Success(c, gin.H{"submitted": true})
-}
-
 // resolveOrder 按订单号解析父单；缺解析器或订单不存在按未授权处理。
 func (h *StorefrontHandler) resolveOrder(c *gin.Context) (*orderdomain.Order, bool) {
 	orderNo := strings.TrimSpace(c.Param("order_id"))
@@ -471,29 +352,5 @@ func (h *StorefrontHandler) mapPaymentError(c *gin.Context, err error) {
 		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)
 	default:
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_payment_failed", err)
-	}
-}
-
-// mapAuthorizeError 把授权 / 换号用例错误按四类映射为稳定业务码：归属或状态不允许、
-// 客户端可自行纠正的挑战失效、授权目标不符、上游暂不可用。客户端可纠正类按 4xx 返回且
-// 不带 err（避免把预期拒绝记成 handler_error 噪音），服务端类保留 err 便于定位。
-func (h *StorefrontHandler) mapAuthorizeError(c *gin.Context, err error) {
-	switch {
-	case errors.Is(err, application.ErrAccessDenied), errors.Is(err, application.ErrChangeAccountDenied):
-		// 归属、冻结、代次与在途证据不满足统一按无权处理，不区分具体原因以免探测。
-		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)
-	case errors.Is(err, application.ErrChallengeInvalid):
-		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_challenge_invalid", nil)
-	case errors.Is(err, gptcontract.ErrGrantInvalid), errors.Is(err, gptcontract.ErrGrantExpired):
-		// 授权引用本身不合法或过期：买家可换一条引用重试，属客户端可纠正类。
-		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_grant_invalid", nil)
-	case errors.Is(err, gptcontract.ErrGrantTargetMismatch), errors.Is(err, gptcontract.ErrGrantUncomparable):
-		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_grant_target_mismatch", nil)
-	case errors.Is(err, application.ErrAuthorizationUnavailable),
-		errors.Is(err, gptcontract.ErrMerchantGrantNotConfigured),
-		errors.Is(err, gptcontract.ErrMerchantNotConfigured):
-		ginutil.RespondError(c, response.CodeInternal, "error.recharge_authorization_unavailable", err)
-	default:
-		ginutil.RespondError(c, response.CodeInternal, "error.recharge_authorize_failed", err)
 	}
 }

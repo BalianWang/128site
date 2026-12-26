@@ -49,7 +49,7 @@ func (f *fakePlanCatalog) Plans(_ context.Context) ([]PlanItem, error) {
 
 func newContractRouter(orders CheckoutOrderService, gate SaleGate, plans PlanCatalog) *gin.Engine {
 	gin.SetMode(gin.TestMode)
-	handler := NewStorefrontHandler(nil, orders, nil, nil, nil, gate, plans, nil, "test-secret")
+	handler := NewStorefrontHandler(nil, orders, nil, gate, plans, nil, "test-secret")
 	router := gin.New()
 	g := router.Group("/gpt-recharge")
 	g.GET("/plans", handler.Plans)
@@ -357,7 +357,7 @@ func TestReviewCheckoutCatalogSKUIDRoundTrip(t *testing.T) {
 // csrf / limiter 传直通替身：本组只证明开售门禁的行为拒绝，写保护由既有 CSRF 测试覆盖。
 func newRegistryRouter(orders CheckoutOrderService, payments RechargePaymentService, gate SaleGate, plans PlanCatalog, resolver OrderResolver) *gin.Engine {
 	gin.SetMode(gin.TestMode)
-	handler := NewStorefrontHandler(nil, orders, payments, nil, nil, gate, plans, resolver, "test-secret")
+	handler := NewStorefrontHandler(nil, orders, payments, gate, plans, resolver, "test-secret")
 	router := gin.New()
 	group := router.Group("/api/v1")
 	noop := func(c *gin.Context) { c.Next() }
@@ -479,5 +479,45 @@ func TestStorefrontSaleGateClosesAllEntries(t *testing.T) {
 				t.Fatal("closed gate must not reach payment service")
 			}
 		})
+	}
+}
+
+// TestStorefrontRoutesDropLegacyGrantChain 安全回归：旧授权链（challenge / preview-grant /
+// confirm-grant / change-account）已整体废弃，路由表中不得再注册任何对应入口；
+// 新链（提交会话 / 绑定订单 / 补交 / 销毁）路由必须保留。
+func TestStorefrontRoutesDropLegacyGrantChain(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	group := router.Group("")
+	sessionHandler := NewSessionHandler(&fakeSessionService{}, &fakeOrderResolver{order: &orderdomain.Order{ID: 5001, OrderNo: "ORD-5001"}})
+	RegisterStorefrontRoutes(group, nil, nil, sessionHandler, nil, nil)
+
+	var routes []string
+	for _, r := range router.Routes() {
+		routes = append(routes, r.Method+" "+r.Path)
+	}
+
+	for _, legacy := range []string{"/challenge", "/preview-grant", "/confirm-grant", "/change-account"} {
+		for _, p := range routes {
+			if strings.Contains(p, legacy) {
+				t.Fatalf("legacy grant-chain endpoint must be unregistered: %s", p)
+			}
+		}
+	}
+
+	want := map[string]bool{
+		"POST /gpt-recharge/orders":                   true,
+		"POST /gpt-recharge/sessions":                 true,
+		"DELETE /gpt-recharge/sessions/:session_ref":  true,
+		"POST /gpt-recharge/orders/:order_id/session": true,
+	}
+	got := map[string]bool{}
+	for _, p := range routes {
+		got[p] = true
+	}
+	for route := range want {
+		if !got[route] {
+			t.Fatalf("retained new-chain route missing: %s; all=%v", route, routes)
+		}
 	}
 }

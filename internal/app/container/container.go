@@ -175,7 +175,6 @@ type Container struct {
 	GptRechargeCoordinator        gptcontract.RechargeCoordinator
 	GptRechargeAccess             *gptapplication.Service
 	GptRechargeSession            *gptcredential.Service
-	GptRechargeAuthorize          *gptapplication.AuthorizeService
 	GptRechargeSubmit             *gptapplication.SubmitService
 	GptRechargePoll               *gptapplication.PollService
 	GptRechargeReconcile          *gptapplication.ReconcileService

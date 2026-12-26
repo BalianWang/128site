@@ -29,10 +29,6 @@ func RegisterStorefrontRoutes(
 	protected.POST("/orders/:order_id/recheck", storefront.Recheck)
 	protected.POST("/orders/:order_id/recovery-code", func(c *gin.Context) { access.IssueRecovery(c, defaultSiteID) })
 	protected.POST("/recover", func(c *gin.Context) { access.Recover(c, defaultSiteID) })
-	protected.POST("/orders/:order_id/challenge", storefront.Challenge)
-	protected.POST("/orders/:order_id/preview-grant", storefront.PreviewGrant)
-	protected.POST("/orders/:order_id/confirm-grant", storefront.ConfirmGrant)
-	protected.POST("/orders/:order_id/change-account", storefront.ChangeAccount)
 	if sessions != nil {
 		protected.POST("/sessions", sessions.Submit)
 		protected.DELETE("/sessions/:session_ref", sessions.Destroy)
