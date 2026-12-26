@@ -266,8 +266,11 @@ func (c *Client) post(ctx context.Context, path string, payload any, headers map
 			code = *envelope.Code
 		}
 		return nil, withRetryAfter(retryAfter, &gptcontract.MerchantFailure{
-			Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonNon2xx,
-			Code: code, Correlation: correlation,
+			Kind:        gptcontract.ErrMerchantProtocol,
+			Reason:      gptcontract.MerchantReasonNon2xx,
+			HTTPStatus:  resp.StatusCode,
+			Code:        code,
+			Correlation: correlation,
 		})
 	}
 	if envelope.Code == nil {
@@ -278,8 +281,11 @@ func (c *Client) post(ctx context.Context, path string, payload any, headers map
 	}
 	if *envelope.Code != 0 {
 		return nil, withRetryAfter(retryAfter, &gptcontract.MerchantFailure{
-			Kind: gptcontract.ErrMerchantRejected, Reason: gptcontract.MerchantReasonRejected,
-			Code: *envelope.Code, Correlation: correlation,
+			Kind:        gptcontract.ErrMerchantRejected,
+			Reason:      gptcontract.MerchantReasonRejected,
+			HTTPStatus:  resp.StatusCode,
+			Code:        *envelope.Code,
+			Correlation: correlation,
 		})
 	}
 	if len(bytes.TrimSpace(envelope.Data)) == 0 || string(bytes.TrimSpace(envelope.Data)) == "null" {

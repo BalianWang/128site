@@ -558,6 +558,57 @@ func (s *PollService) RecordReview(taskID uint, reason, evidenceRef, operator st
 	return nil
 }
 
+// ErrDecisionInvalid 退款裁决证据不全、任务不存在 / 终态、非失败冻结或收款行不匹配。
+var ErrDecisionInvalid = gptcontract.ErrRefundDecisionInvalid
+
+// RecordRefundDecision 登记一条可退款裁决：仅对明确失败冻结的任务受理，绑定收款行、
+// 版本、代次与当前冻结原因；普通备注、未知结果、待核验或其它冻结一律拒绝。裁决不解除
+// 其它冻结，也不授予再次履约权限。
+func (s *PollService) RecordRefundDecision(taskID, receiptID uint, evidenceRef, operator string) error {
+	evidenceRef = strings.TrimSpace(evidenceRef)
+	operator = strings.TrimSpace(operator)
+	if taskID == 0 || receiptID == 0 || evidenceRef == "" || operator == "" {
+		return ErrDecisionInvalid
+	}
+	task, err := s.store.GetTaskByID(taskID)
+	if err != nil {
+		return err
+	}
+	if task == nil || gptdomain.IsTerminalReview(task.Status) {
+		return ErrDecisionInvalid
+	}
+	if strings.TrimSpace(task.FrozenReason) == "" {
+		return ErrDecisionInvalid
+	}
+	parentID := uint(0)
+	if task.ParentOrderID != nil {
+		parentID = *task.ParentOrderID
+	}
+	receipts, err := s.store.ListReceiptsByOrderID(parentID)
+	if err != nil {
+		return err
+	}
+	var matched *gptdomain.Receipt
+	for _, r := range receipts {
+		if r != nil && r.ID == receiptID {
+			matched = r
+			break
+		}
+	}
+	if matched == nil || matched.Disposition != gptdomain.ReceiptDispositionAttributed {
+		return ErrDecisionInvalid
+	}
+	now := s.now().UTC()
+	ok, err := s.store.RecordRefundDecision(task, receiptID, evidenceRef, operator, now)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrDecisionInvalid
+	}
+	return nil
+}
+
 func (s *PollService) markReview(task *gptdomain.Task, reason, evidenceRef string, now time.Time) error {
 	ok, err := s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo, reason, evidenceRef, now)
 	if err != nil {

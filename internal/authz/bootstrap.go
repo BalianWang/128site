@@ -246,6 +246,7 @@ func BuiltinRoleSeeds() []RoleSeed {
 				// 订阅充值：财务读订单 / 收款行，执行退款、冲正与未决退款解冻
 				{Object: "/admin/gpt-recharge/orders", Action: "GET"},
 				{Object: "/admin/gpt-recharge/orders/:id", Action: "GET"},
+				{Object: "/admin/gpt-recharge/orders/:id/refund-decision", Action: "POST"},
 				{Object: "/admin/gpt-recharge/receipts", Action: "GET"},
 				{Object: "/admin/gpt-recharge/receipts/:id/begin-refund", Action: "POST"},
 				{Object: "/admin/gpt-recharge/receipts/:id/confirm-refund", Action: "POST"},

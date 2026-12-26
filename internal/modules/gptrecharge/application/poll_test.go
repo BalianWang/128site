@@ -64,6 +64,8 @@ func (f *fakePollCards) ReservedRechargeCard(uint) (gptcontract.ReservedCard, er
 	return f.card, f.err
 }
 
+func (f *fakePollCards) IsolateReservedCard(uint, uint) error { return nil }
+
 type fakePollGate struct {
 	enabled bool
 	slot    bool

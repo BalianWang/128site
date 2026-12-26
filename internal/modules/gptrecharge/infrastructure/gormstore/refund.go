@@ -3,6 +3,7 @@ package gormstore
 import (
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -254,6 +255,7 @@ func (s *Store) FreezeTask(task *gptdomain.Task, reason, evidenceRef string, now
 	updates := map[string]any{
 		"frozen_reason": gorm.Expr("CASE WHEN frozen_reason = '' THEN ? ELSE frozen_reason END", reason),
 		"reason":        gorm.Expr("CASE WHEN reason = '' THEN ? ELSE reason END", reason),
+		"version":       task.Version + 1,
 		"updated_at":    now,
 	}
 	target := task.Status
@@ -343,6 +345,158 @@ func (s *Store) ClaimRefundTransition(task *gptdomain.Task, from, to gptdomain.S
 	return true, nil
 }
 
+// eventRefundDecision 是登记可退款裁决的受控事件类型；普通复核备注使用 admin_review，
+// 二者在事件表中严格分离，备注不能授权退款。
+const eventRefundDecision = "refund_decision"
+
+// decisionDedupKey 把裁决绑定的收款行 / 版本 / 代次编进事件去重键，供认领时精确回读。
+func decisionDedupKey(receiptID uint, version uint64, attemptNo int) string {
+	return "receipt:" + strconv.FormatUint(uint64(receiptID), 10) +
+		"/v:" + strconv.FormatUint(version, 10) +
+		"/a:" + strconv.Itoa(attemptNo)
+}
+
+// parseDecisionDedupKey 回读去重键；格式不符返回 ok=false。
+func parseDecisionDedupKey(key string) (receiptID uint, version uint64, attemptNo int, ok bool) {
+	receiptPart, rest, hasVersion := strings.Cut(key, "/v:")
+	versionPart, attemptPart, hasAttempt := strings.Cut(rest, "/a:")
+	head, idPart, hasReceipt := strings.Cut(receiptPart, ":")
+	if !hasVersion || !hasAttempt || !hasReceipt || head != "receipt" {
+		return 0, 0, 0, false
+	}
+	id, err := strconv.ParseUint(idPart, 10, 64)
+	if err != nil || id == 0 {
+		return 0, 0, 0, false
+	}
+	version, err = strconv.ParseUint(versionPart, 10, 64)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	attemptNo, err = strconv.Atoi(attemptPart)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	return uint(id), version, attemptNo, true
+}
+
+// RecordRefundDecision 同事务登记可退款裁决事件；终态任务、非失败冻结或收款行不匹配
+// 一律不登记。裁决不改动任务状态、版本、代次与其他冻结。
+func (s *Store) RecordRefundDecision(task *gptdomain.Task, receiptID uint, evidenceRef, operator string, now time.Time) (bool, error) {
+	if task == nil || task.ID == 0 || receiptID == 0 {
+		return false, nil
+	}
+	evidenceRef = strings.TrimSpace(evidenceRef)
+	operator = strings.TrimSpace(operator)
+	if evidenceRef == "" || operator == "" {
+		return false, nil
+	}
+	recorded := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var current gptdomain.Task
+		if err := tx.Where("deleted_at IS NULL").First(&current, task.ID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if gptdomain.IsTerminalReview(current.Status) || strings.TrimSpace(current.FrozenReason) == "" {
+			return nil
+		}
+		event := gptdomain.Event{
+			TaskID:      current.ID,
+			AttemptNo:   current.AttemptNo,
+			Event:       eventRefundDecision,
+			FromStatus:  current.Status,
+			ToStatus:    gptdomain.Status(current.FrozenReason),
+			Operator:    operator,
+			EvidenceRef: evidenceRef,
+			DedupKey:    strPtr(decisionDedupKey(receiptID, current.Version, current.AttemptNo)),
+			At:          now,
+		}
+		if err := tx.Create(&event).Error; err != nil {
+			return err
+		}
+		recorded = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return recorded, nil
+}
+
+// LatestRefundDecision 读取任务最近一条裁决；没有或格式损坏时返回 (nil, nil)。
+func (s *Store) LatestRefundDecision(taskID uint) (*gptcontract.RefundDecision, error) {
+	if taskID == 0 {
+		return nil, nil
+	}
+	var event gptdomain.Event
+	err := s.db.Where("task_id = ? AND event = ?", taskID, eventRefundDecision).
+		Order("id DESC").First(&event).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	receiptID, version, attemptNo, ok := parseDecisionDedupKey(derefStr(event.DedupKey))
+	if !ok {
+		return nil, nil
+	}
+	return &gptcontract.RefundDecision{
+		TaskID:       event.TaskID,
+		ReceiptID:    receiptID,
+		Version:      version,
+		AttemptNo:    attemptNo,
+		FrozenReason: string(event.ToStatus),
+		EvidenceRef:  strings.TrimSpace(event.EvidenceRef),
+		Operator:     strings.TrimSpace(event.Operator),
+		At:           event.At,
+	}, nil
+}
+
+// ClaimRefundAfterDecision 已裁决失败冻结的专用 CAS：只认版本 / 原状态 / 冻结原因 /
+// 收款行全部匹配的裁决，命中后 manual_review → refund_pending 并清除本次失败冻结。
+func (s *Store) ClaimRefundAfterDecision(task *gptdomain.Task, receiptID uint, operator string, now time.Time) (bool, error) {
+	if task == nil || task.ID == 0 || receiptID == 0 {
+		return false, nil
+	}
+	if !gptdomain.CanTransition(gptdomain.StatusManualReview, gptdomain.StatusRefundPending) {
+		return false, nil
+	}
+	updates := map[string]any{
+		"status":        string(gptdomain.StatusRefundPending),
+		"version":       task.Version + 1,
+		"frozen_reason": "",
+		"reason":        "",
+		"updated_at":    now,
+	}
+	result := s.db.Model(&gptdomain.Task{}).
+		Where("id = ? AND version = ? AND status = ? AND frozen_reason = ? AND deleted_at IS NULL",
+			task.ID, task.Version, string(gptdomain.StatusManualReview), task.FrozenReason).
+		Updates(updates)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected != 1 {
+		return false, nil
+	}
+	event := gptdomain.Event{
+		TaskID:     task.ID,
+		AttemptNo:  task.AttemptNo,
+		Event:      string(gptdomain.StatusRefundPending),
+		FromStatus: gptdomain.StatusManualReview,
+		ToStatus:   gptdomain.StatusRefundPending,
+		Operator:   strings.TrimSpace(operator),
+		DedupKey:   strPtr("receipt:" + strconv.FormatUint(uint64(receiptID), 10)),
+		At:         now,
+	}
+	if err := s.db.Create(&event).Error; err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // operatorForFreeze 冻结事件经办人标签：按冻结来源区分，便于审计回溯。
 func operatorForFreeze(reason string) string {
 	if reason == gptcontract.FreezeReasonReceiptConflict {
@@ -383,6 +537,17 @@ func appendRefundFact(history string, fact refundFact) string {
 		return history
 	}
 	return string(encoded)
+}
+
+// strPtr 返回字符串指针；DedupKey 列在领域模型上为可空指针。
+func strPtr(v string) *string { return &v }
+
+// derefStr 安全解包可空字符串指针。
+func derefStr(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return *v
 }
 
 // truncateRef 给脏历史留一个可追溯的痕迹，避免整段丢弃后完全无从追查。

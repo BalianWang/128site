@@ -149,6 +149,8 @@ func (c *fakeSubmitCards) ReservedRechargeCard(_ uint) (gptcontract.ReservedCard
 	return c.card, c.err
 }
 
+func (c *fakeSubmitCards) IsolateReservedCard(_, _ uint) error { return nil }
+
 type fakeSubmitAlerts struct {
 	mu      sync.Mutex
 	items   []string
@@ -1418,6 +1420,8 @@ func (r reviewDelayedCards) ReservedRechargeCard(_ uint) (gptcontract.ReservedCa
 	*r.now = r.now.Add(time.Minute)
 	return gptcontract.ReservedCard{CardID: 19, SKUID: 29, CardKey: "PLUS-cdk-19"}, nil
 }
+
+func (r reviewDelayedCards) IsolateReservedCard(_, _ uint) error { return nil }
 func TestReview94ExpiredWhileLoadingCard(t *testing.T) {
 	task, db, _, m, alerts := seedTargetSubmitTask(t, "buyer@example.test", "target@example.test")
 	now := time.Now().UTC()
@@ -1639,6 +1643,8 @@ type cardsA5 struct{}
 func (cardsA5) ReservedRechargeCard(_ uint) (gptcontract.ReservedCard, error) {
 	return gptcontract.ReservedCard{CardID: 19, SKUID: 29, CardKey: "PLUS-cdk-19"}, nil
 }
+
+func (cardsA5) IsolateReservedCard(_, _ uint) error { return nil }
 func TestReleaseA5ExpiredWhileClaiming(t *testing.T) {
 	task, db, _, m, alerts := seedTargetSubmitTask(t, "buyer@example.test", "target@example.test")
 	now := time.Now().UTC()
@@ -2038,4 +2044,137 @@ func TestSubmitSessionPathFailClosedWithoutSource(t *testing.T) {
 	if reloaded.Status != gptdomain.StatusQueued {
 		t.Fatalf("status=%s, want queued", reloaded.Status)
 	}
+}
+
+// ---- Task 12：失败分流（R01/R02 前置） ----
+
+func countSubmitReceipts(db *gorm.DB) int64 {
+	var n int64
+	db.Model(&gptdomain.Receipt{}).Count(&n)
+	return n
+}
+
+// assertNoRefundPending 明确失败路径下任务状态不得出现 refund_pending（F01）。
+func assertNoRefundPending(db *gorm.DB, t *testing.T) {
+	t.Helper()
+	var n int64
+	db.Model(&gptdomain.Task{}).Where("status = ?", gptdomain.StatusRefundPending).Count(&n)
+	if n != 0 {
+		t.Fatalf("明确失败路径下不得出现 refund_pending 任务, count=%d", n)
+	}
+}
+
+type isolateRecordingCards struct {
+	card                        gptcontract.ReservedCard
+	isolatedChild, isolatedCard uint
+}
+
+func (c *isolateRecordingCards) ReservedRechargeCard(uint) (gptcontract.ReservedCard, error) {
+	return c.card, nil
+}
+
+func (c *isolateRecordingCards) IsolateReservedCard(childID, cardID uint) error {
+	c.isolatedChild, c.isolatedCard = childID, cardID
+	return nil
+}
+
+func TestSubmitFailureSessionExpiredHoldsCardAndNoReceipt(t *testing.T) {
+	ctx := context.Background()
+	db := setupSubmitDB(t)
+	merchant := &fakeSubmitMerchant{err: &gptcontract.MerchantFailure{
+		Kind: gptcontract.ErrMerchantRejected, Reason: gptcontract.MerchantReasonRejected,
+		HTTPStatus: 400, Code: 40005, Correlation: "corr-1",
+	}}
+	cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 11, SKUID: 21, CardKey: "PLUS-cdk-1"}}
+	alerts := &fakeSubmitAlerts{}
+	svc := newSubmitService(db, merchant, &fakeSubmitGate{enabled: true, slot: true}, cards, alerts)
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1001, childID: 2001, grant: true, target: true})
+	before := countSubmitReceipts(db)
+
+	if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptcontract.ErrMerchantRejected) {
+		t.Fatalf("err=%v, want ErrMerchantRejected", err)
+	}
+	reloaded := reloadSubmitTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", reloaded.Status)
+	}
+	if reloaded.Reason != "failure_session_expired" {
+		t.Fatalf("reason=%q, want failure_session_expired", reloaded.Reason)
+	}
+	if countSubmitReceipts(db) != before {
+		t.Fatalf("明确失败路径不得新增收款行")
+	}
+	assertNoRefundPending(db, t)
+}
+
+func TestSubmitFailureCardUnusableIsolatesCard(t *testing.T) {
+	ctx := context.Background()
+	db := setupSubmitDB(t)
+	merchant := &fakeSubmitMerchant{err: &gptcontract.MerchantFailure{
+		Kind: gptcontract.ErrMerchantRejected, Reason: gptcontract.MerchantReasonRejected,
+		HTTPStatus: 409, Code: 40902, Correlation: "corr-2",
+	}}
+	cards := &isolateRecordingCards{card: gptcontract.ReservedCard{CardID: 12, SKUID: 21, CardKey: "PLUS-cdk-2"}}
+	svc := newSubmitService(db, merchant, &fakeSubmitGate{enabled: true, slot: true}, cards, nil)
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1002, childID: 2002, grant: true, target: true})
+
+	if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptcontract.ErrMerchantRejected) {
+		t.Fatalf("err=%v, want ErrMerchantRejected", err)
+	}
+	reloaded := reloadSubmitTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", reloaded.Status)
+	}
+	if reloaded.Reason != "failure_card_unusable" {
+		t.Fatalf("reason=%q, want failure_card_unusable", reloaded.Reason)
+	}
+	if cards.isolatedCard != 12 || cards.isolatedChild != task.ChildOrderID {
+		t.Fatalf("卡必须隔离: isolated=%d/%d, child=%d", cards.isolatedCard, cards.isolatedChild, task.ChildOrderID)
+	}
+	assertNoRefundPending(db, t)
+}
+
+func TestSubmitUnknownFailureKeepsUnknownFreeze(t *testing.T) {
+	ctx := context.Background()
+	db := setupSubmitDB(t)
+	merchant := &fakeSubmitMerchant{err: &gptcontract.MerchantFailure{
+		Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonNon2xx,
+		HTTPStatus: 500, Code: 50001, Correlation: "corr-3",
+	}}
+	cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 13, SKUID: 21, CardKey: "PLUS-cdk-3"}}
+	svc := newSubmitService(db, merchant, &fakeSubmitGate{enabled: true, slot: true}, cards, nil)
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1003, childID: 2003, grant: true, target: true})
+
+	if err := svc.Submit(ctx, task.ID, 0); err == nil {
+		t.Fatalf("unknown failure must surface upstream error")
+	}
+	reloaded := reloadSubmitTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", reloaded.Status)
+	}
+	if reloaded.Reason != "submit_upstream_error" {
+		t.Fatalf("reason=%q, want submit_upstream_error", reloaded.Reason)
+	}
+	assertNoRefundPending(db, t)
 }

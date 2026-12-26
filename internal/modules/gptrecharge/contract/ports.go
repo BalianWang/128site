@@ -71,6 +71,19 @@ func RequeryConclusionFromDetail(detail string, attemptNo int, at time.Time) (Re
 	return conclusion, true
 }
 
+// RefundDecision 是财务对明确失败任务登记的可退款裁决快照：绑定任务、版本、代次、当前
+// 冻结原因、收款行、证据引用与经办人。裁决后版本 / 代次 / 冻结原因一旦变化，旧裁决失效。
+type RefundDecision struct {
+	TaskID       uint
+	ReceiptID    uint
+	Version      uint64
+	AttemptNo    int
+	FrozenReason string
+	EvidenceRef  string
+	Operator     string
+	At           time.Time
+}
+
 // Store 是充值领域在持久化端口上的窄接口。绑定同一事务的实现由
 // gormstore 提供，应用层不感知具体 ORM 连接。
 type Store interface {
@@ -168,6 +181,15 @@ type Store interface {
 	// ClaimRefundTransition 退款链路任务状态 CAS：复核版本 / 原状态后推进到目标状态并
 	// 追加带经办人的事件；状态机不允许的迁移返回 (false, nil)。
 	ClaimRefundTransition(task *domain.Task, from, to domain.Status, operator string, now time.Time) (bool, error)
+	// RecordRefundDecision 同事务登记一条可退款裁决事件：绑定任务、版本、代次、当前冻结
+	// 原因、收款行、证据引用与经办人。任务终态或收款行不匹配时不登记。
+	RecordRefundDecision(task *domain.Task, receiptID uint, evidenceRef, operator string, now time.Time) (bool, error)
+	// LatestRefundDecision 读取任务最近一条退款裁决；没有裁决返回 (nil, nil)。
+	LatestRefundDecision(taskID uint) (*RefundDecision, error)
+	// ClaimRefundAfterDecision 已裁决的明确失败冻结专用 CAS：复核版本 / 原状态 / 冻结
+	// 原因 / 收款行后 manual_review → refund_pending，清除本次失败冻结（审计事件保留），
+	// 版本 +1；条件不命中返回 (false, nil)。
+	ClaimRefundAfterDecision(task *domain.Task, receiptID uint, operator string, now time.Time) (bool, error)
 
 	// GetTaskByID 按主键查询任务；不存在返回 (nil, nil)。
 	GetTaskByID(id uint) (*domain.Task, error)
@@ -396,6 +418,9 @@ type ReservedCard struct {
 type RechargeCardSource interface {
 	// ReservedRechargeCard 按子单读取预留内部卡；无预留卡或已核销返回零值 CardKey。
 	ReservedRechargeCard(childID uint) (ReservedCard, error)
+	// IsolateReservedCard 把本子单预留卡标记为风险隔离；不回池、不核销、不可分配。
+	// 端口缺失或卡已不持有本子单时按未命中处理，调用方只告警不阻断冻结留证。
+	IsolateReservedCard(childID, cardID uint) error
 }
 
 // AlertSink 充值异常告警出口；装配归 T13，未注入时仅保留本地证据。

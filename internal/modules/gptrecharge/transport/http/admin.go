@@ -67,6 +67,11 @@ type ReviewService interface {
 	RecordReview(taskID uint, reason, evidenceRef, operator string) error
 }
 
+// RefundDecisionService 退款裁决登记窄端口：明确失败冻结经裁决后才允许认领退款。
+type RefundDecisionService interface {
+	RecordRefundDecision(taskID, receiptID uint, evidenceRef, operator string) error
+}
+
 // RechargeRefundService 充值退款编排窄端口。
 type RechargeRefundService interface {
 	BeginRefund(receiptID, adminID uint) (string, error)
@@ -89,20 +94,21 @@ const followUpThreshold = 3 * time.Hour
 
 // AdminHandler 订阅充值后台入口（订单 / 收款行 / 退款）。
 type AdminHandler struct {
-	store    AdminReadStore
-	orders   OrderSummaryReader
-	revealer ContactRevealer
-	auditor  AuditRecorder
-	refunds  RechargeRefundService
-	query    RechargeQueryService
-	reviews  ReviewService
+	store     AdminReadStore
+	orders    OrderSummaryReader
+	revealer  ContactRevealer
+	auditor   AuditRecorder
+	refunds   RechargeRefundService
+	query     RechargeQueryService
+	reviews   ReviewService
+	decisions RefundDecisionService
 }
 
 // NewAdminHandler 构造后台处理器；缺服务时对应入口按停卖拒绝。
 func NewAdminHandler(store AdminReadStore, orders OrderSummaryReader, revealer ContactRevealer, auditor AuditRecorder,
-	refunds RechargeRefundService, query RechargeQueryService, reviews ReviewService) *AdminHandler {
+	refunds RechargeRefundService, query RechargeQueryService, reviews ReviewService, decisions RefundDecisionService) *AdminHandler {
 	return &AdminHandler{store: store, orders: orders, revealer: revealer, auditor: auditor,
-		refunds: refunds, query: query, reviews: reviews}
+		refunds: refunds, query: query, reviews: reviews, decisions: decisions}
 }
 
 // ListTasks 分页列出充值任务（support / integration / finance 只读）。
@@ -338,6 +344,36 @@ func (h *AdminHandler) Review(c *gin.Context) {
 		return
 	}
 	response.Success(c, gin.H{"reviewed": true})
+}
+
+// RefundDecision 登记可退款裁决（finance）；证据不全、非失败冻结或收款行不匹配返回 400。
+func (h *AdminHandler) RefundDecision(c *gin.Context) {
+	if h.decisions == nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
+		return
+	}
+	task, ok := h.loadTask(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		ReceiptID   uint   `json:"receipt_id"`
+		EvidenceRef string `json:"evidence_ref"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.ReceiptID == 0 {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+		return
+	}
+	operator := fmt.Sprintf("admin:%d", c.GetUint("admin_id"))
+	if err := h.decisions.RecordRefundDecision(task.ID, req.ReceiptID, req.EvidenceRef, operator); err != nil {
+		if errors.Is(err, gptcontract.ErrRefundDecisionInvalid) {
+			ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_status_invalid", err)
+			return
+		}
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_decision_failed", err)
+		return
+	}
+	response.Success(c, gin.H{"decision": true})
 }
 
 // ListReceipts 分页列出收款行（finance）。

@@ -347,6 +347,7 @@ func New(c *container.Container) Handlers {
 			c.GptRechargeRefund,
 			c.GptRechargePoll,
 			c.GptRechargePoll,
+			c.GptRechargePoll,
 		)
 	}
 	inventory := newRechargeInventory(c.ProductRepo, c.ProductSKURepo, c.CardSecretRepo)
@@ -592,6 +593,8 @@ type rechargeCards struct {
 		ListReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error)
 		// 可外发预留卡（排除隔离卡）：隔离卡一律不得分配（缺陷 08）。
 		ListReleasableReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error)
+		// QuarantineReserved 把本子单预留卡标记为风险隔离。
+		QuarantineReserved(cardID, childID uint, now time.Time) error
 	}
 	policy *cardsecretrecharge.Policy
 	orders rechargeChildOrderReader
@@ -676,6 +679,15 @@ func (r *rechargeCards) ReservedRechargeCard(childID uint) (gptcontract.Reserved
 		CardKey:  plain,
 		PlanCode: planCode,
 	}, nil
+}
+
+// IsolateReservedCard 把本子单预留卡标记为风险隔离：不回池、不核销、不可分配。
+// 仅隔离既有预留关系，不释放占用；端口缺失或卡已不持有本子单时返回错误，由调用方告警。
+func (r *rechargeCards) IsolateReservedCard(childID, cardID uint) error {
+	if r == nil || r.secrets == nil {
+		return ErrCardSourceUnavailable
+	}
+	return r.secrets.QuarantineReserved(cardID, childID, time.Now().UTC())
 }
 
 // alertSink 缺通知出口时的兜底告警：只保留本地日志证据，不产生外部副作用。

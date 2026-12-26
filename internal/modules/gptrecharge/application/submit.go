@@ -366,11 +366,7 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 
 	accepted, err := s.merchant.Create(ctx, input)
 	if err != nil {
-		// 结果不确定：不重放，按原请求留证转人工。留证与告警只写安全描述——上游原文可能
-		// 回显卡密或目标邮箱，绝不落库、不落日志（缺陷 28）。
-		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "submit_upstream_error",
-			truncate(gptcontract.SafeErrorDetail(err), 250), now)
-		s.alert("submit_unknown", task.ID, task.AttemptNo, truncate(gptcontract.SafeErrorDetail(err), 200))
+		s.handleCreateFailure(task, card, err, now)
 		return err
 	}
 	if accepted.UpstreamUUID == "" {
@@ -418,6 +414,45 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		}
 	}
 	return nil
+}
+
+// handleCreateFailure 按上游失败分类分流建单失败：
+//   - 明确失败：落安全证据、CAS 转 manual_review，并按六行规则保持预占或隔离；
+//   - 结果不明（超时 / 无响应 / 5xx / 未识别码）：走既有 T13 冻结路径，保持占用。
+//
+// 履约侧不产生 refund_pending、不自动换卡；卡的释放只能由订单结束事务按未耗证据独立判断。
+func (s *SubmitService) handleCreateFailure(task *gptdomain.Task, card gptcontract.ReservedCard, err error, now time.Time) {
+	var failure *gptcontract.MerchantFailure
+	class := gptdomain.FailureUnknown
+	if errors.As(err, &failure) {
+		class = gptdomain.ClassifyUpstreamFailure(failure.HTTPStatus, failure.Code)
+	}
+	safeDetail := truncate(gptcontract.SafeErrorDetail(err), 250)
+	alertDetail := truncate(gptcontract.SafeErrorDetail(err), 200)
+	if class == gptdomain.FailureUnknown {
+		// 结果不确定：不重放，按原请求留证转人工。留证与告警只写安全描述——上游原文可能
+		// 回显卡密或目标邮箱，绝不落库、不落日志（缺陷 28）。
+		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "submit_upstream_error", safeDetail, now)
+		s.alert("submit_unknown", task.ID, task.AttemptNo, alertDetail)
+		return
+	}
+	reason := "failure_" + string(class)
+	s.markManualReview(task.ID, task.Version+1, task.AttemptNo, reason, safeDetail, now)
+	if class.CardRule() == gptdomain.CardIsolate {
+		s.isolateReservedCard(task, card)
+	}
+	s.alert("failure_"+string(class), task.ID, task.AttemptNo, alertDetail)
+}
+
+// isolateReservedCard 把本子单预留卡标记为风险隔离；端口缺失或卡已不持有本子单时
+// 只告警，不阻断失败留证（冻结事实已落库，卡隔离由人工跟进）。
+func (s *SubmitService) isolateReservedCard(task *gptdomain.Task, card gptcontract.ReservedCard) {
+	if s.cards == nil || card.CardID == 0 || task.ChildOrderID == 0 {
+		return
+	}
+	if err := s.cards.IsolateReservedCard(task.ChildOrderID, card.CardID); err != nil {
+		s.alert("card_isolate_failed", task.ID, task.AttemptNo, "reserved card quarantine failed")
+	}
 }
 
 // ResolveUnknown 把领取后崩溃、租约过期或结果不确定的任务转入人工核查；

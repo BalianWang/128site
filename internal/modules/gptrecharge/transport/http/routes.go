@@ -54,6 +54,7 @@ func RegisterAdminRoutes(admin gin.IRoutes, handler *AdminHandler) {
 // 冲正登记 / 未决解冻），与既有财务写操作同挂支付合规声明闸。
 func RegisterAdminFinanceWriteRoutes(admin gin.IRoutes, handler *AdminHandler) {
 	admin.POST("/gpt-recharge/receipts/:id/begin-refund", handler.BeginRefund)
+	admin.POST("/gpt-recharge/orders/:id/refund-decision", handler.RefundDecision)
 	admin.POST("/gpt-recharge/receipts/:id/confirm-refund", handler.ConfirmRefund)
 	admin.POST("/gpt-recharge/receipts/:id/reversal", handler.RecordReversal)
 	admin.POST("/gpt-recharge/receipts/:id/resolve-unpaid-refund", handler.ResolveUnpaidRefund)

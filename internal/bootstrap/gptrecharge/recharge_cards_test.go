@@ -121,6 +121,8 @@ func (s stubCardSecrets) ListReleasableReservedByChildOrderID(uint) ([]cardsecre
 	return releasable, nil
 }
 
+func (s stubCardSecrets) QuarantineReserved(uint, uint, time.Time) error { return nil }
+
 type stubChildOrders struct {
 	order *orderdomain.Order
 	err   error

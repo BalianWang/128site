@@ -12,6 +12,9 @@ var ErrSlotConflict = errors.New("recharge task slot conflict")
 // ErrReviewInvalid 后台复核结论非法：任务不存在、已终态或原因为空。
 var ErrReviewInvalid = errors.New("recharge review rejected")
 
+// ErrRefundDecisionInvalid 退款裁决非法：证据不全、任务终态、非失败冻结或收款行不匹配。
+var ErrRefundDecisionInvalid = errors.New("recharge refund decision rejected")
+
 // RetryAfterError 携带上游要求的下次重试间隔（Retry-After）；调度退避必须取
 // 本地退避与该间隔的较大值。实现按 errors.As 识别 RetryAfter() 方法。
 type RetryAfterError struct {

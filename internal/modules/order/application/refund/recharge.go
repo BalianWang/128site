@@ -174,7 +174,7 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 			if err != nil {
 				return err
 			}
-			if task == nil || !gptapplication.RefundEligible(task) {
+			if task == nil {
 				return gptcontract.ErrRefundNotEligible
 			}
 			if order == nil || order.BizType != constants.FulfillmentTypeGPTRecharge || order.PaidAt == nil {
@@ -183,7 +183,7 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 			if windowExpired(order, refundCfg, now) {
 				return ErrOrderRefundExpired
 			}
-			advanced, err := rs.ClaimRefundTransition(task, task.Status, gptdomain.StatusRefundPending, operator, now)
+			advanced, err := s.advanceRefundAfterEligibility(rs, task, receipt.ID, operator, now)
 			if err != nil {
 				return err
 			}
@@ -208,6 +208,38 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 		s.eraseRefundedSession(task.ChildOrderID)
 	}
 	return requestNo, nil
+}
+
+// advanceRefundAfterEligibility 普通未冻结任务走既有通用退款迁移；明确失败冻结任务
+// 必须持有与当前版本 / 代次 / 冻结原因 / 收款行全部匹配的有效裁决，才能经专用 CAS
+// 转入 refund_pending。普通备注、未知结果、待核验、其它冻结或裁决失效一律拒绝。
+func (s *RechargeRefundService) advanceRefundAfterEligibility(rs gptcontract.Store, task *gptdomain.Task, receiptID uint, operator string, now time.Time) (bool, error) {
+	if strings.TrimSpace(task.FrozenReason) == "" {
+		if !gptapplication.RefundEligible(task) {
+			return false, nil
+		}
+		return rs.ClaimRefundTransition(task, task.Status, gptdomain.StatusRefundPending, operator, now)
+	}
+	decision, err := rs.LatestRefundDecision(task.ID)
+	if err != nil {
+		return false, err
+	}
+	if !validDecision(decision, task, receiptID) {
+		return false, nil
+	}
+	return rs.ClaimRefundAfterDecision(task, receiptID, operator, now)
+}
+
+// validDecision 核对裁决仍覆盖本次申请：收款行、版本、代次、冻结原因全部一致；
+// 裁决后若发生冲正 / 新证据冲突 / 版本或代次推进，旧裁决即判失效。
+func validDecision(decision *gptcontract.RefundDecision, task *gptdomain.Task, receiptID uint) bool {
+	if decision == nil {
+		return false
+	}
+	if decision.ReceiptID != receiptID || decision.Version != task.Version || decision.AttemptNo != task.AttemptNo {
+		return false
+	}
+	return decision.FrozenReason == strings.TrimSpace(task.FrozenReason)
 }
 
 // eraseRefundedSession 按子单 ID 尽力而为擦除会话，原因记 refunded；未绑定 / 已终态幂等跳过。
@@ -415,9 +447,11 @@ func (s *RechargeRefundService) releaseUnusedHoldAfterRefund(tx ordercontract.Tr
 		return nil
 	}
 	if card.QuarantinedAt != nil {
-		// 隔离卡回池后仍带隔离标记、不可分配；这里留痕说明"回池不等于可售"。
-		logger.Warnw("gpt_recharge_refund_released_quarantined_card",
+		// 隔离卡不可回池：保持原预占与隔离标记，留告警跟进；缺证 / 风险卡一律不释放、
+		// 不核销、不自动换卡（§8.3）。
+		logger.Warnw("gpt_recharge_refund_hold_kept_quarantined",
 			"task_id", task.ID, "child_order_id", childID, "card_id", card.ID)
+		return nil
 	}
 	if err := rechargeSecrets.FinishRecharge(card.ID, items[0].SKUID, childID, false, now); err != nil {
 		if errors.Is(err, cardsecretcontract.ErrRechargeHoldNotFound) {

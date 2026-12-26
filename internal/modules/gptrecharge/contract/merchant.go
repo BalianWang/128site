@@ -69,6 +69,7 @@ const (
 type MerchantFailure struct {
 	Kind        error  // ErrMerchantProtocol 或 ErrMerchantRejected
 	Reason      string // 上面定义的 MerchantReason* 之一
+	HTTPStatus  int    // HTTP 状态码；超时 / 无响应时为 0
 	Code        int    // 上游业务码；未取得时为 0
 	Correlation string // 上游关联号（已按字符白名单与长度约束）
 }

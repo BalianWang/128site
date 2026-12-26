@@ -122,6 +122,26 @@ func (r *RechargeStore) ListReservedByChildOrderID(childID uint) ([]cardsecretdo
 	return items, err
 }
 
+// QuarantineReserved 把本子单预留卡标记为风险隔离：只写 quarantined_at，不改变
+// reserved 状态与持有子单；隔离卡仍归本子单，不可被分配或回池。
+func (r *RechargeStore) QuarantineReserved(cardID, childID uint, now time.Time) error {
+	if cardID == 0 || childID == 0 {
+		return ErrRechargeHoldNotFound
+	}
+	now = now.UTC()
+	result := r.db.Model(&cardsecretdomain.Secret{}).
+		Where("id = ? AND order_id = ? AND purpose = ? AND status = ? AND deleted_at IS NULL",
+			cardID, childID, cardsecretdomain.PurposeRecharge, cardsecretdomain.StatusReserved).
+		Updates(map[string]interface{}{"quarantined_at": now, "updated_at": now})
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return ErrRechargeHoldNotFound
+	}
+	return nil
+}
+
 // ListReleasableReservedByChildOrderID 只列出可外发的预留卡（排除隔离卡，id asc）。
 // 隔离卡不可分配、不可转普通可售，发卡与交付读卡必须用这个视角（缺陷 08 / N14）。
 func (r *RechargeStore) ListReleasableReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error) {

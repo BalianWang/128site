@@ -139,14 +139,14 @@ func TestReAuditRefundReleaseHandlesQuarantinedHold(t *testing.T) {
 		}
 
 		after := loadHold(t, db, hold.ID)
-		if after.Status != cardsecretdomain.StatusAvailable {
-			t.Fatalf("quarantined hold status = %s, want available (released)", after.Status)
+		if after.Status != cardsecretdomain.StatusReserved {
+			t.Fatalf("隔离卡状态 = %s, 必须保持 reserved（隔离卡不可回池）", after.Status)
 		}
-		if after.OrderID != nil {
-			t.Fatalf("released hold must drop order_id, got %d", *after.OrderID)
+		if after.OrderID == nil || *after.OrderID != task.ChildOrderID {
+			t.Fatalf("隔离卡占用必须保留: order_id=%v", after.OrderID)
 		}
 		if after.QuarantinedAt == nil {
-			t.Fatal("released hold must keep its quarantine marker: 回池不等于可售")
+			t.Fatal("隔离卡必须保留隔离标记")
 		}
 	})
 

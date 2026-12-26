@@ -206,6 +206,8 @@ func (c *flowCards) ReservedRechargeCard(_ uint) (gptcontract.ReservedCard, erro
 	return c.card, nil
 }
 
+func (c *flowCards) IsolateReservedCard(_, _ uint) error { return nil }
+
 type flowReader struct{}
 
 func (r *flowReader) GetRechargeOrderSnapshot(orderID uint) (gptcontract.OrderSnapshot, error) {

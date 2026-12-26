@@ -96,6 +96,9 @@ type RechargeRepository interface {
 	// ListReleasableReservedByChildOrderID 只列出**可外发**的预留卡（排除隔离卡）：
 	// 发卡与交付读卡必须用这个视角，隔离卡一律不得分配（缺陷 08 语义）。
 	ListReleasableReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error)
+	// QuarantineReserved 把本子单预留卡标记为风险隔离：不回池、不核销、不可分配。
+	// 只匹配用途、卡 ID、持有子单与 reserved 状态；隔离不解除既有占用关系。
+	QuarantineReserved(cardID, childID uint, now time.Time) error
 }
 
 // RechargeStockCount 是按 SKU、状态与隔离标记统计的内部卡数量；只有计数，
