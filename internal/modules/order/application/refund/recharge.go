@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
@@ -20,6 +21,7 @@ import (
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 	settingsapp "github.com/dujiao-next/internal/modules/settings/application"
+	settingscontract "github.com/dujiao-next/internal/modules/settings/contract"
 	"github.com/dujiao-next/internal/shared/money"
 
 	"github.com/shopspring/decimal"
@@ -28,6 +30,11 @@ import (
 // rechargePaymentReader 只读收款行绑定的该笔支付快照；禁止汇总整单其他支付。
 type rechargePaymentReader interface {
 	GetByID(id uint) (*paymentdomain.Payment, error)
+}
+
+// refundPaymentsTx 是订单事务暴露的支付只读端口（可选断言，不扩大 Transaction 契约）。
+type refundPaymentsTx interface {
+	Payments() ordercontract.PaymentReader
 }
 
 // rechargeSecretsTx / refundFulfillmentsTx 是退款事务工作单元暴露的窄端口：退款落账要在
@@ -55,6 +62,8 @@ type RechargeRefundService struct {
 	payments   rechargePaymentReader
 	settings   *settingsapp.Service
 	now        func() time.Time
+	// fallbackWarn 只告警一次"未装配事务内支付读取"，避免每次退款都刷日志。
+	fallbackWarn sync.Once
 }
 
 // NewRechargeRefundService 构造充值退款编排服务。
@@ -78,6 +87,9 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 		return "", gptcontract.ErrRefundNotFound
 	}
 	now := s.now()
+	// 退款时间窗配置在事务外取一次：settings 服务读的是另一条连接，
+	// 放进事务里同样会在单连接池下自锁（缺陷 N15 / R03）。
+	refundCfg := s.refundConfig()
 	var requestNo string
 
 	err := s.orderStore.WithinTransaction(func(tx ordercontract.Transaction) error {
@@ -113,7 +125,7 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 		// 同一收款行最多全退一次（认领 CAS 的 refund_request_no IS NULL 保证）。
 		// 跨行只保留"整单总退款不超过整单实收"这一条总量不变量——旧实现把同父单
 		// 已退 / 在途累加后与**单行**实收比较，先退正常款后另一笔重复实收就再也退不出去。
-		principal, gross, _, _, err := s.refundAmountsFor(receipt)
+		principal, gross, _, _, err := s.refundAmountsFor(s.paymentReader(tx), receipt)
 		if err != nil {
 			return err
 		}
@@ -164,7 +176,7 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 			if order == nil || order.BizType != constants.FulfillmentTypeGPTRecharge || order.PaidAt == nil {
 				return gptcontract.ErrRefundNotEligible
 			}
-			if s.windowExpired(order, now) {
+			if windowExpired(order, refundCfg, now) {
 				return ErrOrderRefundExpired
 			}
 			advanced, err := rs.ClaimRefundTransition(task, task.Status, gptdomain.StatusRefundPending, operator, now)
@@ -249,7 +261,7 @@ func (s *RechargeRefundService) ConfirmRefund(receiptID, adminID uint, proof gpt
 			return gptcontract.ErrRefundProofInvalid
 		}
 
-		principal, gross, feeRefunded, feeRefundAmount, err := s.refundAmountsFor(receipt)
+		principal, gross, feeRefunded, feeRefundAmount, err := s.refundAmountsFor(s.paymentReader(tx), receipt)
 		if err != nil {
 			return err
 		}
@@ -635,11 +647,11 @@ func (s *RechargeRefundService) writeRechargeRefundRecord(
 
 // boundPayment 只读收款行绑定的该笔 payment_id 快照；不调用整单汇总手续费快照。
 // 同时核对支付单归属与收款行订单一致，防止串单退款。
-func (s *RechargeRefundService) boundPayment(receipt *gptdomain.Receipt) (*paymentdomain.Payment, error) {
-	if s.payments == nil || receipt.PaymentID == nil {
+func (s *RechargeRefundService) boundPayment(payments rechargePaymentReader, receipt *gptdomain.Receipt) (*paymentdomain.Payment, error) {
+	if payments == nil || receipt.PaymentID == nil {
 		return nil, gptcontract.ErrRefundNotEligible
 	}
-	payment, err := s.payments.GetByID(*receipt.PaymentID)
+	payment, err := payments.GetByID(*receipt.PaymentID)
 	if err != nil {
 		return nil, err
 	}
@@ -657,18 +669,18 @@ func (s *RechargeRefundService) boundPayment(receipt *gptdomain.Receipt) (*payme
 //     本金都以该收款行自身实收为上限，绝不退超过真实到账的钱。
 //   - 异常实收（重复 / 少付 / 冲突）：退款对象就是这笔异常到账，按收款行实收全额退，
 //     不带手续费快照（手续费属于原正常款那一笔）。
-func (s *RechargeRefundService) refundAmountsFor(receipt *gptdomain.Receipt) (money.Amount, money.Amount, bool, money.Amount, error) {
+func (s *RechargeRefundService) refundAmountsFor(payments rechargePaymentReader, receipt *gptdomain.Receipt) (money.Amount, money.Amount, bool, money.Amount, error) {
 	zero := money.FromDecimal(decimal.Zero)
 	if receipt == nil {
 		return zero, zero, false, zero, gptcontract.ErrRefundNotEligible
 	}
 	if receipt.Disposition == gptdomain.ReceiptDispositionException {
-		if err := s.boundPaymentIdentity(receipt); err != nil {
+		if err := s.boundPaymentIdentity(payments, receipt); err != nil {
 			return zero, zero, false, zero, err
 		}
 		return receipt.Amount, receipt.Amount, false, zero, nil
 	}
-	payment, err := s.boundPayment(receipt)
+	payment, err := s.boundPayment(payments, receipt)
 	if err != nil {
 		return zero, zero, false, zero, err
 	}
@@ -687,11 +699,11 @@ func (s *RechargeRefundService) refundAmountsFor(receipt *gptdomain.Receipt) (mo
 // boundPaymentIdentity 核支付单存在且与收款行是同一笔钱（同父单 + 原商户 + 支付尝试），
 // 但不要求支付状态已成功：异常实收的"钱确实到账"由收款行本身证明，用支付状态把它们挡在
 // 退款之外会让异常款永远退不掉；身份核对则必须做，否则会退到别的渠道 / 别的尝试上。
-func (s *RechargeRefundService) boundPaymentIdentity(receipt *gptdomain.Receipt) error {
-	if s.payments == nil || receipt == nil || receipt.PaymentID == nil {
+func (s *RechargeRefundService) boundPaymentIdentity(payments rechargePaymentReader, receipt *gptdomain.Receipt) error {
+	if payments == nil || receipt == nil || receipt.PaymentID == nil {
 		return gptcontract.ErrRefundNotEligible
 	}
-	payment, err := s.payments.GetByID(*receipt.PaymentID)
+	payment, err := payments.GetByID(*receipt.PaymentID)
 	if err != nil {
 		return err
 	}
@@ -777,6 +789,25 @@ func (s *RechargeRefundService) inFlightRefundGross(rs gptcontract.Store, orderI
 }
 
 // assertClaimable 复核收款行尚未退款 / 冲正，也不在另一笔在途退款中。
+// paymentReader 取事务内的支付只读端口。
+//
+// 全局仓储（s.payments）走的是连接池里的另一条连接：事务已持连接时，单连接池
+// （SQLite MaxOpenConns=1）下这一步会互相等死（缺陷 N15 / R03）。装配层必须通过
+// order store 的 WithPaymentTxStore 注入事务内工厂；未注入时这里回落全局仓储并只
+// 告警一次，让缺口可见而不是静默自锁。
+func (s *RechargeRefundService) paymentReader(tx ordercontract.Transaction) rechargePaymentReader {
+	if port, ok := any(tx).(refundPaymentsTx); ok {
+		if reader := port.Payments(); reader != nil {
+			return reader
+		}
+	}
+	s.fallbackWarn.Do(func() {
+		logger.Warnw("gpt_recharge_refund_payment_tx_reader_missing",
+			"hint", "order store 未注入 WithPaymentTxStore；单连接池下退款事务会自锁")
+	})
+	return s.payments
+}
+
 func (s *RechargeRefundService) assertClaimable(receipt *gptdomain.Receipt) error {
 	switch receipt.Disposition {
 	case gptdomain.ReceiptDispositionAttributed, gptdomain.ReceiptDispositionException:
@@ -792,14 +823,19 @@ func (s *RechargeRefundService) assertClaimable(receipt *gptdomain.Receipt) erro
 	}
 }
 
-func (s *RechargeRefundService) windowExpired(order *orderdomain.Order, now time.Time) bool {
+// refundConfig 读退款时间窗配置；读取失败按默认值处理（保守：默认窗口）。
+func (s *RechargeRefundService) refundConfig() settingscontract.OrderRefundConfig {
 	cfg := settingsapp.DefaultOrderRefundConfig()
 	if s.settings != nil {
-		loaded, err := s.settings.GetOrderRefundConfig()
-		if err == nil {
+		if loaded, err := s.settings.GetOrderRefundConfig(); err == nil {
 			cfg = loaded
 		}
 	}
+	return cfg
+}
+
+// windowExpired 纯函数判定，配置由调用方在事务外取好传入。
+func windowExpired(order *orderdomain.Order, cfg settingscontract.OrderRefundConfig, now time.Time) bool {
 	return settingsapp.IsOrderRefundWindowExpired(order.CreatedAt, order.PaidAt, cfg.MaxRefundDays, now)
 }
 

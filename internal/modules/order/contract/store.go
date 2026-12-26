@@ -13,6 +13,7 @@ import (
 	couponcontract "github.com/dujiao-next/internal/modules/coupon/contract"
 	fulfillmentcontract "github.com/dujiao-next/internal/modules/fulfillment/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
+	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 	resellercontract "github.com/dujiao-next/internal/modules/reseller/contract"
 	resellerdomain "github.com/dujiao-next/internal/modules/reseller/domain"
 	walletcontract "github.com/dujiao-next/internal/modules/wallet/contract"
@@ -82,6 +83,15 @@ type Store interface {
 // ResellerOrderStore 是创建订单时写入分销快照所需的最小端口。
 type ResellerOrderStore interface {
 	CreateOrderSnapshot(snapshot *resellerdomain.OrderSnapshot) error
+}
+
+// PaymentReader 是事务内只读支付快照的窄端口。
+//
+// 它存在的理由只有一个：事务已经持有连接时，再用全局仓储读库会向连接池再要一条连接。
+// 单连接池（SQLite MaxOpenConns=1）下这就是自锁——事务等第二条连接、第二条连接等事务
+// 提交，谁也走不了（缺陷 N15 / R03）。需要事务内读支付的调用方必须取这条端口。
+type PaymentReader interface {
+	GetByID(id uint) (*paymentdomain.Payment, error)
 }
 
 // Transaction 是已打开事务的订单工作单元。

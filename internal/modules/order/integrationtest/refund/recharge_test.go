@@ -60,7 +60,10 @@ func setupRechargeRefundDB(t *testing.T) *gorm.DB {
 
 func newRechargeRefundFixture(t *testing.T, db *gorm.DB) *rechargeRefundFixture {
 	t.Helper()
-	orderStore := ordergormstore.New(db, testRechargeRefundSecret)
+	orderStore := ordergormstore.New(db, testRechargeRefundSecret).
+		WithPaymentTxStore(func(tx *gorm.DB) ordercontract.PaymentReader {
+			return paymentgormstore.New(tx, testRechargeRefundSecret)
+		})
 	paymentStore := paymentgormstore.New(db, testRechargeRefundSecret)
 	svc := NewRechargeRefundService(RechargeRefundOptions{
 		OrderStore: orderStore,

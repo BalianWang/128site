@@ -30,6 +30,9 @@ type Store struct {
 	// 密文字段（联系方式密文与索引），必须与读取侧使用同一组密钥；留空时按访客凭据
 	// 密钥构造，仅用于没有充值配置的测试装配。
 	rechargeTxStore func(*gorm.DB) gptcontract.Store
+	// paymentTxStore 是支付仓储的事务内工厂。退款事务里读收款行绑定的支付快照必须复用
+	// 同一条事务连接，否则单连接池下自锁（缺陷 N15 / R03）。留空时回落全局仓储。
+	paymentTxStore func(*gorm.DB) ordercontract.PaymentReader
 }
 
 var _ ordercontract.Store = (*Store)(nil)
@@ -50,6 +53,14 @@ func New(db *gorm.DB, guestCredentialSecret string) *Store {
 func (r *Store) WithRechargeTxStore(factory func(*gorm.DB) gptcontract.Store) *Store {
 	clone := *r
 	clone.rechargeTxStore = factory
+	return &clone
+}
+
+// WithPaymentTxStore 绑定支付仓储的事务内工厂，使退款事务内读取支付快照复用同一事务
+// 连接（缺陷 N15 / R03）。返回副本，可安全链式使用。
+func (r *Store) WithPaymentTxStore(factory func(*gorm.DB) ordercontract.PaymentReader) *Store {
+	clone := *r
+	clone.paymentTxStore = factory
 	return &clone
 }
 
