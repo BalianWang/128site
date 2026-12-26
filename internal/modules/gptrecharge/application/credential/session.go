@@ -1,0 +1,290 @@
+// Package credential 会话凭据服务：提交落库（密文 + 带密钥摘要）、买家销毁、
+// 补交绑定与提交边界读取 / 擦除。明文凭据只在本包及提交上游的调用栈内存在，
+// 不进日志、错误串、URL 与持久化存储。
+package credential
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/dujiao-next/internal/crypto"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+)
+
+// SessionStore 是凭据服务持久化窄端口：只收录本服务用到的会话能力，
+// 不把整个领域仓储暴露为依赖面。摘要派生方法一并走端口，派生规则单一留在仓储侧。
+type SessionStore interface {
+	// CreateSession 在调用方事务内落库充值会话；密文是唯一凭据列。
+	CreateSession(session *gptdomain.Session) error
+	// GetSessionByRefDigest 按 ref 带密钥摘要查询会话；不存在返回 (nil, nil)。
+	GetSessionByRefDigest(refDigest string) (*gptdomain.Session, error)
+	// GetSessionByOrderID 按绑定订单 ID 查询会话；不存在返回 (nil, nil)。
+	GetSessionByOrderID(orderID uint) (*gptdomain.Session, error)
+	// BindSessionToOrder 条件绑定：仅 attached 且未绑单可绑定；命中一行返回 true。
+	BindSessionToOrder(sessionID, orderID uint, now time.Time) (bool, error)
+	// EraseSession 清空密文并置 erased；条件不命中返回 (false, ErrSessionNotAttachable)。
+	EraseSession(sessionID uint, reason string, now time.Time) (bool, error)
+	// SessionRefDigest 计算 ref 带密钥摘要；明文 ref 不落库、不可反查。
+	SessionRefDigest(ref string) (string, error)
+	// SessionEmailIndex 计算邮箱带密钥检索索引（小写去空格归一化）。
+	SessionEmailIndex(email string) (string, error)
+}
+
+// Options 是凭据服务的构造参数。
+type Options struct {
+	Store SessionStore
+	// AESSecret 派生 AES-256-GCM 密钥；索引密钥由仓储侧持有，服务不经手。
+	AESSecret string
+	Now       func() time.Time
+}
+
+// Result 是提交会话回执：只含可对外暴露的掩码与引用，不含任何凭据原文。
+type Result struct {
+	SessionRef      string
+	ExpiresAt       time.Time
+	EmailMasked     string
+	AccountIDMasked string
+}
+
+// Service 编排买家会话的提交、销毁、补交绑定与提交边界凭据读取 / 擦除。
+type Service struct {
+	store  SessionStore
+	aesKey []byte
+	now    func() time.Time
+}
+
+// NewService 构造凭据服务；store 缺失时 fail-closed panic，不静默放行。
+func NewService(opts Options) *Service {
+	if opts.Store == nil {
+		panic("gpt recharge credential service: store is nil")
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now().UTC
+	}
+	return &Service{
+		store:  opts.Store,
+		aesKey: crypto.DeriveKey(strings.TrimSpace(opts.AESSecret)),
+		now:    now,
+	}
+}
+
+// 编译期确保服务满足履约提交边界凭据端口（T11 消费）。
+var _ gptcontract.SessionCredentialSource = (*Service)(nil)
+
+// sessionPayload 是密文列内部的 JSON 形态；键名与上游会话字段一一对应，
+// 解密只发生在提交上游的调用栈内。
+type sessionPayload struct {
+	Email        string `json:"email"`
+	AccountID    string `json:"account_id"`
+	AccessToken  string `json:"access_token"`
+	SessionToken string `json:"session_token"`
+}
+
+// Submit 解析并本地预校验买家会话，通过后加密落库；校验失败在落库前拒绝。
+// 回执只回掩码与随机引用，凭据原文不进响应、日志与错误串。
+func (s *Service) Submit(ctx context.Context, tenantID, browserDigest, raw string) (Result, error) {
+	result := Result{}
+	tenantID = strings.TrimSpace(tenantID)
+	browserDigest = strings.TrimSpace(browserDigest)
+	if tenantID == "" || browserDigest == "" {
+		return result, gptcontract.ErrSessionNotFound
+	}
+
+	cred, err := ParseSessionJSON(raw)
+	if err != nil {
+		return result, err
+	}
+	now := s.now()
+	if err := ValidateCredential(cred, now); err != nil {
+		return result, err
+	}
+
+	ref, err := newSessionRef()
+	if err != nil {
+		return result, err
+	}
+	refDigest, err := s.store.SessionRefDigest(ref)
+	if err != nil {
+		return result, err
+	}
+	emailIndex, err := s.store.SessionEmailIndex(cred.Email)
+	if err != nil {
+		return result, err
+	}
+	payload, err := json.Marshal(sessionPayload{
+		Email:        cred.Email,
+		AccountID:    cred.AccountID,
+		AccessToken:  cred.AccessToken,
+		SessionToken: cred.SessionToken,
+	})
+	if err != nil {
+		return result, err
+	}
+	ciphertext, err := crypto.Encrypt(s.aesKey, string(payload))
+	if err != nil {
+		return result, err
+	}
+
+	session := &gptdomain.Session{
+		TenantID:          tenantID,
+		RefDigest:         refDigest,
+		BrowserDigest:     browserDigest,
+		PayloadCiphertext: ciphertext,
+		EmailIndex:        emailIndex,
+		State:             gptdomain.SessionAttached,
+		ExpiresAt:         now.Add(gptdomain.SessionTTL),
+	}
+	if err := s.store.CreateSession(session); err != nil {
+		return result, err
+	}
+
+	result.SessionRef = ref
+	result.ExpiresAt = session.ExpiresAt
+	result.EmailMasked = MaskEmail(cred.Email)
+	result.AccountIDMasked = MaskAccountID(cred.AccountID)
+	return result, nil
+}
+
+// Destroy 按 ref 摘要 + 浏览器摘要双条件定位会话，随后擦除凭据本体。
+// 跨浏览器 / 不存在统一返回 ErrSessionNotFound，不探测会话是否存在。
+func (s *Service) Destroy(ctx context.Context, tenantID, ref, browserDigest string) error {
+	tenantID = strings.TrimSpace(tenantID)
+	browserDigest = strings.TrimSpace(browserDigest)
+	ref = strings.TrimSpace(ref)
+	if tenantID == "" || browserDigest == "" || ref == "" {
+		return gptcontract.ErrSessionNotFound
+	}
+	refDigest, err := s.store.SessionRefDigest(ref)
+	if err != nil {
+		return err
+	}
+	session, err := s.store.GetSessionByRefDigest(refDigest)
+	if err != nil {
+		return err
+	}
+	if session == nil || session.TenantID != tenantID || session.BrowserDigest != browserDigest {
+		return gptcontract.ErrSessionNotFound
+	}
+	ok, err := s.store.EraseSession(session.ID, gptdomain.EraseReasonBuyerDestroyed, s.now())
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return gptcontract.ErrSessionNotAttachable
+	}
+	return nil
+}
+
+// AttachToOrder 把已提交、未绑单的会话绑定到目标订单。
+// 本任务只做归属校验与 1:1 绑定；任务状态推进（awaiting_auth → queued）留给 T7/T17 接线。
+func (s *Service) AttachToOrder(ctx context.Context, tenantID string, orderID uint, ref, browserDigest string) error {
+	tenantID = strings.TrimSpace(tenantID)
+	browserDigest = strings.TrimSpace(browserDigest)
+	ref = strings.TrimSpace(ref)
+	if tenantID == "" || browserDigest == "" || ref == "" || orderID == 0 {
+		return gptcontract.ErrSessionNotFound
+	}
+	refDigest, err := s.store.SessionRefDigest(ref)
+	if err != nil {
+		return err
+	}
+	session, err := s.store.GetSessionByRefDigest(refDigest)
+	if err != nil {
+		return err
+	}
+	if session == nil || session.TenantID != tenantID || session.BrowserDigest != browserDigest {
+		return gptcontract.ErrSessionNotFound
+	}
+	if session.State != gptdomain.SessionAttached || session.OrderID != nil {
+		return gptcontract.ErrSessionOrderConflict
+	}
+	ok, err := s.store.BindSessionToOrder(session.ID, orderID, s.now())
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return gptcontract.ErrSessionOrderConflict
+	}
+	return nil
+}
+
+// LoadForSubmit 按绑定订单 ID 解出会话凭据；解密只在提交上游调用栈内发生。
+// 未绑定 / 已擦除的会话返回 ErrSessionNotFound，明文不进日志与错误串。
+func (s *Service) LoadForSubmit(ctx context.Context, orderID uint) (gptcontract.Credential, uint, error) {
+	if orderID == 0 {
+		return gptcontract.Credential{}, 0, gptcontract.ErrSessionNotFound
+	}
+	session, err := s.store.GetSessionByOrderID(orderID)
+	if err != nil {
+		return gptcontract.Credential{}, 0, err
+	}
+	if session == nil || session.PayloadCiphertext == "" || session.State == gptdomain.SessionErased {
+		return gptcontract.Credential{}, 0, gptcontract.ErrSessionNotFound
+	}
+	plain, err := crypto.Decrypt(s.aesKey, session.PayloadCiphertext)
+	if err != nil {
+		return gptcontract.Credential{}, 0, gptcontract.ErrSessionNotFound
+	}
+	var payload sessionPayload
+	if err := json.Unmarshal([]byte(plain), &payload); err != nil {
+		return gptcontract.Credential{}, 0, gptcontract.ErrSessionNotFound
+	}
+	return gptcontract.Credential{
+		Email:        payload.Email,
+		AccountID:    payload.AccountID,
+		AccessToken:  payload.AccessToken,
+		SessionToken: payload.SessionToken,
+	}, session.ID, nil
+}
+
+// EraseAfterSubmit 在得到明确结局后擦除凭据本体；已擦除行幂等返回，不报错。
+func (s *Service) EraseAfterSubmit(ctx context.Context, sessionID uint, reason string) error {
+	reason = strings.TrimSpace(reason)
+	if sessionID == 0 || reason == "" {
+		return nil
+	}
+	_, err := s.store.EraseSession(sessionID, reason, s.now())
+	if err != nil && !errors.Is(err, gptcontract.ErrSessionNotAttachable) {
+		return err
+	}
+	// 幂等：已擦除行（条件不命中或状态终态）不报错。
+	return nil
+}
+
+// RefDigest 对外暴露 ref 带密钥摘要，供下单事务内按摘要定位会话（T6 消费）。
+// 摘要派生失败时返回空串：装配期密钥缺失已 fail-closed，运行期不会进入此路径。
+func (s *Service) RefDigest(ref string) string {
+	digest, err := s.store.SessionRefDigest(ref)
+	if err != nil {
+		return ""
+	}
+	return digest
+}
+
+// MaskAccountID 脱敏账号 ID：保留前三位加掩码；不足三位保留首字符；空值返回占位。
+func MaskAccountID(accountID string) string {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return "***"
+	}
+	if len(accountID) >= 3 {
+		return accountID[:3] + "***"
+	}
+	return accountID[:1] + "***"
+}
+
+// newSessionRef 生成 256 位随机引用，base64url（Raw 无填充）编码，≥43 字符。
+func newSessionRef() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}

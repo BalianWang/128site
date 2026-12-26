@@ -10,6 +10,7 @@ func RegisterStorefrontRoutes(
 	group *gin.RouterGroup,
 	storefront *StorefrontHandler,
 	access *Handler,
+	sessions *SessionHandler,
 	csrf gin.HandlerFunc,
 	limiter gin.HandlerFunc,
 ) {
@@ -32,6 +33,11 @@ func RegisterStorefrontRoutes(
 	protected.POST("/orders/:order_id/preview-grant", storefront.PreviewGrant)
 	protected.POST("/orders/:order_id/confirm-grant", storefront.ConfirmGrant)
 	protected.POST("/orders/:order_id/change-account", storefront.ChangeAccount)
+	if sessions != nil {
+		protected.POST("/sessions", sessions.Submit)
+		protected.DELETE("/sessions/:session_ref", sessions.Destroy)
+		protected.POST("/orders/:order_id/session", sessions.Attach)
+	}
 }
 
 // RegisterAdminRoutes 注册订阅充值后台只读路由；鉴权与 RBAC 由上层中间件保证。

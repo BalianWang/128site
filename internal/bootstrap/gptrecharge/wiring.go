@@ -21,6 +21,7 @@ import (
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
+	gptcredential "github.com/dujiao-next/internal/modules/gptrecharge/application/credential"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
 	gptmerchant "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/merchant"
@@ -109,6 +110,12 @@ func Assemble(c *container.Container) error {
 		RecoverySecret: cfg.RecoveryCodeSecret,
 	})
 
+	// 买家会话凭据服务：提交 / 销毁 / 补交绑定；密文与带密钥摘要口径与任务仓储同源。
+	sessionSvc := gptcredential.NewService(gptcredential.Options{
+		Store:     store,
+		AESSecret: cfg.AESSecret,
+	})
+
 	// 确认即投建单、受理即投查询：两条即时通道复用同一个协调器，省掉一次分钟级空档，
 	// 短授权窗口才赶得上（缺陷 38）。
 	authorize := gptapplication.NewAuthorizeService(gptapplication.AuthorizeOptions{
@@ -184,6 +191,7 @@ func Assemble(c *container.Container) error {
 	c.GptRechargeStore = store
 	c.GptRechargeCoordinator = coordinator
 	c.GptRechargeAccess = access
+	c.GptRechargeSession = sessionSvc
 	c.GptRechargeAuthorize = authorize
 	c.GptRechargeSubmit = submit
 	c.GptRechargePoll = poll
@@ -275,6 +283,7 @@ func rechargeVerifier(c *container.Container) paymentcontract.EpayRechargeVerifi
 type Handlers struct {
 	Storefront *gpthttp.StorefrontHandler
 	Access     *gpthttp.Handler
+	Sessions   *gpthttp.SessionHandler
 	Admin      *gpthttp.AdminHandler
 	// Inventory 是内部卡库存只读汇总入口；卡密仓储与商品读端口齐备时才装配，
 	// 未装配时路由层不注册（后台建品/导入之外仍能看到四档可发量）。
@@ -287,6 +296,7 @@ type Handlers struct {
 func New(c *container.Container) Handlers {
 	var storefront *gpthttp.StorefrontHandler
 	var accessHandler *gpthttp.Handler
+	var sessionHandler *gpthttp.SessionHandler
 	var admin *gpthttp.AdminHandler
 	if c.GptRechargeStore != nil && c.GptRechargeService != nil {
 		resolver := &orderNoResolver{}
@@ -294,6 +304,7 @@ func New(c *container.Container) Handlers {
 			resolver.store = concrete
 		}
 		accessHandler = gpthttp.NewHandler(c.GptRechargeAccess, resolver, nil)
+		sessionHandler = gpthttp.NewSessionHandler(c.GptRechargeSession, resolver)
 		plans := &rechargePlanCatalog{
 			skus:      c.ProductSKURepo,
 			products:  c.ProductRepo,
@@ -326,7 +337,7 @@ func New(c *container.Container) Handlers {
 		)
 	}
 	inventory := newRechargeInventory(c.ProductRepo, c.ProductSKURepo, c.CardSecretRepo)
-	return Handlers{Storefront: storefront, Access: accessHandler, Admin: admin,
+	return Handlers{Storefront: storefront, Access: accessHandler, Sessions: sessionHandler, Admin: admin,
 		Inventory: gpthttp.NewInventoryHandler(inventory)}
 }
 
