@@ -902,10 +902,6 @@ type recordingReconcileMerchant struct {
 	createN int
 }
 
-func (m *recordingReconcileMerchant) VerifyGrant(_ context.Context, _ string) (gptcontract.Grant, error) {
-	return gptcontract.Grant{}, gptcontract.ErrMerchantGrantNotConfigured
-}
-
 func (m *recordingReconcileMerchant) Create(_ context.Context, _ gptcontract.CreateInput) (gptcontract.Accepted, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

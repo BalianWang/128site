@@ -18,7 +18,7 @@ func TestAllowedActionsByStatus(t *testing.T) {
 		{gptdomain.StatusPendingPayment, "", "unpaid", []string{"pay", "issue_recovery_code", "recheck"}},
 		// 已付款但任务未推进：不得再给"去支付"，按钮与真实能力一致。
 		{gptdomain.StatusPendingPayment, "", "paid", []string{"issue_recovery_code", "recheck"}},
-		{gptdomain.StatusAwaitingAuth, "", "", []string{"issue_recovery_code", "preview_grant", "confirm_grant", "change_account", "recheck", "attach_session", "destroy_session"}},
+		{gptdomain.StatusAwaitingAuth, "", "", []string{"issue_recovery_code", "recheck", "attach_session", "destroy_session"}},
 		{gptdomain.StatusQueued, "", "", []string{"recheck"}},
 		{gptdomain.StatusSubmitting, "", "", []string{"recheck"}},
 		{gptdomain.StatusProcessing, "", "", []string{"recheck"}},
@@ -45,14 +45,6 @@ func TestConstructorsRejectNilCoreDependencies(t *testing.T) {
 	t.Run("NewService nil store", func(t *testing.T) {
 		defer expectPanic(t)
 		_ = NewService(Options{})
-	})
-	t.Run("NewAuthorizeService nil store", func(t *testing.T) {
-		defer expectPanic(t)
-		_ = NewAuthorizeService(AuthorizeOptions{Merchant: nil})
-	})
-	t.Run("NewAuthorizeService nil merchant", func(t *testing.T) {
-		defer expectPanic(t)
-		_ = NewAuthorizeService(AuthorizeOptions{Store: nil, Merchant: nil})
 	})
 	t.Run("NewSubmitService nil store", func(t *testing.T) {
 		defer expectPanic(t)

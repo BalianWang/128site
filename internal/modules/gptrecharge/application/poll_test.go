@@ -52,10 +52,6 @@ type fakePollMerchant struct {
 	queried []string
 }
 
-func (f *fakePollMerchant) VerifyGrant(_ context.Context, _ string) (gptcontract.Grant, error) {
-	return gptcontract.Grant{}, gptcontract.ErrMerchantGrantNotConfigured
-}
-
 func (f *fakePollMerchant) Create(_ context.Context, _ gptcontract.CreateInput) (gptcontract.Accepted, error) {
 	return gptcontract.Accepted{}, nil
 }
