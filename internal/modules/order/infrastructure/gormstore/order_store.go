@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	userdomain "github.com/dujiao-next/internal/modules/identity/user/domain"
 	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
@@ -25,6 +26,13 @@ import (
 type Store struct {
 	db                    *gorm.DB
 	guestCredentialSecret []byte
+	// rechargeTxStore 是充值任务仓储的事务内工厂。充值任务落了需要跨域找回/解密的
+	// 密文字段（联系方式密文与索引），必须与读取侧使用同一组密钥；留空时按访客凭据
+	// 密钥构造，仅用于没有充值配置的测试装配。
+	rechargeTxStore func(*gorm.DB) gptcontract.Store
+	// paymentTxStore 是支付仓储的事务内工厂。退款事务里读收款行绑定的支付快照必须复用
+	// 同一条事务连接，否则单连接池下自锁（缺陷 N15 / R03）。留空时回落全局仓储。
+	paymentTxStore func(*gorm.DB) ordercontract.PaymentReader
 }
 
 var _ ordercontract.Store = (*Store)(nil)
@@ -38,6 +46,22 @@ func New(db *gorm.DB, guestCredentialSecret string) *Store {
 		panic("order store: guest credential secret is required")
 	}
 	return &Store{db: db, guestCredentialSecret: []byte(secret)}
+}
+
+// WithRechargeTxStore 绑定充值任务仓储的事务内工厂，使订单事务内写入的充值任务
+// 与读取侧（找回、后台解密）共用同一组密钥。返回副本，可安全链式使用。
+func (r *Store) WithRechargeTxStore(factory func(*gorm.DB) gptcontract.Store) *Store {
+	clone := *r
+	clone.rechargeTxStore = factory
+	return &clone
+}
+
+// WithPaymentTxStore 绑定支付仓储的事务内工厂，使退款事务内读取支付快照复用同一事务
+// 连接（缺陷 N15 / R03）。返回副本，可安全链式使用。
+func (r *Store) WithPaymentTxStore(factory func(*gorm.DB) ordercontract.PaymentReader) *Store {
+	clone := *r
+	clone.paymentTxStore = factory
+	return &clone
 }
 
 func (r *Store) withChildren(query *gorm.DB) *gorm.DB {
@@ -198,6 +222,19 @@ func (r *Store) GetByIDs(ids []uint) ([]orderdomain.Order, error) {
 	return orders, nil
 }
 
+// GetByIDsWithChildren 批量读取订单并预加载订单项、子单与子单订单项。
+// 一次 IN 查询 + GORM 批量预加载（不产生逐行回查），供只读展示按子单取套餐编码。
+func (r *Store) GetByIDsWithChildren(ids []uint) ([]orderdomain.Order, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var orders []orderdomain.Order
+	if err := r.withChildren(r.db).Where("orders.id IN ?", ids).Find(&orders).Error; err != nil {
+		return nil, err
+	}
+	return orders, nil
+}
+
 // ResolveReceiverEmailByOrderID 根据订单 ID 解析状态通知的收件邮箱。
 func (r *Store) ResolveReceiverEmailByOrderID(orderID uint) (string, error) {
 	if orderID == 0 {
@@ -252,6 +289,20 @@ func (r *Store) GetByOrderNoAndUser(orderNo string, userID uint) (*orderdomain.O
 	var order orderdomain.Order
 	query := r.withChildren(r.db)
 	if err := query.Where("order_no = ? AND user_id = ? AND parent_id IS NULL", orderNo, userID).First(&order).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &order, nil
+}
+
+// GetAnyByOrderNo 按订单号不限用户/父子查找订单；仅限充值匿名访问等已在
+// 应用层完成访问权校验的窄场景，不对外暴露通用游客查询。
+func (r *Store) GetAnyByOrderNo(orderNo string) (*orderdomain.Order, error) {
+	var order orderdomain.Order
+	query := r.withChildren(r.db)
+	if err := query.Where("order_no = ? AND parent_id IS NULL", orderNo).First(&order).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
@@ -422,6 +473,18 @@ func (r *Store) ListChildren(parentID uint) ([]orderdomain.Order, error) {
 	return orders, nil
 }
 
+// ListItemsByOrderID 在同一事务连接上重新加载订单订单项，供锁后复核使用。
+func (r *Store) ListItemsByOrderID(orderID uint) ([]orderdomain.OrderItem, error) {
+	var items []orderdomain.OrderItem
+	if orderID == 0 {
+		return items, nil
+	}
+	if err := r.db.Where("order_id = ?", orderID).Order("id ASC").Find(&items).Error; err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 // ListAdmin 管理端订单列表
 func (r *Store) ListAdmin(filter ordercontract.ListFilter) ([]orderdomain.Order, int64, error) {
 	var orders []orderdomain.Order
@@ -515,9 +578,20 @@ func resolveAdminOrderSort(sortBy, sortOrder string) string {
 }
 
 // UpdateStatus 更新订单状态
+// rejectBizTypeChange 守卫订单用途不可变：通用写路径不得通过 updates 改写 biz_type。
+func rejectBizTypeChange(updates map[string]interface{}) error {
+	if _, ok := updates["biz_type"]; ok {
+		return ordercontract.ErrOrderBizTypeImmutable
+	}
+	return nil
+}
+
 func (r *Store) UpdateStatus(id uint, status string, updates map[string]interface{}) error {
 	if updates == nil {
 		updates = map[string]interface{}{}
+	}
+	if err := rejectBizTypeChange(updates); err != nil {
+		return err
 	}
 	updates["status"] = status
 	return r.db.Model(&orderdomain.Order{}).Where("orders.deleted_at IS NULL AND id = ?", id).Updates(updates).Error
@@ -786,11 +860,37 @@ func (r *Store) CountOrderItemsByProduct(productID uint) (int64, error) {
 	return count, nil
 }
 
+// CountActiveOrderItemsByProduct 统计商品下未终态订单项数量；终态口径与取消/退款/交付/完成一致。
+func (r *Store) CountActiveOrderItemsByProduct(productID uint) (int64, error) {
+	if productID == 0 {
+		return 0, errors.New("invalid product id")
+	}
+	terminalStatuses := []string{
+		constants.OrderStatusCanceled,
+		constants.OrderStatusRefunded,
+		constants.OrderStatusDelivered,
+		constants.OrderStatusCompleted,
+	}
+	var count int64
+	err := r.db.Table("order_items AS oi").
+		Joins("JOIN orders AS o ON o.id = oi.order_id").
+		Where("oi.deleted_at IS NULL AND o.deleted_at IS NULL AND oi.product_id = ?", productID).
+		Where("o.status NOT IN ?", terminalStatuses).
+		Count(&count).Error
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
 // UpdateFields 通用字段更新(供事务内/外使用,无 status 校验逻辑)。
 // 配合 WithTx 使用以保证事务内写操作走 repo 层,不破坏 service-repo 分层。
 func (r *Store) UpdateFields(id uint, updates map[string]interface{}) error {
 	if id == 0 || len(updates) == 0 {
 		return nil
+	}
+	if err := rejectBizTypeChange(updates); err != nil {
+		return err
 	}
 	return r.db.Model(&orderdomain.Order{}).Where("orders.deleted_at IS NULL AND id = ?", id).Updates(updates).Error
 }
@@ -815,6 +915,9 @@ func (r *Store) UpdateChildrenStatus(parentID uint, targetStatus string, now tim
 func (r *Store) UpdateFieldsWhereWalletPaid(id uint, updates map[string]interface{}) (int64, error) {
 	if id == 0 || len(updates) == 0 {
 		return 0, nil
+	}
+	if err := rejectBizTypeChange(updates); err != nil {
+		return 0, err
 	}
 	result := r.db.Model(&orderdomain.Order{}).
 		Where("orders.deleted_at IS NULL AND id = ? AND wallet_paid_amount > 0", id).

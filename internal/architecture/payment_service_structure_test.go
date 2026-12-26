@@ -14,6 +14,7 @@ func TestPaymentServiceImplementationIsSplitByResponsibility(t *testing.T) {
 	expected := map[string][]string{
 		"payment_service.go": {
 			"SetProcurementService", "SetDownstreamCallbackService", "SetMemberLevelService",
+			"SetRechargeReceiptApplier",
 			"NewPaymentService", "ListPayments", "GetPayment", "ListChannels", "GetChannel",
 			"paymentLogger",
 		},
@@ -35,6 +36,7 @@ func TestPaymentServiceImplementationIsSplitByResponsibility(t *testing.T) {
 			"validatePaymentCurrencyForChannel", "resolveExpireMinutes", "normalizePaymentStatus",
 			"isPaymentStatusValid", "shouldAutoFulfill", "isOrderFullyAutoFulfill",
 			"buildOrderSubject",
+			"ValidatePaymentAmountForChannel", "ValidatePaymentCurrencyForChannel",
 		},
 		"payment_service_channel_rules.go": {
 			"computeProductChannelIntersection",

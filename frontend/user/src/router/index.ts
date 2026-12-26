@@ -269,6 +269,26 @@ const router = createRouter({
             component: templateView('GuestOrderDetail', () => import('../views/GuestOrderDetail.vue')),
         },
         {
+            path: '/recharge',
+            name: 'gpt-recharge',
+            component: templateView('Recharge', () => import('../views/Recharge.vue')),
+            meta: { noindex: true },
+        },
+        {
+            // 找回入口：找回表单过去只存在于详情页的无单号分支，而详情路由强制带单号，
+            // 这条路径实际不可达（缺陷 N17）。给一个稳定地址，套餐页与详情错误页都指过来。
+            path: '/recharge/recover',
+            name: 'gpt-recharge-recover',
+            component: templateView('RechargeOrder', () => import('../views/RechargeOrder.vue')),
+            meta: { noindex: true },
+        },
+        {
+            path: '/recharge/orders/:order_no',
+            name: 'gpt-recharge-order',
+            component: templateView('RechargeOrder', () => import('../views/RechargeOrder.vue')),
+            meta: { noindex: true },
+        },
+        {
             path: '/blog',
             name: 'blog',
             component: templateView('Blog', blogViewLoader),
@@ -370,10 +390,11 @@ router.beforeEach(async (to, _from, next) => {
 })
 
 // Update SEO on route change
-router.afterEach(() => {
+router.afterEach((to) => {
     const appStore = useAppStore()
     const telegramMiniAppStore = useTelegramMiniAppStore()
     appStore.applySEO()
+    appStore.applyScriptsForRoute(to.path)
     telegramMiniAppStore.syncRouteBackButton(router.currentRoute.value.path, () => {
         if (window.history.length > 1) {
             router.back()

@@ -101,7 +101,7 @@ func (r *ProductStore) List(filter productcontract.ListFilter) ([]productdomain.
 		after := filter.UpdatedAfter.UTC()
 		query = query.Where("(products.updated_at > ? OR "+
 			"EXISTS (SELECT 1 FROM product_skus ps WHERE ps.product_id = products.id AND ps.updated_at > ?) OR "+
-			"EXISTS (SELECT 1 FROM card_secrets cs WHERE cs.product_id = products.id AND cs.updated_at > ?))",
+			"EXISTS (SELECT 1 FROM card_secrets cs WHERE cs.product_id = products.id AND cs.purpose = '' AND cs.updated_at > ?))",
 			after, after, after)
 	}
 
@@ -144,7 +144,7 @@ func applyStockStatusFilter(query *gorm.DB, status string, lowStockThreshold int
 	const manualSKURemaining = "COALESCE((SELECT SUM(CASE WHEN ps.manual_stock_total > 0 THEN ps.manual_stock_total ELSE 0 END) FROM product_skus ps WHERE ps.product_id = products.id AND ps.is_active = true AND ps.deleted_at IS NULL), 0)"
 
 	// auto 库存子查询（可用卡密数）
-	const autoStockCount = "COALESCE((SELECT COUNT(*) FROM card_secrets cs WHERE cs.product_id = products.id AND cs.status = 'available' AND cs.deleted_at IS NULL), 0)"
+	const autoStockCount = "COALESCE((SELECT COUNT(*) FROM card_secrets cs WHERE cs.product_id = products.id AND cs.status = 'available' AND cs.purpose = '' AND cs.deleted_at IS NULL), 0)"
 
 	// upstream 库存子查询（通过 product_mappings + sku_mappings）
 	const upstreamUnlimitedExists = "EXISTS (SELECT 1 FROM product_mappings pm JOIN sku_mappings sm ON sm.product_mapping_id = pm.id AND sm.deleted_at IS NULL WHERE pm.local_product_id = products.id AND pm.deleted_at IS NULL AND sm.upstream_stock = -1)"

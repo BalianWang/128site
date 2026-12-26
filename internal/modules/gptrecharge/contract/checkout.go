@@ -1,0 +1,45 @@
+package contract
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+)
+
+// CheckoutInput 专用充值下单输入。SiteID 为服务端解析的站点标识；
+// SKU 为套餐编码（PLUS/PRO5/PRO20/PRO50）；SKUID 为套餐数值 ID（可选，
+// 服务端须解析为本商户商品下同一 SKU 的编码后再走白名单校验）；Contact 为买家
+// 联系方式，加密保存归后续任务，本层只做非空校验。
+type CheckoutInput struct {
+	SiteID        string
+	SKU           string
+	SKUID         string
+	Contact       string
+	BrowserDigest string
+	RequestKey    string
+	// ClientIP 由传输层用可信代理链解析出的客户端 IP（不接受请求体自报）：
+	// 风控与支付都依赖它，缺失会让风控参数为空、支付直接拒绝。
+	ClientIP string
+}
+
+// SupportedSKUCodes 首发固定的四个套餐编码，与卡密前缀一一对应。
+var SupportedSKUCodes = map[string]struct{}{
+	"PLUS":  {},
+	"PRO5":  {},
+	"PRO20": {},
+	"PRO50": {},
+}
+
+// NormalizeSKUCode 归一化套餐编码并判断是否在首发允许集合内。
+func NormalizeSKUCode(raw string) (string, bool) {
+	code := strings.ToUpper(strings.TrimSpace(raw))
+	_, ok := SupportedSKUCodes[code]
+	return code, ok
+}
+
+// PendingSlotDigest 由站点、浏览器凭证摘要与套餐编码计算未付占位摘要。
+// 同一站点、同一浏览器、同一套餐只允许存在一张未付单；付款或关单后清空。
+func PendingSlotDigest(siteID, browserDigest, skuCode string) string {
+	sum := sha256.Sum256([]byte(strings.Join([]string{siteID, browserDigest, skuCode}, "|")))
+	return hex.EncodeToString(sum[:])
+}

@@ -1,11 +1,15 @@
 package migrations
 
 import (
+	"errors"
 	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	gptrechargedomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 	settingsstore "github.com/dujiao-next/internal/modules/settings/infrastructure/gormstore"
@@ -345,3 +349,152 @@ func TestEnsurePaymentChannelBepusdtConfigMigration_NormalizesLegacyChannels(t *
 		t.Fatalf("unexpected marker: %v", marker.ValueJSON)
 	}
 }
+
+// moneyIndexDBSeq 给每个夹具独立内存库名；原子序号避免同纳秒撞库。
+var moneyIndexDBSeq atomic.Uint64
+
+func setupRechargeMoneyIndexDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	dsn := fmt.Sprintf("file:recharge_money_index_%d?mode=memory&cache=shared", moneyIndexDBSeq.Add(1))
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		DisableForeignKeyConstraintWhenMigrating: true,
+	})
+	if err != nil {
+		t.Fatalf("open sqlite failed: %v", err)
+	}
+	gormdb.DB = db
+	if err := db.AutoMigrate(&gptrechargedomain.Receipt{}, &paymentdomain.Payment{}); err != nil {
+		t.Fatalf("auto migrate failed: %v", err)
+	}
+	return db
+}
+
+func seedReceipt(t *testing.T, db *gorm.DB, orderID uint, tradeNo, disposition string) *gptrechargedomain.Receipt {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+	receipt := &gptrechargedomain.Receipt{
+		Provider:        "epay",
+		MerchantAccount: "M1001",
+		ChannelTradeNo:  tradeNo,
+		Amount:          money.FromDecimal(decimal.NewFromInt(100)),
+		Currency:        "CNY",
+		Disposition:     disposition,
+		OrderID:         &orderID,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if err := db.Create(receipt).Error; err != nil {
+		t.Fatalf("seed receipt %s failed: %v", tradeNo, err)
+	}
+	return receipt
+}
+
+// TestRechargeMoneyIndexesEnforcedByDatabase 锁定三条 DB 级资金不变量：
+// 一个父单至多一条 attributed 实收、一条收款行只被一次退款认领、一个充值尝试只对应
+// 一个 gateway_order_no。它们必须是数据库拒绝（唯一约束），而不是仅应用层约定。
+func TestRechargeMoneyIndexesEnforcedByDatabase(t *testing.T) {
+	db := setupRechargeMoneyIndexDB(t)
+	if err := ensureRechargeMoneyInvariantIndexesMigration(); err != nil {
+		t.Fatalf("ensure migration failed: %v", err)
+	}
+	// 幂等：重复执行不报错、不重建。
+	if err := ensureRechargeMoneyInvariantIndexesMigration(); err != nil {
+		t.Fatalf("ensure migration must be idempotent: %v", err)
+	}
+
+	t.Run("at_most_one_attributed_receipt_per_order", func(t *testing.T) {
+		seedReceipt(t, db, 7001, "T-A1", gptrechargedomain.ReceiptDispositionAttributed)
+		dup := &gptrechargedomain.Receipt{
+			Provider:        "epay",
+			MerchantAccount: "M1001",
+			ChannelTradeNo:  "T-A2",
+			Amount:          money.FromDecimal(decimal.NewFromInt(100)),
+			Currency:        "CNY",
+			Disposition:     gptrechargedomain.ReceiptDispositionAttributed,
+			OrderID:         ptrUint(7001),
+		}
+		err := db.Create(dup).Error
+		if err == nil {
+			t.Fatal("第二条 attributed 实收必须被数据库唯一索引拒绝")
+		}
+		// 非 attributed 处置允许同单多行（迟到 / 重复 / 待核各自成行）。
+		seedReceipt(t, db, 7001, "T-A3", gptrechargedomain.ReceiptDispositionException)
+		seedReceipt(t, db, 7001, "T-A4", gptrechargedomain.ReceiptDispositionException)
+	})
+
+	t.Run("refund_request_no_is_unique", func(t *testing.T) {
+		first := seedReceipt(t, db, 7002, "T-R1", gptrechargedomain.ReceiptDispositionAttributed)
+		requestNo := "RRF-1"
+		if err := db.Model(&gptrechargedomain.Receipt{}).Where("id = ?", first.ID).
+			Update("refund_request_no", requestNo).Error; err != nil {
+			t.Fatalf("set refund request no failed: %v", err)
+		}
+		second := seedReceipt(t, db, 7003, "T-R2", gptrechargedomain.ReceiptDispositionException)
+		if err := db.Model(&gptrechargedomain.Receipt{}).Where("id = ?", second.ID).
+			Update("refund_request_no", requestNo).Error; err == nil {
+			t.Fatal("同一退款请求号被第二条收款行复用必须被数据库拒绝")
+		}
+		// 多行 NULL 不受限（未认领退款的收款行都很常见）。
+		seedReceipt(t, db, 7004, "T-R3", gptrechargedomain.ReceiptDispositionAttributed)
+		seedReceipt(t, db, 7005, "T-R4", gptrechargedomain.ReceiptDispositionAttributed)
+	})
+
+	t.Run("gateway_order_no_unique_per_recharge_attempt", func(t *testing.T) {
+		attemptKey := "RGP-7006"
+		gw := "RGP-7006"
+		first := paymentdomain.Payment{
+			OrderID:           7006,
+			GatewayOrderNo:    gw,
+			PaymentAttemptKey: &attemptKey,
+			Amount:            money.FromDecimal(decimal.NewFromInt(100)),
+			Currency:          "CNY",
+			Status:            "pending",
+		}
+		if err := db.Create(&first).Error; err != nil {
+			t.Fatalf("seed first payment failed: %v", err)
+		}
+		secondKey := "RGP-7006-B"
+		second := paymentdomain.Payment{
+			OrderID:           7007,
+			GatewayOrderNo:    gw,
+			PaymentAttemptKey: &secondKey,
+			Amount:            money.FromDecimal(decimal.NewFromInt(100)),
+			Currency:          "CNY",
+			Status:            "pending",
+		}
+		if err := db.Create(&second).Error; err == nil {
+			t.Fatal("两个充值尝试共用同一 gateway_order_no 必须被数据库拒绝")
+		}
+		// 普通支付（payment_attempt_key 为 NULL）不受该索引约束。
+		plainA := paymentdomain.Payment{OrderID: 7008, GatewayOrderNo: "NORMAL-1", Currency: "CNY", Status: "pending"}
+		plainB := paymentdomain.Payment{OrderID: 7009, GatewayOrderNo: "NORMAL-1", Currency: "CNY", Status: "pending"}
+		if err := db.Create(&plainA).Error; err != nil {
+			t.Fatalf("seed plain payment A failed: %v", err)
+		}
+		if err := db.Create(&plainB).Error; err != nil {
+			t.Fatalf("普通支付不应受充值尝试索引约束: %v", err)
+		}
+	})
+}
+
+// TestRechargeMoneyIndexesRefuseDirtyHistory 若历史数据已违反不变量，迁移必须失败并给出
+// 排查线索，而不是静默放宽或吞错——资金约束不允许"先上线再想"。
+func TestRechargeMoneyIndexesRefuseDirtyHistory(t *testing.T) {
+	db := setupRechargeMoneyIndexDB(t)
+	// 先不建索引，制造两条 attributed 实收。
+	seedReceipt(t, db, 7101, "D-1", gptrechargedomain.ReceiptDispositionAttributed)
+	seedReceipt(t, db, 7101, "D-2", gptrechargedomain.ReceiptDispositionAttributed)
+
+	err := ensureRechargeMoneyInvariantIndexesMigration()
+	if err == nil {
+		t.Fatal("历史数据违反不变量时迁移必须失败")
+	}
+	if !strings.Contains(err.Error(), "attributed") || !strings.Contains(err.Error(), "inspect with") {
+		t.Fatalf("错误信息必须点名违反项并给出排查 SQL，实际: %v", err)
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatalf("迁移失败原因不可是记录不存在: %v", err)
+	}
+}
+
+func ptrUint(v uint) *uint { return &v }

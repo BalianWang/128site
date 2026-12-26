@@ -3,6 +3,7 @@ package container
 import (
 	catalogmappingbootstrap "github.com/dujiao-next/internal/bootstrap/catalogmapping"
 	telegrambroadcast "github.com/dujiao-next/internal/bootstrap/telegrambroadcast"
+	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
 	apicredentialapp "github.com/dujiao-next/internal/modules/apicredential/application"
 	auditlogapp "github.com/dujiao-next/internal/modules/auditlog/application"
@@ -22,7 +23,10 @@ import (
 	notificationasyncqueue "github.com/dujiao-next/internal/modules/notification/infrastructure/asyncqueue"
 	notificationfeishu "github.com/dujiao-next/internal/modules/notification/infrastructure/feishu"
 	paymentapp "github.com/dujiao-next/internal/modules/payment/application"
+	gptrechargeapp "github.com/dujiao-next/internal/modules/payment/application/gptrecharge"
+	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	paymentqueue "github.com/dujiao-next/internal/modules/payment/infrastructure/queueadapter"
+	"github.com/dujiao-next/internal/modules/payment/infrastructure/rechargecreator"
 	procurementapp "github.com/dujiao-next/internal/modules/procurement/application"
 	procurementmapping "github.com/dujiao-next/internal/modules/procurement/infrastructure/mappingreader"
 	procurementnotification "github.com/dujiao-next/internal/modules/procurement/infrastructure/notificationadapter"
@@ -114,6 +118,38 @@ func (c *Container) initIntegrationServices() {
 		NotificationService:     c.NotificationService,
 		PaymentProviderRegistry: c.PaymentProviderRegistry,
 		ResellerAccounting:      c.ResellerAccountingLedger,
+	})
+
+	var rechargeVerifier paymentcontract.EpayRechargeVerifier
+	if adapter, ok := c.PaymentProviderRegistry.Lookup(constants.PaymentProviderEpay, ""); ok {
+		if verifier, implements := adapter.(paymentcontract.EpayRechargeVerifier); implements {
+			rechargeVerifier = verifier
+		}
+	}
+	rechargeCreator, err := rechargecreator.New(rechargecreator.Options{
+		Payments: c.PaymentStore,
+		Channels: c.PaymentChannelStore,
+		Orders:   c.OrderStore,
+		Registry: c.PaymentProviderRegistry,
+	})
+	if err != nil {
+		// 依赖缺失即拒绝装配：不留下"能开售但拿不到链接"的收款链路。
+		logger.Errorw("gpt_recharge_payment_creator_unavailable", "error", err)
+		return
+	}
+	c.GptRechargeService = gptrechargeapp.NewService(gptrechargeapp.Options{
+		Config: gptrechargeapp.Config{
+			Enabled:         c.Config.GptRecharge.Enabled,
+			ProductID:       c.Config.GptRecharge.ProductID,
+			EpayChannelID:   c.Config.GptRecharge.EpayChannelID,
+			EpayVersion:     c.Config.GptRecharge.EpayVersion,
+			MerchantBaseURL: c.Config.GptRecharge.MerchantBaseURL,
+		},
+		PaymentStore: c.PaymentStore,
+		ChannelStore: c.PaymentChannelStore,
+		// 建单器复用既有网关注册表，但只以原尝试的原网关号建单并条件回写该行（缺陷 03）。
+		Creator:  rechargeCreator,
+		Verifier: rechargeVerifier,
 	})
 	c.ProcurementOrderService = procurementapp.NewService(procurementapp.Options{
 		Repository:         c.ProcurementOrderRepo,

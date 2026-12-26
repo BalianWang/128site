@@ -1,14 +1,15 @@
 package application
 
 import (
+	"context"
 	"sort"
 	"strings"
 	"time"
 
-	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
-
 	"github.com/dujiao-next/internal/constants"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
+	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	resellercontract "github.com/dujiao-next/internal/modules/reseller/contract"
 	"github.com/dujiao-next/internal/shared/jsonmap"
 
@@ -85,6 +86,12 @@ func (s *OrderService) ensureOrderCanceledIfExpired(order *orderdomain.Order) er
 		return nil
 	}
 	if order.ExpiresAt.After(time.Now()) {
+		return nil
+	}
+	// 读侧懒同步方法签名不携带 request ctx（既有契约）；主动查证在事务外执行，
+	// 取消传导以 worker 关单路径传入的 ctx 为准。
+	if refreshed, ok := s.recheckRechargeExpiry(context.Background(), order); ok {
+		*order = *refreshed
 		return nil
 	}
 	if err := s.cancelOrderWithChildren(order, true); err != nil {
@@ -539,6 +546,49 @@ func (s *OrderService) ListOrdersForAdmin(filter ordercontract.ListFilter) ([]or
 	}
 	FillOrdersItemsFromChildren(orders)
 	return orders, total, nil
+}
+
+// GetRechargeOrderSnapshot 实现充值订单安全快照只读端口；只返回展示所需安全字段，
+// 不返回联系方式、卡密、授权引用等敏感信息。访问权校验由充值应用层在调用前完成。
+func (s *OrderService) GetRechargeOrderSnapshot(orderID uint) (gptcontract.OrderSnapshot, error) {
+	if orderID == 0 {
+		return gptcontract.OrderSnapshot{}, ErrOrderNotFound
+	}
+	order, err := s.orderStore.GetByID(orderID)
+	if err != nil {
+		return gptcontract.OrderSnapshot{}, ErrOrderFetchFailed
+	}
+	if order == nil || order.BizType != constants.FulfillmentTypeGPTRecharge {
+		return gptcontract.OrderSnapshot{}, ErrOrderNotFound
+	}
+	childID := order.ID
+	if order.ParentID == nil {
+		children, err := s.orderStore.ListChildren(order.ID)
+		if err != nil {
+			return gptcontract.OrderSnapshot{}, ErrOrderFetchFailed
+		}
+		if len(children) == 0 {
+			return gptcontract.OrderSnapshot{}, ErrOrderNotFound
+		}
+		childID = children[0].ID
+	}
+	items, err := s.orderStore.ListItemsByOrderID(childID)
+	if err != nil {
+		return gptcontract.OrderSnapshot{}, ErrOrderFetchFailed
+	}
+	skuCode := ""
+	if len(items) > 0 {
+		skuCode, _ = items[0].SKUSnapshotJSON["sku_code"].(string)
+	}
+	return gptcontract.OrderSnapshot{
+		OrderNo:   order.OrderNo,
+		SKUCode:   skuCode,
+		Amount:    order.TotalAmount.Decimal.Round(2).String(),
+		Currency:  order.Currency,
+		Status:    order.Status,
+		ExpiresAt: order.ExpiresAt,
+		BizType:   order.BizType,
+	}, nil
 }
 
 // GetOrderForAdmin 管理端订单详情

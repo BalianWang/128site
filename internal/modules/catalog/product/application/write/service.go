@@ -28,6 +28,13 @@ type SKURepository interface {
 	PurgeSoftDeletedByProductAndCode(productID uint, skuCode string) error
 }
 
+// rechargeBindingLocker 由 SKU 仓储的事务句柄实现：按 product → SKU 顺序加行锁并重读
+// 绑定，供充值套餐改绑与内部卡首批入库互相排除（缺陷 27）。锁序必须与卡密侧
+// cardsecretcontract.SKUBindingLocker 完全一致；未实现该口的替身退化为普通读。
+type rechargeBindingLocker interface {
+	LockProductSKUs(productID uint) (productdomain.Product, []productdomain.ProductSKU, error)
+}
+
 // CategoryRepository 是商品分类归属校验所需的最小端口。
 type CategoryRepository interface {
 	productdomain.CategoryAssignmentRepository
@@ -41,13 +48,21 @@ type PaymentChannelStoresitory interface {
 // CardSecretStockRepository 是修改自动发货 SKU 前所需的库存保护端口。
 type CardSecretStockRepository interface {
 	CountByProduct(productID, skuID uint) (int64, int64, int64, error)
+	// CountRechargeSecrets 统计商品下未删除的充值内部卡数量。
+	CountRechargeSecrets(productID uint) (int64, error)
+}
+
+// RechargeOrderRepository 是充值商品改绑前的在途订单存在性预检端口。
+type RechargeOrderRepository interface {
+	CountActiveOrderItemsByProduct(productID uint) (int64, error)
 }
 
 // TransactionRepositories 是一次商品写事务内绑定的仓储集合。
 type TransactionRepositories struct {
-	Products    ProductRepository
-	SKUs        SKURepository
-	CardSecrets CardSecretStockRepository
+	Products       ProductRepository
+	SKUs           SKURepository
+	CardSecrets    CardSecretStockRepository
+	RechargeOrders RechargeOrderRepository
 }
 
 // UnitOfWork 隐藏具体数据库和事务对象，不向 Application 暴露 GORM。
@@ -61,6 +76,7 @@ type Options struct {
 	SKUs            SKURepository
 	Categories      CategoryRepository
 	PaymentChannels PaymentChannelStoresitory
+	Orders          RechargeOrderRepository
 	Transactions    UnitOfWork
 }
 
@@ -70,6 +86,7 @@ type WriteService struct {
 	skus            SKURepository
 	categories      CategoryRepository
 	paymentChannels PaymentChannelStoresitory
+	orders          RechargeOrderRepository
 	transactions    UnitOfWork
 }
 
@@ -80,6 +97,7 @@ func NewWriteService(options Options) *WriteService {
 		skus:            options.SKUs,
 		categories:      options.Categories,
 		paymentChannels: options.PaymentChannels,
+		orders:          options.Orders,
 		transactions:    options.Transactions,
 	}
 }

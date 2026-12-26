@@ -32,6 +32,15 @@ func (s *AdminService) Delete(id string) error {
 	if reserved > 0 {
 		return productcontract.ErrProductHasStock
 	}
+	// 充值内部卡不计入普通可用/占用库存；持有未删内部卡的商品必须拒绝删除，
+	// 避免内部卡变 orphan、内部批次被级联软删。
+	rechargeSecrets, err := s.cardSecrets.CountRechargeSecrets(product.ID)
+	if err != nil {
+		return err
+	}
+	if rechargeSecrets > 0 {
+		return productcontract.ErrProductHasRechargeSecrets
+	}
 
 	orderCount, err := s.orders.CountOrderItemsByProduct(product.ID)
 	if err != nil {
@@ -42,6 +51,33 @@ func (s *AdminService) Delete(id string) error {
 	}
 
 	return s.transactions.WithinTransaction(func(repositories DeleteRepositories) error {
+		// 锁内最终裁决：与内部卡首批入库、套餐改绑按同一顺序（product → SKU）加行锁后
+		// 重算库存。事务外检查只是快速失败：并发首批入库可能刚好在检查与删除之间提交，
+		// 只按事务外快照删除会留下孤儿卡（缺陷 N13）。端口缺失即装配缺口，拒绝删除。
+		if repositories.StockLock == nil || repositories.Stock == nil {
+			return productcontract.ErrProductDeletePortMissing
+		}
+		if _, _, err := repositories.StockLock.LockProductSKUs(product.ID); err != nil {
+			return err
+		}
+		lockedAvailable, err := repositories.Stock.CountAvailable(product.ID, 0)
+		if err != nil {
+			return err
+		}
+		lockedReserved, err := repositories.Stock.CountReserved(product.ID, 0)
+		if err != nil {
+			return err
+		}
+		if lockedAvailable > 0 || lockedReserved > 0 {
+			return productcontract.ErrProductHasStock
+		}
+		lockedRecharge, err := repositories.Stock.CountRechargeSecrets(product.ID)
+		if err != nil {
+			return err
+		}
+		if lockedRecharge > 0 {
+			return productcontract.ErrProductHasRechargeSecrets
+		}
 		if err := repositories.CardSecrets.DeleteByProduct(product.ID); err != nil {
 			return err
 		}

@@ -429,6 +429,10 @@ func (h *AdminProductHandler) CreateProduct(c *gin.Context) {
 			ginutil.RespondError(c, response.CodeBadRequest, "error.product_sku_has_card_secret_stock", nil)
 			return
 		}
+		if errors.Is(err, productcontract.ErrProductRechargeBindingLocked) {
+			ginutil.RespondError(c, response.CodeBadRequest, "error.product_recharge_binding_locked", nil)
+			return
+		}
 		ginutil.RespondError(c, response.CodeInternal, "error.product_create_failed", err)
 		return
 	}
@@ -508,6 +512,10 @@ func (h *AdminProductHandler) UpdateProduct(c *gin.Context) {
 		}
 		if errors.Is(err, productcontract.ErrProductSKUHasCardSecretStock) {
 			ginutil.RespondError(c, response.CodeBadRequest, "error.product_sku_has_card_secret_stock", nil)
+			return
+		}
+		if errors.Is(err, productcontract.ErrProductRechargeBindingLocked) {
+			ginutil.RespondError(c, response.CodeBadRequest, "error.product_recharge_binding_locked", nil)
 			return
 		}
 		ginutil.RespondError(c, response.CodeInternal, "error.product_update_failed", err)
@@ -838,6 +846,10 @@ func (h *AdminProductHandler) DeleteProduct(c *gin.Context) {
 		}
 		if errors.Is(err, productcontract.ErrProductHasOrderRecord) {
 			ginutil.RespondError(c, response.CodeBadRequest, "error.product_has_order_record", nil)
+			return
+		}
+		if errors.Is(err, productcontract.ErrProductHasRechargeSecrets) {
+			ginutil.RespondError(c, response.CodeBadRequest, "error.product_has_recharge_secrets", nil)
 			return
 		}
 		ginutil.RespondError(c, response.CodeInternal, "error.product_delete_failed", err)

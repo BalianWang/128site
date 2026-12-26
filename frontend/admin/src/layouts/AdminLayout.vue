@@ -60,11 +60,13 @@ import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import { applySiteIcon } from '@/utils/favicon'
 import { adminUrl } from '@/utils/adminBase'
+import { rechargeEntryPermissions } from '@/utils/gptRecharge'
 
 interface NavGroupItem {
   label: string
   to: string
-  permission?: string
+  /** 单个权限键，或"任一命中即显示"的多个键（同一页面服务多个岗位时使用）。 */
+  permission?: string | string[]
   icon?: any
 }
 
@@ -186,6 +188,14 @@ const navGroups = computed<NavGroup[]>(() => {
           to: '/order-refunds',
           icon: ReceiptText,
           permission: 'GET:/admin/order-refunds',
+        },
+        {
+          // 运营只有库存只读权限：菜单按"订单查询或库存只读任一"开放，
+          // 不为了菜单去扩大订单或财务权限（缺陷 N21）。
+          label: t('admin.navItems.gptRecharge'),
+          to: '/gpt-recharge',
+          icon: ListOrdered,
+          permission: [...rechargeEntryPermissions],
         },
       ],
     },
@@ -551,7 +561,9 @@ const navGroups = computed<NavGroup[]>(() => {
   return groups
     .map((group) => ({
       ...group,
-      items: group.items.filter((item) => authStore.hasPermission(item.permission)),
+      items: group.items.filter((item) =>
+        authStore.hasAnyPermission(Array.isArray(item.permission) ? item.permission : [item.permission]),
+      ),
     }))
     .filter((group) => group.items.length > 0)
 })

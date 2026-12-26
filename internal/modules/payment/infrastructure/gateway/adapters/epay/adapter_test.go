@@ -291,6 +291,8 @@ func TestEpayAdapter_MapEpayError(t *testing.T) {
 		{"sign_invalid→signature", epay.ErrSignatureInvalid, paymentcontract.ErrGatewaySignatureInvalid},
 		{"request", epay.ErrRequestFailed, paymentcontract.ErrGatewayRequestFailed},
 		{"response", epay.ErrResponseInvalid, paymentcontract.ErrGatewayResponseInvalid},
+		// 明确拒单必须映射成"可证实未建单"，不能被 response-invalid 吞掉（缺陷 N19）。
+		{"rejected", epay.ErrGatewayRejected, paymentcontract.ErrGatewayRejected},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -299,6 +301,10 @@ func TestEpayAdapter_MapEpayError(t *testing.T) {
 				t.Fatalf("mapEpayError(%v) errors.Is %v = false, want true", tc.in, tc.want)
 			}
 		})
+	}
+	// 明确拒单不能被归到"结果不明"里（会被当成可能已建单而禁止重开）。
+	if errors.Is(mapEpayError(epay.ErrGatewayRejected), paymentcontract.ErrGatewayResponseInvalid) {
+		t.Fatal("explicit rejection must not be mapped to response-invalid")
 	}
 }
 

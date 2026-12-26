@@ -30,6 +30,7 @@ type WebhookCallbackInput struct {
 // 通过 Registry 找到 adapter 的 CallbackVerifier 能力解析并验签 form/body，然后调 HandleCallback。
 // channel 必须由 caller 加载好传入（handler 负责找到 payment→channel 并验证类型）。
 func (s *PaymentService) HandleSyncCallback(
+	ctx context.Context,
 	channel *paymentdomain.PaymentChannel,
 	form map[string][]string,
 	body []byte,
@@ -45,6 +46,13 @@ func (s *PaymentService) HandleSyncCallback(
 	if !ok {
 		return nil, ErrPaymentProviderNotSupported
 	}
+
+	// 充值用途在通用验签/认领短路之前分流：专用验款 → 实收事务，
+	// 不经过通用成功短路、不触发普通自动发货。
+	if gatewayNo := firstFormValue(form, "out_trade_no"); strings.HasPrefix(gatewayNo, constants.RechargeGatewayOrderPrefix) {
+		return s.handleRechargeSyncCallback(ctx, channel, p, form)
+	}
+
 	verifier, ok := p.(paymentcontract.GatewayCallbackVerifier)
 	if !ok {
 		return nil, ErrPaymentProviderNotSupported
@@ -84,6 +92,87 @@ func (s *PaymentService) HandleSyncCallback(
 		payerIPMismatch: ipMismatch,
 	}
 	return s.HandleCallback(callbackInput)
+}
+
+// handleRechargeSyncCallback 走充值专用验款与实收事务；未注入实收端口时拒绝，
+// 绝不回退通用订单认领或普通自动发货。
+func (s *PaymentService) handleRechargeSyncCallback(
+	ctx context.Context,
+	channel *paymentdomain.PaymentChannel,
+	provider paymentcontract.GatewayProvider,
+	form map[string][]string,
+) (*paymentdomain.Payment, error) {
+	log := paymentLogger(
+		"channel_id", channel.ID,
+		"provider", channel.ProviderType,
+		"gateway_order_no", firstFormValue(form, "out_trade_no"),
+	)
+	if s.rechargeReceipt == nil {
+		log.Warnw("recharge_receipt_applier_missing_reject")
+		return nil, ErrPaymentInvalid
+	}
+	verifier, ok := provider.(paymentcontract.EpayRechargeVerifier)
+	if !ok {
+		log.Warnw("recharge_channel_verifier_missing")
+		return nil, ErrPaymentProviderNotSupported
+	}
+	evidence, err := verifier.VerifyRecharge(channel.ConfigJSON, form)
+	if err != nil {
+		return nil, mapProviderErrorToService(err)
+	}
+	payment, err := s.rechargeReceipt.ApplyRechargeReceipt(ctx, evidence)
+	if err != nil {
+		if errors.Is(err, paymentcontract.ErrRechargeEvidencePending) {
+			// 可信证据已登记待核：与"本地确无此支付尝试"分开告警，不静默丢弃。
+			log.Warnw("recharge_pending_evidence_registered",
+				"gateway_order_no", firstFormValue(form, "out_trade_no"),
+				"error", err,
+			)
+		} else {
+			log.Warnw("recharge_receipt_apply_failed", "error", err)
+		}
+		return nil, err
+	}
+	if payment == nil {
+		return nil, ErrPaymentNotFound
+	}
+	return payment, nil
+}
+
+// RecheckRechargeOrderPending 是充值单关单前的网关查证实现：写事务外按既有
+// 支付尝试的持久化网关单号主动查单，命中后复用实收事务；不触发懒取消递归。
+func (s *PaymentService) RecheckRechargeOrderPending(ctx context.Context, orderID uint) (bool, error) {
+	if s.rechargeReceipt == nil || orderID == 0 {
+		return false, nil
+	}
+	payments, err := s.paymentRepo.ListByOrderID(orderID)
+	if err != nil {
+		return false, err
+	}
+	for i := range payments {
+		payment := &payments[i]
+		if payment.PaymentAttemptKey == nil || *payment.PaymentAttemptKey == "" {
+			continue
+		}
+		if payment.Status != constants.PaymentStatusInitiated && payment.Status != constants.PaymentStatusPending {
+			continue
+		}
+		if err := s.rechargeReceipt.RecheckRechargePayment(ctx, payment.ID); err != nil {
+			return false, err
+		}
+	}
+	order, err := s.orderRepo.GetByID(orderID)
+	if err != nil {
+		return false, err
+	}
+	return order != nil && order.PaidAt != nil, nil
+}
+
+func firstFormValue(form map[string][]string, key string) string {
+	if len(form[key]) > 0 {
+		return strings.TrimSpace(form[key][0])
+	}
+	return ""
 }
 
 // HandlePaypalWebhook 处理 PayPal webhook。

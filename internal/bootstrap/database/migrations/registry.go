@@ -19,6 +19,7 @@ import (
 	downstreamcallbackdomain "github.com/dujiao-next/internal/modules/downstreamcallback/domain"
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
 	giftcarddomain "github.com/dujiao-next/internal/modules/giftcard/domain"
+	gptrechargedomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	admindomain "github.com/dujiao-next/internal/modules/identity/admin/domain"
 	adminapitokendomain "github.com/dujiao-next/internal/modules/identity/adminapitoken/domain"
 	emailverificationdomain "github.com/dujiao-next/internal/modules/identity/emailverification/domain"
@@ -99,6 +100,9 @@ func AutoMigrate() error {
 		&memberleveldomain.MemberLevelPrice{},
 		&memberleveldomain.UserProductPrice{},
 		&contentdomain.Media{},
+		&gptrechargedomain.Task{},
+		&gptrechargedomain.Receipt{},
+		&gptrechargedomain.Event{},
 	); err != nil {
 		return err
 	}
@@ -131,6 +135,12 @@ func AutoMigrate() error {
 		return err
 	}
 	if err := ensurePaymentFeePolicyMigration(); err != nil {
+		return err
+	}
+	if err := ensurePaymentAttemptKeyMigration(); err != nil {
+		return err
+	}
+	if err := ensureRechargeMoneyInvariantIndexesMigration(); err != nil {
 		return err
 	}
 	if err := ensureOrderRefundPaymentFeeMigration(); err != nil {

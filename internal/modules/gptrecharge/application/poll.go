@@ -1,0 +1,591 @@
+package application
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+)
+
+var (
+	// ErrPollNotReady 任务不存在、已终态、已冻结或未绑定上游 UUID，不参与本轮查询。
+	ErrPollNotReady = errors.New("recharge poll not ready")
+	// ErrSettleConflict 落账 CAS 未命中：并发竞争、旧代次或状态已被推进。
+	ErrSettleConflict = errors.New("recharge settle conflict")
+	// ErrSettleNoCard 本单没有预留内部卡，不能落账。
+	ErrSettleNoCard = errors.New("recharge settle reserved card missing")
+	// ErrSettleEvidenceMismatch 上游回包与本地受理事实（UUID / 卡密钥）不符。
+	ErrSettleEvidenceMismatch = errors.New("recharge settle evidence mismatch")
+)
+
+// 订阅核验子状态（merchant-api.md subscription_verification_state）。
+const (
+	verificationStateNeedsAttention = "needs_attention"
+	verificationStateFailed         = "failed"
+)
+
+// ErrReviewInvalid 复用合同层复核拒绝哨兵，传输层按 400 映射。
+var ErrReviewInvalid = gptcontract.ErrReviewInvalid
+
+// RechargeSlotGate 外呼额度窄端口；实现为共享协调器。
+type RechargeSlotGate interface {
+	TakeMerchantSlot(ctx context.Context, egress string) (bool, error)
+}
+
+// PollOptions 查询 / 落账编排服务的构造参数。
+type PollOptions struct {
+	Store    gptcontract.Store
+	Merchant gptcontract.Merchant
+	Cards    gptcontract.RechargeCardSource
+	Gate     RechargeSlotGate
+	Alerts   gptcontract.AlertSink
+	Now      func() time.Time
+}
+
+// PollService 按任务查询上游商户结果，并把可交付结果原子落账；不确定结果转人工复核。
+type PollService struct {
+	store    gptcontract.Store
+	merchant gptcontract.Merchant
+	cards    gptcontract.RechargeCardSource
+	gate     RechargeSlotGate
+	alerts   gptcontract.AlertSink
+	now      func() time.Time
+}
+
+// NewPollService 构造查询 / 落账编排服务；缺省时钟取本地当前时间。
+func NewPollService(opts PollOptions) *PollService {
+	requireNonNil(opts.Store, "store")
+	requireNonNil(opts.Merchant, "merchant")
+	now := opts.Now
+	if now == nil {
+		now = utcNow
+	}
+	return &PollService{
+		store:    opts.Store,
+		merchant: opts.Merchant,
+		cards:    opts.Cards,
+		gate:     opts.Gate,
+		alerts:   opts.Alerts,
+		now:      now,
+	}
+}
+
+// Poll 按任务查询上游结果。只查询已绑定 UUID 的在途任务；缺项 / 重复 / 未知项
+// 独立处理，不串单。查询失败返回错误由调用方按重试策略处理，任务事实不被改写。
+func (s *PollService) Poll(ctx context.Context, taskID uint, attempt uint64) error {
+	now := s.now().UTC()
+	task, err := s.store.GetTaskByID(taskID)
+	if err != nil {
+		return err
+	}
+	if task == nil {
+		return ErrPollNotReady
+	}
+	if uint64(task.AttemptNo) != attempt {
+		return ErrStaleAttempt
+	}
+	if task.FrozenReason != "" {
+		return ErrPollNotReady
+	}
+	if task.Status != gptdomain.StatusProcessing && task.Status != gptdomain.StatusVerification {
+		return ErrPollNotReady
+	}
+	if task.UpstreamUUID == nil || strings.TrimSpace(*task.UpstreamUUID) == "" {
+		return ErrPollNotReady
+	}
+
+	// 后台单笔查询同样消耗共享外呼额度；闸门缺失按 fail-closed 拒绝外呼，
+	// 与 Submit 口径一致。额度不足 / 限流不可用时保持在途，不对外呼。
+	if s.gate == nil {
+		return ErrPollNotReady
+	}
+	slot, err := s.gate.TakeMerchantSlot(ctx, pollEgress(task))
+	if err != nil || !slot {
+		_, _ = s.store.ScheduleNextAction(task.ID, task.Version, now.Add(queryInitialDelay), now)
+		return nil
+	}
+
+	results, err := s.merchant.Query(ctx, []string{strings.TrimSpace(*task.UpstreamUUID)})
+	if err != nil {
+		s.alert("query_failed", task, gptcontract.SafeErrorDetail(err))
+		return err
+	}
+
+	uuid := strings.TrimSpace(*task.UpstreamUUID)
+	matched := make([]gptcontract.Result, 0, len(results))
+	for i := range results {
+		if strings.TrimSpace(results[i].UpstreamUUID) == uuid {
+			matched = append(matched, results[i])
+		}
+	}
+	if len(matched) == 0 {
+		// 漏项：上游未回该单，保持在途，等待下一轮查询。
+		return nil
+	}
+	// 同 UUID 多条结论不一致：不按到达顺序择一核销，转人工核对（缺陷 21）。
+	result, conflict := pickConsistentResult(matched)
+	if conflict {
+		return s.markReview(task, "result_conflict", uuid, now)
+	}
+	return s.dispatch(task, result, now)
+}
+
+// ApplyResults 按**请求侧白名单**分流批量查询结果（缺陷 21）。
+//
+// 响应只能推进本批实际请求过的任务：expected 是请求方按 (UUID, 任务 ID, 乐观版本,
+// 代次, 商户) 给出的期望，响应里的 UUID 不在其中即视为串单 / 迟到回包，只告警不推进，
+// 绝不做全局 UUID 反查。同一 UUID 出现多条且结论不一致时整条转人工，不按到达顺序取
+// 首条——否则"成败"取决于上游结果顺序。漏项保持原状，由下一轮继续查询。
+func (s *PollService) ApplyResults(_ context.Context, expected []gptcontract.QueryExpectation, results []gptcontract.Result) error {
+	now := s.now().UTC()
+	allow := make(map[string]gptcontract.QueryExpectation, len(expected))
+	for _, exp := range expected {
+		uuid := strings.TrimSpace(exp.UUID)
+		if uuid == "" {
+			continue
+		}
+		allow[uuid] = exp
+	}
+
+	grouped := make(map[string][]gptcontract.Result, len(results))
+	order := make([]string, 0, len(results))
+	for i := range results {
+		uuid := strings.TrimSpace(results[i].UpstreamUUID)
+		if uuid == "" {
+			// 无 UUID 的结果无法归属任何单据，直接丢弃。
+			continue
+		}
+		results[i].UpstreamUUID = uuid
+		if _, ok := grouped[uuid]; !ok {
+			order = append(order, uuid)
+		}
+		grouped[uuid] = append(grouped[uuid], results[i])
+	}
+
+	for _, uuid := range order {
+		exp, requested := allow[uuid]
+		if !requested {
+			s.alert("result_unrequested", nil, uuid)
+			continue
+		}
+		result, conflict := pickConsistentResult(grouped[uuid])
+		if conflict {
+			s.conflictToReview(exp, "result_conflict", now)
+			continue
+		}
+		task, err := s.store.GetTaskByID(exp.TaskID)
+		if err != nil {
+			s.alert("apply_lookup_failed", nil, gptcontract.SafeErrorDetail(err))
+			continue
+		}
+		if !batchResultAppliesToTask(task, exp, uuid) {
+			s.alert("result_stale_batch", task, uuid)
+			continue
+		}
+		if err := s.dispatch(task, result, now); err != nil {
+			s.alert("apply_dispatch_failed", task, gptcontract.SafeErrorDetail(err))
+		}
+	}
+	return nil
+}
+
+// batchResultAppliesToTask 复核响应命中的任务是否就是本批请求的同一张单：
+// UUID 未被改写、代次未推进、商户一致、状态仍在途、未冻结。任一不符即不得推进。
+func batchResultAppliesToTask(task *gptdomain.Task, exp gptcontract.QueryExpectation, uuid string) bool {
+	if task == nil || task.ID != exp.TaskID || task.FrozenReason != "" {
+		return false
+	}
+	if task.UpstreamUUID == nil || strings.TrimSpace(*task.UpstreamUUID) != uuid {
+		return false
+	}
+	if task.AttemptNo != exp.AttemptNo {
+		return false
+	}
+	merchantID := uint(0)
+	if task.MerchantID != nil {
+		merchantID = *task.MerchantID
+	}
+	if merchantID != exp.MerchantID {
+		return false
+	}
+	return task.Status == gptdomain.StatusProcessing || task.Status == gptdomain.StatusVerification
+}
+
+// conflictToReview 把结论冲突的一批结果转人工：按请求侧版本 / 代次做 CAS，
+// 不落账、不换卡、不重发；CAS 未命中说明任务已被并发推进，交由那一轮负责。
+func (s *PollService) conflictToReview(exp gptcontract.QueryExpectation, reason string, now time.Time) {
+	ok, err := s.store.MarkReviewAfterQuery(exp.TaskID, exp.Version, exp.AttemptNo, reason, gptcontract.EvidenceMerchantQuery, now)
+	if err != nil || !ok {
+		s.alert("apply_review_failed", nil, reason)
+	}
+}
+
+// pickConsistentResult 归并同一 UUID 的多条结果：结论完全一致时取首条，
+// 任一字段结论不一致即判定冲突（conflict=true），调用方不得按顺序择一核销。
+func pickConsistentResult(results []gptcontract.Result) (gptcontract.Result, bool) {
+	if len(results) == 0 {
+		return gptcontract.Result{}, true
+	}
+	first := results[0]
+	for _, other := range results[1:] {
+		if resultSignature(other) != resultSignature(first) {
+			return gptcontract.Result{}, true
+		}
+	}
+	return first, false
+}
+
+// resultSignature 是判断"同 UUID 两条结果是否同一结论"的事实指纹。
+//
+// 状态按上游**原值**（连首尾空白也不吞）参与比较，与 dispatch / IsDeliverable 的严格比较
+// 保持同一套语义：旧实现这里做 ToLower 归一，于是 "success" 与 "SUCCESS" 被当成同一
+// 结论、直接取首条去派发，而派发按原值严格比较——同 UUID 两条回包倒序后一条会交付、
+// 一条转人工（缺陷 N16）。大小写不一致本身就是上游事实冲突，必须待核而非择一。
+//
+// 重试链字段（批次号 / 尝试序号）同样是结果事实：同一 UUID 落在两个重试批次上说明上游
+// 对同一单给出了互相矛盾的重试记录，一并纳入指纹，不一致即冲突。
+//
+// 所有字段都按**原值**入指纹（连首尾空白也不吞）：只要判重比派发宽一点，就又会回到
+// "先到哪条决定结论"。例如判重喂 TrimSpace、派发用逐字比较时，"success" 与 "success "
+// 会被判成同一结论后取首条——正序交付、倒序转人工。判重只允许与派发严格同等或更严；
+// 空白 / 大小写这类上游脏值一律按冲突转人工待核，不择一。
+func resultSignature(r gptcontract.Result) string {
+	return strings.Join([]string{
+		r.Status,
+		fmt.Sprintf("%t", r.PaymentConfirmed),
+		r.VerificationState,
+		r.FailureReason,
+		r.OrderType,
+		r.PlanType,
+		r.CardKey,
+		r.Email,
+		r.RetryBatchNo,
+		strconv.Itoa(r.RetryAttempt),
+	}, "|")
+}
+
+// Settle 复核本地受理事实后把上游成功结果原子落账；重复回包幂等，不二次核销 / 交付。
+func (s *PollService) Settle(taskID uint, attempt uint64, result gptcontract.Result) error {
+	now := s.now().UTC()
+	task, err := s.store.GetTaskByID(taskID)
+	if err != nil {
+		return err
+	}
+	if task == nil {
+		return ErrPollNotReady
+	}
+	if uint64(task.AttemptNo) != attempt {
+		return ErrStaleAttempt
+	}
+	if task.Status != gptdomain.StatusProcessing && task.Status != gptdomain.StatusVerification {
+		return ErrPollNotReady
+	}
+	if task.FrozenReason != "" {
+		return ErrPollNotReady
+	}
+	if task.UpstreamUUID == nil ||
+		strings.TrimSpace(*task.UpstreamUUID) != strings.TrimSpace(result.UpstreamUUID) {
+		return ErrSettleEvidenceMismatch
+	}
+
+	// 持卡事实复核：预留卡与受理快照卡密钥必须一致；证据不足 / 不符转人工，不放卡。
+	card, err := s.cards.ReservedRechargeCard(task.ChildOrderID)
+	if err != nil {
+		// 卡被隔离不是"查不到卡"：它是待人工处置的事实，必须登记复核而不是
+		// 走普通查卡失败（否则隔离会被当成库存缺失反复重试，缺陷 N14）。
+		if errors.Is(err, gptcontract.ErrReservedCardQuarantined) {
+			s.alert("card_quarantined", task, gptcontract.SafeErrorDetail(err))
+			_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
+				"reserved_card_quarantined", gptcontract.EvidenceMerchantQuery, now)
+			return ErrSettleNoCard
+		}
+		s.alert("card_lookup_failed", task, gptcontract.SafeErrorDetail(err))
+		return err
+	}
+	if card.CardID == 0 {
+		// 无预留卡：登记人工复核原因，避免无意义重复轮询。
+		s.alert("settle_no_card", task, "reserved card missing")
+		_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
+			"reserved_card_missing", gptcontract.EvidenceMerchantQuery, now)
+		return ErrSettleNoCard
+	}
+	switch strings.TrimSpace(result.CardKey) {
+	case "":
+		// 回包缺卡密钥：证据不足，转人工核对，不按成功落账。
+		s.alert("card_key_missing", task, "result card key empty")
+		_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
+			"card_key_missing", gptcontract.EvidenceMerchantQuery, now)
+		return ErrSettleEvidenceMismatch
+	case card.CardKey:
+	default:
+		s.alert("card_key_mismatch", task, "result card key does not match reserved card")
+		_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
+			"card_key_mismatch", gptcontract.EvidenceMerchantQuery, now)
+		return ErrSettleEvidenceMismatch
+	}
+
+	// 归属复核：受理快照必须能证明"这次核销的卡、目标、套餐、代次"与受理事实一致。
+	// 任一不符 / 缺失即视为不可证明归属，冻结待核，不换卡、不自动重发（缺陷 15）。
+	if reason := settleAttributionGap(task, card, result); reason != "" {
+		s.alert("settle_attribution_mismatch", task, reason)
+		_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
+			reason, gptcontract.EvidenceMerchantQuery, now)
+		return ErrSettleEvidenceMismatch
+	}
+
+	ok, err := s.store.Settle(task.ID, task.Version, task.AttemptNo, result, now)
+	if err != nil {
+		if errors.Is(err, gptcontract.ErrSettleConflict) {
+			// 事务已整体回滚（卡未核销、无交付、父子单未推进）：按可重查的冲突上报。
+			s.alert("settle_conflict", task, gptcontract.SafeErrorDetail(err))
+			return ErrSettleConflict
+		}
+		s.alert("settle_failed", task, gptcontract.SafeErrorDetail(err))
+		return err
+	}
+	if !ok {
+		return ErrSettleConflict
+	}
+	return nil
+}
+
+// settleAttributionGap 复核上游成功结果与受理归属快照是否同源；返回空串表示可核销。
+// 快照缺失（历史任务 / 受理时未落证据）同样视为不可证明，转人工核对。
+func settleAttributionGap(task *gptdomain.Task, card gptcontract.ReservedCard, result gptcontract.Result) string {
+	switch {
+	case task.AttributedOrderType == "":
+		return "attribution_order_type_missing"
+	case task.AttributedPlanType == "":
+		return "attribution_plan_type_missing"
+	case task.AttributedCardDigest == "":
+		return "attribution_card_missing"
+	case task.AttributedEmailDigest == "":
+		return "attribution_email_missing"
+	case task.AttributedAttemptNo != task.AttemptNo:
+		return "attribution_stale_attempt"
+	}
+	if strings.ToLower(strings.TrimSpace(result.OrderType)) != task.AttributedOrderType {
+		return "result_order_type_mismatch"
+	}
+	if strings.ToLower(strings.TrimSpace(result.PlanType)) != task.AttributedPlanType {
+		return "result_plan_type_mismatch"
+	}
+	if gptcontract.EvidenceFingerprint(card.CardKey) != task.AttributedCardDigest {
+		return "attribution_card_changed"
+	}
+	if reported := gptcontract.EvidenceFingerprint(result.CardKey); reported != task.AttributedCardDigest {
+		return "result_card_mismatch"
+	}
+	if gptcontract.EvidenceFingerprint(result.Email) != task.AttributedEmailDigest {
+		return "result_email_mismatch"
+	}
+	return ""
+}
+
+// dispatch 按上游状态分流：可交付落账；待核验 / 失败 / 未知转人工；中间态继续轮询。
+// 状态分类口径以 contract/merchant.go 的 IsInProgress / NeedsManualReview 为准，
+// 应用层不另行罗列中间态状态串。
+func (s *PollService) dispatch(task *gptdomain.Task, result gptcontract.Result, now time.Time) error {
+	switch {
+	case result.IsDeliverable():
+		return s.Settle(task.ID, uint64(task.AttemptNo), result)
+
+	case result.Status == gptcontract.MerchantStatusSuccess:
+		// 成功但支付未确认：不得落账，转人工核实，不按失败退款或重复充值。
+		return s.markReview(task, "success_unconfirmed", result.UpstreamUUID, now)
+
+	case result.Status == gptcontract.MerchantStatusPendingVerification:
+		if result.VerificationState == verificationStateNeedsAttention ||
+			result.VerificationState == verificationStateFailed {
+			// 核验子状态已由上面的门槛收敛到受控集合（needs_attention / failed），
+			// 只有这两个值能进入冻结原因，因此此处拼接不引入上游自由文本（缺陷 N18）。
+			return s.markReview(task, "verification:"+result.VerificationState, result.UpstreamUUID, now)
+		}
+		// 仍在自动核验：processing → verification 停留，继续轮询。
+		if task.Status == gptdomain.StatusProcessing {
+			_, _ = s.store.Claim(task.ID, task.Version, gptdomain.StatusProcessing, gptdomain.StatusVerification, now)
+		}
+		return nil
+
+	case result.IsInProgress():
+		return nil
+
+	case result.NeedsManualReview():
+		// 未知状态与失败原因都是上游自由文本：只落受控码，原文不进事件 / 告警 / 冻结原因（缺陷 N18）。
+		reason := "unknown:" + gptcontract.UpstreamStatusToken(result.Status)
+		if result.Status == gptcontract.MerchantStatusFailed {
+			reason = "failed:" + gptcontract.UpstreamFailureReasonToken(result.FailureReason)
+		}
+		return s.markReview(task, reason, result.UpstreamUUID, now)
+
+	default:
+		return s.markReview(task, "unknown:"+gptcontract.UpstreamStatusToken(result.Status), result.UpstreamUUID, now)
+	}
+}
+
+// ErrRequeryNotAllowed 该任务没有可补查的原请求（未外发 / 无 UUID），只能走授权或回收流程。
+var ErrRequeryNotAllowed = errors.New("recharge requery not allowed")
+
+// Requery 后台人工补查：只查**原请求**（同一上游 UUID），只留证据，绝不落账（缺陷 22）。
+//
+// 转人工 / 冻结的任务此前完全查不了，拿不到"上游是否建单"的关键事实；这里放开
+// 只读补查，但不推进任何状态：成功结果不自动结算（人工复核仍需裁决），失败 / 未知
+// 结果只记证据。未外发（无上游 UUID）的任务一律拒绝——那种任务应走授权回收，
+// 补查无意义且会凭空造外呼。未证实未建单且未耗卡前，换号 / 退款 / 放卡仍由各自
+// 端口的前置条件拒绝，不靠这里放行。
+func (s *PollService) Requery(ctx context.Context, taskID uint, attempt uint64) (gptcontract.RequeryConclusion, error) {
+	now := s.now().UTC()
+	task, err := s.store.GetTaskByID(taskID)
+	if err != nil {
+		return gptcontract.RequeryConclusion{}, err
+	}
+	if task == nil {
+		return gptcontract.RequeryConclusion{}, ErrPollNotReady
+	}
+	if uint64(task.AttemptNo) != attempt {
+		return gptcontract.RequeryConclusion{}, ErrStaleAttempt
+	}
+	uuid := ""
+	if task.UpstreamUUID != nil {
+		uuid = strings.TrimSpace(*task.UpstreamUUID)
+	}
+	if uuid == "" {
+		// 冻结先赢（冲正 / 收款冲突 / 人工复核抢在受理回包之前）时，受理回执只能落成迟到
+		// 证据，任务上的 upstream_uuid 永远是空；这类任务此前直接判"无原请求"、彻底没有
+		// 只读核查入口（缺陷 N08）。按本代次找回证据里的原请求标识再补查，仍不落账。
+		late, err := s.store.LatestLateAccepted(task.ID, task.AttemptNo)
+		if err != nil {
+			return gptcontract.RequeryConclusion{}, ErrPollNotReady
+		}
+		if late == "" {
+			return gptcontract.RequeryConclusion{}, ErrRequeryNotAllowed
+		}
+		uuid = late
+	}
+	if task.Status != gptdomain.StatusProcessing && task.Status != gptdomain.StatusVerification &&
+		task.Status != gptdomain.StatusManualReview {
+		return gptcontract.RequeryConclusion{}, ErrPollNotReady
+	}
+	// 额度闸门与单笔查询同口径：缺失 / 不足一律不外呼。
+	if s.gate == nil {
+		return gptcontract.RequeryConclusion{}, ErrPollNotReady
+	}
+	slot, err := s.gate.TakeMerchantSlot(ctx, pollEgress(task))
+	if err != nil || !slot {
+		return gptcontract.RequeryConclusion{}, ErrRequeryNotAllowed
+	}
+	results, err := s.merchant.Query(ctx, []string{uuid})
+	if err != nil {
+		s.alert("requery_failed", task, gptcontract.SafeErrorDetail(err))
+		return gptcontract.RequeryConclusion{}, err
+	}
+	matched := make([]gptcontract.Result, 0, len(results))
+	for i := range results {
+		if strings.TrimSpace(results[i].UpstreamUUID) == uuid {
+			matched = append(matched, results[i])
+		}
+	}
+	conclusion := gptcontract.RequeryConclusion{
+		Outcome:   gptcontract.RequeryOutcomeNotFound,
+		AttemptNo: task.AttemptNo,
+		At:        now,
+	}
+	if len(matched) > 0 {
+		result, conflict := pickConsistentResult(matched)
+		if conflict {
+			conclusion.Outcome = gptcontract.RequeryOutcomeConflict
+			s.alert("requery_conflict", task, uuid)
+		} else {
+			conclusion.Status = gptcontract.UpstreamStatusToken(result.Status)
+			conclusion.Outcome = gptcontract.RequeryOutcomeUpstreamStatus
+			if result.IsDeliverable() {
+				// 明确标记"上游称成功但未落账"，供人工复核裁决。
+				conclusion.Outcome = gptcontract.RequeryOutcomeUpstreamSucceeded
+			}
+		}
+	}
+	detail := conclusion.Detail()
+	if err := s.store.RecordRequeryEvidence(task.ID, task.AttemptNo, detail, now); err != nil {
+		return gptcontract.RequeryConclusion{}, err
+	}
+	s.alert("manual_requery", task, detail)
+	return conclusion, nil
+}
+
+// LatestRequery 回读任务最近一次只读补查的脱敏结论（详情页刷新后仍要能看到）；
+// 没有留痕或留痕无法还原时 ok=false，前端不显示任何结论。
+func (s *PollService) LatestRequery(taskID uint) (gptcontract.RequeryConclusion, bool, error) {
+	event, err := s.store.LatestRequeryEvidence(taskID)
+	if err != nil || event == nil {
+		return gptcontract.RequeryConclusion{}, false, err
+	}
+	conclusion, ok := gptcontract.RequeryConclusionFromDetail(event.EvidenceRef, event.AttemptNo, event.At)
+	if !ok {
+		return gptcontract.RequeryConclusion{}, false, nil
+	}
+	return conclusion, true, nil
+}
+
+// RecordReview 登记后台人工复核结论；任务不存在、已终态或原因为空时拒绝。
+func (s *PollService) RecordReview(taskID uint, reason, evidenceRef, operator string) error {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return ErrReviewInvalid
+	}
+	task, err := s.store.GetTaskByID(taskID)
+	if err != nil {
+		return err
+	}
+	if task == nil {
+		return ErrReviewInvalid
+	}
+	if gptdomain.IsTerminalReview(task.Status) {
+		return ErrReviewInvalid
+	}
+	now := s.now().UTC()
+	ok, err := s.store.RecordAdminReview(taskID, reason, evidenceRef, operator, now)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrReviewInvalid
+	}
+	return nil
+}
+
+func (s *PollService) markReview(task *gptdomain.Task, reason, evidenceRef string, now time.Time) error {
+	ok, err := s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo, reason, evidenceRef, now)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrSettleConflict
+	}
+	return nil
+}
+
+// pollEgress 按商户归集查询额度出口；未绑定商户时归默认出口。
+func pollEgress(task *gptdomain.Task) string {
+	if task.MerchantID != nil {
+		return fmt.Sprintf("merchant-%d", *task.MerchantID)
+	}
+	return "merchant-default"
+}
+
+// alert 上报异常；批级异常（无具体任务，如未请求的 UUID）以 id=0 / attempt=0 上报，
+// 不静默丢弃。
+func (s *PollService) alert(kind string, task *gptdomain.Task, detail string) {
+	if s.alerts == nil {
+		return
+	}
+	id, attempt := uint(0), 0
+	if task != nil {
+		id, attempt = task.ID, task.AttemptNo
+	}
+	s.alerts.AlertRecharge(kind, id, attempt, detail)
+}

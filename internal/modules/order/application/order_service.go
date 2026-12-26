@@ -1,20 +1,27 @@
 package application
 
 import (
+	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
 	affiliatedomain "github.com/dujiao-next/internal/modules/affiliate/domain"
+	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	couponcontract "github.com/dujiao-next/internal/modules/coupon/contract"
 	coupondomain "github.com/dujiao-next/internal/modules/coupon/domain"
+	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	usercontract "github.com/dujiao-next/internal/modules/identity/user/contract"
 	memberlevelapp "github.com/dujiao-next/internal/modules/memberlevel/application"
 	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	orderriskcontract "github.com/dujiao-next/internal/modules/orderrisk/contract"
+	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	promotioncontract "github.com/dujiao-next/internal/modules/promotion/contract"
 	resellercontract "github.com/dujiao-next/internal/modules/reseller/contract"
 	settingsapp "github.com/dujiao-next/internal/modules/settings/application"
@@ -51,7 +58,10 @@ type OrderService struct {
 	resellerAccounting      resellerAccountingTransactions
 	riskControlSvc          orderriskcontract.Controller
 	productMappingService   upstreamStockEnsurer
+	rechargeProductID       uint
 	expireMinutes           int
+	rechargeExpiryChecker   RechargeExpiryChecker
+	rechargeCollectability  RechargeCollectability
 }
 
 type OrderMemberLevelService interface {
@@ -83,6 +93,22 @@ type upstreamStockEnsurer interface {
 	EnsureUpstreamStockForOrder(localSKUID uint, quantity int) error
 }
 
+// RechargeExpiryChecker 充值单超时关单前的网关查证端口（写事务外调用）。
+// 返回 true 表示已核实到账并完成归属，调用方不得再关单。
+type RechargeExpiryChecker interface {
+	RecheckRechargeOrderPending(ctx context.Context, orderID uint) (bool, error)
+}
+
+// RechargeCollectability 是"按当前配置这笔金额现在能不能收到钱"的窄端口，由支付侧实现
+// （渠道启用、版本/商户/网关齐备、无费率与换算、CNY）。目录与下单必须与发起支付同口径，
+// 否则会"标可售、能下单、付款才拒"（缺陷 N20）。
+// 限额只能按真实订单金额判，而真实金额要到事务内锁后才有，渠道配置又只能在事务外读
+// （单连接池下事务内跨连接读会自锁），因此这里取"上下限快照"，事务内用支付侧的同一个
+// 纯规则函数（paymentcontract.ValidateAmountWithinLimits）复核最终价。
+type RechargeCollectability interface {
+	RechargeAmountLimits() (minAmount decimal.Decimal, maxAmount decimal.Decimal, err error)
+}
+
 // OrderServiceOptions 订单服务构造参数
 type OrderServiceOptions struct {
 	OrderStore              ordercontract.Store
@@ -102,6 +128,7 @@ type OrderServiceOptions struct {
 	ResellerAccounting      resellerAccountingTransactions
 	RiskControlService      orderriskcontract.Controller
 	ProductMappingService   upstreamStockEnsurer
+	RechargeProductID       uint
 	ExpireMinutes           int
 }
 
@@ -112,6 +139,31 @@ func (s *OrderService) SetProductMappingService(svc upstreamStockEnsurer) {
 		return
 	}
 	s.productMappingService = svc
+}
+
+// SetRechargeCollectability 注入充值收款资格判定；与发起支付共用同一实现。
+func (s *OrderService) SetRechargeCollectability(gate RechargeCollectability) {
+	if s == nil {
+		return
+	}
+	s.rechargeCollectability = gate
+}
+
+// SetRechargeExpiryChecker 注入充值单关单前的网关查证端口。
+func (s *OrderService) SetRechargeExpiryChecker(svc RechargeExpiryChecker) {
+	if s == nil {
+		return
+	}
+	s.rechargeExpiryChecker = svc
+}
+
+// RechargeProductID 返回装配注入的充值专用商品 ID；0 表示未配置。
+// 供装配层与集成测试核对容器是否已把配置中的商品 ID 注入下单链路。
+func (s *OrderService) RechargeProductID() uint {
+	if s == nil {
+		return 0
+	}
+	return s.rechargeProductID
 }
 
 // NewOrderService 创建订单服务
@@ -134,6 +186,7 @@ func NewOrderService(opts OrderServiceOptions) *OrderService {
 		resellerAccounting:      opts.ResellerAccounting,
 		riskControlSvc:          opts.RiskControlService,
 		productMappingService:   opts.ProductMappingService,
+		rechargeProductID:       opts.RechargeProductID,
 		expireMinutes:           opts.ExpireMinutes,
 	}
 }
@@ -269,6 +322,416 @@ func (s *OrderService) CreateGuestOrder(input CreateGuestOrderInput) (*orderdoma
 		IsGuest:             true,
 		ManualFormData:      input.ManualFormData,
 	})
+}
+
+// rechargeSecretsTx 是订单事务工作单元暴露充值卡密仓储的窄端口。
+type rechargeSecretsTx interface {
+	RechargeSecrets() cardsecretcontract.RechargeRepository
+}
+
+// CreateRechargeOrder 专用充值下单：固定一父一子、一 SKU、数量 1。
+// 父子订单与订单项用途均为 gpt_recharge；失败整体回滚，含已预占的内部卡。
+func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*orderdomain.Order, error) {
+	if s.queueClient == nil || !s.queueClient.Enabled() {
+		return nil, ErrQueueUnavailable
+	}
+	if s.rechargeProductID == 0 {
+		return nil, ErrRechargeProductNotConfigured
+	}
+
+	req, err := gptapplication.Prepare(input)
+	if err != nil {
+		if errors.Is(err, gptapplication.ErrCheckoutSKUUnsupported) {
+			return nil, ErrRechargeSKUUnsupported
+		}
+		return nil, ErrRechargeCheckoutInvalid
+	}
+
+	riskParams := orderCreateParams{
+		UserID:  0,
+		IsGuest: true,
+		Items:   []CreateOrderItem{{ProductID: s.rechargeProductID, Quantity: 1}},
+		// 客户端 IP 由传输层按可信代理链解析后传入：风控与支付都读它，缺失即空值。
+		ClientIP: strings.TrimSpace(input.ClientIP),
+	}
+	if err := s.checkOrderRisk(&riskParams, true); err != nil {
+		return nil, err
+	}
+
+	expireMinutes := s.resolveExpireMinutes()
+	if riskParams.RiskPaymentExpireMinutes > 0 {
+		expireMinutes = riskParams.RiskPaymentExpireMinutes
+	}
+	now := time.Now()
+	expiresAt := now.Add(time.Duration(expireMinutes) * time.Minute)
+	// 站点币种属于全局设置，必须在事务外解析，事务内不访问全局连接。
+	currency := resolveSiteCurrency(s.settingService)
+	// 收款资格与目录、发起支付同口径（缺陷 N20）：站点币种必须是 CNY（收款路径固定
+	// CNY，改币种后展示价与实收价不一致），且按当前支付渠道配置确实收得到钱。
+	// 资格判定读的是支付渠道与全局设置，必须在事务外完成（事务只持有唯一连接，
+	// 事务内跨连接读会锁等待）；静态资格是开售前的软闸门，金额是否在限额内则由事务内
+	// 锁后最终价复核，库存仍由事务内重查裁决。
+	if !strings.EqualFold(strings.TrimSpace(currency), constants.SiteCurrencyDefault) {
+		logger.Warnw("recharge_order_currency_unsupported", "currency", currency)
+		return nil, ErrRechargeUnavailable
+	}
+	if s.rechargeCollectability == nil {
+		// 收款链路未装配：宁可停卖，也不留下"占卡成功、付款必败"的订单。
+		return nil, ErrRechargeUnavailable
+	}
+	// 静态资格与渠道金额上下限一起在事务外取（都读渠道配置）；快照只用于事务内复核，
+	// 事务内绝不再读渠道（单连接池下跨连接读会自锁）。
+	channelMinAmount, channelMaxAmount, collectErr := s.rechargeCollectability.RechargeAmountLimits()
+	if collectErr != nil {
+		logger.Warnw("recharge_order_not_collectable", "error", collectErr)
+		return nil, ErrRechargeUnavailable
+	}
+
+	var parent *orderdomain.Order
+	replay := false
+
+	err = s.orderStore.WithinTransaction(func(tx ordercontract.Transaction) error {
+		rechargePort, ok := any(tx).(gptcontract.RechargeTx)
+		if !ok {
+			return ErrRechargeTxAdapterMissing
+		}
+		rechargeStore := rechargePort.Recharge()
+		secretsPort, ok := any(tx).(rechargeSecretsTx)
+		if !ok {
+			return ErrRechargeTxAdapterMissing
+		}
+		rechargeSecrets := secretsPort.RechargeSecrets()
+
+		// 1) 先统一套餐身份：编码与数值 ID 两条入口都收敛到同一 SKU，且只认白名单编码；
+		// 未付占位摘要按归一化编码计算，与付款侧口径一致（都做 upper+trim），避免身份
+		// 未定时用空编码算槽（缺陷 23）。
+		sku, err := resolveRechargeSKU(tx, s.rechargeProductID, req)
+		if err != nil {
+			return err
+		}
+		// 1b) 与内部卡首批入库、套餐改绑按同一顺序（product → SKU）加行锁后重读：
+		// 锁外解析到的编码 / 价格 / 启用状态可能已被并发改绑改掉，旧请求不能按旧价
+		// 或旧编码占卡落单（缺陷 N13）。锁序与 cardsecret gormstore.LockProductSKUs、
+		// product SKUStore.LockProductSKUs 完全一致，三处不得单独改动。
+		locker, ok := tx.CardSecrets().(cardsecretcontract.SKUBindingLocker)
+		if !ok {
+			return ErrRechargeTxAdapterMissing
+		}
+		lockedProduct, lockedSKUs, lockErr := locker.LockProductSKUs(s.rechargeProductID)
+		if lockErr != nil {
+			return lockErr
+		}
+		if lockedProduct.ID != s.rechargeProductID ||
+			strings.TrimSpace(lockedProduct.FulfillmentType) != constants.FulfillmentTypeGPTRecharge ||
+			!lockedProduct.IsActive {
+			return ErrProductNotAvailable
+		}
+		var fresh *productdomain.ProductSKU
+		for i := range lockedSKUs {
+			if lockedSKUs[i].ID == sku.ID {
+				fresh = &lockedSKUs[i]
+				break
+			}
+		}
+		if fresh == nil || fresh.ProductID != s.rechargeProductID || !fresh.IsActive {
+			return ErrProductSKUInvalid
+		}
+		// 编码入口：锁内编码必须仍是玩家请求的那个套餐，改绑后不得把旧意图落成新套餐。
+		if strings.TrimSpace(req.SKU) != "" &&
+			!strings.EqualFold(strings.TrimSpace(fresh.SKUCode), strings.TrimSpace(req.SKU)) {
+			return ErrProductSKUInvalid
+		}
+		sku = fresh
+		skuCode, ok := gptcontract.NormalizeSKUCode(sku.SKUCode)
+		if !ok {
+			return ErrRechargeSKUUnsupported
+		}
+		req.PendingSlot = gptcontract.PendingSlotDigest(req.SiteID, req.BrowserDigest, skuCode)
+
+		// 2) 幂等回放：同请求键独立比对持有人（联系方式索引）与不可变意图（套餐身份、
+		// 数量、用途），不依赖付款后即被清空的占位摘要；终态任务拒绝回放且绝不开新单。
+		taskByKey, err := rechargeStore.GetTaskByRequestKey(req.SiteID, req.RequestKey)
+		if err != nil {
+			return err
+		}
+		if taskByKey != nil {
+			replayOrder, err := s.verifyRechargeReplay(tx, rechargeStore, taskByKey, req, sku)
+			if err != nil {
+				return err
+			}
+			if replayOrder != nil {
+				parent = replayOrder
+				replay = true
+				return nil
+			}
+			return ErrRechargeCheckoutInvalid
+		}
+
+		// 3) 占位：同站点/浏览器/套餐只允许一张未付单。
+		taskBySlot, err := rechargeStore.GetTaskByPendingSlot(req.SiteID, req.PendingSlot)
+		if err != nil {
+			return err
+		}
+		if taskBySlot != nil && taskBySlot.RequestKey != req.RequestKey {
+			return ErrRechargeSlotConflict
+		}
+
+		// 4) 事务内重读商品做最终可售判定；锁外读取不用于决策。
+		product, err := tx.Products().GetByID(strconv.FormatUint(uint64(s.rechargeProductID), 10))
+		if err != nil {
+			return err
+		}
+		if product == nil || !product.IsActive ||
+			strings.TrimSpace(product.FulfillmentType) != constants.FulfillmentTypeGPTRecharge {
+			return ErrProductNotAvailable
+		}
+
+		if sku == nil || !sku.IsActive || sku.ProductID != product.ID {
+			return ErrProductSKUInvalid
+		}
+		unitPrice := sku.PriceAmount.Decimal.Round(2)
+		if unitPrice.LessThanOrEqual(decimal.Zero) {
+			return ErrProductPriceInvalid
+		}
+
+		// 5) 风控待支付闸门（事务内序列化）。
+		if s.riskControlSvc != nil {
+			riskParams.Items[0].SKUID = sku.ID
+			if err := s.riskControlSvc.CheckPendingOrderAllowed(buildRiskCheckInput(riskParams, false), riskParams.RiskCheckResult, tx.Orders()); err != nil {
+				return err
+			}
+		}
+
+		total := unitPrice.Mul(decimal.NewFromInt(1)).Round(2)
+		// 限额按事务内锁后确定的最终价判（缺陷 N20 残留）：事务外只按零值判静态资格，
+		// 等于跳过限额，旧页面趁改价/调额窗口仍能占卡落单，买家付款时才被拦下。这里复用
+		// 支付侧的同一规则函数，失败整体回滚，不留父子单也不留占位。
+		if err := paymentcontract.ValidateAmountWithinLimits(total, channelMinAmount, channelMaxAmount); err != nil {
+			logger.Warnw("recharge_order_amount_outside_channel_limits", "amount", total.String(),
+				"min_amount", channelMinAmount.String(), "max_amount", channelMaxAmount.String(), "error", err)
+			return ErrRechargeUnavailable
+		}
+
+		parentOrder := &orderdomain.Order{
+			OrderNo:          generateOrderNo(),
+			UserID:           0,
+			Status:           constants.OrderStatusPendingPayment,
+			Currency:         currency,
+			OriginalAmount:   money.FromDecimal(total),
+			TotalAmount:      money.FromDecimal(total),
+			WalletPaidAmount: money.FromDecimal(decimal.Zero),
+			OnlinePaidAmount: money.FromDecimal(total),
+			RefundedAmount:   money.FromDecimal(decimal.Zero),
+			BizType:          constants.FulfillmentTypeGPTRecharge,
+			ExpiresAt:        &expiresAt,
+			ClientIP:         strings.TrimSpace(riskParams.ClientIP),
+			RiskIP:           riskParams.RiskIP,
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		}
+		if err := tx.Orders().Create(parentOrder, nil); err != nil {
+			return err
+		}
+
+		childOrder := &orderdomain.Order{
+			OrderNo:          buildChildOrderNo(parentOrder.OrderNo, 1),
+			ParentID:         &parentOrder.ID,
+			UserID:           0,
+			Status:           constants.OrderStatusPendingPayment,
+			Currency:         currency,
+			OriginalAmount:   money.FromDecimal(total),
+			TotalAmount:      money.FromDecimal(total),
+			WalletPaidAmount: money.FromDecimal(decimal.Zero),
+			OnlinePaidAmount: money.FromDecimal(total),
+			RefundedAmount:   money.FromDecimal(decimal.Zero),
+			BizType:          constants.FulfillmentTypeGPTRecharge,
+			ExpiresAt:        &expiresAt,
+			ClientIP:         parentOrder.ClientIP,
+			RiskIP:           parentOrder.RiskIP,
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		}
+		item := orderdomain.OrderItem{
+			ProductID:          product.ID,
+			SKUID:              sku.ID,
+			TitleJSON:          product.TitleJSON,
+			SKUSnapshotJSON:    jsonmap.JSON{"sku_id": sku.ID, "sku_code": sku.SKUCode, "spec_values": sku.SpecValuesJSON},
+			Tags:               product.Tags,
+			OriginalUnitPrice:  money.FromDecimal(unitPrice),
+			UnitPrice:          money.FromDecimal(unitPrice),
+			CostPrice:          sku.CostPriceAmount,
+			Quantity:           1,
+			OriginalTotalPrice: money.FromDecimal(total),
+			TotalPrice:         money.FromDecimal(total),
+			FulfillmentType:    constants.FulfillmentTypeGPTRecharge,
+			InstructionsJSON:   product.InstructionsJSON,
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		}
+		if err := tx.Orders().Create(childOrder, []orderdomain.OrderItem{item}); err != nil {
+			return err
+		}
+
+		// 5) 预占首张内部卡；无库存整体回滚。
+		cardID, err := rechargeSecrets.ReserveRecharge(sku.ID, childOrder.ID, now)
+		if err != nil {
+			return err
+		}
+		if cardID == 0 {
+			return ErrCardSecretInsufficient
+		}
+
+		// 6) 落库待付款任务。浏览器摘要绑定本设备；联系方式由充值仓储加密落库。
+		task := &gptdomain.Task{
+			TenantID:      req.SiteID,
+			ParentOrderID: &parentOrder.ID,
+			ChildOrderID:  childOrder.ID,
+			RequestKey:    req.RequestKey,
+			Status:        gptdomain.StatusPendingPayment,
+			PendingSlot:   &req.PendingSlot,
+			BrowserDigest: req.BrowserDigest,
+			Contact:       req.Contact,
+			AttemptNo:     0,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}
+		if err := rechargeStore.CreateTask(task); err != nil {
+			// 并发竞争撞请求键/占位唯一索引：类型化为占位冲突，由上层按冲突或幂等回放处理。
+			if errors.Is(err, gptcontract.ErrSlotConflict) {
+				return ErrRechargeSlotConflict
+			}
+			return err
+		}
+		parent = parentOrder
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if !replay {
+		if err := s.queueClient.EnqueueTimeoutCancel(parent.ID, time.Duration(expireMinutes)*time.Minute); err != nil {
+			// 入队失败会留下孤儿订单与预留卡：复用专用关单路径补偿（释放确切卡、清占位、
+			// 关任务、父子单 canceled），避免卡长期泄漏；补偿失败仅记录日志，上层按队列不可用返回。
+			logger.Errorw("recharge_order_enqueue_timeout_cancel_failed",
+				"order_id", parent.ID,
+				"error", err,
+			)
+			if full, fetchErr := s.orderStore.GetByID(parent.ID); fetchErr == nil && full != nil {
+				if cancelErr := s.cancelOrderWithChildren(full, false); cancelErr != nil {
+					logger.Errorw("recharge_order_timeout_rollback_cancel_failed",
+						"order_id", parent.ID,
+						"error", cancelErr,
+					)
+				}
+			}
+			return nil, ErrQueueUnavailable
+		}
+	}
+	return s.orderStore.GetByID(parent.ID)
+}
+
+// verifyRechargeReplay 复核同键在途任务对应的原单是否仍可返回。
+// 身份判定只用不可变事实：站点（调用方已按站点 + 请求键取到任务）、持有人（联系方式
+// 索引 + 下单时的浏览器凭证摘要）与意图（解析后的 SKU、数量、用途）。占位摘要只用于
+// 未付单互斥、付款即被清空，不能当身份证据；终态、用途不一致或内容不符一律拒绝，
+// 且绝不另开新单（缺陷 23）。
+func (s *OrderService) verifyRechargeReplay(tx ordercontract.Transaction, rechargeStore gptcontract.Store, task *gptdomain.Task, req gptapplication.CheckoutRequest, sku *productdomain.ProductSKU) (*orderdomain.Order, error) {
+	if task == nil {
+		return nil, nil
+	}
+	if task.Status != gptdomain.StatusPendingPayment && task.Status != gptdomain.StatusAwaitingAuth && task.Status != gptdomain.StatusQueued {
+		return nil, ErrRechargeCheckoutInvalid
+	}
+	if task.ParentOrderID == nil || task.ChildOrderID == 0 {
+		return nil, ErrRechargeTaskMissing
+	}
+	if task.TenantID != req.SiteID {
+		return nil, ErrRechargeCheckoutInvalid
+	}
+	// 浏览器凭证也必须同一：请求键只在原始设备上有意义，换个浏览器不构成"重试"。
+	if task.BrowserDigest == "" || task.BrowserDigest != req.BrowserDigest {
+		return nil, ErrRechargeCheckoutInvalid
+	}
+	// 持有人必须逐字同一：同键换联系方式是另一次购买意图，不能把原单交给另一个联系方式。
+	contactIndex, err := rechargeStore.ContactIndex(req.Contact)
+	if err != nil {
+		return nil, err
+	}
+	if task.ContactIndex == "" || task.ContactIndex != contactIndex {
+		return nil, ErrRechargeCheckoutInvalid
+	}
+	if sku == nil {
+		return nil, ErrRechargeCheckoutInvalid
+	}
+	orderStore := tx.Orders()
+	order, err := orderStore.GetByID(*task.ParentOrderID)
+	if err != nil {
+		return nil, err
+	}
+	if order == nil || order.Status != constants.OrderStatusPendingPayment {
+		return nil, ErrRechargeCheckoutInvalid
+	}
+	if order.BizType != constants.FulfillmentTypeGPTRecharge {
+		return nil, ErrRechargeFrozen
+	}
+	child, err := orderStore.GetByID(task.ChildOrderID)
+	if err != nil {
+		return nil, err
+	}
+	if child == nil || child.ParentID == nil || *child.ParentID != order.ID {
+		return nil, ErrRechargeFrozen
+	}
+	if child.BizType != constants.FulfillmentTypeGPTRecharge {
+		return nil, ErrRechargeFrozen
+	}
+	items, err := orderStore.ListItemsByOrderID(child.ID)
+	if err != nil {
+		return nil, err
+	}
+	// 意图必须逐项同一：单品、本商户充值商品、解析后的同一 SKU、数量 1、用途一致。
+	if len(items) != 1 || items[0].ProductID != s.rechargeProductID || items[0].SKUID != sku.ID || items[0].Quantity != 1 {
+		return nil, ErrRechargeCheckoutInvalid
+	}
+	if items[0].FulfillmentType != constants.FulfillmentTypeGPTRecharge {
+		return nil, ErrRechargeFrozen
+	}
+	return order, nil
+}
+
+// resolveRechargeSKU 在事务内把套餐身份统一收敛到一个 SKU：编码入参按本商户商品下的
+// 编码查；数值 ID 入参按 ID 查后必须属于本商户充值商品。编码白名单由调用方对解析结果
+// 统一校验一次，确保两条入口走同一判定。回放比对、占位摘要与落单都只认这一个结果，
+// 保证"按编码"与"按 ID"是同一身份（缺陷 23）。
+// 可售性（商品启用、SKU 启用、价格）由调用方在回放之后单独判定：历史单的套餐下架
+// 不能让买家的重试变成"内容不符"。
+func resolveRechargeSKU(tx ordercontract.Transaction, productID uint, req gptapplication.CheckoutRequest) (*productdomain.ProductSKU, error) {
+	switch {
+	case req.SKU != "":
+		sku, err := tx.ProductSKUs().GetByProductAndCode(productID, req.SKU)
+		if err != nil {
+			return nil, err
+		}
+		if sku == nil || sku.ProductID != productID {
+			return nil, ErrProductSKUInvalid
+		}
+		return sku, nil
+	case req.SKUID != "":
+		skuID, err := strconv.ParseUint(req.SKUID, 10, 64)
+		if err != nil || skuID == 0 {
+			return nil, ErrRechargeSKUUnsupported
+		}
+		sku, err := tx.ProductSKUs().GetByID(uint(skuID))
+		if err != nil {
+			return nil, err
+		}
+		if sku == nil || sku.ProductID != productID {
+			return nil, ErrProductSKUInvalid
+		}
+		return sku, nil
+	default:
+		return nil, ErrRechargeCheckoutInvalid
+	}
 }
 
 type orderCreateParams struct {

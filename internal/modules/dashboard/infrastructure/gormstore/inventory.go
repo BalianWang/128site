@@ -115,7 +115,7 @@ func (r *Store) GetStockStats(lowStockThreshold int64) (dashboard.StockStatsRow,
 	var rows []countRow
 	query := r.db.Model(&cardsecretdomain.Secret{}).
 		Select("product_id, sku_id, COUNT(*) as total").
-		Where("product_id IN ? AND status = ? AND deleted_at IS NULL", autoProductIDs, cardsecretdomain.StatusAvailable)
+		Where("product_id IN ? AND status = ? AND deleted_at IS NULL AND (purpose = '' OR purpose IS NULL)", autoProductIDs, cardsecretdomain.StatusAvailable)
 	if len(allActiveSKUIDs) > 0 {
 		query = query.Where("sku_id = 0 OR sku_id IN ?", allActiveSKUIDs)
 	} else {
@@ -209,7 +209,7 @@ func (r *Store) GetInventoryAlertItems(lowStockThreshold int64) ([]dashboard.Inv
 		rows := make([]countRow, 0)
 		if err := r.db.Model(&cardsecretdomain.Secret{}).
 			Select("product_id, sku_id, COUNT(*) as total").
-			Where("product_id IN ? AND status = ? AND deleted_at IS NULL", autoProductIDs, cardsecretdomain.StatusAvailable).
+			Where("product_id IN ? AND status = ? AND deleted_at IS NULL AND (purpose = '' OR purpose IS NULL)", autoProductIDs, cardsecretdomain.StatusAvailable).
 			Group("product_id, sku_id").
 			Scan(&rows).Error; err != nil {
 			return nil, err

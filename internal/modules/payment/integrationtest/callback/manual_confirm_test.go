@@ -216,6 +216,18 @@ func TestManualConfirmPaymentRecoversPendingOrder(t *testing.T) {
 	}
 }
 
+func TestManualConfirmPaymentRejectsGptRechargeOrder(t *testing.T) {
+	fixture := newManualConfirmFixture(t, constants.OrderStatusPendingPayment, 1)
+	fixture.order.BizType = constants.FulfillmentTypeGPTRecharge
+	if err := fixture.db.Save(fixture.order).Error; err != nil {
+		t.Fatalf("persist recharge biz type failed: %v", err)
+	}
+
+	if _, err := fixture.confirm(); !errors.Is(err, paymentapp.ErrPaymentInvalid) {
+		t.Fatalf("err = %v, want ErrPaymentInvalid", err)
+	}
+}
+
 func TestManualConfirmPaymentReopensCanceledOrderAndReservesSecrets(t *testing.T) {
 	fixture := newManualConfirmFixture(t, constants.OrderStatusCanceled, 2)
 	fixture.seedAvailableSecrets(t, 3)

@@ -24,6 +24,7 @@ import (
 	userstore "github.com/dujiao-next/internal/modules/identity/user/infrastructure/gormstore"
 	memberlevelgormstore "github.com/dujiao-next/internal/modules/memberlevel/infrastructure/gormstore"
 	notificationgormstore "github.com/dujiao-next/internal/modules/notification/infrastructure/gormstore"
+	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
 	ordergormstore "github.com/dujiao-next/internal/modules/order/infrastructure/gormstore"
 	paymentgormstore "github.com/dujiao-next/internal/modules/payment/infrastructure/gormstore"
 	procurementgormstore "github.com/dujiao-next/internal/modules/procurement/infrastructure/gormstore"
@@ -35,6 +36,8 @@ import (
 	broadcaststore "github.com/dujiao-next/internal/modules/telegram/broadcast/infrastructure/gormstore"
 	walletgormstore "github.com/dujiao-next/internal/modules/wallet/infrastructure/gormstore"
 	"github.com/dujiao-next/internal/platform/database/gormdb"
+
+	"gorm.io/gorm"
 )
 
 func (c *Container) initRepositories() error {
@@ -48,6 +51,15 @@ func (c *Container) initRepositories() error {
 	if _, err := orderStore.BackfillGuestCredentialHashes(); err != nil {
 		return fmt.Errorf("backfill guest order credentials: %w", err)
 	}
+	// 订单事务内创建充值任务时改用充值密钥，与读取侧（找回/后台解密）保持一致（缺陷 09）。
+	if factory := c.RechargeTxStoreFactory(); factory != nil {
+		orderStore = orderStore.WithRechargeTxStore(factory)
+	}
+	// 退款事务内读收款行绑定的支付快照必须复用同一事务连接：全局支付仓储会向连接池
+	// 再要一条连接，单连接池下与事务互相等死（缺陷 N15 / R03）。
+	orderStore = orderStore.WithPaymentTxStore(func(tx *gorm.DB) ordercontract.PaymentReader {
+		return paymentgormstore.New(tx, c.Config.App.SecretKey)
+	})
 	c.OrderStore = orderStore
 	c.PaymentStore = paymentgormstore.New(db, c.Config.App.SecretKey)
 	c.PaymentChannelStore = paymentgormstore.NewChannelStore(db)

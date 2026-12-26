@@ -7,6 +7,7 @@ import (
 
 	paymentgormstore "github.com/dujiao-next/internal/modules/payment/infrastructure/gormstore"
 
+	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	cardsecretgormstore "github.com/dujiao-next/internal/modules/cardsecret/infrastructure/gormstore"
 	memberleveldomain "github.com/dujiao-next/internal/modules/memberlevel/domain"
 
@@ -188,6 +189,74 @@ func TestProductServiceDeleteCascade(t *testing.T) {
 	if err := db.Where("id = ? AND deleted_at IS NOT NULL", product.ID).First(&deletedProduct).Error; err != nil {
 		t.Fatalf("expected soft-deleted product row to remain persisted: %v", err)
 	}
+}
+
+func TestProductServiceDeleteRejectedWhenRechargeSecretsExist(t *testing.T) {
+	svc, db := newProductServiceForTest(t)
+
+	product := productdomain.Product{
+		CategoryID:      0,
+		Slug:            "recharge-product-protected",
+		TitleJSON:       jsonmap.JSON{"zh-CN": "充值商品"},
+		PriceAmount:     money.FromDecimal(decimal.NewFromInt(100)),
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		IsActive:        true,
+	}
+	if err := db.Create(&product).Error; err != nil {
+		t.Fatalf("create recharge product failed: %v", err)
+	}
+	sku := productdomain.ProductSKU{
+		ProductID:   product.ID,
+		SKUCode:     "PLUS",
+		PriceAmount: money.FromDecimal(decimal.NewFromInt(100)),
+		IsActive:    true,
+	}
+	if err := db.Create(&sku).Error; err != nil {
+		t.Fatalf("create recharge sku failed: %v", err)
+	}
+	batch := cardsecretdomain.Batch{
+		ProductID:  product.ID,
+		SKUID:      sku.ID,
+		BatchNo:    "RECHARGE-PROTECTED",
+		Source:     constants.CardSecretSourceManual,
+		Purpose:    cardsecretdomain.PurposeRecharge,
+		TotalCount: 1,
+	}
+	if err := db.Create(&batch).Error; err != nil {
+		t.Fatalf("create recharge batch failed: %v", err)
+	}
+	fingerprint := "fp-recharge-protected-0001"
+	keyVersion := "v1"
+	secret := cardsecretdomain.Secret{
+		ProductID:   product.ID,
+		SKUID:       sku.ID,
+		BatchID:     &batch.ID,
+		Secret:      "ciphertext-recharge-protected",
+		Status:      cardsecretdomain.StatusAvailable,
+		Purpose:     cardsecretdomain.PurposeRecharge,
+		Fingerprint: &fingerprint,
+		KeyVersion:  &keyVersion,
+	}
+	if err := db.Create(&secret).Error; err != nil {
+		t.Fatalf("create recharge secret failed: %v", err)
+	}
+
+	err := svc.Admin.Delete(strconv.FormatUint(uint64(product.ID), 10))
+	if !errors.Is(err, productcontract.ErrProductHasRechargeSecrets) {
+		t.Fatalf("delete recharge product must be rejected, got %v", err)
+	}
+
+	assertNotSoftDeleted := func(model interface{}, id uint, label string) {
+		var count int64
+		db.Model(model).Where("id = ? AND deleted_at IS NULL", id).Count(&count)
+		if count != 1 {
+			t.Errorf("%s must be retained, count=%d", label, count)
+		}
+	}
+	assertNotSoftDeleted(&productdomain.Product{}, product.ID, "product")
+	assertNotSoftDeleted(&productdomain.ProductSKU{}, sku.ID, "sku")
+	assertNotSoftDeleted(&cardsecretdomain.Batch{}, batch.ID, "recharge batch")
+	assertNotSoftDeleted(&cardsecretdomain.Secret{}, secret.ID, "recharge secret")
 }
 
 func TestProductServiceDeleteRollsBackCascadeWhenProductDeleteFails(t *testing.T) {

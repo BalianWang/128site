@@ -46,12 +46,23 @@ const (
 	epayDevicePC  = "pc"
 
 	epayHeaderAcceptLanguage = "zh-CN,zh;q=0.9,en;q=0.8"
+
+	// 建单响应的文档化成功值：v1 通用易支付为 code=1，v2 为 code=0。
+	epayCreateSuccessV1 = 1.0
+	epayCreateSuccessV2 = 0.0
+	// epayCreateFailureCode 是 ZPay 文档（docs/zpay开发文档.html 第 331 行）给出的失败码：
+	// {"code":"error","msg":"具体的错误信息"}——注意它是**字符串**，不是数字。
+	epayCreateFailureCode = "error"
 )
 
 var (
-	ErrConfigInvalid     = errors.New("epay config invalid")
-	ErrRequestFailed     = errors.New("epay request failed")
-	ErrResponseInvalid   = errors.New("epay response invalid")
+	ErrConfigInvalid   = errors.New("epay config invalid")
+	ErrRequestFailed   = errors.New("epay request failed")
+	ErrResponseInvalid = errors.New("epay response invalid")
+	// ErrGatewayRejected 网关成功解析后明确拒单（失败码且没有回单号）：契约上这次
+	// 请求没有建单，调用方可以安全地结束这次尝试让买家重试；与 ErrResponseInvalid
+	// （解析不了 / 回执自相矛盾，结果不明）严格分开，避免把"可能已建单"当失败重开。
+	ErrGatewayRejected   = errors.New("epay rejected the request")
 	ErrChannelTypeNotOK  = errors.New("epay channel type invalid")
 	ErrSignatureGenerate = errors.New("epay signature generate failed")
 	ErrSignatureInvalid  = errors.New("epay signature invalid")
@@ -73,6 +84,9 @@ type Config struct {
 	Method       string `json:"method"`              // 支付方式（v2 method）
 	Device       string `json:"device"`              // 设备类型（v1 device）
 	CheckPayerIP bool   `json:"check_payer_ip"`      // 异步通知成功时是否主动查单校验支付IP与下单IP一致
+	// HTTPClient 为可选自定义 HTTP 客户端；JSON 配置解析时为空，走默认严格客户端。
+	// 仅测试装配可程序化注入，生产配置不接受、也不序列化此字段。
+	HTTPClient *http.Client `json:"-"`
 }
 
 // QueryInput 易支付订单查询输入
@@ -83,10 +97,13 @@ type QueryInput struct {
 
 // QueryResult 易支付订单查询结果
 type QueryResult struct {
-	TradeNo  string
-	Status   int
-	Money    string
-	ClientIP string
+	TradeNo     string
+	Status      int
+	Money       string
+	ClientIP    string
+	MerchantID  string
+	OutTradeNo  string
+	ChannelType string
 }
 
 // CreateInput 易支付下单输入
@@ -231,6 +248,88 @@ func (c *Config) Normalize() {
 	c.ExchangeRateConfig.NormalizeExchangeRate()
 }
 
+// classifyCreateResponse 是建单响应的**唯一**分类点（缺陷 N19 / S03）。它把响应收成三种
+// 结论，而不是让每个调用点自己比 code：
+//
+//   - 成功值（v1: code=1，v2: code=0，接受数字或数字字符串）；
+//   - 文档化失败标记（同版本下的其它数字、或字符串 "error"）——但**只有当响应既没有回单号、
+//     也没有任何支付凭据**（payurl / qrcode / img / urlscheme）时才算"契约可证实的未建单"；
+//   - 其余一律结果不明：code 缺失 / null / 空串 / 无法识别的字符串、失败码却带回单号或
+//     支付凭据（上游状态自相矛盾）、整个 body 不是对象。
+//
+// 关键在默认值方向：解析不出来就是"不知道"，不是"被拒单"。判成拒单会让调用方结束这次
+// 尝试、换号新建第二笔，而钱可能已经在原单上收走了（S03 前两次修复都栽在这里）。
+func classifyCreateResponse(raw map[string]interface{}, successValue float64, tradeNo string) error {
+	kind, msg := readCreateCode(raw, successValue)
+	switch kind {
+	case createCodeSuccess:
+		return nil
+	case createCodeFailure:
+		if strings.TrimSpace(tradeNo) == "" && !hasCreatePaymentCredential(raw) {
+			return fmt.Errorf("%w: %s", ErrGatewayRejected, msg)
+		}
+		return fmt.Errorf("%w: %s", ErrResponseInvalid, msg)
+	default:
+		return fmt.Errorf("%w: create response has no recognizable code", ErrResponseInvalid)
+	}
+}
+
+// createCodeKind 是 code 字段的分类结论。
+type createCodeKind int
+
+const (
+	// createCodeUnknown 缺失 / null / 空串 / 无法识别的字符串：既不是成功也不是可证实的失败。
+	createCodeUnknown createCodeKind = iota
+	createCodeSuccess
+	createCodeFailure
+)
+
+// readCreateCode 宽容解析 code：接受数字、数字字符串、字符串 "error" 与 null。返回分类与
+// 供错误信息使用的 msg（上游 msg 只进错误文本，不落库、不打日志原文）。
+func readCreateCode(raw map[string]interface{}, successValue float64) (createCodeKind, string) {
+	msg, _ := raw["msg"].(string)
+	value, ok := raw["code"]
+	if !ok {
+		return createCodeUnknown, msg
+	}
+	switch typed := value.(type) {
+	case float64:
+		if typed == successValue {
+			return createCodeSuccess, msg
+		}
+		return createCodeFailure, msg
+	case string:
+		text := strings.TrimSpace(typed)
+		if text == "" {
+			return createCodeUnknown, msg
+		}
+		if strings.EqualFold(text, epayCreateFailureCode) {
+			return createCodeFailure, msg
+		}
+		if number, err := strconv.ParseFloat(text, 64); err == nil {
+			if number == successValue {
+				return createCodeSuccess, msg
+			}
+			return createCodeFailure, msg
+		}
+		return createCodeUnknown, msg
+	default:
+		// null / bool / 数组 / 对象：无法判断这次到底建没建单。
+		return createCodeUnknown, msg
+	}
+}
+
+// hasCreatePaymentCredential 判断响应里是否已经出现任何能证明"上游生成了支付入口"的凭据。
+// 只看凭据是否存在，不看它是否可用：一旦存在，这次请求就绝不能再被判成"没建单"。
+func hasCreatePaymentCredential(raw map[string]interface{}) bool {
+	for _, key := range []string{"payurl", "qrcode", "img", "urlscheme", "pay_info"} {
+		if text, ok := raw[key].(string); ok && strings.TrimSpace(text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func createV1(ctx context.Context, cfg *Config, input CreateInput, payType string) (*CreateResult, error) {
 	if cfg.MerchantKey == "" {
 		return nil, ErrConfigInvalid
@@ -252,7 +351,7 @@ func createV1(ctx context.Context, cfg *Config, input CreateInput, payType strin
 	params["sign_type"] = cfg.SignType
 
 	endpoint := buildEndpoint(cfg.GatewayURL, cfg.APIPath)
-	respBytes, err := postForm(ctx, endpoint, params)
+	respBytes, err := postForm(ctx, cfg, endpoint, params)
 	if err != nil {
 		return nil, ErrRequestFailed
 	}
@@ -262,9 +361,10 @@ func createV1(ctx context.Context, cfg *Config, input CreateInput, payType strin
 	}
 
 	var raw map[string]interface{}
-	_ = json.Unmarshal(respBytes, &raw)
+	if err := json.Unmarshal(respBytes, &raw); err != nil {
+		return nil, ErrResponseInvalid
+	}
 	var resp struct {
-		Code      int    `json:"code"`
 		Msg       string `json:"msg"`
 		TradeNo   string `json:"trade_no"`
 		PayURL    string `json:"payurl"`
@@ -274,8 +374,8 @@ func createV1(ctx context.Context, cfg *Config, input CreateInput, payType strin
 	if err := json.Unmarshal(respBytes, &resp); err != nil {
 		return nil, ErrResponseInvalid
 	}
-	if resp.Code != 1 {
-		return nil, fmt.Errorf("%w: %s", ErrResponseInvalid, resp.Msg)
+	if err := classifyCreateResponse(raw, epayCreateSuccessV1, resp.TradeNo); err != nil {
+		return nil, err
 	}
 	result := &CreateResult{
 		PayURL:  strings.TrimSpace(resp.PayURL),
@@ -382,7 +482,7 @@ func createV2(ctx context.Context, cfg *Config, input CreateInput, payType strin
 	params["sign_type"] = cfg.SignType
 
 	endpoint := buildEndpoint(cfg.GatewayURL, cfg.APIPath)
-	respBytes, err := postForm(ctx, endpoint, params)
+	respBytes, err := postForm(ctx, cfg, endpoint, params)
 	if err != nil {
 		return nil, ErrRequestFailed
 	}
@@ -392,9 +492,10 @@ func createV2(ctx context.Context, cfg *Config, input CreateInput, payType strin
 	}
 
 	var raw map[string]interface{}
-	_ = json.Unmarshal(respBytes, &raw)
+	if err := json.Unmarshal(respBytes, &raw); err != nil {
+		return nil, ErrResponseInvalid
+	}
 	var resp struct {
-		Code    int    `json:"code"`
 		Msg     string `json:"msg"`
 		TradeNo string `json:"trade_no"`
 		PayType string `json:"pay_type"`
@@ -403,8 +504,9 @@ func createV2(ctx context.Context, cfg *Config, input CreateInput, payType strin
 	if err := json.Unmarshal(respBytes, &resp); err != nil {
 		return nil, ErrResponseInvalid
 	}
-	if resp.Code != 0 {
-		return nil, fmt.Errorf("%w: %s", ErrResponseInvalid, resp.Msg)
+	// v2 无厂商文档：标记值只认"解析得出、且不是成功值"的数字失败码，其余一律结果不明。
+	if err := classifyCreateResponse(raw, epayCreateSuccessV2, resp.TradeNo); err != nil {
+		return nil, err
 	}
 	result := &CreateResult{
 		TradeNo: strings.TrimSpace(resp.TradeNo),
@@ -511,7 +613,7 @@ func queryV2(ctx context.Context, cfg *Config, input QueryInput) (*QueryResult, 
 	params["sign_type"] = signType
 
 	endpoint := buildEndpoint(cfg.GatewayURL, epayQueryPathV2)
-	respBytes, err := postForm(ctx, endpoint, params)
+	respBytes, err := postForm(ctx, cfg, endpoint, params)
 	if err != nil {
 		return nil, ErrRequestFailed
 	}
@@ -551,10 +653,13 @@ func queryV2(ctx context.Context, cfg *Config, input QueryInput) (*QueryResult, 
 		return nil, ErrResponseInvalid
 	}
 	return &QueryResult{
-		TradeNo:  strings.TrimSpace(parseJSONString(raw["trade_no"])),
-		Status:   status,
-		Money:    strings.TrimSpace(parseJSONString(raw["money"])),
-		ClientIP: strings.TrimSpace(parseJSONString(raw["clientip"])),
+		TradeNo:     strings.TrimSpace(parseJSONString(raw["trade_no"])),
+		Status:      status,
+		Money:       strings.TrimSpace(parseJSONString(raw["money"])),
+		ClientIP:    strings.TrimSpace(parseJSONString(raw["clientip"])),
+		MerchantID:  strings.TrimSpace(parseJSONString(raw["pid"])),
+		OutTradeNo:  strings.TrimSpace(parseJSONString(raw["out_trade_no"])),
+		ChannelType: strings.TrimSpace(parseJSONString(raw["type"])),
 	}, nil
 }
 
@@ -574,7 +679,7 @@ func queryV1(ctx context.Context, cfg *Config, input QueryInput) (*QueryResult, 
 	}
 
 	endpoint := buildEndpoint(cfg.GatewayURL, epayQueryPathV1)
-	respBytes, err := getURL(ctx, endpoint, params)
+	respBytes, err := getURL(ctx, cfg, endpoint, params)
 	if err != nil {
 		return nil, ErrRequestFailed
 	}
@@ -609,10 +714,13 @@ func queryV1(ctx context.Context, cfg *Config, input QueryInput) (*QueryResult, 
 		clientIP = strings.TrimSpace(parseJSONString(raw["ip"]))
 	}
 	return &QueryResult{
-		TradeNo:  strings.TrimSpace(parseJSONString(raw["trade_no"])),
-		Status:   status,
-		Money:    strings.TrimSpace(parseJSONString(raw["money"])),
-		ClientIP: clientIP,
+		TradeNo:     strings.TrimSpace(parseJSONString(raw["trade_no"])),
+		Status:      status,
+		Money:       strings.TrimSpace(parseJSONString(raw["money"])),
+		ClientIP:    clientIP,
+		MerchantID:  strings.TrimSpace(parseJSONString(raw["pid"])),
+		OutTradeNo:  strings.TrimSpace(parseJSONString(raw["out_trade_no"])),
+		ChannelType: strings.TrimSpace(parseJSONString(raw["type"])),
 	}, nil
 }
 
@@ -760,7 +868,7 @@ func newRedirectResult(endpoint, payType string, params map[string]string) *Crea
 	}
 }
 
-func postForm(ctx context.Context, endpoint string, params map[string]string) ([]byte, error) {
+func postForm(ctx context.Context, cfg *Config, endpoint string, params map[string]string) ([]byte, error) {
 	values := url.Values{}
 	for k, v := range params {
 		if v == "" {
@@ -773,10 +881,10 @@ func postForm(ctx context.Context, endpoint string, params map[string]string) ([
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	return doRequest(req)
+	return doRequest(req, resolveHTTPClient(cfg))
 }
 
-func getURL(ctx context.Context, endpoint string, params map[string]string) ([]byte, error) {
+func getURL(ctx context.Context, cfg *Config, endpoint string, params map[string]string) ([]byte, error) {
 	parsed, err := url.Parse(endpoint)
 	if err != nil {
 		return nil, err
@@ -793,15 +901,29 @@ func getURL(ctx context.Context, endpoint string, params map[string]string) ([]b
 	if err != nil {
 		return nil, err
 	}
-	return doRequest(req)
+	return doRequest(req, resolveHTTPClient(cfg))
 }
 
-func doRequest(req *http.Request) ([]byte, error) {
+// defaultEpayHTTPClient 是生产默认客户端：10 秒超时，不跟随网关重定向。
+var defaultEpayHTTPClient = &http.Client{
+	Timeout: 10 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+func resolveHTTPClient(cfg *Config) *http.Client {
+	if cfg != nil && cfg.HTTPClient != nil {
+		return cfg.HTTPClient
+	}
+	return defaultEpayHTTPClient
+}
+
+func doRequest(req *http.Request, client *http.Client) ([]byte, error) {
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("Accept-Language", epayHeaderAcceptLanguage)
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

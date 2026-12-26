@@ -90,6 +90,16 @@ func (s *PaymentService) HandleCallback(input PaymentCallbackInput) (*paymentdom
 		return nil, orderapp.ErrOrderNotFound
 	}
 
+	// 充值用途禁止进入通用回调认领/自动发货链路；防止其他渠道或缺前缀绕行。
+	if order.BizType == constants.FulfillmentTypeGPTRecharge ||
+		(payment.PaymentAttemptKey != nil && *payment.PaymentAttemptKey != "") {
+		log.Warnw("payment_callback_recharge_purpose_rejected_generic_path",
+			"order_id", order.ID,
+			"payment_id", payment.ID,
+		)
+		return nil, ErrPaymentInvalid
+	}
+
 	if input.ChannelID != 0 && input.ChannelID != payment.ChannelID {
 		log.Warnw("payment_callback_channel_mismatch",
 			"stored_channel_id", payment.ChannelID,

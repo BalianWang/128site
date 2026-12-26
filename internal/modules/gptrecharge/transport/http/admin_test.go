@@ -1,0 +1,582 @@
+package gpthttp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+
+	"github.com/gin-gonic/gin"
+)
+
+type fakeAdminReadStore struct {
+	task            *gptdomain.Task
+	tasks           []*gptdomain.Task
+	parentTasks     []*gptdomain.Task
+	receipts        []*gptdomain.Receipt
+	receiptsByOrder []*gptdomain.Receipt
+	taskFilter      gptcontract.TaskListFilter
+	receiptFilter   gptcontract.ReceiptListFilter
+}
+
+func (f *fakeAdminReadStore) GetTaskByID(id uint) (*gptdomain.Task, error) {
+	return f.task, nil
+}
+
+func (f *fakeAdminReadStore) ListTasksFiltered(filter gptcontract.TaskListFilter) ([]*gptdomain.Task, int64, error) {
+	f.taskFilter = filter
+	return f.tasks, int64(len(f.tasks)), nil
+}
+
+func (f *fakeAdminReadStore) ListReceiptsFiltered(filter gptcontract.ReceiptListFilter) ([]*gptdomain.Receipt, int64, error) {
+	f.receiptFilter = filter
+	return f.receipts, int64(len(f.receipts)), nil
+}
+
+func (f *fakeAdminReadStore) ListReceiptsByOrderID(uint) ([]*gptdomain.Receipt, error) {
+	return f.receiptsByOrder, nil
+}
+
+func (f *fakeAdminReadStore) ListTasksByParentOrderIDs([]uint) ([]*gptdomain.Task, error) {
+	return f.parentTasks, nil
+}
+
+// countingSummaryReader 统计批量快照读取次数，用于断言列表不产生 N+1。
+type countingSummaryReader struct {
+	summaries map[uint]OrderSummary
+	calls     int
+}
+
+func (r *countingSummaryReader) GetOrderSummariesByIDs(ids []uint) (map[uint]OrderSummary, error) {
+	r.calls++
+	return r.summaries, nil
+}
+
+type fakeRevealer struct {
+	plaintext string
+	err       error
+}
+
+func (f *fakeRevealer) DecryptContactCiphertext(string) (string, error) {
+	return f.plaintext, f.err
+}
+
+type fakeRevealAuditor struct {
+	records []AuditRecord
+	fail    error
+}
+
+func (f *fakeRevealAuditor) RecordContactReveal(entry AuditRecord) error {
+	if f.fail != nil {
+		return f.fail
+	}
+	f.records = append(f.records, entry)
+	return nil
+}
+
+type fakeReviewService struct {
+	taskID     uint
+	reason     string
+	evidence   string
+	operator   string
+	called     bool
+	invalid    bool
+	storeError error
+}
+
+func (f *fakeReviewService) RecordReview(taskID uint, reason, evidenceRef, operator string) error {
+	f.called = true
+	f.taskID = taskID
+	f.reason = reason
+	f.evidence = evidenceRef
+	f.operator = operator
+	if f.storeError != nil {
+		return f.storeError
+	}
+	if f.invalid {
+		return gptcontract.ErrReviewInvalid
+	}
+	return nil
+}
+
+func doAdminRequest(handler *AdminHandler, method, path string, adminID uint, body string) *httptest.ResponseRecorder {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		if adminID != 0 {
+			c.Set("admin_id", adminID)
+		}
+		c.Next()
+	})
+	router.GET("/gpt-recharge/orders/:id", handler.GetTask)
+	router.POST("/gpt-recharge/orders/:id/contact", handler.RevealContact)
+	router.POST("/gpt-recharge/orders/:id/review", handler.Review)
+
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
+}
+
+func decodeAdminBody(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	var body struct {
+		StatusCode int            `json:"status_code"`
+		Data       map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v body=%s", err, rec.Body.String())
+	}
+	return body.Data
+}
+
+func decodeStatus(t *testing.T, rec *httptest.ResponseRecorder) int {
+	t.Helper()
+	var body struct {
+		StatusCode int `json:"status_code"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode status: %v body=%s", err, rec.Body.String())
+	}
+	return body.StatusCode
+}
+
+func TestAdminRevealContactMaskedByDefaultAndAuditedPlaintext(t *testing.T) {
+	task := &gptdomain.Task{ID: 42, ParentOrderID: uintPtr(1001), ContactCiphertext: "cipher"}
+	store := &fakeAdminReadStore{task: task}
+	auditor := &fakeRevealAuditor{}
+	revealer := &fakeRevealer{plaintext: "buyer@example.com"}
+	reviews := &fakeReviewService{}
+	handler := NewAdminHandler(store, nil, revealer, auditor, nil, nil, reviews)
+
+	// 默认读取：联系方式掩码，不回明文。
+	rec := doAdminRequest(handler, http.MethodGet, fmt.Sprintf("/gpt-recharge/orders/%d", task.ID), 7, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("default get status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	data := decodeAdminBody(t, rec)
+	if got := data["contact"]; got != "••••" {
+		t.Fatalf("default contact=%v, want masked", got)
+	}
+
+	// 明文查看：解密返回明文，审计落库并断言经办人与目标任务。
+	rec = doAdminRequest(handler, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/contact", task.ID), 7, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reveal status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	data = decodeAdminBody(t, rec)
+	if got := data["contact"]; got != "buyer@example.com" {
+		t.Fatalf("reveal contact=%v, want plaintext", got)
+	}
+	if len(auditor.records) != 1 {
+		t.Fatalf("audit records=%d, want 1", len(auditor.records))
+	}
+	record := auditor.records[0]
+	if record.OperatorAdminID != 7 {
+		t.Fatalf("audit operator=%d, want 7", record.OperatorAdminID)
+	}
+	if record.TargetID != task.ID {
+		t.Fatalf("audit target=%d, want %d", record.TargetID, task.ID)
+	}
+	if record.Action == "" || record.Object == "" {
+		t.Fatal("audit action/object must not be empty")
+	}
+}
+
+func TestAdminRevealContactFailsClosedOnAuditError(t *testing.T) {
+	task := &gptdomain.Task{ID: 42, ContactCiphertext: "cipher"}
+	store := &fakeAdminReadStore{task: task}
+	revealer := &fakeRevealer{plaintext: "buyer@example.com"}
+
+	// 审计写入失败：500，响应不含明文。
+	auditor := &fakeRevealAuditor{fail: errors.New("audit sink unavailable")}
+	handler := NewAdminHandler(store, nil, revealer, auditor, nil, nil, &fakeReviewService{})
+	rec := doAdminRequest(handler, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/contact", task.ID), 7, "")
+	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
+		t.Fatalf("audit failure status=%d, want 500", got)
+	}
+	if strings.Contains(rec.Body.String(), "buyer@example.com") {
+		t.Fatal("audit failure response must not contain plaintext contact")
+	}
+
+	// 审计端口缺失同样 fail-closed。
+	handlerNoAudit := NewAdminHandler(store, nil, revealer, nil, nil, nil, &fakeReviewService{})
+	rec = doAdminRequest(handlerNoAudit, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/contact", task.ID), 7, "")
+	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
+		t.Fatalf("nil auditor status=%d, want 500", got)
+	}
+	if strings.Contains(rec.Body.String(), "buyer@example.com") {
+		t.Fatal("nil auditor response must not contain plaintext contact")
+	}
+
+	// 解密失败同样不回明文。
+	revealErr := &fakeRevealer{err: errors.New("decrypt failed")}
+	handlerRevealErr := NewAdminHandler(store, nil, revealErr, &fakeRevealAuditor{}, nil, nil, &fakeReviewService{})
+	rec = doAdminRequest(handlerRevealErr, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/contact", task.ID), 7, "")
+	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
+		t.Fatalf("decrypt failure status=%d, want 500", got)
+	}
+	if strings.Contains(rec.Body.String(), "buyer@example.com") {
+		t.Fatal("decrypt failure response must not contain plaintext contact")
+	}
+}
+
+func TestAdminReviewPersistsConclusionAndRejectsInvalid(t *testing.T) {
+	task := &gptdomain.Task{ID: 42, Status: gptdomain.StatusManualReview}
+	store := &fakeAdminReadStore{task: task}
+	reviews := &fakeReviewService{}
+	handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews)
+
+	// 合法复核结论落库：原因 + 脱敏证据 + 经办人。
+	body := `{"reason":"manual check: card key mismatch","evidence_ref":"ev-admin-001"}`
+	rec := doAdminRequest(handler, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/review", task.ID), 9, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("review status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !reviews.called || reviews.taskID != task.ID {
+		t.Fatalf("review service taskID=%d called=%v", reviews.taskID, reviews.called)
+	}
+	if reviews.reason != "manual check: card key mismatch" || reviews.evidence != "ev-admin-001" || reviews.operator != "admin:9" {
+		t.Fatalf("review captured=%+v", reviews)
+	}
+
+	// 空结论拒绝。
+	reviews2 := &fakeReviewService{}
+	handler2 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews2)
+	rec = doAdminRequest(handler2, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/review", task.ID), 9, `{"reason":"  "}`)
+	if got := decodeStatus(t, rec); got != http.StatusBadRequest {
+		t.Fatalf("empty reason status=%d, want 400", got)
+	}
+	if reviews2.called {
+		t.Fatal("empty reason must not reach review service")
+	}
+
+	// 非法状态（应用层拒绝哨兵）→ 400。
+	reviews3 := &fakeReviewService{invalid: true}
+	handler3 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews3)
+	rec = doAdminRequest(handler3, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/review", task.ID), 9, body)
+	if got := decodeStatus(t, rec); got != http.StatusBadRequest {
+		t.Fatalf("invalid review status=%d, want 400", got)
+	}
+
+	// 仓储落库失败 → 500。
+	reviews4 := &fakeReviewService{storeError: errors.New("db unavailable")}
+	handler4 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews4)
+	rec = doAdminRequest(handler4, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/review", task.ID), 9, body)
+	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
+		t.Fatalf("store error status=%d, want 500", got)
+	}
+}
+
+func uintPtr(v uint) *uint { return &v }
+
+func adminListRouter(h *AdminHandler) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/gpt-recharge/orders", h.ListTasks)
+	r.GET("/gpt-recharge/receipts", h.ListReceipts)
+	return r
+}
+
+func adminTask(id, parent uint) *gptdomain.Task {
+	return &gptdomain.Task{ID: id, ParentOrderID: &parent, Status: gptdomain.StatusAwaitingAuth, CreatedAt: time.Now().UTC()}
+}
+
+func TestAdminListTasksPaginatesFiltersAndBatchesSnapshots(t *testing.T) {
+	store := &fakeAdminReadStore{tasks: []*gptdomain.Task{adminTask(1, 101), adminTask(2, 102), adminTask(3, 103)}}
+	summaries := &countingSummaryReader{summaries: map[uint]OrderSummary{
+		101: {OrderNo: "DJ-101", SKUCode: "PLUS-1", Amount: "9.90", Currency: "CNY"},
+		102: {OrderNo: "DJ-102", SKUCode: "PLUS-1", Amount: "9.90", Currency: "CNY"},
+		103: {OrderNo: "DJ-103", SKUCode: "PLUS-1", Amount: "9.90", Currency: "CNY"},
+	}}
+	h := NewAdminHandler(store, summaries, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil)
+	r := adminListRouter(h)
+
+	req := httptest.NewRequest(http.MethodGet,
+		"/gpt-recharge/orders?page=2&page_size=2&status=awaiting_auth&contact=buyer@example.com&created_from=2026-12-25T00:00:00Z&created_to=2026-12-25T23:59:59Z", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if store.taskFilter.Page != 2 || store.taskFilter.PageSize != 2 {
+		t.Fatalf("paging not consumed: %+v", store.taskFilter)
+	}
+	if store.taskFilter.Status != "awaiting_auth" || store.taskFilter.Contact != "buyer@example.com" {
+		t.Fatalf("filters not consumed: %+v", store.taskFilter)
+	}
+	if store.taskFilter.CreatedFrom == nil || store.taskFilter.CreatedTo == nil {
+		t.Fatal("time range must be parsed")
+	}
+	// M5：3 条任务只批量查一次订单快照，查询次数不随行数线性增长。
+	if summaries.calls != 1 {
+		t.Fatalf("summary batch calls=%d, want 1 (no N+1)", summaries.calls)
+	}
+
+	var body struct {
+		Data       []map[string]any `json:"data"`
+		Pagination struct {
+			Page      int   `json:"page"`
+			PageSize  int   `json:"page_size"`
+			Total     int64 `json:"total"`
+			TotalPage int   `json:"total_page"`
+		} `json:"pagination"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Pagination.Page != 2 || body.Pagination.PageSize != 2 || body.Pagination.Total != 3 {
+		t.Fatalf("pagination=%+v body=%s", body.Pagination, rec.Body.String())
+	}
+	if len(body.Data) != 3 || body.Data[0]["order_no"] != "DJ-101" || body.Data[0]["amount"] != "9.90" {
+		t.Fatalf("task views=%v", body.Data)
+	}
+}
+
+func TestAdminListTasksRejectsInvalidTime(t *testing.T) {
+	store := &fakeAdminReadStore{}
+	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil)
+	r := adminListRouter(h)
+	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/orders?created_from=not-a-rfc3339", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if got := decodeStatus(t, rec); got != http.StatusBadRequest {
+		t.Fatalf("business status=%d body=%s", got, rec.Body.String())
+	}
+}
+
+func TestAdminListTasksPageSizeClamped(t *testing.T) {
+	store := &fakeAdminReadStore{}
+	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil)
+	r := adminListRouter(h)
+	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/orders?page_size=500", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if store.taskFilter.PageSize != 100 {
+		t.Fatalf("page_size=%d, want clamped 100", store.taskFilter.PageSize)
+	}
+}
+
+func TestAdminListReceiptsFiltersAndPaginates(t *testing.T) {
+	orderID := uint(101)
+	receipt := &gptdomain.Receipt{ID: 7, OrderID: &orderID, ChannelTradeNo: "T-1", Disposition: "attributed", Currency: "CNY"}
+	store := &fakeAdminReadStore{receipts: []*gptdomain.Receipt{receipt}}
+	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil)
+	r := adminListRouter(h)
+
+	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/receipts?disposition=attributed&trade_no=T-1&page=1&page_size=10", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if store.receiptFilter.Disposition != "attributed" || store.receiptFilter.TradeNo != "T-1" {
+		t.Fatalf("receipt filters not consumed: %+v", store.receiptFilter)
+	}
+	if store.receiptFilter.Page != 1 || store.receiptFilter.PageSize != 10 {
+		t.Fatalf("receipt paging not consumed: %+v", store.receiptFilter)
+	}
+	var body struct {
+		Data       []map[string]any `json:"data"`
+		Pagination struct {
+			Total int64 `json:"total"`
+		} `json:"pagination"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Pagination.Total != 1 || len(body.Data) != 1 {
+		t.Fatalf("body=%s", rec.Body.String())
+	}
+}
+
+// fakeQueryService 记录后台补查走了哪条通道（Poll 推进状态 / Requery 只取证）。
+type fakeQueryService struct {
+	polled     bool
+	requeried  bool
+	taskID     uint
+	attempt    uint64
+	err        error
+	conclusion gptcontract.RequeryConclusion
+	hasLatest  bool
+}
+
+func (f *fakeQueryService) Poll(_ context.Context, taskID uint, attempt uint64) error {
+	f.polled = true
+	f.taskID = taskID
+	f.attempt = attempt
+	return f.err
+}
+
+func (f *fakeQueryService) Requery(_ context.Context, taskID uint, attempt uint64) (gptcontract.RequeryConclusion, error) {
+	f.requeried = true
+	f.taskID = taskID
+	f.attempt = attempt
+	if f.err != nil {
+		return gptcontract.RequeryConclusion{}, f.err
+	}
+	return f.conclusion, nil
+}
+
+func (f *fakeQueryService) LatestRequery(_ uint) (gptcontract.RequeryConclusion, bool, error) {
+	if f.err != nil || !f.hasLatest {
+		return gptcontract.RequeryConclusion{}, false, f.err
+	}
+	return f.conclusion, true, nil
+}
+
+func doAdminQueryRequest(handler *AdminHandler, taskID string) *httptest.ResponseRecorder {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/gpt-recharge/orders/:id/query", handler.Query)
+	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/"+taskID+"/query", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestAdminQueryRoutesManualReviewToRequery 缺陷 22：已冻结 / 转人工的任务只能走
+// 只读取证补查（Requery），在途任务仍走会推进状态的 Poll。
+func TestAdminQueryRoutesManualReviewToRequery(t *testing.T) {
+	cases := []struct {
+		name        string
+		task        *gptdomain.Task
+		wantPoll    bool
+		wantRequery bool
+	}{
+		{
+			name:     "in_flight_uses_poll",
+			task:     &gptdomain.Task{ID: 51, AttemptNo: 2, Status: gptdomain.StatusProcessing},
+			wantPoll: true,
+		},
+		{
+			name:        "manual_review_uses_requery",
+			task:        &gptdomain.Task{ID: 52, AttemptNo: 3, Status: gptdomain.StatusManualReview, FrozenReason: "result_conflict"},
+			wantRequery: true,
+		},
+		{
+			name:        "frozen_in_flight_uses_requery",
+			task:        &gptdomain.Task{ID: 53, AttemptNo: 1, Status: gptdomain.StatusVerification, FrozenReason: "card_key_mismatch"},
+			wantRequery: true,
+		},
+	}
+	for _, tc := range cases {
+		store := &fakeAdminReadStore{task: tc.task}
+		query := &fakeQueryService{}
+		handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, &fakeRefundService{}, query, &fakeReviewService{})
+
+		rec := doAdminQueryRequest(handler, fmt.Sprintf("%d", tc.task.ID))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: http code=%d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		if query.polled != tc.wantPoll || query.requeried != tc.wantRequery {
+			t.Fatalf("%s: polled=%v requeried=%v, want polled=%v requeried=%v",
+				tc.name, query.polled, query.requeried, tc.wantPoll, tc.wantRequery)
+		}
+		if query.taskID != tc.task.ID || query.attempt != uint64(tc.task.AttemptNo) {
+			t.Fatalf("%s: routed task=%d attempt=%d", tc.name, query.taskID, query.attempt)
+		}
+	}
+}
+
+// R06 验收（第三轮复核 N15 残留）：同一父单下"正常款已冻结"时，独立异常款的收款行
+// 不能被挂上那条任务——挂上去后台就把正常款的冻结原因套到异常款身上，退款/冲正按钮
+// 一起变灰，运营再怎么点也操作不了本该独立处理的重复实收。
+func TestAdminListReceiptsScopesParentTaskToAttributedRows(t *testing.T) {
+	orderID := uint(101)
+	frozen := &gptdomain.Task{
+		ID:            9,
+		ParentOrderID: &orderID,
+		Status:        gptdomain.StatusManualReview,
+		FrozenReason:  "上游冲正冻结",
+		CreatedAt:     time.Now().UTC(),
+	}
+	store := &fakeAdminReadStore{
+		parentTasks: []*gptdomain.Task{frozen},
+		receipts: []*gptdomain.Receipt{
+			{ID: 7, OrderID: &orderID, ChannelTradeNo: "T-ATT", Disposition: gptdomain.ReceiptDispositionAttributed, Currency: "CNY"},
+			{ID: 8, OrderID: &orderID, ChannelTradeNo: "T-EXC", Disposition: gptdomain.ReceiptDispositionException, Currency: "CNY"},
+		},
+	}
+	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/receipts", nil)
+	rec := httptest.NewRecorder()
+	adminListRouter(h).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Data []struct {
+			TradeNo string         `json:"channel_trade_no"`
+			Task    map[string]any `json:"task"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	tasks := map[string]map[string]any{}
+	for _, row := range body.Data {
+		tasks[row.TradeNo] = row.Task
+	}
+	attributedTask := tasks["T-ATT"]
+	if attributedTask == nil || attributedTask["frozen_reason"] != "上游冲正冻结" {
+		t.Fatalf("attributed row task=%v, want frozen parent task", attributedTask)
+	}
+	if exceptionTask := tasks["T-EXC"]; exceptionTask != nil {
+		t.Fatalf("exception row carries parent task %v: its own disposition must decide the actions", exceptionTask)
+	}
+}
+
+// TestReviewS04QueryReturnsConclusionAndDetailReadsBack 缺陷 5 / S04：补查响应必须带回
+// 脱敏结论，任务详情必须能回读到最近一条结论（刷新后仍可见）。此前后台只拿到
+// {"queried":true}，查到了什么全靠猜。
+func TestReviewS04QueryReturnsConclusionAndDetailReadsBack(t *testing.T) {
+	conclusion := gptcontract.RequeryConclusion{
+		Outcome:   gptcontract.RequeryOutcomeUpstreamSucceeded,
+		Status:    "succeeded",
+		AttemptNo: 2,
+		At:        time.Now().UTC(),
+	}
+	store := &fakeAdminReadStore{task: &gptdomain.Task{
+		ID: 61, AttemptNo: 2, Status: gptdomain.StatusManualReview, FrozenReason: "result_conflict",
+	}}
+	query := &fakeQueryService{conclusion: conclusion, hasLatest: true}
+	handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, &fakeRefundService{}, query, &fakeReviewService{})
+
+	rec := doAdminQueryRequest(handler, "61")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("query http code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, gptcontract.RequeryOutcomeUpstreamSucceeded) {
+		t.Fatalf("query response lost the conclusion: %s", body)
+	}
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/gpt-recharge/orders/:id", handler.GetTask)
+	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/orders/61", nil)
+	detail := httptest.NewRecorder()
+	router.ServeHTTP(detail, req)
+	if detail.Code != http.StatusOK {
+		t.Fatalf("detail http code=%d body=%s", detail.Code, detail.Body.String())
+	}
+	if !strings.Contains(detail.Body.String(), gptcontract.RequeryOutcomeUpstreamSucceeded) {
+		t.Fatalf("task detail must surface last requery conclusion: %s", detail.Body.String())
+	}
+}

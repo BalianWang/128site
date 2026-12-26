@@ -49,6 +49,7 @@ import (
 type fakeOrderTimeoutQueue struct {
 	enqueued     int
 	statusEmails []string
+	failErr      error
 }
 
 func (q *fakeOrderTimeoutQueue) Enabled() bool {
@@ -56,6 +57,9 @@ func (q *fakeOrderTimeoutQueue) Enabled() bool {
 }
 
 func (q *fakeOrderTimeoutQueue) EnqueueTimeoutCancel(_ uint, _ time.Duration) error {
+	if q.failErr != nil {
+		return q.failErr
+	}
 	q.enqueued++
 	return nil
 }

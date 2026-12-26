@@ -18,5 +18,11 @@ var (
 	ErrProductSKUHasCardSecretStock = errors.New("product sku has card secret stock")
 	ErrProductHasStock              = errors.New("product has stock")
 	ErrProductHasOrderRecord        = errors.New("product has order record")
+	ErrProductHasRechargeSecrets    = errors.New("product has recharge secrets")
+	// ErrProductDeletePortMissing 表示级联删除事务缺少锁或库存计数端口：装配缺口必须
+	// 拒绝删除，绝不能在"没加锁、没重算库存"的情况下照常级联（缺陷 N13）。
+	ErrProductDeletePortMissing = errors.New("product delete transaction ports missing")
+	// ErrProductRechargeBindingLocked 表示充值商品仍有内部库存或在途订单，禁止改绑商品用途或 SKU 绑定。
+	ErrProductRechargeBindingLocked = errors.New("recharge product binding locked: stock or active orders exist")
 	ErrResellerProductNotListed     = errors.New("reseller product not listed")
 )

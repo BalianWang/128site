@@ -352,7 +352,7 @@ func (c *Consumer) handleOrderAutoFulfill(_ context.Context, task *asynq.Task) e
 }
 
 // handleOrderTimeoutCancel 处理超时未支付订单自动取消任务。
-func (c *Consumer) handleOrderTimeoutCancel(_ context.Context, task *asynq.Task) error {
+func (c *Consumer) handleOrderTimeoutCancel(ctx context.Context, task *asynq.Task) error {
 	if c == nil || task == nil {
 		logger.Debugw("worker_order_timeout_cancel_skip_nil", "consumer_nil", c == nil, "task_nil", task == nil)
 		return nil
@@ -370,7 +370,7 @@ func (c *Consumer) handleOrderTimeoutCancel(_ context.Context, task *asynq.Task)
 		logger.Warnw("worker_order_timeout_cancel_skip_order_service_nil", "order_id", payload.OrderID)
 		return nil
 	}
-	_, err := c.OrderService.CancelExpiredOrder(payload.OrderID)
+	_, err := c.OrderService.CancelExpiredOrder(ctx, payload.OrderID)
 	if err != nil {
 		switch {
 		case errors.Is(err, orderapp.ErrOrderNotFound):

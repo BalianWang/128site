@@ -167,6 +167,10 @@ func (s *PaymentService) ManualConfirmPayment(input ManualConfirmPaymentInput) (
 	if order == nil {
 		return nil, orderapp.ErrOrderNotFound
 	}
+	if order.BizType == constants.FulfillmentTypeGPTRecharge {
+		// 充值用途不允许人工确认收款，必须走易支付验款与回调链路。
+		return nil, ErrPaymentInvalid
+	}
 	if order.ParentID != nil || order.PaidAt != nil ||
 		(order.Status != constants.OrderStatusPendingPayment && order.Status != constants.OrderStatusCanceled) {
 		return nil, orderapp.ErrOrderStatusInvalid

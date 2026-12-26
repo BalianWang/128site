@@ -1,6 +1,7 @@
 package application
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
@@ -167,7 +168,7 @@ func TestHandleSyncCallbackEpayPayerIPCheck(t *testing.T) {
 			"money":        "10.00",
 			"trade_status": constants.EpayTradeStatusSuccess,
 		}, merchantKey)
-		updated, err := svc.HandleSyncCallback(ch, form, nil)
+		updated, err := svc.HandleSyncCallback(context.Background(), ch, form, nil)
 		if err != nil {
 			t.Fatalf("HandleSyncCallback failed: %v", err)
 		}
@@ -230,7 +231,7 @@ func TestHandleSyncCallbackEpayPayerIPCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		updated, err := svc.HandleSyncCallback(ch, buildSignedEpayCallbackForm(map[string]string{
+		updated, err := svc.HandleSyncCallback(context.Background(), ch, buildSignedEpayCallbackForm(map[string]string{
 			"pid":          merchantID,
 			"out_trade_no": order.OrderNo,
 			"trade_no":     "EPAY-OK-" + order.OrderNo,
@@ -295,7 +296,7 @@ func TestHandleSyncCallbackEpayPayerIPCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		updatedRechargePay, err := svc.HandleSyncCallback(ch, buildSignedEpayCallbackForm(map[string]string{
+		updatedRechargePay, err := svc.HandleSyncCallback(context.Background(), ch, buildSignedEpayCallbackForm(map[string]string{
 			"pid":          merchantID,
 			"out_trade_no": recharge.RechargeNo,
 			"trade_no":     "EPAY-OK-" + recharge.RechargeNo,
@@ -375,7 +376,7 @@ func TestHandleSyncCallbackEpayPayerIPCheck(t *testing.T) {
 			"money":        "30.00",
 			"trade_status": constants.EpayTradeStatusSuccess,
 		}, merchantKey)
-		updated, err := svc.HandleSyncCallback(ch, form, nil)
+		updated, err := svc.HandleSyncCallback(context.Background(), ch, form, nil)
 		if err != nil {
 			t.Fatalf("HandleSyncCallback failed: %v", err)
 		}
@@ -392,7 +393,7 @@ func TestHandleSyncCallbackEpayPayerIPCheck(t *testing.T) {
 		}
 
 		// 重复回调：幂等保护，不应再次查单或完成订单
-		if _, err := svc.HandleSyncCallback(ch, form, nil); err != nil {
+		if _, err := svc.HandleSyncCallback(context.Background(), ch, form, nil); err != nil {
 			t.Fatalf("duplicate callback failed: %v", err)
 		}
 		if queryCalls.Load() != 1 {
@@ -447,7 +448,7 @@ func TestHandleSyncCallbackEpayPayerIPCheck(t *testing.T) {
 		if err := db.Create(underpaidPay).Error; err != nil {
 			t.Fatal(err)
 		}
-		updatedUnderpaid, err := svc.HandleSyncCallback(ch, buildSignedEpayCallbackForm(map[string]string{
+		updatedUnderpaid, err := svc.HandleSyncCallback(context.Background(), ch, buildSignedEpayCallbackForm(map[string]string{
 			"pid":          merchantID,
 			"out_trade_no": underpaidOrder.OrderNo,
 			"trade_no":     "EPAY-MISMATCH-" + underpaidOrder.OrderNo,
@@ -519,7 +520,7 @@ func TestHandleSyncCallbackEpayPayerIPCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		updated, err := svc.HandleSyncCallback(ch, buildSignedEpayCallbackForm(map[string]string{
+		updated, err := svc.HandleSyncCallback(context.Background(), ch, buildSignedEpayCallbackForm(map[string]string{
 			"pid":          merchantID,
 			"out_trade_no": recharge.RechargeNo,
 			"trade_no":     "EPAY-RCH-1",
@@ -608,7 +609,7 @@ func TestHandleSyncCallbackEpayPayerIPCheck(t *testing.T) {
 				}
 				_ = db.Create(pay).Error
 
-				updated, err := svc.HandleSyncCallback(ch, buildSignedEpayCallbackForm(map[string]string{
+				updated, err := svc.HandleSyncCallback(context.Background(), ch, buildSignedEpayCallbackForm(map[string]string{
 					"pid":          merchantID,
 					"out_trade_no": order.OrderNo,
 					"trade_no":     "EPAY-MISS-1",
@@ -684,7 +685,7 @@ func TestHandleSyncCallbackEpayPayerIPCheck(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				updated, err := svc.HandleSyncCallback(ch, buildSignedEpayCallbackForm(map[string]string{
+				updated, err := svc.HandleSyncCallback(context.Background(), ch, buildSignedEpayCallbackForm(map[string]string{
 					"pid":          merchantID,
 					"out_trade_no": order.OrderNo,
 					"trade_no":     "T1",
@@ -774,7 +775,7 @@ func TestHandleSyncCallbackEpayPayerIPCheck(t *testing.T) {
 		}
 
 		// 1) 回调金额明显不符时不应发外网查单，直接拒绝
-		if _, err := svc.HandleSyncCallback(ch, buildSignedEpayCallbackForm(map[string]string{
+		if _, err := svc.HandleSyncCallback(context.Background(), ch, buildSignedEpayCallbackForm(map[string]string{
 			"pid":          merchantID,
 			"out_trade_no": order.OrderNo,
 			"trade_no":     "T-AMT-1",
@@ -788,7 +789,7 @@ func TestHandleSyncCallbackEpayPayerIPCheck(t *testing.T) {
 		}
 
 		// 2) 回调金额相符但查单返回金额不符时应拒绝
-		if _, err := svc.HandleSyncCallback(ch, buildSignedEpayCallbackForm(map[string]string{
+		if _, err := svc.HandleSyncCallback(context.Background(), ch, buildSignedEpayCallbackForm(map[string]string{
 			"pid":          merchantID,
 			"out_trade_no": order.OrderNo,
 			"trade_no":     "T-AMT-1",

@@ -33,6 +33,41 @@ type Config struct {
 	Captcha      CaptchaConfig      `mapstructure:"captcha"`
 	Web          WebConfig          `mapstructure:"web"`
 	Reseller     ResellerConfig     `mapstructure:"reseller"`
+	GptRecharge  GptRechargeConfig  `mapstructure:"gpt_recharge"`
+}
+
+// GptRechargeConfig 订阅充值收款配置。默认停卖；密钥只引用服务端密钥源，不落明文。
+// EpayVersion 固定本商户对接的易支付协议版本（ZPAY 仅 V1/MD5），不做自动探测/降级。
+// 三把密钥相互独立、可分别轮换：AES 主密钥加密联系方式密文，联系索引 HMAC 派生
+// 检索索引，找回码 HMAC 派生找回码摘要；三者同源或缺失时启动期拒绝开启充值。
+type GptRechargeConfig struct {
+	Enabled            bool   `mapstructure:"enabled"`
+	ProductID          string `mapstructure:"product_id"`
+	EpayChannelID      uint   `mapstructure:"epay_channel_id"`
+	EpayVersion        string `mapstructure:"epay_version"`
+	MerchantBaseURL    string `mapstructure:"merchant_base_url"`
+	MerchantAPIKey     string `mapstructure:"merchant_api_key"`
+	AESSecret          string `mapstructure:"aes_secret"`
+	ContactIndexSecret string `mapstructure:"contact_index_secret"`
+	RecoveryCodeSecret string `mapstructure:"recovery_code_secret"`
+	// CardSecretKey / CardSecretFingerprintKey 是内部卡密专用的加密密钥与指纹密钥，
+	// 与联系方式、找回码密钥以及卡密库分离：加密密钥随密文版本落库，指纹密钥独立轮换
+	// 不破坏既有去重（设计 §卡密）。缺失时充值装配拒绝开售，导入内部卡一律拒绝。
+	CardSecretKey            string `mapstructure:"card_secret_key"`
+	CardSecretFingerprintKey string `mapstructure:"card_secret_fingerprint_key"`
+	CardSecretKeyVersion     string `mapstructure:"card_secret_key_version"`
+	CSRFSecret               string `mapstructure:"csrf_secret"`
+	ChallengeTTLMinutes      int    `mapstructure:"challenge_ttl_minutes"`
+	SubmitAllowed            bool   `mapstructure:"submit_allowed"`
+}
+
+// CSRFTokenSecret 返回 CSRF 令牌签名密钥；未独立配置时回落到通用应用密钥。
+// 回落仅为兼容既有部署，生产应在 gpt_recharge.csrf_secret 独立配置。
+func (c GptRechargeConfig) CSRFTokenSecret(appSecret string) string {
+	if secret := strings.TrimSpace(c.CSRFSecret); secret != "" {
+		return secret
+	}
+	return strings.TrimSpace(appSecret)
 }
 
 // AppConfig 应用级配置
@@ -253,6 +288,74 @@ func DefaultCORSAllowedHeaders() []string {
 	return append([]string(nil), defaultCORSAllowedHeaders...)
 }
 
+// WildcardWithCredentials 浏览器规范禁止 allow-credentials 携带通配来源；
+// 空来源列表会回退为 "*"，与凭据同时启用时启动期必须拒绝，不得放行。
+func (c CORSConfig) WildcardWithCredentials() bool {
+	if !c.AllowCredentials {
+		return false
+	}
+	if len(c.AllowedOrigins) == 0 {
+		return true
+	}
+	for _, origin := range c.AllowedOrigins {
+		if strings.TrimSpace(origin) == "*" || strings.TrimSpace(origin) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// 充值三密钥校验错误。
+const (
+	ErrGptRechargeKeyMissing = "gpt_recharge: aes_secret / contact_index_secret / recovery_code_secret 均不得为空"
+	ErrGptRechargeKeyShared  = "gpt_recharge: 三把密钥必须相互独立，不得同源复用"
+	// ErrGptRechargeCardSecretKeyMissing 内部卡密密钥缺失。
+	ErrGptRechargeCardSecretKeyMissing = "gpt_recharge: card_secret_key / card_secret_fingerprint_key 均不得为空"
+	// ErrGptRechargeCardSecretKeyShared 内部卡密密钥与指纹密钥或联系方式密钥同源。
+	ErrGptRechargeCardSecretKeyShared = "gpt_recharge: 内部卡密密钥必须与指纹密钥、联系方式密钥相互独立"
+)
+
+// ValidateRechargeSecrets 校验三把充值密钥非空且互不相同；同源或缺失返回错误。
+func (c GptRechargeConfig) ValidateRechargeSecrets() string {
+	aes := strings.TrimSpace(c.AESSecret)
+	index := strings.TrimSpace(c.ContactIndexSecret)
+	recovery := strings.TrimSpace(c.RecoveryCodeSecret)
+	if aes == "" || index == "" || recovery == "" {
+		return ErrGptRechargeKeyMissing
+	}
+	if aes == index || aes == recovery || index == recovery {
+		return ErrGptRechargeKeyShared
+	}
+	return ""
+}
+
+// ValidateCardSecretKeys 校验内部卡密两把密钥非空且互不相同；返回错误文案，空表示通过。
+func (c GptRechargeConfig) ValidateCardSecretKeys() string {
+	encrypt := strings.TrimSpace(c.CardSecretKey)
+	fingerprint := strings.TrimSpace(c.CardSecretFingerprintKey)
+	if encrypt == "" || fingerprint == "" {
+		return ErrGptRechargeCardSecretKeyMissing
+	}
+	if encrypt == fingerprint {
+		return ErrGptRechargeCardSecretKeyShared
+	}
+	// 与联系方式、索引、找回码三把密钥逐一比对：任一复用都会让"分钥部署"名存实亡。
+	others := []string{
+		strings.TrimSpace(c.AESSecret),
+		strings.TrimSpace(c.ContactIndexSecret),
+		strings.TrimSpace(c.RecoveryCodeSecret),
+	}
+	for _, other := range others {
+		if other == "" {
+			continue
+		}
+		if encrypt == other || fingerprint == other {
+			return ErrGptRechargeCardSecretKeyShared
+		}
+	}
+	return ""
+}
+
 // SecurityConfig 安全配置
 type SecurityConfig struct {
 	LoginRateLimit    LoginRateLimitConfig    `mapstructure:"login_rate_limit"`
@@ -435,6 +538,17 @@ func Load() *Config {
 	viper.SetDefault("captcha.turnstile.verify_url", "https://challenges.cloudflare.com/turnstile/v0/siteverify")
 	viper.SetDefault("captcha.turnstile.timeout_ms", 2000)
 	viper.SetDefault("web.admin_path", "/admin")
+	viper.SetDefault("gpt_recharge.enabled", false)
+	viper.SetDefault("gpt_recharge.product_id", "")
+	viper.SetDefault("gpt_recharge.epay_channel_id", 0)
+	viper.SetDefault("gpt_recharge.epay_version", "v1")
+	viper.SetDefault("gpt_recharge.merchant_base_url", "")
+	viper.SetDefault("gpt_recharge.aes_secret", "")
+	viper.SetDefault("gpt_recharge.contact_index_secret", "")
+	viper.SetDefault("gpt_recharge.recovery_code_secret", "")
+	viper.SetDefault("gpt_recharge.csrf_secret", "")
+	viper.SetDefault("gpt_recharge.challenge_ttl_minutes", 10)
+	viper.SetDefault("gpt_recharge.submit_allowed", false)
 	viper.SetDefault("reseller.enabled", false)
 	viper.SetDefault("reseller.main_hosts", []string{"localhost", "127.0.0.1", "::1"})
 	viper.SetDefault("reseller.trusted_forwarded_host", false)

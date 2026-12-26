@@ -1,6 +1,7 @@
 package application_test
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -116,7 +117,7 @@ func TestCancelExpiredOrderExpiresPendingPayments(t *testing.T) {
 		CouponStore:      coupongormstore.New(db),
 		CouponUsageStore: coupongormstore.NewUsageStore(db),
 	})
-	updated, err := svc.CancelExpiredOrder(order.ID)
+	updated, err := svc.CancelExpiredOrder(context.Background(), order.ID)
 	if err != nil {
 		t.Fatalf("cancel expired order failed: %v", err)
 	}
@@ -324,7 +325,7 @@ func TestCancelExpiredOrderExpiresPaymentsForParentAndChildren(t *testing.T) {
 		CouponStore:      coupongormstore.New(db),
 		CouponUsageStore: coupongormstore.NewUsageStore(db),
 	})
-	updated, err := svc.CancelExpiredOrder(parent.ID)
+	updated, err := svc.CancelExpiredOrder(context.Background(), parent.ID)
 	if err != nil {
 		t.Fatalf("cancel expired parent failed: %v", err)
 	}

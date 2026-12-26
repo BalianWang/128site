@@ -149,8 +149,8 @@ type callbackServiceAdapter struct {
 	payments *paymentapp.PaymentService
 }
 
-func (a callbackServiceAdapter) HandleSyncCallback(channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
-	return a.payments.HandleSyncCallback(channel, form, body)
+func (a callbackServiceAdapter) HandleSyncCallback(ctx context.Context, channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error) {
+	return a.payments.HandleSyncCallback(ctx, channel, form, body)
 }
 
 func (a callbackServiceAdapter) HandleWechatWebhook(input paymentcallbacktransport.WechatWebhookInput) (*paymentdomain.Payment, string, error) {

@@ -277,6 +277,9 @@ func (s *Service) AdminManualRefund(input AdminManualRefundInput) (*orderdomain.
 	if initialOrder == nil {
 		return nil, nil, ErrOrderNotFound
 	}
+	if rejectRechargeOrder(initialOrder) {
+		return nil, nil, ErrOrderStatusInvalid
+	}
 	feeSnapshot := paymentFeeRefundSnapshot{rootOrderID: paymentFeeRefundRootOrderID(initialOrder)}
 	if input.PaymentFeeRefunded {
 		feeSnapshot, err = s.loadPaymentFeeRefundSnapshot(initialOrder)

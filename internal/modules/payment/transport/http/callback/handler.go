@@ -26,7 +26,7 @@ type WechatWebhookInput struct {
 
 // Service is the application boundary used by synchronous payment callbacks.
 type Service interface {
-	HandleSyncCallback(channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error)
+	HandleSyncCallback(ctx context.Context, channel *paymentdomain.PaymentChannel, form map[string][]string, body []byte) (*paymentdomain.Payment, error)
 	HandleWechatWebhook(input WechatWebhookInput) (*paymentdomain.Payment, string, error)
 }
 

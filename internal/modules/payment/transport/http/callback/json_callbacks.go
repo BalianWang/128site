@@ -191,7 +191,7 @@ func (h *Handler) processBodyCallback(c *gin.Context, body []byte, callback body
 		return true
 	}
 
-	updated, err := h.service.HandleSyncCallback(channel, nil, body)
+	updated, err := h.service.HandleSyncCallback(c.Request.Context(), channel, nil, body)
 	if err != nil {
 		log.Errorw(callback.logPrefix+"_callback_handle_failed", "payment_id", payment.ID, "error", err)
 		if callback.alertType != "" {

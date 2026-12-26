@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"errors"
 	"time"
 
 	"github.com/dujiao-next/internal/shared/money"
@@ -12,10 +13,14 @@ import (
 	couponcontract "github.com/dujiao-next/internal/modules/coupon/contract"
 	fulfillmentcontract "github.com/dujiao-next/internal/modules/fulfillment/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
+	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 	resellercontract "github.com/dujiao-next/internal/modules/reseller/contract"
 	resellerdomain "github.com/dujiao-next/internal/modules/reseller/domain"
 	walletcontract "github.com/dujiao-next/internal/modules/wallet/contract"
 )
+
+// ErrOrderBizTypeImmutable 表示通用写路径试图修改创建后不可变的订单用途。
+var ErrOrderBizTypeImmutable = errors.New("order biz_type is immutable")
 
 // Store 是订单应用层所需的完整持久化端口。
 // 事务通过 WithinTransaction 暴露模块端口，不向应用层泄漏 ORM 连接。
@@ -23,6 +28,9 @@ type Store interface {
 	Create(order *orderdomain.Order, items []orderdomain.OrderItem) error
 	GetByID(id uint) (*orderdomain.Order, error)
 	GetByIDs(ids []uint) ([]orderdomain.Order, error)
+	// GetByIDsWithChildren 与 GetByIDs 同口径，但一并预加载订单项、子单及其订单项：
+	// 专用下单把订单项挂在子单上，只读展示需要子单项才能取到套餐编码。
+	GetByIDsWithChildren(ids []uint) ([]orderdomain.Order, error)
 	ResolveReceiverEmailByOrderID(orderID uint) (string, error)
 	GetByIDAndUser(id uint, userID uint) (*orderdomain.Order, error)
 	GetByOrderNoAndUser(orderNo string, userID uint) (*orderdomain.Order, error)
@@ -46,6 +54,9 @@ type Store interface {
 	ListAdmin(filter ListFilter) ([]orderdomain.Order, int64, error)
 	UpdateStatus(id uint, status string, updates map[string]interface{}) error
 	CountOrderItemsByProduct(productID uint) (int64, error)
+	// CountActiveOrderItemsByProduct 统计商品下未终态（未取消/未退款/未交付/未完成）订单项数量，
+	// 用于商品改绑前的在途订单存在性预检。
+	CountActiveOrderItemsByProduct(productID uint) (int64, error)
 	CountPendingByUserID(userID uint) (int64, error)
 	LockRiskKeys(keys []string) error
 	CountPendingGuestByRiskIP(riskIP string) (int64, error)
@@ -56,6 +67,7 @@ type Store interface {
 	UpdateFieldsWhereWalletPaid(id uint, updates map[string]interface{}) (int64, error)
 	GetByIDForUpdate(id uint) (*orderdomain.Order, error)
 	GetByIDForUpdateWithChildren(id uint) (*orderdomain.Order, error)
+	ListItemsByOrderID(orderID uint) ([]orderdomain.OrderItem, error)
 
 	CreateRefundRecord(record *orderdomain.OrderRefundRecord) error
 	ApplyOrderRefund(userID uint, amount decimal.Decimal) error
@@ -71,6 +83,15 @@ type Store interface {
 // ResellerOrderStore 是创建订单时写入分销快照所需的最小端口。
 type ResellerOrderStore interface {
 	CreateOrderSnapshot(snapshot *resellerdomain.OrderSnapshot) error
+}
+
+// PaymentReader 是事务内只读支付快照的窄端口。
+//
+// 它存在的理由只有一个：事务已经持有连接时，再用全局仓储读库会向连接池再要一条连接。
+// 单连接池（SQLite MaxOpenConns=1）下这就是自锁——事务等第二条连接、第二条连接等事务
+// 提交，谁也走不了（缺陷 N15 / R03）。需要事务内读支付的调用方必须取这条端口。
+type PaymentReader interface {
+	GetByID(id uint) (*paymentdomain.Payment, error)
 }
 
 // Transaction 是已打开事务的订单工作单元。

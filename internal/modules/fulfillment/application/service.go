@@ -73,6 +73,27 @@ func New(
 	}
 }
 
+// rejectRechargeOrder 在锁内拦截充值专用订单：通用下载、人工发货与自动发货都不得
+// 经过普通交付路径；充值落账只走 gpt 专用结算事务，避免误放卡、误写交付。
+func rejectRechargeOrder(tx ordercontract.Transaction, locked *orderdomain.Order) error {
+	if locked == nil {
+		return nil
+	}
+	if locked.BizType == constants.FulfillmentTypeGPTRecharge {
+		return ErrOrderStatusInvalid
+	}
+	if locked.ParentID != nil {
+		parent, err := tx.Orders().GetByID(*locked.ParentID)
+		if err != nil {
+			return err
+		}
+		if parent != nil && parent.BizType == constants.FulfillmentTypeGPTRecharge {
+			return ErrOrderStatusInvalid
+		}
+	}
+	return nil
+}
+
 // CreateManualInput 创建人工交付输入
 type CreateManualInput struct {
 	OrderID      uint
@@ -126,6 +147,9 @@ func (s *Service) CreateManual(input CreateManualInput) (*fulfillmentdomain.Fulf
 		}
 		if locked == nil || (locked.Status != constants.OrderStatusPaid && locked.Status != constants.OrderStatusFulfilling) {
 			return ErrOrderStatusInvalid
+		}
+		if err := rejectRechargeOrder(tx, locked); err != nil {
+			return err
 		}
 		if _, found, err := tx.Fulfillments().FindByOrderIDForUpdate(input.OrderID); err != nil {
 			return err
@@ -237,6 +261,10 @@ func (s *Service) CreateAuto(orderID uint) (*fulfillmentdomain.Fulfillment, erro
 	if order.Status != constants.OrderStatusPaid {
 		return nil, ErrOrderStatusInvalid
 	}
+	// 充值专用订单在进入自动发货品类校验前拦截；事务内仍有锁内复核兜底。
+	if order.BizType == constants.FulfillmentTypeGPTRecharge {
+		return nil, ErrOrderStatusInvalid
+	}
 	if len(order.Items) == 0 {
 		return nil, ErrFulfillmentInvalid
 	}
@@ -257,6 +285,9 @@ func (s *Service) CreateAuto(orderID uint) (*fulfillmentdomain.Fulfillment, erro
 		}
 		if locked == nil || locked.Status != constants.OrderStatusPaid {
 			return ErrOrderStatusInvalid
+		}
+		if err := rejectRechargeOrder(tx, locked); err != nil {
+			return err
 		}
 		if _, found, err := tx.Fulfillments().FindByOrderIDForUpdate(orderID); err != nil {
 			return err

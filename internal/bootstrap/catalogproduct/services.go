@@ -39,6 +39,8 @@ type SKUStore interface {
 // CardSecretStore 是商品事务所需的卡密库存端口与事务绑定能力。
 type CardSecretStore interface {
 	cardsecretcontract.Repository
+	// CountRechargeSecrets 统计未删除的充值内部卡数量，供商品删除预检；不计入普通库存。
+	CountRechargeSecrets(productID uint) (int64, error)
 	BindTx(tx *gorm.DB) cardsecretcontract.Repository
 }
 
@@ -56,6 +58,7 @@ type MappingStore interface {
 
 type OrderReader interface {
 	CountOrderItemsByProduct(productID uint) (int64, error)
+	CountActiveOrderItemsByProduct(productID uint) (int64, error)
 }
 
 // Dependencies 是 Product 三组应用用例的装配依赖。
@@ -85,17 +88,20 @@ type productWriteUnitOfWork struct {
 	products    ProductStore
 	skus        SKUStore
 	cardSecrets CardSecretStore
+	orders      OrderReader
 }
 
 func newProductWriteUnitOfWork(
 	products ProductStore,
 	skus SKUStore,
 	cardSecrets CardSecretStore,
+	orders OrderReader,
 ) productwrite.UnitOfWork {
 	return &productWriteUnitOfWork{
 		products:    products,
 		skus:        skus,
 		cardSecrets: cardSecrets,
+		orders:      orders,
 	}
 }
 
@@ -116,9 +122,10 @@ func (unit *productWriteUnitOfWork) WithinTransaction(fn func(repositories produ
 			cardSecrets = unit.cardSecrets.BindTx(tx)
 		}
 		return fn(productwrite.TransactionRepositories{
-			Products:    unit.products.BindTx(tx),
-			SKUs:        skus,
-			CardSecrets: cardSecrets,
+			Products:       unit.products.BindTx(tx),
+			SKUs:           skus,
+			CardSecrets:    cardSecrets,
+			RechargeOrders: unit.orders,
 		})
 	})
 }
@@ -165,17 +172,38 @@ func (unit *productAdminUnitOfWork) WithinTransaction(fn func(productadmin.Delet
 		return errors.New("product transaction repository is nil")
 	}
 	return unit.products.Transaction(func(tx *gorm.DB) error {
+		boundSecrets := unit.cardSecrets.BindTx(tx)
 		return fn(productadmin.DeleteRepositories{
 			Products:          unit.products.BindTx(tx),
-			CardSecrets:       unit.cardSecrets.BindTx(tx),
+			CardSecrets:       boundSecrets,
 			CardSecretBatches: unit.cardSecretBatches.BindTx(tx),
 			SKUs:              unit.productSKUs.BindTx(tx),
 			MemberLevelPrices: priceDeleteAdapter{tx: tx, cleaner: unit.memberLevelPrices},
 			UserPrices:        priceDeleteAdapter{tx: tx, cleaner: unit.userPrices},
 			Carts:             unit.carts.WithTx(tx),
 			ProductMappings:   bindMappingDeleteTx(unit.productMappings, tx),
+			// 级联删除前的最终裁决要跟内部卡首批入库 / 套餐改绑互相排除（缺陷 N13）：
+			// 卡密仓储在同一事务句柄上提供 product → SKU 行锁与库存计数。
+			StockLock: bindProductSKULocker(boundSecrets),
+			Stock:     bindProductStock(boundSecrets),
 		})
 	})
+}
+
+// bindProductSKULocker 把同事务的卡密仓储适配成商品删除所需的行锁端口。
+func bindProductSKULocker(repo cardsecretcontract.Repository) productadmin.ProductSKULocker {
+	if locker, ok := repo.(productadmin.ProductSKULocker); ok {
+		return locker
+	}
+	return nil
+}
+
+// bindProductStock 把同事务的卡密仓储适配成商品删除所需的库存计数端口。
+func bindProductStock(repo cardsecretcontract.Repository) productadmin.ProductStockRepository {
+	if stock, ok := repo.(productadmin.ProductStockRepository); ok {
+		return stock
+	}
+	return nil
 }
 
 func bindMappingDeleteTx(repo MappingStore, tx *gorm.DB) productadmin.ProductMappingDeleteRepository {
@@ -215,7 +243,8 @@ func New(dependencies Dependencies) Services {
 		SKUs:            dependencies.SKUs,
 		Categories:      dependencies.Categories,
 		PaymentChannels: dependencies.PaymentChannels,
-		Transactions:    newProductWriteUnitOfWork(dependencies.Products, dependencies.SKUs, dependencies.CardSecrets),
+		Orders:          dependencies.Orders,
+		Transactions:    newProductWriteUnitOfWork(dependencies.Products, dependencies.SKUs, dependencies.CardSecrets, dependencies.Orders),
 	})
 	return Services{Read: read, Admin: admin, Write: write}
 }

@@ -106,6 +106,7 @@ func (s *WriteService) Update(id string, input CreateProductInput) (*productdoma
 	if product.IsMapped {
 		fulfillmentType = constants.FulfillmentTypeUpstream
 	}
+	previousFulfillmentType := product.FulfillmentType
 	product.FulfillmentType = fulfillmentType
 	if fulfillmentType == constants.FulfillmentTypeManual {
 		normalizedSchemaJSON, err := manualform.NormalizeSchema(jsonmap.JSON(input.ManualFormSchemaJSON))
@@ -160,11 +161,29 @@ func (s *WriteService) Update(id string, input CreateProductInput) (*productdoma
 		productRepo := repositories.Products
 		skuRepo := repositories.SKUs
 		cardSecretRepo := repositories.CardSecrets
-		if len(normalizedSKUs) > 0 {
-			if err := s.applyProductSKUsWithStockGuard(skuRepo, cardSecretRepo, product.ID, fulfillmentType, normalizedSKUs); err != nil {
+		// 用途切换与套餐改绑都以"商品 + 其 SKU"为判断依据，先按 product → SKU 顺序加锁
+		// 重读，再做库存/在途统计，与内部卡首批入库共用同一锁序（缺陷 27）：后到的一方
+		// 要么看到对方已落库的库存而拒绝，要么被对方读到改后的编码而拒绝。
+		if skuRepo != nil && (previousFulfillmentType == constants.FulfillmentTypeGPTRecharge ||
+			fulfillmentType == constants.FulfillmentTypeGPTRecharge) {
+			if locker, ok := skuRepo.(rechargeBindingLocker); ok {
+				if _, _, lockErr := locker.LockProductSKUs(product.ID); lockErr != nil {
+					return lockErr
+				}
+			}
+		}
+		// 用途切换涉及充值商品时，若仍有内部库存或在途订单，禁止改绑商品用途。
+		if previousFulfillmentType != fulfillmentType &&
+			(previousFulfillmentType == constants.FulfillmentTypeGPTRecharge || fulfillmentType == constants.FulfillmentTypeGPTRecharge) {
+			if err := s.ensureRechargeTypeSwitchLocked(cardSecretRepo, repositories.RechargeOrders, product.ID); err != nil {
 				return err
 			}
-		} else if err := s.syncSingleProductSKU(skuRepo, cardSecretRepo, product.ID, fulfillmentType, priceAmount, product.CostPriceAmount.Decimal, singleSKUStock); err != nil {
+		}
+		if len(normalizedSKUs) > 0 {
+			if err := s.applyProductSKUsWithStockGuard(skuRepo, cardSecretRepo, repositories.RechargeOrders, product.ID, fulfillmentType, normalizedSKUs); err != nil {
+				return err
+			}
+		} else if err := s.syncSingleProductSKU(skuRepo, cardSecretRepo, repositories.RechargeOrders, product.ID, fulfillmentType, priceAmount, product.CostPriceAmount.Decimal, singleSKUStock); err != nil {
 			return err
 		}
 		// SKU 落库之后才处理批发价：此时的规格集合才是最终形态。

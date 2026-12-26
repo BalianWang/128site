@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import type { AdminProduct, AdminCategory, AdminProductSKU, AdminPaymentChannel, LocalizedText } from '@/api/types'
 import MediaPicker from '@/components/admin/MediaPicker.vue'
+import { FULFILLMENT_TYPE_VALUES, RECHARGE_FULFILLMENT_TYPE, normalizeRechargeSKUCode } from '@/utils/fulfillment'
 import RichEditor from '@/components/RichEditor.vue'
 // image utils removed - MediaPicker handles image display
 import { Button } from '@/components/ui/button'
@@ -418,6 +419,9 @@ const parseManualFormSchemaForEdit = (rawSchema: Record<string, unknown> | null 
   return { fields }
 }
 
+// 交付类型 -> i18n key 片段：gpt_recharge 用 gptRecharge，其它与值同名。
+const fulfillmentTypeI18nKey = (value: string) => (value === RECHARGE_FULFILLMENT_TYPE ? 'gptRecharge' : value)
+
 const normalizeManualFormSchemaForSubmit = () => {
   if (form.fulfillment_type !== 'manual') {
     return { fields: [] }
@@ -517,9 +521,15 @@ const normalizeSKUsForSubmit = () => {
 
   const seenCode = new Set<string>()
   const normalized = form.skus.map((item, index) => {
-    const skuCode = String(item.sku_code || '').trim()
-    if (!skuCode) {
+    const rawSkuCode = String(item.sku_code || '').trim()
+    if (!rawSkuCode) {
       throw new Error(t('admin.products.errors.skuCodeRequired', { index: index + 1 }))
+    }
+    // 充值商品仅允许 PLUS/PRO5/PRO20/PRO50 四个套餐编码（与后端编码白名单及卡密前缀
+    // 一一绑定），在提交前拦下，避免运营填错编码后只拿到 400（缺陷 29）。
+    const skuCode = form.fulfillment_type === RECHARGE_FULFILLMENT_TYPE ? normalizeRechargeSKUCode(rawSkuCode) : rawSkuCode
+    if (!skuCode) {
+      throw new Error(t('admin.products.errors.skuCodeUnsupported', { code: rawSkuCode }))
     }
     const codeKey = skuCode.toLowerCase()
     if (seenCode.has(codeKey)) {
@@ -927,11 +937,15 @@ watch(
                 <SelectValue :placeholder="t('admin.products.fulfillmentType.manual')" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="manual">{{ t('admin.products.fulfillmentType.manual') }}</SelectItem>
-                <SelectItem value="auto">{{ t('admin.products.fulfillmentType.auto') }}</SelectItem>
+                <SelectItem v-for="value in FULFILLMENT_TYPE_VALUES" :key="value" :value="value">
+                  {{ t(`admin.products.fulfillmentType.${fulfillmentTypeI18nKey(value)}`) }}
+                </SelectItem>
               </SelectContent>
             </Select>
             <p v-if="editingIsMapped" class="mt-1 text-xs text-indigo-600">{{ t('admin.products.mappedFulfillmentLocked') }}</p>
+            <p v-else-if="form.fulfillment_type === RECHARGE_FULFILLMENT_TYPE" class="mt-1 text-xs text-indigo-600">
+              {{ t('admin.products.fulfillmentTypeGptRechargeTip') }}
+            </p>
           </div>
 
           <div class="col-span-1">

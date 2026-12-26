@@ -196,3 +196,21 @@ web:
   # 强烈建议改成不易猜测的字符串以降低自动化扫描风险
   # 例如: "/dj-mgmt-7x9k2" 或 "/console-private"
   admin_path: "/admin"
+
+# 订阅充值收款（默认停卖；真实易支付渠道与沙箱验收通过后再开启）
+gpt_recharge:
+  enabled: false
+  product_id: ""               # 专用充值商品 ID
+  epay_channel_id: 0           # 固定易支付支付宝渠道 ID
+  epay_version: "v1"           # 固定协议版本（ZPAY 仅 V1/MD5）；不自动探测、不降级
+  merchant_base_url: ""        # 易支付网关固定地址（HTTPS）
+  merchant_api_key: ""         # 商户对接 API Key（与易支付商户后台一致）
+  aes_secret: ""              # 充值敏感字段加密主密钥（独立轮换，禁止与其他密钥复用）
+  contact_index_secret: ""     # 联系方式索引 HMAC 密钥（独立轮换）
+  recovery_code_secret: ""     # 找回码 HMAC 密钥（独立轮换）
+  card_secret_key: ""          # 内部卡密加密密钥（独立轮换；缺失时充值不装配开售、内部卡导入一律拒绝）
+  card_secret_fingerprint_key: "" # 内部卡密去重指纹 HMAC 密钥（与加密密钥分开轮换）
+  card_secret_key_version: "v1"   # 内部卡密密文版本标签，随密文落库
+  csrf_secret: ""              # 浏览器写入口 CSRF 令牌签名密钥（独立轮换；留空回落到 app.secret_key，生产建议独立生成 32 字节以上随机串）
+  challenge_ttl_minutes: 10    # 授权挑战有效期（分钟）
+  submit_allowed: false        # 是否允许提交账号变更（灰度开关）

@@ -52,12 +52,13 @@ func (r *BatchStore) GetByID(id uint) (*cardsecretdomain.Batch, error) {
 	return &batch, nil
 }
 
-// ListByProduct 按商品获取批次列表
+// ListByProduct 按商品获取批次列表；内部卡批次对普通后台列表不可见。
 func (r *BatchStore) ListByProduct(productID, skuID uint, page, pageSize int) ([]cardsecretdomain.Batch, int64, error) {
 	if productID == 0 {
 		return nil, 0, errors.New("invalid product id")
 	}
-	query := r.db.Model(&cardsecretdomain.Batch{}).Where("product_id = ? AND deleted_at IS NULL", productID)
+	query := r.db.Model(&cardsecretdomain.Batch{}).
+		Where("product_id = ? AND deleted_at IS NULL AND (purpose = '' OR purpose IS NULL)", productID)
 	if skuID > 0 {
 		query = query.Where("sku_id = ?", skuID)
 	}
@@ -79,13 +80,13 @@ func (r *BatchStore) ListByProduct(productID, skuID uint, page, pageSize int) ([
 	return items, total, nil
 }
 
-// DeleteByProduct 删除指定商品下的所有卡密批次
+// DeleteByProduct 删除指定商品下的普通卡密批次；内部卡批次不随商品级联软删。
 func (r *BatchStore) DeleteByProduct(productID uint) error {
 	if productID == 0 {
 		return errors.New("invalid product id")
 	}
 	now := time.Now().UTC()
 	return r.db.Model(&cardsecretdomain.Batch{}).
-		Where("product_id = ? AND deleted_at IS NULL", productID).
+		Where("product_id = ? AND deleted_at IS NULL AND (purpose = '' OR purpose IS NULL)", productID).
 		Updates(map[string]interface{}{"deleted_at": now, "updated_at": now}).Error
 }

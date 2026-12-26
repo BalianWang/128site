@@ -1,0 +1,148 @@
+import { api } from './client'
+
+// 充值后台管理端接口契约。
+// 路径以设计文档 §6 / T13 路由表为唯一事实来源；T13 后端并行实现，
+// 线协议字段名以后端最终 DTO 为准，前端先按 snake_case 既有约定下发。
+
+export interface RechargeEventItem {
+  id: number
+  attempt_no: number
+  event: string
+  from_status?: string
+  to_status?: string
+  operator?: string
+  evidence_ref?: string
+  at?: string
+}
+
+export interface RechargeTaskItem {
+  id: number
+  parent_order_id?: number | null
+  child_order_id: number
+  order_no?: string
+  sku?: string
+  contact?: string
+  status: string
+  reason?: string
+  attempt_no: number
+  upstream_uuid?: string | null
+  frozen_reason?: string
+  next_action_at?: string | null
+  amount?: string
+  currency?: string
+  created_at?: string
+  updated_at?: string
+  events?: RechargeEventItem[]
+  last_requery?: RechargeRequeryConclusion | null
+}
+
+/** 只读补查的脱敏结论（后端 contract.RequeryConclusion）：只描述查到什么，不含上游自由文本。 */
+export interface RechargeRequeryConclusion {
+  outcome: string
+  status?: string
+  attempt_no: number
+  at: string
+}
+
+export interface RechargeReceiptItem {
+  id: number
+  provider?: string
+  merchant_account?: string
+  channel_trade_no: string
+  gateway_order_no?: string
+  payment_id?: number | null
+  order_id?: number | null
+  fulfillment_order_id?: number | null
+  amount: string
+  currency: string
+  evidence_source?: string
+  proof_kind?: string
+  disposition: string
+  audit_reason?: string
+  refund_request_no?: string | null
+  channel_refund_no?: string | null
+  created_at?: string
+  updated_at?: string
+  task?: RechargeTaskItem | null
+}
+
+export interface RechargeOrderListParams {
+  page?: number
+  page_size?: number
+  status?: string
+  contact?: string
+  created_from?: string
+  created_to?: string
+}
+
+export interface RechargeReceiptListParams {
+  page?: number
+  page_size?: number
+  disposition?: string
+  trade_no?: string
+  created_from?: string
+  created_to?: string
+}
+
+/** 财务核实凭证（confirm-refund / reversal / resolve-unpaid-refund 共用）。 */
+export interface RechargeRefundProofPayload {
+  refund_request_no?: string
+  original_trade_no: string
+  /** 全额退款：金额取收款行实收额，前端不提供金额覆盖输入。 */
+  amount: string
+  currency: string
+  /** 渠道核验时间，可选；填写时必须为合法 RFC3339（ISO 8601）。 */
+  verified_at?: string
+  evidence_ref: string
+  channel_refund_no?: string
+  channel_terminated?: boolean
+  termination_ref?: string
+}
+
+export interface RechargeReviewPayload {
+  /** 人工复核结论（后端必填，空串即 400）。 */
+  reason: string
+  evidence_ref?: string
+}
+
+/** 内部卡库存只读汇总行：只有 SKU 与计数，后端不返回任何码体字段。 */
+export interface RechargeInventoryRow {
+  sku_id: number
+  sku_code: string
+  available: number
+  reserved: number
+  used: number
+  quarantined: number
+}
+
+/** 内部卡库存只读汇总响应（缺陷 29：运营在专用标签页确认四档可发量）。 */
+export interface RechargeInventoryResponse {
+  product_id: number
+  rows: RechargeInventoryRow[]
+  totals: {
+    available: number
+    reserved: number
+    used: number
+    quarantined: number
+  }
+}
+
+export const gptRechargeAPI = {
+  listOrders: (params?: RechargeOrderListParams) => api.get('/admin/gpt-recharge/orders', { params }),
+  getOrder: (id: number) => api.get(`/admin/gpt-recharge/orders/${id}`),
+  listReceipts: (params?: RechargeReceiptListParams) => api.get('/admin/gpt-recharge/receipts', { params }),
+  inventory: (productId: number) =>
+    api.get('/admin/gpt-recharge/inventory', { params: { product_id: productId } }),
+  revealContact: (id: number) => api.post(`/admin/gpt-recharge/orders/${id}/contact`, {}),
+  // 补查响应带回本次脱敏结论（未查到 / 结果冲突 / 上游称成功），供后台直接展示。
+  queryOrder: (id: number) => api.post(`/admin/gpt-recharge/orders/${id}/query`, {}),
+  reviewOrder: (id: number, body: RechargeReviewPayload) =>
+    api.post(`/admin/gpt-recharge/orders/${id}/review`, body),
+  beginRefund: (id: number) => api.post(`/admin/gpt-recharge/receipts/${id}/begin-refund`, {}),
+  confirmRefund: (id: number, body: RechargeRefundProofPayload) =>
+    api.post(`/admin/gpt-recharge/receipts/${id}/confirm-refund`, body),
+  reverseReceipt: (id: number, body: RechargeRefundProofPayload) =>
+    api.post(`/admin/gpt-recharge/receipts/${id}/reversal`, body),
+  resolveUnpaidRefund: (id: number, body: RechargeRefundProofPayload) =>
+    api.post(`/admin/gpt-recharge/receipts/${id}/resolve-unpaid-refund`, body),
+}

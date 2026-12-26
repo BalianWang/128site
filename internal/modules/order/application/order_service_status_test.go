@@ -159,6 +159,45 @@ func TestUpdateOrderStatusRejectsManualPaidTransition(t *testing.T) {
 	}
 }
 
+func TestUpdateOrderStatusRejectsRechargeOrder(t *testing.T) {
+	dsn := fmt.Sprintf("file:order_service_reject_recharge_%d?mode=memory&cache=shared", time.Now().UnixNano())
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open sqlite failed: %v", err)
+	}
+	if err := db.AutoMigrate(&orderdomain.Order{}, &orderdomain.OrderItem{}, &fulfillmentdomain.Fulfillment{}); err != nil {
+		t.Fatalf("auto migrate failed: %v", err)
+	}
+	now := time.Now()
+	order := &orderdomain.Order{
+		OrderNo:        "RECHARGE-STATUS-GUARD",
+		Status:         constants.OrderStatusPaid,
+		Currency:       "CNY",
+		BizType:        constants.FulfillmentTypeGPTRecharge,
+		TotalAmount:    money.FromDecimal(decimal.NewFromInt(100)),
+		OriginalAmount: money.FromDecimal(decimal.NewFromInt(100)),
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}
+	if err := db.Create(order).Error; err != nil {
+		t.Fatalf("create order failed: %v", err)
+	}
+	svc := NewOrderService(OrderServiceOptions{OrderStore: ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes")})
+
+	for _, target := range []string{constants.OrderStatusDelivered, constants.OrderStatusCompleted, constants.OrderStatusCanceled} {
+		if _, err := svc.UpdateOrderStatus(order.ID, target); err != ErrOrderStatusInvalid {
+			t.Fatalf("target %s error = %v, want %v", target, err, ErrOrderStatusInvalid)
+		}
+	}
+	var stored orderdomain.Order
+	if err := db.First(&stored, order.ID).Error; err != nil {
+		t.Fatalf("reload order failed: %v", err)
+	}
+	if stored.Status != constants.OrderStatusPaid {
+		t.Fatalf("recharge order mutated: status = %s", stored.Status)
+	}
+}
+
 func TestIsTransitionAllowedRefunded(t *testing.T) {
 	if !IsTransitionAllowed(constants.OrderStatusDelivered, constants.OrderStatusPartiallyRefunded) {
 		t.Fatalf("expected delivered to partially_refunded transition to be allowed")

@@ -83,14 +83,17 @@ func (unit *productAdminUoW) WithinTransaction(fn func(productadmin.DeleteReposi
 		return nil
 	}
 	return unit.products.Transaction(func(tx *gorm.DB) error {
+		boundSecrets := unit.cardSecrets.BindTx(tx)
 		return fn(productadmin.DeleteRepositories{
 			Products:          unit.products.BindTx(tx),
-			CardSecrets:       unit.cardSecrets.BindTx(tx),
+			CardSecrets:       boundSecrets,
 			CardSecretBatches: unit.cardSecretBatches.BindTx(tx),
 			SKUs:              unit.productSKUs.BindTx(tx),
 			MemberLevelPrices: memberlevelgormstore.NewPriceStore(tx),
 			Carts:             unit.carts.WithTx(tx),
 			ProductMappings:   unit.productMappings.WithTx(tx),
+			StockLock:         boundSecrets.(productadmin.ProductSKULocker),
+			Stock:             boundSecrets.(productadmin.ProductStockRepository),
 		})
 	})
 }

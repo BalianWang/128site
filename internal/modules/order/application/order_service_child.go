@@ -1,12 +1,15 @@
 package application
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
 
 	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	coupondomain "github.com/dujiao-next/internal/modules/coupon/domain"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 
@@ -31,6 +34,9 @@ func (s *OrderService) cancelOrderWithChildren(order *orderdomain.Order, rollbac
 		}
 		if locked == nil {
 			return ErrOrderNotFound
+		}
+		if locked.BizType == constants.FulfillmentTypeGPTRecharge {
+			return s.cancelRechargeOrderInTx(tx, locked, now)
 		}
 		// 只有未支付订单可以取消：已支付订单取消会退回钱包、释放已消耗库存，必须走退款流程
 		if locked.Status != order.Status || locked.Status != constants.OrderStatusPendingPayment {
@@ -127,6 +133,128 @@ func (s *OrderService) cancelOrderWithChildren(order *orderdomain.Order, rollbac
 	return nil
 }
 
+// cancelRechargeOrderInTx 专用充值关单：锁内复核用途一致性，释放确切预占卡、
+// 清空占位并关闭任务。任何用途/父子/套餐/数量不一致都冻结回滚，不做普通发货或人工重开。
+func (s *OrderService) cancelRechargeOrderInTx(tx ordercontract.Transaction, parent *orderdomain.Order, now time.Time) error {
+	if parent == nil {
+		return ErrOrderNotFound
+	}
+	rechargePort, ok := any(tx).(gptcontract.RechargeTx)
+	if !ok {
+		return ErrRechargeTxAdapterMissing
+	}
+	rechargeStore := rechargePort.Recharge()
+	secretsPort, ok := any(tx).(rechargeSecretsTx)
+	if !ok {
+		return ErrRechargeTxAdapterMissing
+	}
+	rechargeSecrets := secretsPort.RechargeSecrets()
+
+	orderStore := tx.Orders()
+	if parent.Status != constants.OrderStatusPendingPayment {
+		return ErrOrderCancelNotAllowed
+	}
+
+	// 锁后重载子单与订单项，禁止用锁前预加载的明细做最终判断。
+	children, err := orderStore.ListChildren(parent.ID)
+	if err != nil {
+		return ErrOrderFetchFailed
+	}
+	if len(children) != 1 {
+		return ErrRechargeFrozen
+	}
+	lockedChild, err := orderStore.GetByIDForUpdate(children[0].ID)
+	if err != nil {
+		return ErrOrderFetchFailed
+	}
+	if lockedChild == nil || lockedChild.ParentID == nil || *lockedChild.ParentID != parent.ID {
+		return ErrRechargeFrozen
+	}
+	items, err := orderStore.ListItemsByOrderID(lockedChild.ID)
+	if err != nil {
+		return err
+	}
+	if parent.BizType != constants.FulfillmentTypeGPTRecharge || lockedChild.BizType != constants.FulfillmentTypeGPTRecharge {
+		return ErrRechargeFrozen
+	}
+	// 关单是存量核对：只用订单自己的明细快照（单品、已选 SKU、数量 1、用途一致）
+	// 判断资格。当前可售配置（是否上架、后台是否换了充值商品）只限制新售，不能把
+	// 历史单永久卡在待付、让预占卡释放不了（缺陷 N12）。
+	if len(items) != 1 || items[0].SKUID == 0 || items[0].Quantity != 1 {
+		return ErrRechargeFrozen
+	}
+	if items[0].FulfillmentType != constants.FulfillmentTypeGPTRecharge {
+		return ErrRechargeFrozen
+	}
+
+	// 任务必须存在且处于未付状态；终态任务冻结，禁止普通重开。
+	task, err := rechargeStore.GetTaskByChildOrderID(lockedChild.ID)
+	if err != nil {
+		return err
+	}
+	if task == nil {
+		return ErrRechargeTaskMissing
+	}
+	if task.Status != gptdomain.StatusPendingPayment {
+		return ErrRechargeFrozen
+	}
+
+	claimed, err := rechargeStore.Claim(task.ID, task.Version, gptdomain.StatusPendingPayment, gptdomain.StatusClosed, now)
+	if err != nil {
+		return err
+	}
+	if !claimed {
+		return ErrRechargeFrozen
+	}
+	if err := rechargeStore.ClearPendingSlot(task.ID, now); err != nil {
+		return err
+	}
+
+	// 释放确切的预占卡：按子单 + reserved 复核**完整**预留关系（含隔离卡），必须恰好
+	// 一张且与订单项一致。隔离卡被隐藏会零张回滚、或在"隔离 + 正常"时把两张误判成
+	// 唯一一张（缺陷 N14）；释放走 FinishRecharge 回 available 但保留 quarantined_at，
+	// 因此隔离卡仍不会被分配出去，处置依据不丢。
+	reserved, err := rechargeSecrets.ListReservedByChildOrderID(lockedChild.ID)
+	if err != nil {
+		return err
+	}
+	if len(reserved) != 1 {
+		return ErrRechargeFrozen
+	}
+	card := reserved[0]
+	if card.ProductID != items[0].ProductID || card.SKUID != items[0].SKUID {
+		return ErrRechargeFrozen
+	}
+	if err := rechargeSecrets.FinishRecharge(card.ID, items[0].SKUID, lockedChild.ID, false, now); err != nil {
+		return err
+	}
+
+	updates := map[string]interface{}{"canceled_at": now, "updated_at": now}
+	if err := orderStore.UpdateStatus(parent.ID, constants.OrderStatusCanceled, updates); err != nil {
+		return ErrOrderUpdateFailed
+	}
+	if err := orderStore.UpdateStatus(lockedChild.ID, constants.OrderStatusCanceled, updates); err != nil {
+		return ErrOrderUpdateFailed
+	}
+	// 驱动对"更新命中 0 行"的回报不一致（同值更新可能计 0 行），故不用影响行数判定，
+	// 改为锁内重读后置状态：父子单必须都已 canceled，否则整笔回滚，避免留下
+	// "任务已关、订单仍可支付"的错位。
+	for _, orderID := range []uint{parent.ID, lockedChild.ID} {
+		reloaded, err := orderStore.GetByIDForUpdate(orderID)
+		if err != nil {
+			return ErrOrderUpdateFailed
+		}
+		if reloaded == nil || reloaded.Status != constants.OrderStatusCanceled {
+			return ErrOrderUpdateFailed
+		}
+	}
+	orderIDs := []uint{parent.ID, lockedChild.ID}
+	if _, err := tx.ExpirePendingPaymentsByOrderIDs(orderIDs, now); err != nil {
+		return err
+	}
+	return nil
+}
+
 // CancelOrder 用户取消订单
 func (s *OrderService) CancelOrder(orderID uint, userID uint) (*orderdomain.Order, error) {
 	order, err := s.orderStore.GetByIDAndUser(orderID, userID)
@@ -141,7 +269,7 @@ func (s *OrderService) CancelOrder(orderID uint, userID uint) (*orderdomain.Orde
 	}
 	// 未支付订单取消时同步回滚优惠券用量
 	if err := s.cancelOrderWithChildren(order, true); err != nil {
-		if errors.Is(err, ErrOrderCancelNotAllowed) {
+		if errors.Is(err, ErrOrderCancelNotAllowed) || errors.Is(err, ErrRechargeFrozen) {
 			return nil, err
 		}
 		return nil, ErrOrderUpdateFailed
@@ -166,6 +294,11 @@ func (s *OrderService) UpdateOrderStatus(orderID uint, targetStatus string) (*or
 	}
 	if order == nil {
 		return nil, ErrOrderNotFound
+	}
+	// 充值专用订单禁止走通用手改状态：付款 / 履约 / 关闭均由专用链路驱动，
+	// 通用状态接口不得触发库存、交付或父子单副作用。
+	if order.BizType == constants.FulfillmentTypeGPTRecharge {
+		return nil, ErrOrderStatusInvalid
 	}
 
 	target := strings.TrimSpace(targetStatus)
@@ -420,8 +553,29 @@ func (s *OrderService) cancelSingleOrderInTx(tx ordercontract.Transaction, order
 	return nil
 }
 
+// recheckRechargeExpiry 在写事务外按网关单号查证在途充值尝试；已核实到账则返回
+// 刷新后的订单并跳过关单；查证失败仍按原计划关单并保留对账，晚款走异常核实流程。
+func (s *OrderService) recheckRechargeExpiry(ctx context.Context, order *orderdomain.Order) (*orderdomain.Order, bool) {
+	if order == nil || order.BizType != constants.FulfillmentTypeGPTRecharge || s.rechargeExpiryChecker == nil {
+		return nil, false
+	}
+	paid, err := s.rechargeExpiryChecker.RecheckRechargeOrderPending(ctx, order.ID)
+	if err != nil {
+		logger.Warnw("recharge_expiry_recheck_failed", "order_id", order.ID, "error", err)
+		return nil, false
+	}
+	if !paid {
+		return nil, false
+	}
+	refreshed, err := s.orderStore.GetByID(order.ID)
+	if err != nil || refreshed == nil {
+		return nil, false
+	}
+	return refreshed, true
+}
+
 // CancelExpiredOrder 超时取消订单
-func (s *OrderService) CancelExpiredOrder(orderID uint) (*orderdomain.Order, error) {
+func (s *OrderService) CancelExpiredOrder(ctx context.Context, orderID uint) (*orderdomain.Order, error) {
 	if orderID == 0 {
 		return nil, ErrOrderNotFound
 	}
@@ -441,6 +595,9 @@ func (s *OrderService) CancelExpiredOrder(orderID uint) (*orderdomain.Order, err
 	now := time.Now()
 	if order.ExpiresAt.After(now) {
 		return order, nil
+	}
+	if refreshed, ok := s.recheckRechargeExpiry(ctx, order); ok {
+		return refreshed, nil
 	}
 	if err := s.cancelOrderWithChildren(order, true); err != nil {
 		return nil, err
@@ -494,6 +651,10 @@ func ReopenCanceledOrderInTx(tx ordercontract.Transaction, order *orderdomain.Or
 		return ErrOrderNotFound
 	}
 	if order.ParentID != nil || order.PaidAt != nil || order.Status != constants.OrderStatusCanceled {
+		return ErrOrderStatusInvalid
+	}
+	// 充值专用单禁止人工重开：任务已关闭、卡已释放，重开必须走专用履约路径。
+	if order.BizType == constants.FulfillmentTypeGPTRecharge {
 		return ErrOrderStatusInvalid
 	}
 

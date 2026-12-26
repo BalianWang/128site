@@ -7,6 +7,9 @@ import (
 	"strings"
 	"time"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	"github.com/dujiao-next/internal/shared/csrf"
+
 	"github.com/dujiao-next/internal/modules/identity/jwttoken"
 	usercontract "github.com/dujiao-next/internal/modules/identity/user/contract"
 	userauthapp "github.com/dujiao-next/internal/modules/identity/userauth/application"
@@ -450,6 +453,48 @@ func isIssuedAfterInvalidBeforeUnix(issuedAt *jwt.NumericDate, invalidBeforeUnix
 		return false
 	}
 	return issuedAt.Time.Unix() >= invalidBeforeUnix
+}
+
+// RechargeCsrfMiddleware 校验充值浏览器写入口的 CSRF 令牌。令牌缺失 / 不匹配拒绝；
+// 同源兜底由各处理器的 TrustedOrigin 保留。回调（GET、无 Cookie 语义）由路由层豁免，
+// 不在此中间件作用域内。
+//
+// 令牌按"站点 + 浏览器凭据"派生，tenantID 必须与传输层解析访问主体时用的站点一致，
+// 否则合法请求会因摘要不同而被判令牌错误。Cookie 的解析规则只有一份，在契约层。
+func RechargeCsrfMiddleware(secret, tenantID string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead || c.Request.Method == http.MethodOptions {
+			c.Next()
+			return
+		}
+		digest := rechargeAccessDigest(c, tenantID)
+		if digest == "" {
+			response.ErrorWithHTTPStatus(c, http.StatusForbidden, response.CodeForbidden, i18n.T(i18n.ResolveLocale(c), "error.recharge_csrf_missing"))
+			c.Abort()
+			return
+		}
+		expected := csrf.Issue(secret, digest)
+		provided := strings.TrimSpace(c.GetHeader(csrf.TokenHeader))
+		if provided == "" || !csrf.Equal(provided, expected) {
+			response.ErrorWithHTTPStatus(c, http.StatusForbidden, response.CodeForbidden, i18n.T(i18n.ResolveLocale(c), "error.recharge_csrf_invalid"))
+			c.Abort()
+			return
+		}
+		c.Next()
+	}
+}
+
+// rechargeAccessDigest 从访问凭据 Cookie 派生浏览器摘要；缺凭据或格式非法时返回空值。
+func rechargeAccessDigest(c *gin.Context, tenantID string) string {
+	value, err := c.Cookie(gptcontract.AccessCookieName)
+	if err != nil {
+		return ""
+	}
+	raw, ok := gptcontract.ParseBrowserCookieValue(value)
+	if !ok {
+		return ""
+	}
+	return gptcontract.DeriveBrowserDigest(tenantID, raw)
 }
 
 func newHS256JWTParser() *jwt.Parser {

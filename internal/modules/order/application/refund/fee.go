@@ -56,6 +56,9 @@ func (s *Service) UpdatePaymentFeeRefunded(input UpdatePaymentFeeRefundedInput) 
 	if initialOrder == nil {
 		return nil, ErrOrderNotFound
 	}
+	if rejectRechargeOrder(initialOrder) {
+		return nil, ErrOrderStatusInvalid
+	}
 
 	feeSnapshot := paymentFeeRefundSnapshot{rootOrderID: paymentFeeRefundRootOrderID(initialOrder)}
 	if input.PaymentFeeRefunded {

@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { configAPI } from '../api'
-import { applyCustomScripts } from '../utils/customScripts'
+import { applyCustomScripts, clearCustomScripts } from '../utils/customScripts'
 import { getImageUrl } from '../utils/image'
 import { getLocalizedText } from '../utils/resellerSiteConfig'
 import { initTheme } from '../utils/theme'
@@ -69,6 +69,18 @@ export const useAppStore = defineStore('app', () => {
         // 留空函数以防其他组件出错
     }
 
+    // 充值页属受控源：不注入站长自定义脚本/录屏类不受信脚本，进入时先清理已注入节点。
+    const isRechargeRoutePath = (path: string) =>
+        path === '/recharge' || path.startsWith('/recharge/')
+
+    const applyScriptsForRoute = (path: string) => {
+        if (isRechargeRoutePath(path)) {
+            clearCustomScripts()
+            return
+        }
+        applyCustomScripts(config.value?.scripts)
+    }
+
     // 加载全局配置
     const loadConfig = async (force = false) => {
         if (config.value && !force) {
@@ -124,6 +136,7 @@ export const useAppStore = defineStore('app', () => {
         setLocale,
         loadConfig,
         applySEO,
+        applyScriptsForRoute,
         getServerTime,
         getServerDate,
     }

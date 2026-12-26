@@ -1,9 +1,11 @@
 package application
 
 import (
+	"errors"
 	"strings"
 	"time"
 
+	cardsecretrecharge "github.com/dujiao-next/internal/modules/cardsecret/application/recharge"
 	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 )
@@ -84,6 +86,9 @@ func (s *Service) BatchUpdateCardSecretStatus(ids []uint, batchID uint, filter L
 	}
 	rows, err := s.secretRepo.BatchUpdateStatus(normalizedIDs, normalizedStatus, time.Now())
 	if err != nil {
+		if errors.Is(err, cardsecretcontract.ErrProtectedRechargeSecret) {
+			return 0, err
+		}
 		return 0, ErrUpdateFailed
 	}
 	return rows, nil
@@ -97,12 +102,18 @@ func (s *Service) BatchDeleteCardSecrets(ids []uint, batchID uint, filter ListCa
 	}
 	rows, err := s.secretRepo.BatchDeleteByIDs(normalizedIDs)
 	if err != nil {
+		if errors.Is(err, cardsecretcontract.ErrProtectedRechargeSecret) {
+			return 0, err
+		}
 		return 0, ErrDeleteFailed
 	}
 	return rows, nil
 }
 
-// UpdateCardSecret 更新卡密
+// UpdateCardSecret 更新卡密。
+// 口径：内部卡对普通后台不可见——先经普通 GetByID 读取，内部卡返回 nil，
+// 服务层返回 ErrNotFound；仓储 Update 的用途守卫作为纵深防御兜底，
+// handler 对 ErrProtectedRechargeSecret 按 400 处理。
 func (s *Service) UpdateCardSecret(id uint, secret, status string) (*cardsecretdomain.Secret, error) {
 	if id == 0 {
 		return nil, ErrInvalid
@@ -116,6 +127,12 @@ func (s *Service) UpdateCardSecret(id uint, secret, status string) (*cardsecretd
 	}
 	trimmedSecret := strings.TrimSpace(secret)
 	if trimmedSecret != "" {
+		// 普通编辑与导入同一口径：保留前缀（PLUS-/PRO5-/PRO20-/PRO50-）一律拒绝，避免把
+		// 内部卡前缀写进普通库存后进入普通导出/发货链（缺陷 26）。拒绝时旧值原样保留，
+		// 不做任何部分写入。
+		if _, ok := cardsecretrecharge.ReservedPrefix(trimmedSecret); ok {
+			return nil, ErrRechargeReservedPrefix
+		}
 		item.Secret = trimmedSecret
 	}
 	trimmedStatus := strings.TrimSpace(status)
@@ -129,6 +146,9 @@ func (s *Service) UpdateCardSecret(id uint, secret, status string) (*cardsecretd
 	}
 	item.UpdatedAt = time.Now()
 	if err := s.secretRepo.Update(item); err != nil {
+		if errors.Is(err, cardsecretcontract.ErrProtectedRechargeSecret) {
+			return nil, err
+		}
 		return nil, ErrUpdateFailed
 	}
 	return item, nil
