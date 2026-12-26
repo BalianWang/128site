@@ -68,6 +68,32 @@ func (s *Store) PromotePendingReceipt(pendingID uint, receipt *domain.Receipt) (
 	return result.RowsAffected == 1, nil
 }
 
+// PromotePendingReceiptToException 把同号的待核证据行原子转成异常实收行（缺陷 N09 / R01）。
+// 只改处置与归属：金额、币种、渠道交易号属于原待核事实，已在调用方逐项核对一致，不再改写；
+// 履约归属显式置空——异常款不得参与履约，也不能占用按履约单唯一的位置。
+func (s *Store) PromotePendingReceiptToException(pendingID uint, receipt *domain.Receipt) (bool, error) {
+	if pendingID == 0 || receipt == nil || receipt.PaymentID == nil || receipt.OrderID == nil {
+		return false, nil
+	}
+	result := s.db.Model(&domain.Receipt{}).
+		Where("id = ? AND deleted_at IS NULL AND disposition = ?", pendingID, domain.ReceiptDispositionPendingEvidence).
+		Updates(map[string]any{
+			"disposition":          receipt.Disposition,
+			"payment_id":           *receipt.PaymentID,
+			"order_id":             *receipt.OrderID,
+			"fulfillment_order_id": nil,
+			"gateway_order_no":     receipt.GatewayOrderNo,
+			"evidence_source":      receipt.EvidenceSource,
+			"proof_kind":           receipt.ProofKind,
+			"audit_reason":         receipt.AuditReason,
+			"updated_at":           receipt.UpdatedAt,
+		})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
 // RecordReceiptAmountConflict 在既有收款行上留痕"同一交易号出现另一种金额"的观测
 // （缺陷 N10）：只写差异金额与脱敏来源，不改写金额、币种与处置。行不存在返回错误，
 // 由调用方回滚整个记账事务。

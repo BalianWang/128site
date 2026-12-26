@@ -443,6 +443,26 @@ func isCompletedTradeStatus(status string) bool {
 	}
 }
 
+// pendingEvidenceConflict 核对"同号待核行"与本次可信证据是否逐项一致（缺陷 N09 / R01）。
+// 商户与渠道流水由查询键（provider + merchant + channel_trade_no）保证一致；网关单号、
+// 金额、币种必须逐项相符。同一条渠道流水对应两个本站网关号，说明两份证据互相矛盾：
+// 此时既不转正也不登记异常，原待核行原样保留交人工核对，任务、支付与订单状态都不推进。
+func pendingEvidenceConflict(pending *gptdomain.Receipt, evidence paymentcontract.EpayEvidence, amount decimal.Decimal, currency string) error {
+	if pending == nil {
+		return ErrRechargeReceiptInvalid
+	}
+	if strings.TrimSpace(pending.GatewayOrderNo) != strings.TrimSpace(evidence.GatewayOrderNo) {
+		return ErrRechargeReceiptInvalid
+	}
+	if !pending.Amount.Decimal.Equal(amount) {
+		return ErrRechargeReceiptInvalid
+	}
+	if !strings.EqualFold(pending.Currency, currency) {
+		return ErrRechargeReceiptInvalid
+	}
+	return nil
+}
+
 func (s *Service) applyReceiptInTx(
 	tx paymentcontract.Transaction,
 	rechargeStore gptcontract.Store,
@@ -546,16 +566,18 @@ func (s *Service) applyReceiptInTx(
 	// 交易号给了两种金额，待核行原样保留（可人工核对），本笔按待核冲突拒绝。
 	var pendingReceipt *gptdomain.Receipt
 	if existing != nil && existing.Disposition == gptdomain.ReceiptDispositionPendingEvidence {
-		if !existing.Amount.Decimal.Equal(amount) || !strings.EqualFold(existing.Currency, currency) {
+		if conflict := pendingEvidenceConflict(existing, evidence, amount, currency); conflict != nil {
 			logger.Warnw("gpt_recharge_pending_evidence_conflict",
 				"order_no", parent.OrderNo,
 				"task_id", task.ID,
 				"receipt_id", existing.ID,
 				"trade_no", strings.TrimSpace(evidence.TradeNo),
+				"pending_gateway_order_no", strings.TrimSpace(existing.GatewayOrderNo),
+				"evidence_gateway_order_no", strings.TrimSpace(evidence.GatewayOrderNo),
 				"pending_amount", existing.Amount.String(),
 				"evidence_amount", amount.String(),
 			)
-			return nil, fmt.Errorf("%w: %w", paymentcontract.ErrRechargeEvidencePending, ErrRechargeReceiptInvalid)
+			return nil, fmt.Errorf("%w: %w", paymentcontract.ErrRechargeEvidencePending, conflict)
 		}
 		pendingReceipt = existing
 	}
@@ -627,8 +649,10 @@ func (s *Service) applyReceiptInTx(
 					evidence, amount, currency, pendingReceipt)
 			}
 			// 同网关单号第二笔不同交易号，原单已归属：重复款登记异常。
+			// 该交易号若已有待核行（先待核再成功），把同一行转成异常实收，
+			// 否则会撞唯一索引、第二笔永远停在 pending_evidence（缺陷 N09 / R01）。
 			return s.recordException(tx, rechargeStore, lockedPayment, parent, task,
-				evidence, amount, currency, constants.PaymentExceptionRechargeDuplicate, true, false, nil)
+				evidence, amount, currency, constants.PaymentExceptionRechargeDuplicate, true, false, existing)
 		}
 		// 既有行是同一尝试已登记的异常/重复款（不是主款实收）：同一交易号又出现另一种
 		// 金额或币种，只说明这条异常流水自身的事实不稳定，不足以证明主款有风险。差异
@@ -803,6 +827,22 @@ func (s *Service) recordAttributed(
 	return lockedPayment, nil
 }
 
+// promotedAuditReason 拼接"待核原始落因 + 本次异常结论"，两段都不丢。
+func promotedAuditReason(pendingReason string, evidence paymentcontract.EpayEvidence) string {
+	pending := strings.TrimSpace(pendingReason)
+	current := receiptAuditReason(evidence)
+	switch {
+	case pending == "":
+		return current
+	case current == "":
+		return pending
+	case pending == current:
+		return current
+	default:
+		return pending + " -> " + current
+	}
+}
+
 func (s *Service) recordException(
 	tx paymentcontract.Transaction,
 	rechargeStore gptcontract.Store,
@@ -850,6 +890,42 @@ func (s *Service) recordException(
 			// 账的金额继续履约。整体回滚，交给调用方重查后重试。
 			return nil, gptcontract.ErrFreezeNotApplied
 		}
+	}
+
+	// 同号待核行（unmatched / ambiguous / missing_trade_no / unexpected_trade_status 落下）
+	// 从未归属任何支付或父单：本笔可信证据要登记异常，就必须把这行原子转成异常实收行，
+	// 而不是当成"已归属他单"静默返回——否则迟到款 / 重复款永远停在 pending_evidence，
+	// 既绑不上原支付与订单，也无法进入原路退款（缺陷 N09 / R01）。
+	if existing != nil && existing.Disposition == gptdomain.ReceiptDispositionPendingEvidence {
+		promoted, err := rechargeStore.PromotePendingReceiptToException(existing.ID, &gptdomain.Receipt{
+			PaymentID:      &lockedPayment.ID,
+			OrderID:        &parent.ID,
+			GatewayOrderNo: strings.TrimSpace(evidence.GatewayOrderNo),
+			EvidenceSource: evidence.Source,
+			ProofKind:      evidence.ProofKind,
+			Disposition:    gptdomain.ReceiptDispositionException,
+			// 保留"当初为什么进待核"（unmatched / ambiguous / missing_trade_no /
+			// unexpected_trade_status），把本次异常结论追加在后面：事后复核要能看到
+			// 完整因果链，而不是只剩最后一次证据的形态（复审 R01-O1）。
+			AuditReason: promotedAuditReason(existing.AuditReason, evidence),
+			UpdatedAt:   now,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !promoted {
+			// 并发路径已把这行处置成别的结论：不覆盖，整体回滚交给调用方重查。
+			return nil, ErrRechargeAttemptConflict
+		}
+		logger.Errorw("gpt_recharge_receipt_exception",
+			"order_no", parent.OrderNo,
+			"task_id", task.ID,
+			"receipt_id", existing.ID,
+			"trade_no", strings.TrimSpace(evidence.TradeNo),
+			"exception_code", exceptionCode,
+			"promoted_from_pending", true,
+		)
+		return lockedPayment, nil
 	}
 
 	// 同一交易号已有实收记录（跨笔/跨单冻结）时不重复落库，仅冻结标记。
