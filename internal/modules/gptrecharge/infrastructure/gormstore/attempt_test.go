@@ -292,6 +292,11 @@ func TestTransferOnRecoveryRejectsStaleCodeAndAdvancesGeneration(t *testing.T) {
 		db := setupAttemptDB(t)
 		store := gptgormstore.New(db, attemptTestSecret)
 		task := seedRecoveryTask(t, db, gptdomain.StatusQueued, 2, 4, "digest-current", true)
+		// 转移必须连目标邮箱密文一起擦除（复审 R02-O1 同类出口）。
+		if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+			Update("target_email_ciphertext", "cipher-target").Error; err != nil {
+			t.Fatal(err)
+		}
 
 		ok, err := store.TransferOnRecovery(task.ID, 0, "digest-current", "digest-B", now)
 		if err != nil || !ok {
@@ -307,7 +312,8 @@ func TestTransferOnRecoveryRejectsStaleCodeAndAdvancesGeneration(t *testing.T) {
 				after.AttemptNo, after.Version, after.AccessVersion)
 		}
 		if after.GrantRefCiphertext != "" || after.GrantExpiresAt != nil ||
-			after.TargetAccountID != nil || after.TargetDigest != nil {
+			after.TargetAccountID != nil || after.TargetDigest != nil ||
+			after.TargetEmailCiphertext != "" {
 			t.Fatalf("transfer must revoke grant/target: %+v", after)
 		}
 
@@ -398,5 +404,32 @@ func TestTransferOnRecoveryKeepsDispatchedOrders(t *testing.T) {
 				t.Fatalf("dispatched order must stay untouched: %+v", after)
 			}
 		})
+	}
+}
+
+// R02-O1 同类出口：安全换号撤销旧挑战与授权时，也必须擦除授权目标邮箱密文。
+func TestRevokeAndAdvanceAttemptClearsTargetEmailCiphertext(t *testing.T) {
+	db := setupAttemptDB(t)
+	store := gptgormstore.New(db, attemptTestSecret)
+	now := time.Now().UTC()
+	task := seedRecoveryTask(t, db, gptdomain.StatusQueued, 2, 0, "digest-current", true)
+	if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+		Update("target_email_ciphertext", "cipher-target").Error; err != nil {
+		t.Fatal(err)
+	}
+
+	ok, err := store.RevokeAndAdvanceAttempt(task.ID, task.Version, now)
+	if err != nil || !ok {
+		t.Fatalf("revoke ok=%v err=%v", ok, err)
+	}
+	after := reloadAttemptTask(t, db, task.ID)
+	if after.Status != gptdomain.StatusAwaitingAuth {
+		t.Errorf("status=%s, want awaiting_auth", after.Status)
+	}
+	if after.TargetEmailCiphertext != "" {
+		t.Errorf("target email ciphertext survived revoke: %q", after.TargetEmailCiphertext)
+	}
+	if after.GrantRefCiphertext != "" || after.GrantExpiresAt != nil || after.TargetAccountID != nil {
+		t.Errorf("grant not revoked: %+v", after)
 	}
 }

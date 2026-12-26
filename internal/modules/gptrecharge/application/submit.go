@@ -148,6 +148,21 @@ func (s *SubmitService) deferPreClaim(task *gptdomain.Task, now time.Time, reaso
 	}
 }
 
+// requeueAuthorization 把授权链路已失效的排队任务受控退回待授权：推进版本与代次，
+// 让买家重新授权后可重试；CAS 未命中说明任务已被别处推进，本次投递作废。
+func (s *SubmitService) requeueAuthorization(task *gptdomain.Task, reason string, now time.Time) error {
+	requeued, err := s.store.RequeueForAuthorization(task.ID, task.Version, task.AttemptNo, reason, now)
+	if err != nil {
+		return ErrSubmitNotReady
+	}
+	if !requeued {
+		// 退回 CAS 未命中：任务已被别处推进（换号 / 冻结 / 状态变化），本次投递作废。
+		return ErrStaleAttempt
+	}
+	s.alert("requeue_authorization", task.ID, task.AttemptNo, reason)
+	return ErrSubmitInvalid
+}
+
 // Submit 领取一个排队任务并向上游建单。同代次仅一个 Worker 领取成功；
 // 外呼失败、无受理 UUID 或结果不确定一律转人工留证，绝不重放建单。
 func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64) error {
@@ -190,16 +205,7 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	// 受控退回待授权并推进代次，让买家重新授权；否则任务会永远停在 queued 被反复重试，
 	// 自动推进彻底停摆（缺陷 07）。
 	if reason := authorizationGap(task, now); reason != "" {
-		requeued, err := s.store.RequeueForAuthorization(task.ID, task.Version, task.AttemptNo, reason, now)
-		if err != nil {
-			return ErrSubmitNotReady
-		}
-		if !requeued {
-			// 退回 CAS 未命中：任务已被别处推进（换号 / 冻结 / 状态变化），本次投递作废。
-			return ErrStaleAttempt
-		}
-		s.alert("requeue_authorization", task.ID, task.AttemptNo, reason)
-		return ErrSubmitInvalid
+		return s.requeueAuthorization(task, reason, now)
 	}
 	if err := s.requireAttributed(*task.ParentOrderID); err != nil {
 		return err
@@ -215,6 +221,15 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	}
 	if card.CardKey == "" {
 		return ErrSubmitInvalid
+	}
+
+	// 取额度与读卡都是真实 I/O，可能就此跨过授权过期点（第三轮复核 R02 / 缺陷 N08
+	// 残留）。授权有效性必须与"领取"用同一个当下时刻判定：进入函数时的时间只够做
+	// 早退，不能拿来当领取 CAS 与租约的基准，否则过期授权照样被领取并拿去外呼。
+	// 刷新后重新复核，过期即受控退回待授权（推进代次、可重试），绝不外呼。
+	now = s.now()
+	if reason := authorizationGap(task, now); reason != "" {
+		return s.requeueAuthorization(task, reason, now)
 	}
 
 	// 每代一次幂等键；先持久化领取意图，再事务外建单。

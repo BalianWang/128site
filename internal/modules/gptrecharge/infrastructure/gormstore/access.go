@@ -167,9 +167,12 @@ func (s *Store) TransferOnRecovery(id uint, expectedVersion uint64, codeDigest, 
 			"challenge_expires_at": nil,
 			"target_digest":        nil,
 			"target_account_id":    nil,
-			"grant_ref_ciphertext": "",
-			"grant_expires_at":     nil,
-			"updated_at":           now,
+			// 与 RequeueForAuthorization / RevokeAndAdvanceAttempt 同口径：退回待授权
+			// 即擦除全部在途授权材料，含目标邮箱密文（复审 R02-O1 同类出口）。
+			"target_email_ciphertext": "",
+			"grant_ref_ciphertext":    "",
+			"grant_expires_at":        nil,
+			"updated_at":              now,
 		}
 		if requeue {
 			// 已排队任务：转移即作废原授权链路，退回待授权并推进代次。

@@ -1448,3 +1448,69 @@ func TestReview94ManualRequery(t *testing.T) {
 		t.Fatalf("accepted UUID present in receipt but read-only query rejected: %v", err)
 	}
 }
+
+// R02 验收（第三轮复核 N08 残留）：取额度与读卡都是真实 I/O，跨过授权过期点后
+// 必须零外呼、受控退回待授权，而不是拿着过期授权去领取建单。
+// 硬指标是"过期后商户 Create 调用数必须为 0"，这里连同落地状态一起断言：
+// 退回待授权、推进代次、擦除在途授权、未写幂等键、只留退回事件。
+func TestSubmitExpiredWhileLoadingCardRequeuesWithoutCall(t *testing.T) {
+	task, db, _, m, alerts := seedTargetSubmitTask(t, "buyer@example.test", "target@example.test")
+	now := time.Now().UTC()
+	if err := db.Model(task).Update("grant_expires_at", now.Add(10*time.Second)).Error; err != nil {
+		t.Fatal(err)
+	}
+	svc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+		Store: gptgormstore.New(db, testSubmitSecret), Merchant: m,
+		Gate: &fakeSubmitGate{enabled: true, slot: true}, Cards: reviewDelayedCards{&now},
+		Alerts: alerts, Reader: &fakeSubmitSnapshotReader{}, Secret: testSubmitSecret,
+		Now: func() time.Time { return now },
+	})
+	if err := svc.Submit(context.Background(), task.ID, 0); !errors.Is(err, gptapplication.ErrSubmitInvalid) {
+		t.Fatalf("expired-before-claim err=%v, want ErrSubmitInvalid", err)
+	}
+	if m.calls() != 0 {
+		t.Fatalf("merchant calls after expiry=%d, want 0", m.calls())
+	}
+
+	var after gptdomain.Task
+	if err := db.Where("deleted_at IS NULL").First(&after, task.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != gptdomain.StatusAwaitingAuth {
+		t.Errorf("status=%s, want awaiting_auth", after.Status)
+	}
+	if after.AttemptNo != task.AttemptNo+1 {
+		t.Errorf("attempt_no=%d, want %d", after.AttemptNo, task.AttemptNo+1)
+	}
+	if after.GrantExpiresAt != nil || after.GrantRefCiphertext != "" || after.TargetAccountID != nil {
+		t.Errorf("grant not reset: expires=%v ref=%q account=%v",
+			after.GrantExpiresAt, after.GrantRefCiphertext, after.TargetAccountID)
+	}
+	if after.TargetEmailCiphertext != "" {
+		t.Errorf("target email ciphertext survived requeue: %q", after.TargetEmailCiphertext)
+	}
+	if after.IdempotencyKey != nil && *after.IdempotencyKey != "" {
+		t.Errorf("claim wrote idempotency key %q on an expired grant", *after.IdempotencyKey)
+	}
+
+	var events []gptdomain.Event
+	if err := db.Where("task_id = ?", task.ID).Find(&events).Error; err != nil {
+		t.Fatal(err)
+	}
+	var requeue, intent int
+	for _, e := range events {
+		switch e.Event {
+		case "requeue_authorization":
+			requeue++
+		case "submit_intent":
+			intent++
+		}
+	}
+	if requeue != 1 || intent != 0 {
+		t.Errorf("events requeue=%d intent=%d, want 1/0", requeue, intent)
+	}
+	kinds := alerts.kinds()
+	if len(kinds) != 1 || kinds[0] != "requeue_authorization" {
+		t.Errorf("alerts=%v, want single requeue_authorization", kinds)
+	}
+}

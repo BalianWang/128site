@@ -128,11 +128,14 @@ func (s *Store) RequeueForAuthorization(id uint, expectedVersion uint64, attempt
 				"challenge_expires_at": nil,
 				"target_digest":        nil,
 				"target_account_id":    nil,
-				"grant_ref_ciphertext": "",
-				"grant_expires_at":     nil,
-				"next_action_at":       nil,
-				"reason":               strings.TrimSpace(reason),
-				"updated_at":           now,
+				// 授权目标邮箱密文同属在途授权材料：退回待授权后不得残留，否则下一次
+				// 授权之前仍留着一份可解密的目标邮箱（复审 R02-O1）。
+				"target_email_ciphertext": "",
+				"grant_ref_ciphertext":    "",
+				"grant_expires_at":        nil,
+				"next_action_at":          nil,
+				"reason":                  strings.TrimSpace(reason),
+				"updated_at":              now,
 			})
 		if result.Error != nil {
 			return result.Error
@@ -326,10 +329,13 @@ func (s *Store) RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now tim
 				"challenge_expires_at": nil,
 				"target_digest":        nil,
 				"target_account_id":    nil,
-				"grant_ref_ciphertext": "",
-				"grant_expires_at":     nil,
-				"next_action_at":       nil,
-				"updated_at":           now,
+				// 授权目标邮箱密文同属在途授权材料：退回待授权后不得残留，否则下一次
+				// 授权之前仍留着一份可解密的目标邮箱（复审 R02-O1）。
+				"target_email_ciphertext": "",
+				"grant_ref_ciphertext":    "",
+				"grant_expires_at":        nil,
+				"next_action_at":          nil,
+				"updated_at":              now,
 			})
 		if result.Error != nil {
 			return result.Error
