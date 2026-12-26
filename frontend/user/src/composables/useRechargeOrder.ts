@@ -14,6 +14,7 @@ import {
   resolveRechargeLookup,
   type RechargeStageKey,
 } from '../utils/rechargeStage.ts'
+import { formatMoneyOrDash } from '../utils/money.ts'
 
 export type RechargeViewState = 'loading' | 'recover' | 'detail' | 'empty' | 'error'
 
@@ -44,6 +45,8 @@ export interface RechargeOrderDeps {
   t: (key: string, params?: Record<string, any>) => string
   query: Record<string, unknown>
   params: Record<string, unknown>
+  /** 金额格式化语言；由调用方传入当前 UI 语言，node 侧默认 zh-CN。 */
+  locale?: string
   timers?: {
     setInterval: typeof setInterval
     clearInterval: typeof clearInterval
@@ -67,6 +70,7 @@ export interface RechargeOrderDeps {
  */
 export function useRechargeOrder(deps: RechargeOrderDeps) {
   const { api, t, query, params } = deps
+  const locale = deps.locale ?? 'zh-CN'
   const timers = deps.timers ?? { setInterval, clearInterval }
   const openUrl = deps.openUrl ?? ((url: string) => window.open(url, '_blank', 'noopener'))
   const replaceUrl = deps.replaceUrl
@@ -140,11 +144,8 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     return allowed.includes(action)
   }
 
-  const formatMoney = (amount?: string, currency?: string) => {
-    if (amount === null || amount === undefined || amount === '') return '-'
-    if (!currency) return String(amount)
-    return `${amount} ${currency}`
-  }
+  // 展示口径唯一：币种符号与千分位都交给 utils/money，wrapper 不自己拼接
+  const formatMoney = (amount?: string, currency?: string) => formatMoneyOrDash(amount, currency, locale)
 
   const formatDate = (raw?: string) => {
     if (!raw) return ''

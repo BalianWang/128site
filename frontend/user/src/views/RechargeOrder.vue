@@ -221,10 +221,12 @@ import { Label } from '@/components/ui/label'
 import { usePageSeo } from '../composables/usePageSeo'
 import { useRechargeOrder } from '../composables/useRechargeOrder'
 import { gptRechargeAPI } from '../api'
+import { useAppStore } from '../stores/app'
 import { copyText } from '../utils/clipboard'
 import QRCode from 'qrcode'
 
 const { t } = useI18n()
+const appStore = useAppStore()
 const route = useRoute()
 const router = useRouter()
 
@@ -272,6 +274,7 @@ const {
   t,
   query: route.query as Record<string, unknown>,
   params: route.params as Record<string, unknown>,
+  locale: appStore.locale,
   // 找回成功后换到正式详情地址（不换的话刷新会退回找回表单，而码已消费）。
   replaceUrl: (orderNo: string) => {
     void router.replace(`/recharge/orders/${encodeURIComponent(orderNo)}`)
