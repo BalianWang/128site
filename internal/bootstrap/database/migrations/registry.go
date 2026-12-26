@@ -103,6 +103,7 @@ func AutoMigrate() error {
 		&gptrechargedomain.Task{},
 		&gptrechargedomain.Receipt{},
 		&gptrechargedomain.Event{},
+		&gptrechargedomain.Session{},
 	); err != nil {
 		return err
 	}

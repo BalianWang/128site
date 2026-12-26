@@ -256,6 +256,27 @@ type Store interface {
 	ListAttributedDueTasks(now time.Time, afterID uint, limit int) ([]*domain.Task, error)
 	// ScheduleNextAction 条件推进下次动作时间；版本 / 状态不匹配返回 (false, nil)。
 	ScheduleNextAction(id uint, expectedVersion uint64, nextAt time.Time, now time.Time) (bool, error)
+
+	// CreateSession 在调用方事务内落库充值会话；PayloadCiphertext 是唯一密文列，
+	// 会话原文不落库、不设独立明文列。
+	CreateSession(session *domain.Session) error
+	// GetSessionByRefDigest 按 ref 带密钥摘要查询会话；不存在返回 (nil, nil)。
+	GetSessionByRefDigest(refDigest string) (*domain.Session, error)
+	// GetSessionByOrderID 按绑定订单 ID 查询会话；不存在返回 (nil, nil)。
+	GetSessionByOrderID(orderID uint) (*domain.Session, error)
+	// BindSessionToOrder 条件把会话绑定到订单：仅 attached 且尚未绑单可绑定；CAS 命中一行返回 true，
+	// 状态不符或已绑单返回 (false, ErrSessionOrderConflict)。
+	BindSessionToOrder(sessionID, orderID uint, now time.Time) (bool, error)
+	// MarkSessionConsumed 标记会话已提交上游：清空密文、置 consumed 与 consumed_at；
+	// 条件不命中返回 (false, ErrSessionNotAttachable)。
+	MarkSessionConsumed(sessionID uint, now time.Time) (bool, error)
+	// EraseSession 清空密文并置 erased，写 erased_at 与 erase_reason；条件不命中返回 (false, ErrSessionNotAttachable)。
+	EraseSession(sessionID uint, reason string, now time.Time) (bool, error)
+	// EraseSessionByOrderID 按绑定订单 ID 擦除会话凭据；语义同 EraseSession。
+	EraseSessionByOrderID(orderID uint, reason string, now time.Time) (bool, error)
+	// ListExpiredSessions 列出 attached / consumed 且已到期的会话，按主键升序、afterID 之后分页；
+	// 已擦除 / 已到期终态不在扫描集合内。
+	ListExpiredSessions(now time.Time, afterID uint, limit int) ([]*domain.Session, error)
 }
 
 // RechargeVersionResolver 按商户解析接口协议版本；供补偿分组 fail-closed 使用。

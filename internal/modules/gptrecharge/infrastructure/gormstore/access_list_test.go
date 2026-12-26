@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	"github.com/dujiao-next/internal/crypto"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
@@ -331,4 +332,323 @@ func TestTransferOnRecoveryStatusGate(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, wantTransfer[status], moved, "status %s transfer decision", status)
 	}
+}
+
+// --- Task 3: 会话持久化（密文 + 带密钥摘要 + 1:1 绑定 + 擦除） ---
+
+func setupSessionDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	dsn := fmt.Sprintf("file:gpt_session_%d?mode=memory&cache=shared", listDBSeq.Add(1))
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&gptdomain.Session{}))
+	return db
+}
+
+func newSessionStore(t *testing.T, db *gorm.DB) *gptgormstore.Store {
+	t.Helper()
+	return gptgormstore.NewWithKeys(db, gptgormstore.Keys{AESSecret: "a", IndexSecret: "i"})
+}
+
+func seedSession(t *testing.T, store *gptgormstore.Store, spec struct {
+	tenant        string
+	refDigest     string
+	browserDigest string
+	emailIndex    string
+	state         gptdomain.SessionState
+	expiresAt     time.Time
+	orderID       *uint
+}) *gptdomain.Session {
+	t.Helper()
+	plain := `{"email":"buyer@example.com","account_id":"acct-9","access_token":"tok-secret","session_token":"sess-secret"}`
+	ciphertext, err := crypto.Encrypt(crypto.DeriveKey("a"), plain)
+	require.NoError(t, err)
+	session := &gptdomain.Session{
+		TenantID:          spec.tenant,
+		RefDigest:         spec.refDigest,
+		BrowserDigest:     spec.browserDigest,
+		PayloadCiphertext: ciphertext,
+		EmailIndex:        spec.emailIndex,
+		State:             spec.state,
+		ExpiresAt:         spec.expiresAt,
+		OrderID:           spec.orderID,
+	}
+	require.NoError(t, store.CreateSession(session))
+	return session
+}
+
+// sessionRawCiphertext 绕过领域模型直读原始行，锁定落库形态：密文列不得残留会话明文。
+func sessionRawCiphertexts(t *testing.T, db *gorm.DB) []string {
+	t.Helper()
+	var rows []string
+	require.NoError(t, db.Raw("SELECT payload_ciphertext FROM gpt_recharge_sessions ORDER BY id ASC").Scan(&rows).Error)
+	return rows
+}
+
+func TestSessionStoreRoundTripKeepsCiphertextOnly(t *testing.T) {
+	db := setupSessionDB(t)
+	store := newSessionStore(t, db)
+	now := time.Now().UTC()
+
+	refDigest, err := store.SessionRefDigest("  ref-9f3a  ")
+	require.NoError(t, err)
+	emailIndex, err := store.SessionEmailIndex("  Buyer@Example.COM  ")
+	require.NoError(t, err)
+
+	session := seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", refDigest, "b1", emailIndex, gptdomain.SessionAttached, now.Add(gptdomain.SessionTTL), nil})
+
+	require.NotEmpty(t, session.ID)
+	require.NotEmpty(t, session.RefDigest)
+	require.NotEmpty(t, session.EmailIndex)
+
+	// 落库只能有密文列：原始行不得出现 accessToken / sessionToken 原文。
+	rows := sessionRawCiphertexts(t, db)
+	require.Len(t, rows, 1)
+	require.NotContains(t, rows[0], "tok-secret")
+	require.NotContains(t, rows[0], "sess-secret")
+
+	// 摘要与明文 ref 不进入同一列：ref 与 email 两个域派生分离，同一输入摘要互不可比。
+	require.NotEqual(t, refDigest, emailIndex)
+	refSame, err := store.SessionRefDigest("alice@example.com")
+	require.NoError(t, err)
+	emailSame, err := store.SessionEmailIndex("alice@example.com")
+	require.NoError(t, err)
+	require.NotEqual(t, refSame, emailSame, "同一输入在 ref 与 email 域下不得得到同一摘要")
+	// 邮箱索引按小写去空格归一化：大小写 / 首尾空格差异不产生第二个索引。
+	emailMixed, err := store.SessionEmailIndex("  Alice@Example.COM  ")
+	require.NoError(t, err)
+	require.Equal(t, emailSame, emailMixed)
+
+	byRef, err := store.GetSessionByRefDigest(refDigest)
+	require.NoError(t, err)
+	require.NotNil(t, byRef)
+	require.Equal(t, session.ID, byRef.ID)
+
+	byOrder, err := store.GetSessionByOrderID(1)
+	require.NoError(t, err)
+	require.Nil(t, byOrder)
+}
+
+func TestBindSessionToOrderIsExclusive(t *testing.T) {
+	db := setupSessionDB(t)
+	store := newSessionStore(t, db)
+	now := time.Now().UTC()
+
+	session := seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-1", "b1", "ei-1", gptdomain.SessionAttached, now.Add(gptdomain.SessionTTL), nil})
+
+	first, err := store.BindSessionToOrder(session.ID, 1001, now)
+	require.NoError(t, err)
+	require.True(t, first)
+
+	var bound gptdomain.Session
+	require.NoError(t, db.First(&bound, session.ID).Error)
+	require.Equal(t, uint(1001), *bound.OrderID)
+
+	// 第二方绑定必须被 CAS 拒绝：返回 false，且会话仍挂在第一单上、不产生第二行绑定。
+	second, err := store.BindSessionToOrder(session.ID, 1002, now)
+	require.ErrorIs(t, err, gptcontract.ErrSessionOrderConflict)
+	require.False(t, second)
+
+	var still gptdomain.Session
+	require.NoError(t, db.First(&still, session.ID).Error)
+	require.Equal(t, uint(1001), *still.OrderID)
+
+	var count int64
+	require.NoError(t, db.Model(&gptdomain.Session{}).Where("order_id = ?", 1002).Count(&count).Error)
+	require.Zero(t, count)
+}
+
+func TestMarkSessionConsumedClearsCiphertext(t *testing.T) {
+	db := setupSessionDB(t)
+	store := newSessionStore(t, db)
+	now := time.Now().UTC()
+
+	session := seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-1", "b1", "ei-1", gptdomain.SessionAttached, now.Add(gptdomain.SessionTTL), nil})
+
+	consumed, err := store.MarkSessionConsumed(session.ID, now)
+	require.NoError(t, err)
+	require.True(t, consumed)
+
+	var row gptdomain.Session
+	require.NoError(t, db.First(&row, session.ID).Error)
+	require.Equal(t, gptdomain.SessionConsumed, row.State)
+	require.NotNil(t, row.ConsumedAt)
+	require.WithinDuration(t, now, *row.ConsumedAt, time.Second)
+	require.Equal(t, "", row.PayloadCiphertext, "密文必须清成空串，不得置 NULL 或残留")
+
+	// 已消费的会话再次消费：CAS 不命中。
+	again, err := store.MarkSessionConsumed(session.ID, now)
+	require.ErrorIs(t, err, gptcontract.ErrSessionNotAttachable)
+	require.False(t, again)
+}
+
+func TestEraseSessionClearsCiphertextAndRecordsReason(t *testing.T) {
+	db := setupSessionDB(t)
+	store := newSessionStore(t, db)
+	now := time.Now().UTC()
+
+	session := seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-1", "b1", "ei-1", gptdomain.SessionAttached, now.Add(gptdomain.SessionTTL), ptr(uint(2001))})
+
+	erased, err := store.EraseSession(session.ID, gptdomain.EraseReasonBuyerDestroyed, now)
+	require.NoError(t, err)
+	require.True(t, erased)
+
+	var row gptdomain.Session
+	require.NoError(t, db.First(&row, session.ID).Error)
+	require.Equal(t, gptdomain.SessionErased, row.State)
+	require.NotNil(t, row.ErasedAt)
+	require.Equal(t, gptdomain.EraseReasonBuyerDestroyed, row.EraseReason)
+	require.Equal(t, "", row.PayloadCiphertext, "擦除后密文必须清成空串")
+
+	// 幂等：已擦除的行再次擦除不命中 CAS。
+	again, err := store.EraseSession(session.ID, gptdomain.EraseReasonBuyerDestroyed, now)
+	require.ErrorIs(t, err, gptcontract.ErrSessionNotAttachable)
+	require.False(t, again)
+
+	// 按订单 ID 反查擦除。
+	other := seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-2", "b1", "ei-2", gptdomain.SessionConsumed, now.Add(gptdomain.SessionTTL), ptr(uint(2002))})
+	byOrder, err := store.GetSessionByOrderID(2002)
+	require.NoError(t, err)
+	require.NotNil(t, byOrder)
+	require.Equal(t, other.ID, byOrder.ID)
+
+	erasedByOrder, err := store.EraseSessionByOrderID(2002, gptdomain.EraseReasonOrderCancelled, now)
+	require.NoError(t, err)
+	require.True(t, erasedByOrder)
+	var otherRow gptdomain.Session
+	require.NoError(t, db.First(&otherRow, other.ID).Error)
+	require.Equal(t, gptdomain.SessionErased, otherRow.State)
+	require.Equal(t, gptdomain.EraseReasonOrderCancelled, otherRow.EraseReason)
+	require.Equal(t, "", otherRow.PayloadCiphertext)
+}
+
+func TestListExpiredSessionsFiltersStateAndCursor(t *testing.T) {
+	db := setupSessionDB(t)
+	store := newSessionStore(t, db)
+	now := time.Now().UTC()
+	past := now.Add(-time.Minute)
+	fresh := now.Add(10 * time.Minute)
+
+	expiredAttached := seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-a", "b1", "ei-a", gptdomain.SessionAttached, past, nil})
+	expiredConsumed := seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-b", "b1", "ei-b", gptdomain.SessionConsumed, past, nil})
+	// 已到期但已是 expired / erased 终态，以及尚未到期的 attached，均不得被扫出。
+	seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-c", "b1", "ei-c", gptdomain.SessionExpired, past, nil})
+	seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-d", "b1", "ei-d", gptdomain.SessionErased, past, nil})
+	seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-e", "b1", "ei-e", gptdomain.SessionAttached, fresh, nil})
+
+	expired, err := store.ListExpiredSessions(now, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, expired, 2)
+	require.Equal(t, expiredAttached.ID, expired[0].ID)
+	require.Equal(t, expiredConsumed.ID, expired[1].ID)
+
+	// 游标分页：afterID 之后只返回下一页。
+	page, err := store.ListExpiredSessions(now, expired[0].ID, 10)
+	require.NoError(t, err)
+	require.Len(t, page, 1)
+	require.Equal(t, expiredConsumed.ID, page[0].ID)
+}
+
+func TestBindSessionToOrderRejectsNonAttached(t *testing.T) {
+	db := setupSessionDB(t)
+	store := newSessionStore(t, db)
+	now := time.Now().UTC()
+
+	session := seedSession(t, store, struct {
+		tenant        string
+		refDigest     string
+		browserDigest string
+		emailIndex    string
+		state         gptdomain.SessionState
+		expiresAt     time.Time
+		orderID       *uint
+	}{"1", "digest-1", "b1", "ei-1", gptdomain.SessionConsumed, now.Add(gptdomain.SessionTTL), nil})
+
+	bound, err := store.BindSessionToOrder(session.ID, 3001, now)
+	require.ErrorIs(t, err, gptcontract.ErrSessionOrderConflict)
+	require.False(t, bound)
+
+	var row gptdomain.Session
+	require.NoError(t, db.First(&row, session.ID).Error)
+	require.Nil(t, row.OrderID)
 }
