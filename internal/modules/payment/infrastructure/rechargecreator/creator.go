@@ -78,7 +78,10 @@ func rejectedBeforeAcceptance(err error) bool {
 		errors.Is(err, paymentcontract.ErrGatewayAuthFailed) ||
 		errors.Is(err, paymentcontract.ErrGatewaySignatureInvalid) ||
 		errors.Is(err, paymentcontract.ErrGatewayUnsupportedChannel) ||
-		errors.Is(err, paymentcontract.ErrGatewayProviderNotFound)
+		errors.Is(err, paymentcontract.ErrGatewayProviderNotFound) ||
+		// 上游明确拒单（失败码且无回单号）：契约可证实没建单，可以结束尝试让买家重试。
+		// 解析失败 / 超时 / 回执自相矛盾仍在上面之外，一律当结果不明（缺陷 N19）。
+		errors.Is(err, paymentcontract.ErrGatewayRejected)
 }
 
 // markAttemptRejected 把"网关明确未受理"的尝试 CAS 成失败；已被回调接管或网关单号

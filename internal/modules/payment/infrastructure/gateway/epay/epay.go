@@ -49,9 +49,13 @@ const (
 )
 
 var (
-	ErrConfigInvalid     = errors.New("epay config invalid")
-	ErrRequestFailed     = errors.New("epay request failed")
-	ErrResponseInvalid   = errors.New("epay response invalid")
+	ErrConfigInvalid   = errors.New("epay config invalid")
+	ErrRequestFailed   = errors.New("epay request failed")
+	ErrResponseInvalid = errors.New("epay response invalid")
+	// ErrGatewayRejected 网关成功解析后明确拒单（失败码且没有回单号）：契约上这次
+	// 请求没有建单，调用方可以安全地结束这次尝试让买家重试；与 ErrResponseInvalid
+	// （解析不了 / 回执自相矛盾，结果不明）严格分开，避免把"可能已建单"当失败重开。
+	ErrGatewayRejected   = errors.New("epay rejected the request")
 	ErrChannelTypeNotOK  = errors.New("epay channel type invalid")
 	ErrSignatureGenerate = errors.New("epay signature generate failed")
 	ErrSignatureInvalid  = errors.New("epay signature invalid")
@@ -281,6 +285,11 @@ func createV1(ctx context.Context, cfg *Config, input CreateInput, payType strin
 		return nil, ErrResponseInvalid
 	}
 	if resp.Code != 1 {
+		// 失败码 + 无回单号 = 契约可证实的"这次没建单"；带回单号（契约外）说明上游
+		// 状态自相矛盾，一律按结果不明处理（缺陷 N19）。
+		if strings.TrimSpace(resp.TradeNo) == "" {
+			return nil, fmt.Errorf("%w: %s", ErrGatewayRejected, resp.Msg)
+		}
 		return nil, fmt.Errorf("%w: %s", ErrResponseInvalid, resp.Msg)
 	}
 	result := &CreateResult{
@@ -410,6 +419,10 @@ func createV2(ctx context.Context, cfg *Config, input CreateInput, payType strin
 		return nil, ErrResponseInvalid
 	}
 	if resp.Code != 0 {
+		// 同 v1：只有"失败码且无回单号"才算可证实的未建单。
+		if strings.TrimSpace(resp.TradeNo) == "" {
+			return nil, fmt.Errorf("%w: %s", ErrGatewayRejected, resp.Msg)
+		}
 		return nil, fmt.Errorf("%w: %s", ErrResponseInvalid, resp.Msg)
 	}
 	result := &CreateResult{

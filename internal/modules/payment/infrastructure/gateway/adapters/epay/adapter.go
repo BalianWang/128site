@@ -332,6 +332,8 @@ func mapEpayError(err error) error {
 		return fmt.Errorf("%w: %v", paymentcontract.ErrGatewaySignatureInvalid, err)
 	case errors.Is(err, epay.ErrRequestFailed):
 		return fmt.Errorf("%w: %v", paymentcontract.ErrGatewayRequestFailed, err)
+	case errors.Is(err, epay.ErrGatewayRejected):
+		return fmt.Errorf("%w: %v", paymentcontract.ErrGatewayRejected, err)
 	case errors.Is(err, epay.ErrResponseInvalid):
 		return fmt.Errorf("%w: %v", paymentcontract.ErrGatewayResponseInvalid, err)
 	default:

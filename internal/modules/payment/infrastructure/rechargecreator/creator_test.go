@@ -382,6 +382,8 @@ func TestRechargeCreateRejectedMarksAttemptFailed(t *testing.T) {
 		{name: "signature_invalid", err: paymentcontract.ErrGatewaySignatureInvalid},
 		{name: "unsupported_channel", err: paymentcontract.ErrGatewayUnsupportedChannel},
 		{name: "provider_not_found", err: paymentcontract.ErrGatewayProviderNotFound},
+		// 上游明确拒单（失败码且无回单号）同样属于"可证实未建单"（缺陷 N19）。
+		{name: "gateway_rejected", err: paymentcontract.ErrGatewayRejected},
 	}
 	for _, rejection := range rejections {
 		t.Run("rejected_"+rejection.name, func(t *testing.T) {
