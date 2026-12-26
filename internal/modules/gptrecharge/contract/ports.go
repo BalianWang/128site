@@ -307,6 +307,10 @@ type Store interface {
 	// ListExpiredSessions 列出 attached / consumed 且已到期的会话，按主键升序、afterID 之后分页；
 	// 已擦除 / 已到期终态不在扫描集合内。
 	ListExpiredSessions(now time.Time, afterID uint, limit int) ([]*domain.Session, error)
+	// ListAwaitingAuthPaidBefore 列出 awaiting_auth 且父单 paid_at <= paidBefore 的任务，
+	// 按任务主键升序、afterID 之后分页。窗口只按父单不可变 paid_at 计算，不读任务
+	// updated_at / created_at；扫描结果只用于待办与告警，不触发状态迁移、冻结或释放。
+	ListAwaitingAuthPaidBefore(paidBefore time.Time, afterID uint, limit int) ([]AwaitingAuthOverdueTask, error)
 }
 
 // RechargeVersionResolver 按商户解析接口协议版本；供补偿分组 fail-closed 使用。
@@ -404,6 +408,16 @@ type ExpiredPendingParent struct {
 	ExpiresAt time.Time
 }
 
+// AwaitingAuthOverdueTask 一笔已付款但满 3 小时仍等待授权的任务定位行；只含待办 / 告警
+// 所需的受控字段（任务 / 父单主键、代次、父单不可变 paid_at），不带凭据、上游自由文本或
+// 联系方式明文。
+type AwaitingAuthOverdueTask struct {
+	TaskID        uint
+	ParentOrderID uint
+	AttemptNo     int
+	PaidAt        time.Time
+}
+
 // ReservedCard 提交边界读取的本单预留内部卡信息。
 type ReservedCard struct {
 	CardID  uint
@@ -436,8 +450,11 @@ type TaskListFilter struct {
 	Contact     string
 	CreatedFrom *time.Time
 	CreatedTo   *time.Time
-	Page        int
-	PageSize    int
+	// OverdueBefore 非空时只返回 awaiting_auth 且父单 paid_at <= OverdueBefore 的任务；
+	// 按不可变 paid_at 计算，不读任务 updated_at。空值表示不启用超时过滤。
+	OverdueBefore *time.Time
+	Page          int
+	PageSize      int
 }
 
 // ReceiptListFilter 后台收款行列表过滤与分页条件。空字段不过滤；时间为闭区间。

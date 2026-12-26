@@ -46,6 +46,21 @@ func (s *Store) ListExpiredPendingParents(_ time.Time, afterID uint, limit int) 
 	return rows, err
 }
 
+// ListAwaitingAuthPaidBefore 列出 awaiting_auth 且父单 paid_at <= paidBefore 的任务，按任务
+// 主键升序分页。窗口只 JOIN orders 取不可变 paid_at，不读任务 updated_at / created_at；
+// 结果只用于待办与告警，调用方不得据此做状态迁移、冻结、释放或退款。
+func (s *Store) ListAwaitingAuthPaidBefore(paidBefore time.Time, afterID uint, limit int) ([]gptcontract.AwaitingAuthOverdueTask, error) {
+	var rows []gptcontract.AwaitingAuthOverdueTask
+	err := s.db.Table("gpt_recharge_tasks AS t").
+		Select("t.id AS task_id, t.parent_order_id AS parent_order_id, t.attempt_no AS attempt_no, o.paid_at AS paid_at").
+		Joins("JOIN orders AS o ON o.id = t.parent_order_id AND o.deleted_at IS NULL").
+		Where("t.deleted_at IS NULL AND t.id > ? AND t.status = ? AND t.parent_order_id IS NOT NULL "+
+			"AND o.paid_at IS NOT NULL AND o.paid_at <= ?",
+			afterID, string(gptdomain.StatusAwaitingAuth), paidBefore).
+		Order("t.id ASC").Limit(limit).Scan(&rows).Error
+	return rows, err
+}
+
 // ReleaseExpiredQueued 原子撤销过期授权：queued 且未外发的任务回到 awaiting_auth，
 // 清挑战 / 授权 / 目标并推进版本与代次，让买家可重新授权。
 // 条件复核版本 / 状态 / 冻结 / 未外发；未命中返回 (false, nil)，由并发的那一轮负责。

@@ -58,21 +58,28 @@ func (s *Store) ListTasksByContactIndex(tenantID, contactIndex string) ([]*gptdo
 
 // ListTasksFiltered 按过滤条件分页列出任务，供后台复核；返回当前页任务与满足条件的总数。
 func (s *Store) ListTasksFiltered(filter gptcontract.TaskListFilter) ([]*gptdomain.Task, int64, error) {
-	q := s.db.Model(&gptdomain.Task{}).Where("deleted_at IS NULL")
+	q := s.db.Table("gpt_recharge_tasks AS t").Where("t.deleted_at IS NULL")
 	if tenant := strings.TrimSpace(filter.TenantID); tenant != "" {
-		q = q.Where("tenant_id = ?", tenant)
+		q = q.Where("t.tenant_id = ?", tenant)
 	}
 	if status := strings.TrimSpace(filter.Status); status != "" {
-		q = q.Where("status = ?", status)
+		q = q.Where("t.status = ?", status)
 	}
 	if contact := strings.TrimSpace(filter.Contact); contact != "" {
-		q = q.Where("contact_index = ?", s.contactIndex(contact))
+		q = q.Where("t.contact_index = ?", s.contactIndex(contact))
 	}
 	if filter.CreatedFrom != nil {
-		q = q.Where("created_at >= ?", *filter.CreatedFrom)
+		q = q.Where("t.created_at >= ?", *filter.CreatedFrom)
 	}
 	if filter.CreatedTo != nil {
-		q = q.Where("created_at <= ?", *filter.CreatedTo)
+		q = q.Where("t.created_at <= ?", *filter.CreatedTo)
+	}
+	if filter.OverdueBefore != nil {
+		// 超时口径只认父单不可变 paid_at；JOIN orders 取 paid_at，不读任务 updated_at。
+		// 仅 awaiting_auth 属于"已付款待补交"，其余状态不在待办范围。
+		q = q.Joins("JOIN orders AS o ON o.id = t.parent_order_id AND o.deleted_at IS NULL").
+			Where("t.status = ? AND o.paid_at IS NOT NULL AND o.paid_at <= ?",
+				string(gptdomain.StatusAwaitingAuth), *filter.OverdueBefore)
 	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
@@ -80,7 +87,7 @@ func (s *Store) ListTasksFiltered(filter gptcontract.TaskListFilter) ([]*gptdoma
 	}
 	page, pageSize := normalizePage(filter.Page, filter.PageSize)
 	var tasks []*gptdomain.Task
-	err := q.Order("id DESC").Offset((page - 1) * pageSize).Limit(pageSize).Find(&tasks).Error
+	err := q.Order("t.id DESC").Offset((page - 1) * pageSize).Limit(pageSize).Find(&tasks).Error
 	if err != nil {
 		return nil, 0, err
 	}

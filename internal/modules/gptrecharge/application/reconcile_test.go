@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -300,15 +303,24 @@ func (f *fakeExpiredCoordinator) RateLimiterAvailable(context.Context) (bool, er
 	return true, nil
 }
 
-type fakeExpiredAlerts struct {
-	mu    sync.Mutex
-	kinds []string
+type alertEntry struct {
+	kind    string
+	taskID  uint
+	attempt int
+	detail  string
 }
 
-func (f *fakeExpiredAlerts) AlertRecharge(kind string, _ uint, _ int, _ string) {
+type fakeExpiredAlerts struct {
+	mu      sync.Mutex
+	kinds   []string
+	entries []alertEntry
+}
+
+func (f *fakeExpiredAlerts) AlertRecharge(kind string, taskID uint, attempt int, detail string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.kinds = append(f.kinds, kind)
+	f.entries = append(f.entries, alertEntry{kind: kind, taskID: taskID, attempt: attempt, detail: detail})
 }
 
 func (f *fakeExpiredAlerts) has(kind string) bool {
@@ -320,6 +332,18 @@ func (f *fakeExpiredAlerts) has(kind string) bool {
 		}
 	}
 	return false
+}
+
+func (f *fakeExpiredAlerts) entriesOf(kind string) []alertEntry {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []alertEntry
+	for _, e := range f.entries {
+		if e.kind == kind {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 // TestReconcileCancelsExpiredPendingParents 守住缺陷 37：即使超时取消消息丢失，
@@ -1144,5 +1168,172 @@ func TestExpiredSubmittingErasesViaSessionPort(t *testing.T) {
 	}
 	if erasedRow.EraseReason != gptdomain.EraseReasonManualReview {
 		t.Fatalf("erase_reason=%q, want %q", erasedRow.EraseReason, gptdomain.EraseReasonManualReview)
+	}
+}
+
+// seedPaidAwaitingAuth 造一条已付款父单 + 指定状态的任务；paidAt 落在父单不可变 paid_at，
+// 任务 updatedAt 单独给出（模拟后台查看 / 事件写入刚刷新过 updated_at）。
+func seedPaidAwaitingAuth(t *testing.T, db *gorm.DB, no string, paidAt time.Time, status gptdomain.Status, updatedAt time.Time) (*orderdomain.Order, *gptdomain.Task) {
+	t.Helper()
+	order := &orderdomain.Order{
+		OrderNo:     no,
+		Status:      constants.OrderStatusPaid,
+		Currency:    "CNY",
+		BizType:     constants.FulfillmentTypeGPTRecharge,
+		TotalAmount: money.FromDecimal(decimal.NewFromInt(128)),
+		PaidAt:      &paidAt,
+		CreatedAt:   paidAt,
+		UpdatedAt:   paidAt,
+	}
+	if err := db.Create(order).Error; err != nil {
+		t.Fatalf("seed order %s failed: %v", no, err)
+	}
+	task := &gptdomain.Task{
+		TenantID:      "tenant-overdue",
+		ParentOrderID: &order.ID,
+		ChildOrderID:  order.ID + 900001,
+		RequestKey:    fmt.Sprintf("RK-%s", no),
+		Status:        status,
+		BrowserDigest: "digest-overdue",
+		CreatedAt:     paidAt,
+		UpdatedAt:     updatedAt,
+	}
+	if err := db.Create(task).Error; err != nil {
+		t.Fatalf("seed task for %s failed: %v", no, err)
+	}
+	return order, task
+}
+
+var overdueHoursRe = regexp.MustCompile(`overdue_hours=([0-9]+(?:\.[0-9]+)?)`)
+
+func parseOverdueHours(t *testing.T, detail string) float64 {
+	t.Helper()
+	m := overdueHoursRe.FindStringSubmatch(detail)
+	if m == nil {
+		t.Fatalf("detail=%q missing overdue_hours", detail)
+	}
+	v, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		t.Fatalf("parse overdue_hours: %v", err)
+	}
+	return v
+}
+
+// TestOverdueAwaitingAuthUsesPaidAtNotUpdatedAt 守住 F07：满 3 小时的判定只认父单不可变
+// paid_at，不认任务 updated_at（后台查看 / 事件写入都会刷新 updated_at）；待办与告警只覆盖
+// awaiting_auth，已入队的单不在此列。
+func TestOverdueAwaitingAuthUsesPaidAtNotUpdatedAt(t *testing.T) {
+	ctx := context.Background()
+	db := setupExpiredOrdersDB(t)
+	now := time.Now().UTC()
+	store := gptgormstore.New(db, "overdue-scope-secret")
+
+	overdueAt := now.Add(-3*time.Hour - time.Minute)
+	overdueOrder, overdueTask := seedPaidAwaitingAuth(t, db, "ORD-OVERDUE", overdueAt, gptdomain.StatusAwaitingAuth, now)
+	_, freshTask := seedPaidAwaitingAuth(t, db, "ORD-FRESH", now.Add(-10*time.Minute), gptdomain.StatusAwaitingAuth, now)
+	_, queuedTask := seedPaidAwaitingAuth(t, db, "ORD-QUEUED", now.Add(-4*time.Hour), gptdomain.StatusQueued, now)
+
+	alerts := &fakeExpiredAlerts{}
+	coord := &fakeExpiredCoordinator{}
+	svc := NewReconcileService(ReconcileOptions{
+		Store:          store,
+		Coordinator:    coord,
+		Alerts:         alerts,
+		AuthCapability: fakeExpiredAuthCapability{ready: true},
+	})
+
+	if err := svc.Reconcile(ctx, now); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	overdue := alerts.entriesOf("awaiting_auth_overdue")
+	if len(overdue) != 1 {
+		t.Fatalf("overdue alerts=%v, want exactly 1; all kinds=%v", overdue, alerts.kinds)
+	}
+	entry := overdue[0]
+	if entry.taskID != overdueTask.ID {
+		t.Fatalf("alert task=%d, want %d", entry.taskID, overdueTask.ID)
+	}
+	// 受控字段：只带 order_id / paid_at / overdue_hours，不带凭据或上游自由文本。
+	if !strings.Contains(entry.detail, fmt.Sprintf("order_id=%d", overdueOrder.ID)) {
+		t.Fatalf("alert detail=%q, missing order_id", entry.detail)
+	}
+	if !strings.Contains(entry.detail, "paid_at=") {
+		t.Fatalf("alert detail=%q, missing paid_at", entry.detail)
+	}
+	if hours := parseOverdueHours(t, entry.detail); hours < 3 {
+		t.Fatalf("overdue_hours=%.2f, want >= 3", hours)
+	}
+	for _, other := range []uint{freshTask.ID, queuedTask.ID} {
+		for _, e := range alerts.entriesOf("awaiting_auth_overdue") {
+			if e.taskID == other {
+				t.Fatalf("task %d must not be reported overdue, entry=%+v", other, e)
+			}
+		}
+	}
+}
+
+// TestFreshAwaitingAuthNotOverdue 付款未满 3 小时的 awaiting_auth 单不产生待办 / 告警。
+func TestFreshAwaitingAuthNotOverdue(t *testing.T) {
+	ctx := context.Background()
+	db := setupExpiredOrdersDB(t)
+	now := time.Now().UTC()
+	store := gptgormstore.New(db, "overdue-scope-secret")
+	seedPaidAwaitingAuth(t, db, "ORD-FRESH", now.Add(-10*time.Minute), gptdomain.StatusAwaitingAuth, now)
+
+	alerts := &fakeExpiredAlerts{}
+	svc := NewReconcileService(ReconcileOptions{
+		Store:          store,
+		Coordinator:    &fakeExpiredCoordinator{},
+		Alerts:         alerts,
+		AuthCapability: fakeExpiredAuthCapability{ready: true},
+	})
+
+	if err := svc.Reconcile(ctx, now); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+	if got := alerts.entriesOf("awaiting_auth_overdue"); len(got) != 0 {
+		t.Fatalf("fresh task must not be overdue: %+v", got)
+	}
+}
+
+// TestOverdueDoesNotChangeTaskState 满 3 小时只生成待办 / 告警：任务状态仍 awaiting_auth、
+// 冻结原因仍为空，也不追加状态迁移事件；不冻结、不释放、不换卡、不退款。
+func TestOverdueDoesNotChangeTaskState(t *testing.T) {
+	ctx := context.Background()
+	db := setupExpiredOrdersDB(t)
+	now := time.Now().UTC()
+	store := gptgormstore.New(db, "overdue-scope-secret")
+	_, task := seedPaidAwaitingAuth(t, db, "ORD-STATE", now.Add(-3*time.Hour-time.Minute), gptdomain.StatusAwaitingAuth, now)
+
+	var eventsBefore int64
+	db.Model(&gptdomain.Event{}).Where("task_id = ?", task.ID).Count(&eventsBefore)
+
+	alerts := &fakeExpiredAlerts{}
+	svc := NewReconcileService(ReconcileOptions{
+		Store:          store,
+		Coordinator:    &fakeExpiredCoordinator{},
+		Alerts:         alerts,
+		AuthCapability: fakeExpiredAuthCapability{ready: true},
+	})
+
+	if err := svc.Reconcile(ctx, now); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	reloaded, err := store.GetTaskByID(task.ID)
+	if err != nil || reloaded == nil {
+		t.Fatalf("reload task: %v", err)
+	}
+	if reloaded.Status != gptdomain.StatusAwaitingAuth {
+		t.Fatalf("status=%s, must stay awaiting_auth", reloaded.Status)
+	}
+	if reloaded.FrozenReason != "" {
+		t.Fatalf("frozen_reason=%q, must stay empty", reloaded.FrozenReason)
+	}
+	var eventsAfter int64
+	db.Model(&gptdomain.Event{}).Where("task_id = ?", task.ID).Count(&eventsAfter)
+	if eventsAfter != eventsBefore {
+		t.Fatalf("events=%d, want no new state-migration event (before=%d)", eventsAfter, eventsBefore)
 	}
 }

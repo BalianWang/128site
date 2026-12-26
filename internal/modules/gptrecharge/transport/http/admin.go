@@ -111,6 +111,16 @@ func NewAdminHandler(store AdminReadStore, orders OrderSummaryReader, revealer C
 		refunds: refunds, query: query, reviews: reviews, decisions: decisions}
 }
 
+// overdueBeforeFilter 解析 `overdue=1`：返回按父单不可变 paid_at 计算的 3 小时截止时点；
+// 不带该参数或值非 1 时返回 nil，列表行为与既有口径一致。
+func overdueBeforeFilter(c *gin.Context) *time.Time {
+	if strings.TrimSpace(c.Query("overdue")) != "1" {
+		return nil
+	}
+	cutoff := time.Now().UTC().Add(-followUpThreshold)
+	return &cutoff
+}
+
 // ListTasks 分页列出充值任务（support / integration / finance 只读）。
 // 筛选：status / contact（按联系方式检索索引精确匹配）/ created_from / created_to（闭区间，RFC3339）。
 func (h *AdminHandler) ListTasks(c *gin.Context) {
@@ -125,13 +135,14 @@ func (h *AdminHandler) ListTasks(c *gin.Context) {
 		return
 	}
 	filter := gptcontract.TaskListFilter{
-		TenantID:    defaultSiteID,
-		Status:      strings.TrimSpace(c.Query("status")),
-		Contact:     strings.TrimSpace(c.Query("contact")),
-		CreatedFrom: createdFrom,
-		CreatedTo:   createdTo,
-		Page:        page,
-		PageSize:    pageSize,
+		TenantID:      defaultSiteID,
+		Status:        strings.TrimSpace(c.Query("status")),
+		Contact:       strings.TrimSpace(c.Query("contact")),
+		CreatedFrom:   createdFrom,
+		CreatedTo:     createdTo,
+		OverdueBefore: overdueBeforeFilter(c),
+		Page:          page,
+		PageSize:      pageSize,
 	}
 	tasks, total, err := h.store.ListTasksFiltered(filter)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"strings"
 	"time"
@@ -41,6 +42,9 @@ const (
 	heartbeatMaxAge = 3 * time.Minute
 	// sessionSweepPageSize 过期会话回收每页条数。
 	sessionSweepPageSize = 100
+	// overdueAwaitingAuthAfter 已付款待补交任务的待跟进窗口：按父单不可变 paid_at 计算，
+	// 满 3 小时仅生成待办与告警，不改任务状态、不冻结、不释放、不退款。
+	overdueAwaitingAuthAfter = 3 * time.Hour
 )
 
 // ReconcileSubmitter 建单编排窄端口；实现为 SubmitService。
@@ -297,6 +301,9 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 		return err
 	}
 
+	// 已付款待补交满 3 小时：只生成待办 / 告警，不改状态、不冻结、不释放、不退款。
+	s.reportOverdueAwaitingAuth(ctx, now)
+
 	// 心跳口径：整轮扫描失败（任一类列表查询返回错误）已在前面直接 return，不写心跳；
 	// 单项任务失败仅告警、不中断整轮，整轮走完后仍刷新心跳。写心跳失败不回滚已完成的补偿。
 	if err := s.coordinator.MarkAlive(ctx); err != nil {
@@ -366,6 +373,42 @@ func (s *ReconcileService) sweepExpiredSessions(ctx context.Context, now time.Ti
 		}
 	}
 	return nil
+}
+
+// reportOverdueAwaitingAuth 扫描已付款满 3 小时仍 awaiting_auth 的任务，逐条写待办日志与
+// 告警。窗口只按父单不可变 paid_at 计算；本方法不做任何状态迁移、冻结、密文擦除或退款，
+// 后续跟进由客服按证据裁决。单条失败不中断整轮扫描；游标按任务主键升序分页，不重不漏。
+func (s *ReconcileService) reportOverdueAwaitingAuth(ctx context.Context, now time.Time) {
+	paidBefore := now.Add(-overdueAwaitingAuthAfter)
+	afterID := uint(0)
+	for {
+		page, err := s.store.ListAwaitingAuthPaidBefore(paidBefore, afterID, reconcilePageSize)
+		if err != nil {
+			s.alert("awaiting_auth_overdue_scan_failed", nil, err)
+			return
+		}
+		for _, item := range page {
+			afterID = item.TaskID
+			paidAt := item.PaidAt.UTC()
+			overdueHours := now.Sub(paidAt).Hours()
+			// 日志 / 告警只带受控字段：task_id / order_id / paid_at / overdue_hours，
+			// 不带凭据、邮箱或上游自由文本。
+			logger.Warnw("gpt_recharge_awaiting_auth_overdue",
+				"task_id", item.TaskID,
+				"order_id", item.ParentOrderID,
+				"paid_at", paidAt,
+				"overdue_hours", math.Round(overdueHours*10)/10,
+			)
+			if s.alerts != nil {
+				detail := fmt.Sprintf("order_id=%d paid_at=%s overdue_hours=%.1f",
+					item.ParentOrderID, paidAt.Format(time.RFC3339), overdueHours)
+				s.alerts.AlertRecharge("awaiting_auth_overdue", item.TaskID, item.AttemptNo, detail)
+			}
+		}
+		if len(page) < reconcilePageSize {
+			break
+		}
+	}
 }
 
 // ReadyForSale 判断是否允许新收款：队列启用、共享限流可达、共享心跳新鲜可读。

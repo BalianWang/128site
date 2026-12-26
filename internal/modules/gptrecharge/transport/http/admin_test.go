@@ -397,6 +397,44 @@ func TestAdminListTasksPageSizeClamped(t *testing.T) {
 	}
 }
 
+// TestAdminOverdueFilter `overdue=1` 只回传按不可变 paid_at 计算的 3 小时截止时点；不带该
+// 参数时行为不变，不注入超时过滤。
+func TestAdminOverdueFilter(t *testing.T) {
+	store := &fakeAdminReadStore{tasks: []*gptdomain.Task{adminTask(1, 101)}}
+	summaries := &countingSummaryReader{summaries: map[uint]OrderSummary{
+		101: {OrderNo: "DJ-101", SKUCode: "PLUS-1", Amount: "9.90", Currency: "CNY", PaidAt: ptrTime(time.Now().UTC())},
+	}}
+	h := NewAdminHandler(store, summaries, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil)
+	r := adminListRouter(h)
+
+	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/orders?overdue=1", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if store.taskFilter.OverdueBefore == nil {
+		t.Fatal("overdue=1 must set OverdueBefore cutoff")
+	}
+	cutoff := *store.taskFilter.OverdueBefore
+	if age := time.Now().UTC().Sub(cutoff); age < followUpThreshold-time.Minute {
+		t.Fatalf("cutoff=%v, age=%v, want ~now-3h", cutoff, age)
+	}
+
+	// 不带 overdue 参数：行为不变，不注入超时过滤。
+	req2 := httptest.NewRequest(http.MethodGet, "/gpt-recharge/orders", nil)
+	rec2 := httptest.NewRecorder()
+	r.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if store.taskFilter.OverdueBefore != nil {
+		t.Fatalf("OverdueBefore=%v, must be nil without overdue=1", store.taskFilter.OverdueBefore)
+	}
+}
+
+func ptrTime(v time.Time) *time.Time { return &v }
+
 func TestAdminListReceiptsFiltersAndPaginates(t *testing.T) {
 	orderID := uint(101)
 	receipt := &gptdomain.Receipt{ID: 7, OrderID: &orderID, ChannelTradeNo: "T-1", Disposition: "attributed", Currency: "CNY"}
