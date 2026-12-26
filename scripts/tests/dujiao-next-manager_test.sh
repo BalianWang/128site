@@ -123,6 +123,7 @@ fi
 
 assert_success "accepts generated admin path" validate_admin_path "/dj-a1b2c3"
 assert_success "accepts multi-segment admin path" validate_admin_path "/ops/private-console"
+assert_failure "rejects reserved readiness path" validate_admin_path "/ready"
 assert_failure "rejects reserved API path" validate_admin_path "/api/private"
 assert_failure "rejects prefix of reserved path" validate_admin_path "/api"
 assert_failure "rejects duplicate slash" validate_admin_path "/ops//private"
@@ -231,6 +232,19 @@ assert_contains "Redis writes strong password" "$redis_config" "requirepass Redi
 assert_not_contains "Redis config stays compatible with Redis 6" "$redis_config" "appenddirname"
 
 app_unit=$(render_app_unit)
+assert_contains "app unit uses the preflight configuration" "$app_unit" "ExecStart=${APP_BINARY} -c config.yml"
+assert_contains "invalid configuration does not cause restart loops" "$app_unit" "RestartPreventExitStatus=78"
+if (
+  require_installed_state() { return 0; }
+  check_application_config() { return 1; }
+  systemctl() { touch "$TEST_TMP/restarted"; }
+  show_status() { return 0; }
+  service_action restart
+) >/dev/null 2>&1 || [[ -e "$TEST_TMP/restarted" ]]; then
+  fail "preflight failure leaves running services untouched"
+else
+  pass "preflight failure leaves running services untouched"
+fi
 assert_contains "app unit always restarts" "$app_unit" "Restart=always"
 assert_contains "app unit allows only install directory writes" "$app_unit" "ReadWritePaths=${INSTALL_DIR}"
 assert_contains "app unit preserves system protection" "$app_unit" "ProtectSystem=strict"
@@ -266,6 +280,51 @@ if (
   fail "rejects non-Nginx listener on web ports"
 else
   pass "rejects non-Nginx listener on web ports"
+fi
+
+# 只有收到就绪响应才能报告启动完成。
+if command -v jq >/dev/null 2>&1; then
+  for reply in '{"status":"ready"}' '{"status":"ok"}' '<html>SPA</html>'; do
+    if (curl() { printf '%s\n200' "$reply"; }; probe_ready http://localhost); then
+      [[ "$reply" == '{"status":"ready"}' ]] || fail "unexpected ready response"
+    elif [[ "$reply" == '{"status":"ready"}' ]]; then
+      fail "ready response rejected"
+    fi
+  done
+  if (curl() { printf '{"status":"ready"}\n302'; }; probe_ready http://localhost); then
+    fail "redirect accepted as readiness"
+  else
+    pass "readiness requires ready JSON and HTTP 200"
+  fi
+fi
+
+if (
+  require_installed_state() { return 0; }
+  check_application_config() { return 0; }
+  state_get() { printf 8080; }
+  systemctl() { return 0; }
+  wait_for_local_health() { return 1; }
+  show_status() { return 0; }
+  service_action restart
+) >/dev/null 2>&1; then
+  fail "restart reported success before readiness"
+else
+  pass "restart waits for readiness"
+fi
+
+if (
+  require_installed_state() { return 0; }
+  prompt_validated() { printf admin; }
+  check_application_config() { return 1; }
+  systemctl() { touch "$TEST_TMP/admin-stopped"; }
+  run_application_cli() { return 1; }
+  wait_for_local_health() { return 1; }
+  state_get() { printf 8080; }
+  admin_recovery 2fa
+) >/dev/null 2>&1 || [[ -f "$TEST_TMP/admin-stopped" ]]; then
+  fail "admin recovery stopped service on invalid config"
+else
+  pass "admin recovery preflight precedes service stop"
 fi
 
 public_first_call="${TEST_TMP}/public-first-call"
@@ -379,6 +438,7 @@ if [[ $(id -u) -eq 0 ]] && command -v jq >/dev/null 2>&1; then
     restart_application_service() { return 0; }
     verify_local_admin_path() { return 1; }
     restore_application_config() { cp "$1" "$CONFIG_FILE"; }
+    check_application_config() { return 0; }
     wait_for_local_health() { return 0; }
     apply_admin_path_change "/new-admin"
   ); then

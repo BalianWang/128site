@@ -9,7 +9,13 @@ permissions:
   contents: write
 
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   goreleaser:
+    needs: checks
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -42,6 +48,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   docker:
+    needs: checks
     runs-on: ubuntu-latest
     permissions:
       contents: read

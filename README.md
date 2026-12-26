@@ -132,7 +132,7 @@ Operator subcommands ship in the same binary, so a container needs no extra tool
 Two independent SPAs, both built with Vite and embedded at release time.
 
 **Mount points.** The storefront is served at `/`; the admin panel at `web.admin_path`
-(default `/admin`). `/api`, `/uploads`, and `/health` are reserved prefixes — an unmatched
+(default `/admin`). `/api`, `/uploads`, `/ready`, and `/health` are reserved prefixes — an unmatched
 path under them returns 404 instead of falling through to the SPA shell. Adding a new
 top-level backend prefix means updating `reservedPaths` in `internal/web/handler.go`.
 
@@ -204,8 +204,8 @@ Download the latest `dujiao-next_*.tar.gz` from [Releases](https://github.com/du
 ```bash
 tar -xzf dujiao-next_*.tar.gz
 cp config.yml.example config.yml
-# edit config.yml: set jwt.secret, user_jwt.secret, and web.admin_path
-./dujiao-next
+# Set distinct app.secret_key, jwt.secret and user_jwt.secret values and choose web.admin_path.
+./dujiao-next check-config -c config.yml && ./dujiao-next -c config.yml
 ```
 
 Full instructions: https://dujiao-next.com/deploy/
@@ -266,7 +266,33 @@ cd frontend/user  && pnpm run build        # includes vue-tsc type checking
 cd frontend/admin && pnpm run build
 ```
 
-Health check endpoint: `GET /health`
+### Deployment checks
+
+Run the candidate binary with `check-config -c config.yml` under the service account
+with the same working directory, environment and `-mode` as the running service.
+For Docker, override the image command with `./dujiao-next check-config -c /app/config.yml`
+using the same mounts and environment before replacing a container. A nonzero exit stops
+the deployment. Only invoke this command on releases with the preflight protocol.
+Older binaries can interpret unknown commands as normal startup. The built-in updater
+and installation manager check the protocol before execution. The manager uses the
+generated systemd unit’s file-only configuration. If you add environment overrides,
+run preflight under that same environment before restarting.
+Preflight does not connect to the database, Redis or merchant services.
+The API-only mode permits a disabled queue. The default and worker modes require it.
+
+Same-origin deployments can omit `cors`. For credentialed cross-origin requests set
+`cors.allowed_origins` to an explicit list such as `["https://shop.example.com"]`
+and enable `cors.allow_credentials`. Omit default ports (80 for HTTP, 443 for HTTPS).
+Keep recharge pages and their API on the same origin through the reverse proxy. A wildcard only works on its own with credentials
+disabled. Keep request authentication and CSRF checks enabled.
+
+Use `GET /health` for liveness and `GET /ready` for HTTP and primary database
+readiness. A 503 keeps the instance out of rotation. Check Redis, queue consumers and
+recharge availability separately. Self-update preflights the candidate before swapping.
+A configuration or database initialization failure can restore the previous binary only
+when matching upgrade metadata proves migration has not begun. Once migration starts,
+inspect the database state before any manual rollback. Configuration failures exit with
+code 78 when no restore occurs. Correct the configuration and restart the service.
 
 ## Notes on Data Access
 

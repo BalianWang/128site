@@ -292,7 +292,7 @@ validate_admin_path() {
     [[ "$segment" =~ ^[A-Za-z0-9._~@-]+$ ]] || return 1
   done
   local reserved
-  for reserved in /api /uploads /health; do
+  for reserved in /api /uploads /health /ready; do
     [[ "$path" != "$reserved" ]] || return 1
     [[ "$path" != "$reserved"/* ]] || return 1
     [[ "$reserved" != "$path"/* ]] || return 1
@@ -766,7 +766,7 @@ check_resources() {
 
 port_in_use() {
   local port=$1
-  ss -ltnH 2>/dev/null | awk '{print $4}' | grep -Eq ":${port}$"
+  ss -ltnH 2>/dev/null | awk '{print $4}' | grep -E ":${port}$" >/dev/null
 }
 
 port_bound_only_to_loopback() {
@@ -835,7 +835,7 @@ check_unmanaged_conflicts() {
 
 install_dependencies() {
   local redis_preexisting=false
-  if dpkg-query -W -f='${Status}' redis-server 2>/dev/null | grep -q 'install ok installed'; then
+  if dpkg-query -W -f='${Status}' redis-server 2>/dev/null | grep 'install ok installed' >/dev/null; then
     redis_preexisting=true
   fi
   log_info "安装运行依赖（Nginx、Certbot、Redis、whiptail、PyYAML 等）..."
@@ -938,8 +938,9 @@ Type=simple
 User=${SERVICE_USER}
 Group=${SERVICE_GROUP}
 WorkingDirectory=${INSTALL_DIR}
-ExecStart=${APP_BINARY}
+ExecStart=${APP_BINARY} -c config.yml
 Restart=always
+RestartPreventExitStatus=78
 RestartSec=3
 NoNewPrivileges=true
 PrivateTmp=true
@@ -1183,7 +1184,7 @@ issue_certificate() {
 
 maybe_open_ufw() {
   command -v ufw >/dev/null 2>&1 || return 0
-  ufw status 2>/dev/null | grep -q '^Status: active' || return 0
+  ufw status 2>/dev/null | grep '^Status: active' >/dev/null || return 0
   if ui_yesno "防火墙" "检测到 UFW 已启用。SSL 申请和站点访问需要开放 80/443，是否执行 ufw allow 'Nginx Full'？"; then
     ufw allow 'Nginx Full'
   else
@@ -1191,11 +1192,32 @@ maybe_open_ufw() {
   fi
 }
 
+# 与安装器生成的 systemd 服务一致，隔离操作员 shell 的配置覆盖。
+run_application_cli() {
+  runuser -u "$SERVICE_USER" -- env -i PATH=/usr/bin:/bin bash -c 'cd "$1" && shift && exec ./dujiao-next "$@"' _ "$INSTALL_DIR" "$@"
+}
+
+check_application_config() {
+  # 不支持预检的旧程序会把未知子命令当成正常启动。
+  LC_ALL=C grep -aFq 'Configuration valid [dujiao-next/check-config/v1]' "$APP_BINARY" || {
+    log_error "未确认目标程序支持配置预检，已中止操作"
+    return 1
+  }
+  run_application_cli check-config -c config.yml
+}
+
+probe_ready() {
+  local result
+  result=$(curl --fail --silent --show-error --max-time 3 --write-out '\n%{http_code}' "$1/ready") || return 1
+  [[ "${result##*$'\n'}" == 200 ]] || return 1
+  jq -e '.status == "ready"' <<< "${result%$'\n'*}" >/dev/null 2>&1
+}
+
 wait_for_local_health() {
   local app_port=$1
   local attempt
   for ((attempt = 1; attempt <= 40; attempt++)); do
-    if curl --fail --silent --show-error --max-time 3 "http://127.0.0.1:${app_port}/health" >/dev/null 2>&1; then
+    if probe_ready "http://127.0.0.1:${app_port}" 2>/dev/null; then
       return 0
     fi
     sleep 2
@@ -1235,7 +1257,7 @@ PY
 verify_public_site() {
   local domain=$1
   local admin_path=$2
-  curl --fail --silent --show-error --connect-timeout 10 --max-time 30 "https://${domain}/health" >/dev/null || return 1
+  probe_ready "https://${domain}" || return 1
   curl --fail --silent --show-error --connect-timeout 10 --max-time 30 "https://${domain}/" >/dev/null || return 1
   local admin_html="${RUN_TMP}/public-admin.html"
   curl --fail --silent --show-error --connect-timeout 10 --max-time 30 "https://${domain}${admin_path}/" -o "$admin_html" || return 1
@@ -1541,6 +1563,7 @@ run_install() {
   fi
 
   if ! phase_at_least "$phase" services_ready; then
+    check_application_config || die "配置预检失败，未启动服务"
     systemctl enable --now "$REDIS_SERVICE"
     systemctl enable --now "$APP_SERVICE"
     wait_for_local_health "$APP_PORT" || die "128PLUS 本机健康检查失败"
@@ -1559,7 +1582,7 @@ run_install() {
           if ! smtp_test "$APP_PORT" "$ADMIN_USERNAME" "$ADMIN_PASSWORD" "$recipient"; then
             log_warn "SMTP 测试失败，已将 SMTP 保持为禁用状态；请安装后在后台重新配置。"
             config_disable_email
-            systemctl restart "$APP_SERVICE"
+            restart_application_service || die "应用配置预检或重启失败"
             wait_for_local_health "$APP_PORT" || die "禁用 SMTP 后应用未恢复健康"
           fi
         fi
@@ -1594,7 +1617,7 @@ show_status() {
   redis_status=$(systemctl is-active "$REDIS_SERVICE" 2>/dev/null || true)
   nginx_status=$(systemctl is-active nginx 2>/dev/null || true)
   health="失败"
-  curl --fail --silent --max-time 3 "http://127.0.0.1:${APP_PORT}/health" >/dev/null 2>&1 && health="正常"
+  probe_ready "http://127.0.0.1:${APP_PORT}" 2>/dev/null && health="正常"
   version=$(journalctl -u "$APP_SERVICE" -n 250 --no-pager 2>/dev/null | awk '/Version:/ {value=$NF} END {print value}')
   [[ -n "$version" ]] || version=$(state_get release_version 2>/dev/null || printf 'unknown')
   cert_expiry="未知"
@@ -1645,21 +1668,27 @@ service_action() {
   require_installed_state
   case "$action" in
     start)
+      check_application_config || die "配置预检失败，未启动服务"
       systemctl start "$REDIS_SERVICE" "$APP_SERVICE"
       ;;
     stop)
       systemctl stop "$APP_SERVICE" "$REDIS_SERVICE"
       ;;
     restart)
+      check_application_config || die "配置预检失败，未重启服务"
       systemctl restart "$REDIS_SERVICE"
       systemctl restart "$APP_SERVICE"
       ;;
     *) die "未知服务操作：$action" ;;
   esac
+  if [[ "$action" != stop ]]; then
+    wait_for_local_health "$(state_get app_port)" || die "应用未就绪，请检查服务日志"
+  fi
   show_status
 }
 
 restart_application_service() {
+  check_application_config || return 1
   systemctl restart "$APP_SERVICE"
 }
 
@@ -1686,6 +1715,10 @@ apply_admin_path_change() {
   local backup="${RUN_TMP}/config.yml.before-admin-path"
   cp -p -- "$CONFIG_FILE" "$backup" || return 1
   config_patch_admin_path "$new_path" || return 1
+  if ! check_application_config; then
+    restore_application_config "$backup" || log_error "恢复旧配置文件失败，请立即检查 config.yml"
+    return 1
+  fi
   if ! restart_application_service || ! verify_local_admin_path "$APP_PORT" "$new_path"; then
     log_warn "新后台路径验证失败，正在恢复原配置。"
     restore_application_config "$backup" || log_error "恢复旧配置文件失败，请立即检查 config.yml"
@@ -1774,25 +1807,30 @@ admin_recovery() {
   require_installed_state
   local username
   username=$(prompt_validated validate_admin_username "管理员恢复" "请输入目标管理员用户名" "admin")
+  local password=""
+  if [[ "$operation" == password ]]; then
+    password=$(prompt_password_pair) || return 1
+  elif [[ "$operation" != 2fa ]]; then
+    die "未知恢复操作"
+  fi
+  check_application_config || die "配置预检失败，未停止服务"
   systemctl stop "$APP_SERVICE"
   local result=0
   case "$operation" in
     password)
-      local password
-      password=$(prompt_password_pair)
-      if ! printf '%s\n' "$password" | runuser -u "$SERVICE_USER" -- bash -c 'cd "$1" && ./dujiao-next admin reset-password --username "$2"' _ "$INSTALL_DIR" "$username"; then
+      if ! printf '%s\n' "$password" | run_application_cli admin reset-password --username "$username"; then
         result=1
       fi
       ;;
     2fa)
-      if ! runuser -u "$SERVICE_USER" -- bash -c 'cd "$1" && ./dujiao-next admin reset-2fa --username "$2"' _ "$INSTALL_DIR" "$username"; then
+      if ! run_application_cli admin reset-2fa --username "$username"; then
         result=1
       fi
       ;;
     *) result=1 ;;
   esac
   systemctl start "$APP_SERVICE"
-  wait_for_local_health "$(state_get app_port)" || true
+  wait_for_local_health "$(state_get app_port)" || die "管理员恢复后应用未就绪，请检查服务日志"
   ((result == 0)) || die "管理员恢复操作失败"
   ui_message "管理员恢复" "操作已完成，应用服务已重新启动。"
 }
