@@ -153,10 +153,18 @@ func (s *Service) RecoverBound(contact, code string, target gptcontract.Actor) (
 			continue
 		}
 		if task.BrowserDigest == target.BrowserDigest {
-			// 已绑定本设备：不再要求未消费的码摘要（转移成功时它必然已被清空），
-			// 但仍要求联系方式命中且状态可找回、未冻结。取最近更新的一单。
-			if bound == nil || task.UpdatedAt.After(bound.UpdatedAt) {
-				bound = task
+			// 已绑定本设备：只有在"这串码确实把这单交给了本设备"时才算幂等回执。
+			// 转移成功后摘要被改写成 consumed:<codeDigest>，据此精确命中原单；
+			// 同联系方式名下可能有多笔单，绝不能取"最近更新的一单"来猜——那会把买家
+			// 带到自己没有在找的那一单（第三轮复核 R04 / 缺陷 N17 残留）。
+			stored := ""
+			if task.RecoveryDigest != nil {
+				stored = *task.RecoveryDigest
+			}
+			if gptdomain.MatchesConsumedRecoveryDigest(stored, codeDigest) {
+				if bound == nil || task.UpdatedAt.After(bound.UpdatedAt) {
+					bound = task
+				}
 			}
 			continue
 		}

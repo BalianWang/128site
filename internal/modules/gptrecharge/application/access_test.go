@@ -934,3 +934,67 @@ func TestReAuditRecoverIdempotentRespectsFrozenAndTerminal(t *testing.T) {
 		t.Fatalf("succeeded task must stay unrecoverable for bound device, got %v", err)
 	}
 }
+
+// R04 验收：找回码重放只允许"同一台设备 + 同一串已被这个码消费过的单"。
+// 一次性码不得跨设备重放，也不得凭"同设备 + 同联系方式最近一单"推到别的单上。
+func TestRecoveryIdempotentReplayScopedToConsumedCode(t *testing.T) {
+	db := setupAccessDB(t)
+	svc := newAccessService(db, &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{}})
+	contact := "buyer@example.test"
+	source := seedAccessTask(t, db, seedTaskSpec{contact: contact, digest: "device-old", status: gptdomain.StatusAwaitingAuth, parentID: 701, childID: 801})
+	deviceOld := gptcontract.Actor{TenantID: source.TenantID, BrowserDigest: "device-old"}
+	deviceA := gptcontract.Actor{TenantID: source.TenantID, BrowserDigest: "device-a"}
+	deviceB := gptcontract.Actor{TenantID: source.TenantID, BrowserDigest: "device-b"}
+
+	// 码由原设备签发、在目标设备上消费：这才是"跨设备转移"，与 bound 回执分支互斥。
+	code, err := svc.IssueRecoveryCode(pid(source), deviceOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := svc.RecoverBound(contact, code, deviceA)
+	if err != nil || result.OrderID != 701 {
+		t.Fatalf("transfer: order=%d err=%v", result.OrderID, err)
+	}
+
+	// 同联系方式的另一笔单绑定到另一台设备，且更新时间更晚。
+	other := seedAccessTask(t, db, seedTaskSpec{contact: contact, digest: "device-b", status: gptdomain.StatusAwaitingAuth, parentID: 702, childID: 802})
+	if err := db.Model(other).Update("updated_at", time.Now().Add(time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// ① 同一台设备重放同一串码：只回执它自己那一单。
+	replay, err := svc.RecoverBound(contact, code, deviceA)
+	if err != nil || replay.OrderID != 701 {
+		t.Fatalf("idempotent replay: order=%d err=%v (want 701)", replay.OrderID, err)
+	}
+	// ② 另一台设备拿同一串已消费的码：必须拒绝，不能跨设备重放。
+	if got, err := svc.RecoverBound(contact, code, deviceB); err == nil {
+		t.Fatalf("cross-device replay accepted with order %d", got.OrderID)
+	}
+	// ③ 同一台设备拿另一串码：不得凭"设备已绑定过"就回执，必须拒绝。
+	if got, err := svc.RecoverBound(contact, "another-code", deviceA); err == nil {
+		t.Fatalf("wrong code accepted for bound device, order %d", got.OrderID)
+	}
+	// ④ 已消费的码不能再次转移：A 任务保持绑定在 A 设备上。
+	var after gptdomain.Task
+	if err := db.First(&after, source.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if after.BrowserDigest != "device-a" {
+		t.Fatalf("task rebound to %q after replay", after.BrowserDigest)
+	}
+}
+
+// R04 验收：没有任何消费记录时，即使设备已经绑定过某单，也不得凭"最近更新"猜单。
+func TestRecoveryRejectsGuessingWithoutConsumptionRecord(t *testing.T) {
+	db := setupAccessDB(t)
+	svc := newAccessService(db, &fakeSnapshotReader{snapshots: map[uint]gptcontract.OrderSnapshot{}})
+	contact := "buyer@example.test"
+	task := seedAccessTask(t, db, seedTaskSpec{contact: contact, digest: "device-a", status: gptdomain.StatusAwaitingAuth, parentID: 711, childID: 811})
+	deviceA := gptcontract.Actor{TenantID: task.TenantID, BrowserDigest: "device-a"}
+
+	// 该设备从未用任何找回码做过转移（没有 consumed 记录）。
+	if got, err := svc.RecoverBound(contact, "any-code", deviceA); err == nil {
+		t.Fatalf("recovered order %d without any consumption record", got.OrderID)
+	}
+}

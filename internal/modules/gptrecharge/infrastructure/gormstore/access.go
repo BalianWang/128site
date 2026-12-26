@@ -157,10 +157,12 @@ func (s *Store) TransferOnRecovery(id uint, expectedVersion uint64, codeDigest, 
 
 		requeue := task.Status == gptdomain.StatusQueued
 		updates := map[string]any{
-			"browser_digest":      targetDigest,
-			"access_version":      expectedVersion + 1,
-			"version":             task.Version + 1,
-			"recovery_digest":     nil,
+			"browser_digest": targetDigest,
+			"access_version": expectedVersion + 1,
+			"version":        task.Version + 1,
+			// 摘要改写为"已消费"标记而不是清空：买家在响应丢失后重试时，服务端要靠它
+			// 精确回执本次转移的原单，而不是在同联系方式的其它单里猜（R04 / N17 残留）。
+			"recovery_digest":     gptdomain.ConsumedRecoveryDigest(codeDigest),
 			"recovery_expires_at": nil,
 			// 找回转移作废旧挑战与在途授权引用，旧设备无法再确认旧单。
 			"challenge_digest":     nil,

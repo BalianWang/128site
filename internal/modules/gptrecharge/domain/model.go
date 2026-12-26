@@ -28,7 +28,8 @@ type Task struct {
 
 	// BrowserDigest 当前授权浏览器凭证摘要（256 位服务端随机量的摘要）。
 	BrowserDigest string `gorm:"type:varchar(128);not null;index" json:"browser_digest"`
-	// RecoveryDigest 单次找回码摘要；NULL 表示未生成或已消费。
+	// RecoveryDigest 单次找回码摘要。三种形态：NULL = 未生成；裸摘要 = 在途待消费；
+	// `consumed:<裸摘要>` = 已被本任务消费（转移成功），用于幂等回执与禁止重放。
 	RecoveryDigest *string `gorm:"type:varchar(128)" json:"recovery_digest,omitempty"`
 	// RecoveryExpiresAt 找回码有效期截止；NULL 表示无在途找回码。
 	RecoveryExpiresAt *time.Time `gorm:"index" json:"recovery_expires_at,omitempty"`
