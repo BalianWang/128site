@@ -17,12 +17,12 @@ func BuildRunner(cfg *config.Config, mode string) (*Runner, error) {
 		return nil, errors.New("config is nil")
 	}
 
+	if err := cfg.CORS.Validate(); err != nil {
+		return nil, err
+	}
 	dependencies, err := container.NewContainer(cfg)
 	if err != nil {
 		return nil, err
-	}
-	if cfg.CORS.WildcardWithCredentials() {
-		return nil, errors.New("cors: allow_credentials=true 与通配来源 * 不允许同时启用")
 	}
 	if err := gptrechargebootstrap.Assemble(dependencies); err != nil {
 		return nil, err
@@ -33,7 +33,10 @@ func BuildRunner(cfg *config.Config, mode string) (*Runner, error) {
 	// 初始化 HTTP 服务
 	if mode == ModeAll || mode == ModeAPI {
 		engine := httpserver.SetupRouter(cfg, dependencies)
-		addr := cfg.Server.Host + ":" + cfg.Server.Port
+		addr, err := cfg.Server.ListenAddress()
+		if err != nil {
+			return nil, err
+		}
 		httpService := NewHTTPService(addr, engine)
 		services = append(services, httpService)
 	}
@@ -68,7 +71,7 @@ func Run(opts Options) error {
 		return err
 	}
 
-	addr := opts.Config.Server.Host + ":" + opts.Config.Server.Port
+	addr, _ := opts.Config.Server.ListenAddress()
 	opts.Logger.Infow("app_start", "addr", addr, "mode", opts.Mode)
 	return RunWithOptions(runner, opts)
 }

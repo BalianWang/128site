@@ -1,15 +1,20 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
 	"github.com/dujiao-next/internal/shared/passwordpolicy"
 
-	"github.com/spf13/viper"
+	viperpkg "github.com/spf13/viper"
 )
 
 // Config 应用配置结构
@@ -82,6 +87,25 @@ type ServerConfig struct {
 	Port           string   `mapstructure:"port"`
 	Mode           string   `mapstructure:"mode"` // debug / release
 	TrustedProxies []string `mapstructure:"trusted_proxies"`
+}
+
+// ListenAddress 预检和实际监听共用同一地址格式，兼容裸 IPv6 和方括号 IPv6。
+func (c ServerConfig) ListenAddress() (string, error) {
+	host := c.Host
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		addr, err := netip.ParseAddr(host[1 : len(host)-1])
+		if err != nil || !addr.Is6() {
+			return "", errors.New("server.host 的方括号内必须为 IPv6 地址")
+		}
+		host = addr.String()
+	}
+	if _, err := netip.ParseAddr(host); err != nil && strings.ContainsAny(host, ":/[]?#@% \t\r\n") {
+		return "", errors.New("server.host 只填写监听主机或 IP，端口请填写 server.port")
+	}
+	if port, err := strconv.ParseUint(c.Port, 10, 16); err != nil || port == 0 {
+		return "", errors.New("server.port 须为 1–65535")
+	}
+	return net.JoinHostPort(host, c.Port), nil
 }
 
 // LogConfig 日志配置
@@ -260,7 +284,6 @@ type CORSConfig struct {
 }
 
 var (
-	defaultCORSAllowedOrigins = []string{"*"}
 	defaultCORSAllowedMethods = []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodPatch}
 	defaultCORSAllowedHeaders = []string{
 		"Content-Type",
@@ -270,13 +293,9 @@ var (
 		"Cache-Control",
 		"X-Requested-With",
 		"X-CSRF-Token",
+		"X-Lang",
 	}
 )
-
-// DefaultCORSAllowedOrigins 返回默认允许跨域来源（副本，避免调用方修改全局默认值）
-func DefaultCORSAllowedOrigins() []string {
-	return append([]string(nil), defaultCORSAllowedOrigins...)
-}
 
 // DefaultCORSAllowedMethods 返回默认允许跨域方法（副本，避免调用方修改全局默认值）
 func DefaultCORSAllowedMethods() []string {
@@ -288,21 +307,48 @@ func DefaultCORSAllowedHeaders() []string {
 	return append([]string(nil), defaultCORSAllowedHeaders...)
 }
 
-// WildcardWithCredentials 浏览器规范禁止 allow-credentials 携带通配来源；
-// 空来源列表会回退为 "*"，与凭据同时启用时启动期必须拒绝，不得放行。
-func (c CORSConfig) WildcardWithCredentials() bool {
-	if !c.AllowCredentials {
-		return false
+// Validate 校验显式跨域策略。空列表关闭跨域，禁止把它扩大为通配来源。
+func (c CORSConfig) Validate() error {
+	if len(c.AllowedOrigins) == 0 && c.AllowCredentials {
+		return errors.New("cors.allow_credentials=true 需要明确的 cors.allowed_origins 白名单，同源部署请设置 allow_credentials: false")
 	}
-	if len(c.AllowedOrigins) == 0 {
-		return true
-	}
-	for _, origin := range c.AllowedOrigins {
-		if strings.TrimSpace(origin) == "*" || strings.TrimSpace(origin) == "" {
-			return true
+	for i, origin := range c.AllowedOrigins {
+		if origin == "*" {
+			if c.AllowCredentials || len(c.AllowedOrigins) != 1 {
+				return errors.New("cors.allowed_origins 中的 * 只能单独使用且 cors.allow_credentials 必须为 false，携带凭据请改用明确来源")
+			}
+			continue
+		}
+		u, err := url.Parse(origin)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || origin != u.Scheme+"://"+u.Host || strings.ContainsAny(u.Host, "*%") || strings.HasSuffix(u.Host, ":") {
+			return fmt.Errorf("cors.allowed_origins[%d] 需要明确来源，例如 https://shop.example.com，不能含路径、凭据或通配域名", i)
+		}
+		if port := u.Port(); port != "" {
+			if (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") || strings.HasPrefix(port, "0") {
+				return fmt.Errorf("cors.allowed_origins[%d] 请省略默认端口，其他端口不能含前导零", i)
+			}
+			if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+				return fmt.Errorf("cors.allowed_origins[%d] 端口须为 1–65535", i)
+			}
 		}
 	}
-	return false
+	return nil
+}
+
+func ValidateTrustedProxies(trustedProxies []string) error {
+	for _, proxy := range trustedProxies {
+		if net.ParseIP(proxy) != nil {
+			continue
+		}
+		_, network, err := net.ParseCIDR(proxy)
+		if err != nil {
+			return errors.New("server.trusted_proxies 需要有效的 IP 或 CIDR")
+		}
+		if ones, _ := network.Mask.Size(); ones == 0 {
+			return errors.New("server.trusted_proxies 不允许信任所有地址")
+		}
+	}
+	return nil
 }
 
 // 充值三密钥校验错误。
@@ -415,9 +461,13 @@ type ResellerConfig struct {
 	SettlementConfirmDays int `mapstructure:"settlement_confirm_days"`
 }
 
-// Load 从 config.yml 加载配置
-func Load() *Config {
+// Load 为预检和启动使用相同的配置来源。显式路径必须能读取。
+func Load(path string) (*Config, error) {
+	viper := viperpkg.New()
 	viper.SetConfigName("config")
+	if path != "" {
+		viper.SetConfigFile(path)
+	}
 	viper.SetConfigType("yaml")
 	viper.AddConfigPath(".")     // 从当前目录查找
 	viper.AddConfigPath("./")    // 备用路径
@@ -490,10 +540,10 @@ func Load() *Config {
 	})
 	viper.SetDefault("upload.max_width", 4096)
 	viper.SetDefault("upload.max_height", 4096)
-	viper.SetDefault("cors.allowed_origins", DefaultCORSAllowedOrigins())
+	viper.SetDefault("cors.allowed_origins", []string{})
 	viper.SetDefault("cors.allowed_methods", DefaultCORSAllowedMethods())
 	viper.SetDefault("cors.allowed_headers", DefaultCORSAllowedHeaders())
-	viper.SetDefault("cors.allow_credentials", true)
+	viper.SetDefault("cors.allow_credentials", false)
 	viper.SetDefault("cors.max_age", 600)
 	viper.SetDefault("security.login_rate_limit.window_seconds", 300)
 	viper.SetDefault("security.login_rate_limit.max_attempts", 5)
@@ -543,6 +593,10 @@ func Load() *Config {
 	viper.SetDefault("gpt_recharge.epay_channel_id", 0)
 	viper.SetDefault("gpt_recharge.epay_version", "v1")
 	viper.SetDefault("gpt_recharge.merchant_base_url", "")
+	viper.SetDefault("gpt_recharge.merchant_api_key", "")
+	viper.SetDefault("gpt_recharge.card_secret_key", "")
+	viper.SetDefault("gpt_recharge.card_secret_fingerprint_key", "")
+	viper.SetDefault("gpt_recharge.card_secret_key_version", "v1")
 	viper.SetDefault("gpt_recharge.aes_secret", "")
 	viper.SetDefault("gpt_recharge.contact_index_secret", "")
 	viper.SetDefault("gpt_recharge.recovery_code_secret", "")
@@ -560,21 +614,15 @@ func Load() *Config {
 	viper.AutomaticEnv()                                   // 自动读取环境变量
 	viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_")) // 将 . 替换为 _ (例如 server.port -> SERVER_PORT)
 
-	// 读取配置文件
 	if err := viper.ReadInConfig(); err != nil {
-		logger.Warnw("config_file_read_failed",
-			"error", err,
-			"fallback", "env_or_defaults",
-		)
-	} else {
-		logger.Infow("config_file_loaded", "file", viper.ConfigFileUsed())
+		var missing viperpkg.ConfigFileNotFoundError
+		if path != "" || !errors.As(err, &missing) {
+			return nil, errors.New("无法读取配置，请检查配置文件路径、权限及 YAML 语法")
+		}
 	}
-
 	var cfg Config
 	if err := viper.Unmarshal(&cfg); err != nil {
-		logger.Errorw("config_unmarshal_failed", "error", err)
-		panic(fmt.Errorf("配置解析失败: %w", err))
+		return nil, errors.New("配置解析失败，请检查配置字段类型及环境变量格式")
 	}
-
-	return &cfg
+	return &cfg, nil
 }

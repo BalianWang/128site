@@ -10,6 +10,7 @@ import (
 
 	"github.com/dujiao-next/internal/app/container"
 	"github.com/dujiao-next/internal/cache"
+	"github.com/dujiao-next/internal/config"
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
 	auditlogapp "github.com/dujiao-next/internal/modules/auditlog/application"
@@ -196,24 +197,8 @@ func Assemble(c *container.Container) error {
 // 启用时任何缺项都是启动期错误（fail-closed）；关闭总开关时调用方把它降级为
 // "跳过装配"的日志理由，避免关开关就必须同时清空密钥这类脆弱的运维约束。
 func assemblyBlocker(c *container.Container) error {
-	cfg := c.Config.GptRecharge
-	if msg := cfg.ValidateRechargeSecrets(); msg != "" {
-		return errors.New(msg)
-	}
-	if strings.TrimSpace(cfg.CSRFTokenSecret(c.Config.App.SecretKey)) == "" {
-		return errors.New("gpt recharge: csrf token secret missing")
-	}
-	if strings.TrimSpace(cfg.ProductID) == "" ||
-		strings.TrimSpace(cfg.MerchantBaseURL) == "" ||
-		strings.TrimSpace(cfg.MerchantAPIKey) == "" {
-		return fmt.Errorf("%w: product_id / merchant_base_url / merchant_api_key 均不得为空", errWiringConfigMissing)
-	}
-	// 注意：epay_channel_id 不在 gptrecharge 装配层校验。支付建单链路
-	// payment/gptrecharge.resolveChannel 在 EpayChannelID==0 或渠道未启用/非法时
-	// 返回 ErrRechargeChannel fail-closed；配置缺失即停卖（无法生成支付单），
-	// 不在装配期拒绝进程启动。
-	if !gptcontract.KnownRechargeVersion(strings.TrimSpace(cfg.EpayVersion)) {
-		return fmt.Errorf("%w: unsupported epay version %q", errWiringConfigMissing, cfg.EpayVersion)
+	if err := validateSettings(c.Config); err != nil {
+		return err
 	}
 	if rechargeVerifier(c) == nil {
 		// 验款能力断言：启动期拒绝 nil 且未实现主动查单能力的验款器。
@@ -772,4 +757,48 @@ func (r *rechargeInventory) RechargeInventory(productID uint) ([]gptcontract.Rec
 		}
 	}
 	return rows, nil
+}
+
+// ValidateStartup 对已启用的充值配置做离线检查，不连接商户或数据库。
+func ValidateStartup(settings *config.Config) error {
+	cfg := settings.GptRecharge
+	// 停售时完整配置仍会装配存量订单服务，明确填写的地址也需要校验。
+	if strings.TrimSpace(cfg.MerchantBaseURL) != "" && strings.TrimSpace(cfg.MerchantAPIKey) != "" {
+		if _, err := gptmerchant.NewClient(gptmerchant.Config{BaseURL: cfg.MerchantBaseURL, APIKey: cfg.MerchantAPIKey}); err != nil {
+			return errors.New("gpt_recharge.merchant_base_url 需要有效 HTTPS 地址")
+		}
+	}
+	if !cfg.Enabled {
+		return nil
+	}
+	if err := validateSettings(settings); err != nil {
+		return err
+	}
+	if msg := cfg.ValidateCardSecretKeys(); msg != "" {
+		return errors.New(msg)
+	}
+	return nil
+}
+
+func validateSettings(settings *config.Config) error {
+	cfg := settings.GptRecharge
+	if msg := cfg.ValidateRechargeSecrets(); msg != "" {
+		return errors.New(msg)
+	}
+	if strings.TrimSpace(cfg.CSRFTokenSecret(settings.App.SecretKey)) == "" {
+		return errors.New("gpt recharge: csrf token secret missing")
+	}
+	if strings.TrimSpace(cfg.ProductID) == "" ||
+		strings.TrimSpace(cfg.MerchantBaseURL) == "" ||
+		strings.TrimSpace(cfg.MerchantAPIKey) == "" {
+		return fmt.Errorf("%w: product_id / merchant_base_url / merchant_api_key 均不得为空", errWiringConfigMissing)
+	}
+	// 注意：epay_channel_id 不在 gptrecharge 装配层校验。支付建单链路
+	// payment/gptrecharge.resolveChannel 在 EpayChannelID==0 或渠道未启用/非法时
+	// 返回 ErrRechargeChannel fail-closed；配置缺失即停卖（无法生成支付单），
+	// 不在装配期拒绝进程启动。
+	if !gptcontract.KnownRechargeVersion(strings.TrimSpace(cfg.EpayVersion)) {
+		return fmt.Errorf("%w: unsupported epay version", errWiringConfigMissing)
+	}
+	return nil
 }

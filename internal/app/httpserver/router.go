@@ -1,8 +1,10 @@
 package httpserver
 
 import (
+	"context"
 	"fmt"
-	"net"
+	"time"
+
 	"net/http"
 	"path"
 	"sort"
@@ -281,6 +283,17 @@ func SetupRouter(cfg *config.Config, c *container.Container) *gin.Engine {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
+	r.GET("/ready", func(req *gin.Context) {
+		ctx, cancel := context.WithTimeout(req.Request.Context(), time.Second)
+		defer cancel()
+		req.Header("Cache-Control", "no-store")
+		if !c.Ready(ctx) {
+			req.JSON(http.StatusServiceUnavailable, gin.H{"status": "unavailable"})
+			return
+		}
+		req.JSON(http.StatusOK, gin.H{"status": "ready"})
+	})
+
 	// 嵌入式前端资源（仅在 -tags fullstack 构建时生效）
 	if web.Enabled() {
 		// cmd/server 已在数据库初始化之前校验过一次；这里保留是为了兜住其它调用方
@@ -303,22 +316,8 @@ func configureTrustedProxies(engine *gin.Engine, trustedProxies []string) error 
 	if engine == nil {
 		return fmt.Errorf("gin engine is nil")
 	}
-	for _, rawProxy := range trustedProxies {
-		proxy := strings.TrimSpace(rawProxy)
-		if proxy == "" {
-			return fmt.Errorf("trusted proxy cannot be empty")
-		}
-		if net.ParseIP(proxy) != nil {
-			continue
-		}
-		_, network, err := net.ParseCIDR(proxy)
-		if err != nil {
-			return fmt.Errorf("invalid trusted proxy %q: %w", proxy, err)
-		}
-		ones, bits := network.Mask.Size()
-		if ones == 0 && (bits == 32 || bits == 128) {
-			return fmt.Errorf("trusted proxy %q would trust every address", proxy)
-		}
+	if err := config.ValidateTrustedProxies(trustedProxies); err != nil {
+		return err
 	}
 	return engine.SetTrustedProxies(trustedProxies)
 }

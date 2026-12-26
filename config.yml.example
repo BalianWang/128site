@@ -112,8 +112,8 @@ upload:
   max_height: 4096
 
 cors:
-  allowed_origins:
-    - "*"
+  # 同源部署默认关闭。独立前端可填写 ["https://shop.example.com"]。
+  allowed_origins: []
   allowed_methods:
     - GET
     - POST
@@ -129,7 +129,8 @@ cors:
     - Cache-Control
     - X-Requested-With
     - X-CSRF-Token
-  allow_credentials: true
+    - X-Lang
+  allow_credentials: false # 仅明确来源白名单可开启
   max_age: 600
 
 security:

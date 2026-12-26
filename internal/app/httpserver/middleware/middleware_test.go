@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dujiao-next/internal/config"
 	admindomain "github.com/dujiao-next/internal/modules/identity/admin/domain"
 	adminauthapp "github.com/dujiao-next/internal/modules/identity/adminauth/application"
 	"github.com/dujiao-next/internal/modules/identity/jwttoken"
@@ -23,8 +24,8 @@ func TestResolveAllowedOrigin(t *testing.T) {
 	}
 
 	got = resolveAllowedOrigin("https://example.com", []string{"*"}, true)
-	if got != "https://example.com" {
-		t.Fatalf("wildcard with credentials should echo origin, got %s", got)
+	if got != "" {
+		t.Fatalf("wildcard with credentials must fail closed, got %s", got)
 	}
 
 	got = resolveAllowedOrigin("https://a.example.com", []string{"https://a.example.com", "https://b.example.com"}, false)
@@ -193,5 +194,55 @@ func TestJWTAuthMiddlewareExposesSessionContext(t *testing.T) {
 	}
 	if resp.TokenVersion != admin.TokenVersion {
 		t.Fatalf("token version in context = %d, want %d", resp.TokenVersion, admin.TokenVersion)
+	}
+}
+
+func TestCORSDefaultsAndPreflight(t *testing.T) {
+	for _, tc := range []struct {
+		name, origin string
+		enabled      bool
+		status       int
+	}{
+		{"disabled", "https://app.example", false, 200},
+		{"unlisted", "https://other.example", true, 403},
+		{"wrong port", "https://app.example:8080", true, 403},
+		{"listed", "https://app.example", true, 204},
+		{"no origin", "", true, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.CORSConfig{}
+			if tc.enabled {
+				cfg.AllowedOrigins = []string{"https://app.example"}
+				cfg.AllowCredentials = true
+			}
+			r := gin.New()
+			r.Use(CORSMiddleware(cfg))
+			r.OPTIONS("/", func(c *gin.Context) { c.Status(200) })
+			req := httptest.NewRequest(http.MethodOptions, "/", nil)
+			req.Header.Set("Origin", tc.origin)
+			req.Header.Set("Access-Control-Request-Method", "POST")
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != tc.status {
+				t.Errorf("status %d", rec.Code)
+			}
+			if tc.enabled && !strings.Contains(strings.Join(rec.Header().Values("Vary"), ","), "Origin") {
+				t.Error("missing Vary")
+			}
+			if tc.status == 204 {
+				if !strings.Contains(rec.Header().Get("Access-Control-Allow-Headers"), "X-Lang") {
+					t.Error("frontend X-Lang missing")
+				}
+				if rec.Header().Get("Access-Control-Allow-Origin") != tc.origin || rec.Header().Get("Access-Control-Allow-Credentials") != "true" {
+					t.Error(rec.Header())
+				}
+			} else {
+				for k := range rec.Header() {
+					if strings.HasPrefix(k, "Access-Control-") {
+						t.Errorf("unexpected %s", k)
+					}
+				}
+			}
+		})
 	}
 }

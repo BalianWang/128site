@@ -396,19 +396,19 @@ func TestRechargeCORSWildcardWithCredentialsRejected(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.CORS.AllowedOrigins = []string{"*"}
 	cfg.CORS.AllowCredentials = true
-	require.True(t, cfg.CORS.WildcardWithCredentials())
+	require.Error(t, cfg.CORS.Validate())
 
 	cfg.CORS.AllowedOrigins = []string{"https://example.com"}
 	cfg.CORS.AllowCredentials = true
-	require.False(t, cfg.CORS.WildcardWithCredentials())
+	require.NoError(t, cfg.CORS.Validate())
 
-	// 空来源列表回退为通配，同样拒绝。
+	// 凭据模式必须配置白名单。
 	cfg.CORS.AllowedOrigins = nil
 	cfg.CORS.AllowCredentials = true
-	require.True(t, cfg.CORS.WildcardWithCredentials())
+	require.Error(t, cfg.CORS.Validate())
 
 	cfg.CORS.AllowedOrigins = []string{""}
-	require.True(t, cfg.CORS.WildcardWithCredentials())
+	require.Error(t, cfg.CORS.Validate())
 }
 
 // TestRechargeStartupValidation 校验装配期 fail-closed 校验：
@@ -1580,4 +1580,20 @@ func rechargeMessage(t *testing.T, rec *httptest.ResponseRecorder) string {
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
 	return body.Msg
+}
+
+func TestReadinessTracksPrimaryDB(t *testing.T) {
+	c := setupRechargeContainer(t)
+	engine := httpserver.SetupRouter(c.Config, c)
+	probe := func(path string) int {
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Code
+	}
+	require.Equal(t, http.StatusOK, probe("/ready"))
+	db, err := gormdb.DB.DB()
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	require.Equal(t, http.StatusServiceUnavailable, probe("/ready"))
+	require.Equal(t, http.StatusOK, probe("/health"))
 }

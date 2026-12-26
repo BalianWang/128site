@@ -1,6 +1,7 @@
 package container
 
 import (
+	"context"
 	"github.com/dujiao-next/internal/authz"
 	catalogproductbootstrap "github.com/dujiao-next/internal/bootstrap/catalogproduct"
 	mailbrandwiring "github.com/dujiao-next/internal/bootstrap/mailbrand"
@@ -142,4 +143,13 @@ func (c *Container) initIdentityAndCatalogServices() {
 	c.ProductReadService = productServices.Read
 	c.ProductAdminService = productServices.Admin
 	c.ProductWriteService = productServices.Write
+}
+
+// Ready 仅检查整站必须依赖的主库，队列与渠道可用性由各业务入口判断。
+func (c *Container) Ready(ctx context.Context) bool {
+	if c == nil || gormdb.DB == nil {
+		return false
+	}
+	db, err := gormdb.DB.DB()
+	return err == nil && db.PingContext(ctx) == nil
 }
