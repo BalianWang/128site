@@ -107,6 +107,31 @@ func (f *fakeReviewService) RecordReview(taskID uint, reason, evidenceRef, opera
 	return nil
 }
 
+type fakeDecisionService struct {
+	taskID     uint
+	receiptID  uint
+	evidence   string
+	operator   string
+	called     bool
+	invalid    bool
+	storeError error
+}
+
+func (f *fakeDecisionService) RecordRefundDecision(taskID, receiptID uint, evidenceRef, operator string) error {
+	f.called = true
+	f.taskID = taskID
+	f.receiptID = receiptID
+	f.evidence = evidenceRef
+	f.operator = operator
+	if f.storeError != nil {
+		return f.storeError
+	}
+	if f.invalid {
+		return gptcontract.ErrRefundDecisionInvalid
+	}
+	return nil
+}
+
 func doAdminRequest(handler *AdminHandler, method, path string, adminID uint, body string) *httptest.ResponseRecorder {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
@@ -119,6 +144,7 @@ func doAdminRequest(handler *AdminHandler, method, path string, adminID uint, bo
 	router.GET("/gpt-recharge/orders/:id", handler.GetTask)
 	router.POST("/gpt-recharge/orders/:id/contact", handler.RevealContact)
 	router.POST("/gpt-recharge/orders/:id/review", handler.Review)
+	router.POST("/gpt-recharge/orders/:id/refund-decision", handler.RefundDecision)
 
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	if body != "" {
@@ -578,5 +604,46 @@ func TestReviewS04QueryReturnsConclusionAndDetailReadsBack(t *testing.T) {
 	}
 	if !strings.Contains(detail.Body.String(), gptcontract.RequeryOutcomeUpstreamSucceeded) {
 		t.Fatalf("task detail must surface last requery conclusion: %s", detail.Body.String())
+	}
+}
+
+// TestAdminRefundDecisionRegistersAndRejectsInvalid 退款裁决端点：有权限登记裁决，绑定收款行 /
+// 证据 / 经办人；缺收款行 400 不触达服务，应用层拒绝哨兵同样 400。
+func TestAdminRefundDecisionRegistersAndRejectsInvalid(t *testing.T) {
+	task := &gptdomain.Task{ID: 42, Status: gptdomain.StatusManualReview}
+	store := &fakeAdminReadStore{task: task}
+
+	// 有权限：合法裁决落库。
+	decisions := &fakeDecisionService{}
+	handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, decisions)
+	body := `{"receipt_id": 17, "evidence_ref": "ev-decision-001"}`
+	rec := doAdminRequest(handler, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/refund-decision", task.ID), 9, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("decision status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !decisions.called || decisions.taskID != task.ID || decisions.receiptID != 17 {
+		t.Fatalf("decision captured=%+v", decisions)
+	}
+	if decisions.evidence != "ev-decision-001" || decisions.operator != "admin:9" {
+		t.Fatalf("decision captured=%+v", decisions)
+	}
+
+	// 缺收款行 → 400，不触达服务。
+	decisions2 := &fakeDecisionService{}
+	handler2 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, decisions2)
+	rec = doAdminRequest(handler2, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/refund-decision", task.ID), 9, `{"evidence_ref":"ev-decision-002"}`)
+	if got := decodeStatus(t, rec); got != http.StatusBadRequest {
+		t.Fatalf("missing receipt status=%d, want 400", got)
+	}
+	if decisions2.called {
+		t.Fatal("missing receipt must not reach decision service")
+	}
+
+	// 无权裁决（应用层拒绝哨兵）→ 400。
+	decisions3 := &fakeDecisionService{invalid: true}
+	handler3 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, decisions3)
+	rec = doAdminRequest(handler3, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/refund-decision", task.ID), 9, body)
+	if got := decodeStatus(t, rec); got != http.StatusBadRequest {
+		t.Fatalf("invalid decision status=%d, want 400", got)
 	}
 }

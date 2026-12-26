@@ -239,6 +239,9 @@ func validDecision(decision *gptcontract.RefundDecision, task *gptdomain.Task, r
 	if decision.ReceiptID != receiptID || decision.Version != task.Version || decision.AttemptNo != task.AttemptNo {
 		return false
 	}
+	if !gptdomain.RefundDecisionEligibleReason(decision.FrozenReason) {
+		return false
+	}
 	return decision.FrozenReason == strings.TrimSpace(task.FrozenReason)
 }
 

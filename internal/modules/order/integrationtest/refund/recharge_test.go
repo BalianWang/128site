@@ -1255,7 +1255,7 @@ func TestRechargeRefundFrozenTaskRequiresValidDecision(t *testing.T) {
 	})
 	now := time.Now().UTC().Truncate(time.Second)
 	if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
-		Updates(map[string]any{"frozen_reason": "failure_session_expired", "reason": "failure_session_expired"}).Error; err != nil {
+		Updates(map[string]any{"frozen_reason": "failure_business_rejected", "reason": "failure_business_rejected"}).Error; err != nil {
 		t.Fatalf("freeze seed failed: %v", err)
 	}
 	store := gptgormstore.New(db, testRechargeRefundSecret)
@@ -1300,7 +1300,7 @@ func TestRechargeRefundRejectsStaleDecisionAfterConflict(t *testing.T) {
 	})
 	now := time.Now().UTC().Truncate(time.Second)
 	if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
-		Updates(map[string]any{"frozen_reason": "failure_session_expired", "reason": "failure_session_expired"}).Error; err != nil {
+		Updates(map[string]any{"frozen_reason": "failure_business_rejected", "reason": "failure_business_rejected"}).Error; err != nil {
 		t.Fatalf("freeze seed failed: %v", err)
 	}
 	store := gptgormstore.New(db, testRechargeRefundSecret)
@@ -1316,6 +1316,58 @@ func TestRechargeRefundRejectsStaleDecisionAfterConflict(t *testing.T) {
 	}
 	if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
 		t.Fatalf("失效裁决 BeginRefund err=%v, want NotEligible", err)
+	}
+}
+
+// 非白名单冻结一律不得凭裁决退款：未知结果、归属待核、结果冲突、卡密不符、渠道冲正等冻结，
+// 仓储复校直接拒绝登记裁决，认领亦拒绝；任务状态 / 版本 / 代次不变、不产生裁决事件、收款行
+// 不被半认领。
+func TestRechargeRefundRejectsIneligibleFrozenReason(t *testing.T) {
+	ineligible := []string{
+		"submit_upstream_error",
+		"submit_attribution_mismatch",
+		"result_conflict",
+		"card_key_mismatch",
+		"channel_reversal",
+	}
+	for _, reason := range ineligible {
+		db := setupRechargeRefundDB(t)
+		fx := newRechargeRefundFixture(t, db)
+		_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+			TaskStatus:    gptdomain.StatusManualReview,
+			PaymentAmount: decimal.NewFromInt(100),
+			ReceiptAmount: decimal.NewFromInt(100),
+		})
+		if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+			Updates(map[string]any{"frozen_reason": reason, "reason": reason}).Error; err != nil {
+			t.Fatalf("seed %s failed: %v", reason, err)
+		}
+		store := gptgormstore.New(db, testRechargeRefundSecret)
+		fresh := loadTask(t, db, task.ID)
+		now := time.Now().UTC().Truncate(time.Second)
+
+		// 仓储复校拒绝登记裁决。
+		if ok, err := store.RecordRefundDecision(fresh, receipt.ID, "ev-decision", "admin:7", now); err != nil || ok {
+			t.Fatalf("%s: record decision ok=%v err=%v, want rejected", reason, ok, err)
+		}
+		// 认领仍被拒，任务不进入 refund_pending。
+		if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+			t.Fatalf("%s: BeginRefund err=%v, want NotEligible", reason, err)
+		}
+		after := loadTask(t, db, task.ID)
+		if after.Status != gptdomain.StatusManualReview || after.FrozenReason != reason ||
+			after.Version != fresh.Version || after.AttemptNo != fresh.AttemptNo {
+			t.Fatalf("%s: task changed: %+v", reason, after)
+		}
+		var verdictCount int64
+		db.Model(&gptdomain.Event{}).Where("task_id = ? AND event = ?", task.ID, "refund_decision").Count(&verdictCount)
+		if verdictCount != 0 {
+			t.Fatalf("%s: verdict events=%d, want 0", reason, verdictCount)
+		}
+		claimed := loadReceipt(t, db, receipt.ID)
+		if claimed.Disposition != gptdomain.ReceiptDispositionAttributed {
+			t.Fatalf("%s: receipt disposition=%s, want attributed", reason, claimed.Disposition)
+		}
 	}
 }
 

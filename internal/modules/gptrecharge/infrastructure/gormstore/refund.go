@@ -399,7 +399,8 @@ func (s *Store) RecordRefundDecision(task *gptdomain.Task, receiptID uint, evide
 			}
 			return err
 		}
-		if gptdomain.IsTerminalReview(current.Status) || strings.TrimSpace(current.FrozenReason) == "" {
+		if gptdomain.IsTerminalReview(current.Status) ||
+			!gptdomain.RefundDecisionEligibleReason(current.FrozenReason) {
 			return nil
 		}
 		event := gptdomain.Event{
@@ -455,13 +456,27 @@ func (s *Store) LatestRefundDecision(taskID uint) (*gptcontract.RefundDecision, 
 	}, nil
 }
 
-// ClaimRefundAfterDecision 已裁决失败冻结的专用 CAS：只认版本 / 原状态 / 冻结原因 /
-// 收款行全部匹配的裁决，命中后 manual_review → refund_pending 并清除本次失败冻结。
+// ClaimRefundAfterDecision 已裁决失败冻结的专用 CAS：只认版本 / 代次 / 原状态 / 冻结
+// 原因 / 收款行全部匹配的裁决，命中后 manual_review → refund_pending 并清除本次失败冻结。
 func (s *Store) ClaimRefundAfterDecision(task *gptdomain.Task, receiptID uint, operator string, now time.Time) (bool, error) {
 	if task == nil || task.ID == 0 || receiptID == 0 {
 		return false, nil
 	}
 	if !gptdomain.CanTransition(gptdomain.StatusManualReview, gptdomain.StatusRefundPending) {
+		return false, nil
+	}
+	// 纵深防御：认领前在仓储层复核最近一条裁决仍绑定本收款行与本代次，不只靠应用层比对。
+	var verdict gptdomain.Event
+	err := s.db.Where("task_id = ? AND event = ?", task.ID, eventRefundDecision).
+		Order("id DESC").First(&verdict).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	verdictReceipt, _, verdictAttempt, ok := parseDecisionDedupKey(derefStr(verdict.DedupKey))
+	if !ok || verdictReceipt != receiptID || verdictAttempt != task.AttemptNo {
 		return false, nil
 	}
 	updates := map[string]any{
@@ -472,8 +487,8 @@ func (s *Store) ClaimRefundAfterDecision(task *gptdomain.Task, receiptID uint, o
 		"updated_at":    now,
 	}
 	result := s.db.Model(&gptdomain.Task{}).
-		Where("id = ? AND version = ? AND status = ? AND frozen_reason = ? AND deleted_at IS NULL",
-			task.ID, task.Version, string(gptdomain.StatusManualReview), task.FrozenReason).
+		Where("id = ? AND version = ? AND status = ? AND frozen_reason = ? AND attempt_no = ? AND deleted_at IS NULL",
+			task.ID, task.Version, string(gptdomain.StatusManualReview), task.FrozenReason, task.AttemptNo).
 		Updates(updates)
 	if result.Error != nil {
 		return false, result.Error

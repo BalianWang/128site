@@ -561,9 +561,9 @@ func (s *PollService) RecordReview(taskID uint, reason, evidenceRef, operator st
 // ErrDecisionInvalid 退款裁决证据不全、任务不存在 / 终态、非失败冻结或收款行不匹配。
 var ErrDecisionInvalid = gptcontract.ErrRefundDecisionInvalid
 
-// RecordRefundDecision 登记一条可退款裁决：仅对明确失败冻结的任务受理，绑定收款行、
-// 版本、代次与当前冻结原因；普通备注、未知结果、待核验或其它冻结一律拒绝。裁决不解除
-// 其它冻结，也不授予再次履约权限。
+// RecordRefundDecision 登记一条可退款裁决：仅对白名单内的明确失败冻结受理（业务拒绝 /
+// 卡不可用 / 协议错误），绑定收款行、版本、代次与当前冻结原因；普通备注、未知结果、待核验、
+// 归属 / 冲突 / 冲正或其它冻结一律拒绝。裁决不解除其它冻结，也不授予再次履约权限。
 func (s *PollService) RecordRefundDecision(taskID, receiptID uint, evidenceRef, operator string) error {
 	evidenceRef = strings.TrimSpace(evidenceRef)
 	operator = strings.TrimSpace(operator)
@@ -577,7 +577,7 @@ func (s *PollService) RecordRefundDecision(taskID, receiptID uint, evidenceRef, 
 	if task == nil || gptdomain.IsTerminalReview(task.Status) {
 		return ErrDecisionInvalid
 	}
-	if strings.TrimSpace(task.FrozenReason) == "" {
+	if !gptdomain.RefundDecisionEligibleReason(task.FrozenReason) {
 		return ErrDecisionInvalid
 	}
 	parentID := uint(0)

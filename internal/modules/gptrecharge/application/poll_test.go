@@ -989,3 +989,108 @@ func TestReviewS04RequeryConclusionDistinguishesMissingAndConflict(t *testing.T)
 		}
 	}
 }
+
+// TestRecordRefundDecisionRejectsIneligibleReason 裁决登记白名单：仅业务拒绝 / 卡不可用 /
+// 协议错误等明确失败冻结可受理裁决；未知结果、归属待核、冲突、冲正等非白名单冻结一律拒绝，
+// 任务状态 / 版本 / 代次不变，也不产生裁决事件。
+func TestRecordRefundDecisionRejectsIneligibleReason(t *testing.T) {
+	ineligible := []string{
+		"submit_upstream_error",
+		"submit_attribution_mismatch",
+		"result_conflict",
+		"card_key_mismatch",
+		"channel_reversal",
+	}
+	for _, reason := range ineligible {
+		db := setupPollDB(t)
+		parentID := uint(8701)
+		task := &gptdomain.Task{
+			TenantID:      "test",
+			ParentOrderID: &parentID,
+			RequestKey:    "RK-DEC-" + reason,
+			ChildOrderID:  8701,
+			Status:        gptdomain.StatusManualReview,
+			FrozenReason:  reason,
+			AttemptNo:     1,
+			Version:       2,
+			BrowserDigest: "digest-1",
+		}
+		if err := db.Create(task).Error; err != nil {
+			t.Fatalf("seed task failed: %v", err)
+		}
+		receipt := &gptdomain.Receipt{
+			Provider:        "epay",
+			MerchantAccount: "merchant-001",
+			ChannelTradeNo:  "DEC-TRADE-" + reason,
+			GatewayOrderNo:  "DEC-GW-1",
+			Currency:        "CNY",
+			OrderID:         &parentID,
+			Disposition:     gptdomain.ReceiptDispositionAttributed,
+		}
+		if err := db.Create(receipt).Error; err != nil {
+			t.Fatalf("seed receipt failed: %v", err)
+		}
+		svc := newPollService(db, &fakePollMerchant{}, &fakePollCards{})
+
+		err := svc.RecordRefundDecision(task.ID, receipt.ID, "ev-decision", "admin:7")
+		if !errors.Is(err, gptapplication.ErrDecisionInvalid) {
+			t.Fatalf("%s: err=%v, want ErrDecisionInvalid", reason, err)
+		}
+		after := reloadPollTask(t, db, task.ID)
+		if after.Status != gptdomain.StatusManualReview || after.FrozenReason != reason ||
+			after.Version != task.Version || after.AttemptNo != task.AttemptNo {
+			t.Fatalf("%s: task changed: %+v", reason, after)
+		}
+		var verdictCount int64
+		db.Model(&gptdomain.Event{}).Where("task_id = ? AND event = ?", task.ID, "refund_decision").Count(&verdictCount)
+		if verdictCount != 0 {
+			t.Fatalf("%s: verdict events=%d, want 0", reason, verdictCount)
+		}
+	}
+}
+
+// TestRecordRefundDecisionAcceptsEligibleReason 白名单内的明确失败冻结可登记裁决；登记只落
+// 事件，不把任务推进到 refund_pending。
+func TestRecordRefundDecisionAcceptsEligibleReason(t *testing.T) {
+	db := setupPollDB(t)
+	parentID := uint(8702)
+	task := &gptdomain.Task{
+		TenantID:      "test",
+		ParentOrderID: &parentID,
+		RequestKey:    "RK-DEC-OK",
+		ChildOrderID:  8702,
+		Status:        gptdomain.StatusManualReview,
+		FrozenReason:  "failure_business_rejected",
+		AttemptNo:     1,
+		Version:       2,
+		BrowserDigest: "digest-1",
+	}
+	if err := db.Create(task).Error; err != nil {
+		t.Fatalf("seed task failed: %v", err)
+	}
+	receipt := &gptdomain.Receipt{
+		Provider:        "epay",
+		MerchantAccount: "merchant-001",
+		ChannelTradeNo:  "DEC-TRADE-OK",
+		GatewayOrderNo:  "DEC-GW-2",
+		Currency:        "CNY",
+		OrderID:         &parentID,
+		Disposition:     gptdomain.ReceiptDispositionAttributed,
+	}
+	if err := db.Create(receipt).Error; err != nil {
+		t.Fatalf("seed receipt failed: %v", err)
+	}
+	svc := newPollService(db, &fakePollMerchant{}, &fakePollCards{})
+
+	if err := svc.RecordRefundDecision(task.ID, receipt.ID, "ev-decision", "admin:7"); err != nil {
+		t.Fatalf("eligible decision register failed: %v", err)
+	}
+	after := reloadPollTask(t, db, task.ID)
+	if after.Status != gptdomain.StatusManualReview {
+		t.Fatalf("registration must not advance task: %s", after.Status)
+	}
+	var verdict gptdomain.Event
+	if err := db.Where("task_id = ? AND event = ?", task.ID, "refund_decision").First(&verdict).Error; err != nil {
+		t.Fatalf("verdict event missing: %v", err)
+	}
+}

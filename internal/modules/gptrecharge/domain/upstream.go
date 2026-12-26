@@ -1,5 +1,7 @@
 package domain
 
+import "strings"
+
 // FailureClass 是上游建单 / 查询失败的受控分类。取值只允许本文件定义的常量，
 // 应用层与仓储层不得另造类别串；上游自由文本一律不进入类别判定。
 type FailureClass string
@@ -102,4 +104,20 @@ func (c FailureClass) CardRule() CardRule {
 		return CardIsolate
 	}
 	return CardHold
+}
+
+// refundDecisionEligibleReasons 允许裁决授权退款的明确失败冻结原因枚举。仅业务拒绝、
+// 卡不可用、协议错误三类；未知结果、归属待核、证据冲突、冲正、历史代次等其它冻结一律
+// 默认拒绝——新增原因不自动放行。
+var refundDecisionEligibleReasons = map[string]struct{}{
+	"failure_" + string(FailureBusinessRejected): {},
+	"failure_" + string(FailureCardUnusable):     {},
+	"failure_" + string(FailureProtocol):         {},
+}
+
+// RefundDecisionEligibleReason 判断冻结原因是否属于可裁决退款的明确失败类别。
+// 这是裁决资格的唯一白名单事实源，登记、仓储复校与认领三处共用。
+func RefundDecisionEligibleReason(frozenReason string) bool {
+	_, ok := refundDecisionEligibleReasons[strings.TrimSpace(frozenReason)]
+	return ok
 }
