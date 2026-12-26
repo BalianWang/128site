@@ -148,11 +148,15 @@ func (h *StorefrontHandler) Browser(c *gin.Context) {
 
 // Plans 返回可售套餐目录（对象数组，含价格 / 币种 / 可售标记）；停卖或目录不可用时返回空目录。
 func (h *StorefrontHandler) Plans(c *gin.Context) {
-	if h.gate != nil {
-		if err := h.gate.ReadyForSale(c.Request.Context()); err != nil {
-			response.Success(c, gin.H{"plans": []PlanItem{}})
-			return
-		}
+	// 门禁未注入同样 fail-closed：缺闸门等于无法确认就绪，目录回空且不触达目录服务，
+	// 不得让装配遗漏被"目录可读"掩盖成开售。
+	if h.gate == nil {
+		response.Success(c, gin.H{"plans": []PlanItem{}})
+		return
+	}
+	if err := h.gate.ReadyForSale(c.Request.Context()); err != nil {
+		response.Success(c, gin.H{"plans": []PlanItem{}})
+		return
 	}
 	if h.plans == nil {
 		response.Success(c, gin.H{"plans": []PlanItem{}})
