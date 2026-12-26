@@ -152,15 +152,6 @@ type Store interface {
 	// （差异金额 + 脱敏来源），不改写原金额/币种，也不改变处置（缺陷 N10）。
 	RecordReceiptAmountConflict(receiptID uint, amount money.Amount, evidenceRef string, now time.Time) error
 
-	// IssueChallenge 在事务内签发一次性挑战；条件含版本、状态、冻结与在途状态，
-	// 覆盖旧挑战摘要与到期时间；不匹配时影响行数为 0。
-	IssueChallenge(id uint, expectedVersion uint64, challengeDigest string, expiresAt time.Time, now time.Time) error
-	// BindGrantPreview 事务内绑定已预览授权引用密文、目标摘要、目标账号 ID 与授权期限；
-	// 条件含版本、状态、冻结与在途挑战；不匹配时影响行数为 0。
-	BindGrantPreview(id uint, expectedVersion uint64, challengeDigest, grantCiphertext, targetDigest, targetAccountID, targetEmailCiphertext string, grantExpiresAt, now time.Time) error
-	// ConsumeChallengeAndQueue 在同一事务内复核并消费挑战、把任务从 awaiting_auth
-	// 领取到 queued 并追加事件；任一步失败整体回滚，挑战不被擦除。命中一行返回 true。
-	ConsumeChallengeAndQueue(id uint, expectedVersion uint64, challengeDigest, targetDigest string, now time.Time) (bool, error)
 	// GetAttributedReceipt 按履约父单查询已归属实收；不存在返回 (nil, nil)。
 	GetAttributedReceipt(fulfillmentOrderID uint) (*domain.Receipt, error)
 	// GetReceiptByIDForUpdate 锁内读取收款行；不存在返回 (nil, nil)。
@@ -223,9 +214,6 @@ type Store interface {
 	// MarkManualReview 事务内把不确定结果冻结到 manual_review，保留脱敏证据；
 	// 不擦除已有授权事实。版本 / 状态不匹配返回 (false, nil)。
 	MarkManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error)
-	// RevokeAndAdvanceAttempt 事务内撤销旧挑战与授权、推进提交代次、作废旧代次，
-	// 状态回到 awaiting_auth；供安全换号使用，条件复核版本 / 状态 / 冻结。
-	RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now time.Time) (bool, error)
 	// RequeueForAuthorization 事务内把"授权已失效"的排队任务退回 awaiting_auth 并推进代次，
 	// 作废旧代次的队列投递；供领取阶段发现授权过期 / 被清空时受控兜底，避免任务永远卡在 queued。
 	RequeueForAuthorization(id uint, expectedVersion uint64, attemptNo int, reason string, now time.Time) (bool, error)

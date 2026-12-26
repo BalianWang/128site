@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 )
 
 // 上游订单状态原值，逐字对应 merchant-api.md「订单查询」状态表。
@@ -41,13 +40,11 @@ func KnownRechargeVersion(version string) bool {
 	return false
 }
 
-// 商户端口错误。生产装配缺配置时返回 ErrMerchantNotConfigured，保持停卖，
-// 绝不返回假成功；托管授权接口未获供应商契约前返回 ErrMerchantGrantNotConfigured。
+// 商户端口错误。生产装配缺配置时返回 ErrMerchantNotConfigured，保持停卖，绝不返回假成功。
 var (
-	ErrMerchantNotConfigured      = errors.New("recharge merchant not configured")
-	ErrMerchantGrantNotConfigured = errors.New("recharge hosted grant endpoint not configured")
-	ErrMerchantRejected           = errors.New("recharge merchant rejected request")
-	ErrMerchantProtocol           = errors.New("recharge merchant protocol error")
+	ErrMerchantNotConfigured = errors.New("recharge merchant not configured")
+	ErrMerchantRejected      = errors.New("recharge merchant rejected request")
+	ErrMerchantProtocol      = errors.New("recharge merchant protocol error")
 )
 
 // 上游失败的安全描述标签。只允许本文件定义的常量，绝不拼接上游原文。
@@ -168,73 +165,20 @@ func UpstreamFailureReasonToken(reason string) string {
 	return UpstreamTokenUnclassified + ":" + fingerprint[:12]
 }
 
-// 授权核验分类错误，便于排障与分流。
-var (
-	ErrGrantInvalid        = errors.New("recharge grant invalid")
-	ErrGrantExpired        = errors.New("recharge grant expired")
-	ErrGrantTargetMismatch = errors.New("recharge grant target mismatch")
-	ErrGrantUncomparable   = errors.New("recharge grant target uncomparable")
-)
-
 // Merchant 是上游充值商户的履约端口。适配器位于 infrastructure/merchant，
 // 应用层不感知具体 HTTP 线协议。
 type Merchant interface {
-	// VerifyGrant 按受限授权引用核验上游授权（签发方、受众、目标、一次性挑战与有效期）。
-	// 上游契约尚未提供托管授权接口；生产实现必须返回 ErrMerchantGrantNotConfigured。
-	VerifyGrant(ctx context.Context, ref string) (Grant, error)
 	// Create 以 card_key 模式向上游创建充值订单；仅受理成功返回 Accepted。
 	Create(ctx context.Context, input CreateInput) (Accepted, error)
 	// Query 按上游 UUID 批量查询；未匹配项跳过，按 UUID 映射，缺项 / 重复 / 未知项独立处理，不串单。
 	Query(ctx context.Context, ids []string) ([]Result, error)
 }
 
-// AuthCapability 声明上游是否已提供受托授权契约（VerifyGrant 能真实核验授权材料）。
+// AuthCapability 声明上游是否已提供受托授权契约（授权材料能真实核验）。
 // 未提供时禁止开售：收款通道健康但无法把买家的账号授权交给上游，等于"收款后无法充值"，
 // 风险由买家承担（缺陷 02）。销售闸门据此停售，与提交开关相互独立。
 type AuthCapability interface {
 	AuthorizationContractReady() bool
-}
-
-// Challenge 是服务端签发的一次性授权挑战：绑定订单、访问版本、提交代次与到期时间。
-// 明文挑战 ID 仅本次返回，库中只存摘要；确认时锁内重验，消费后不可复用。
-type Challenge struct {
-	ID            string    `json:"challenge_id"`
-	OrderID       uint      `json:"order_id"`
-	AccessVersion uint64    `json:"access_version"`
-	AttemptNo     int       `json:"attempt_no"`
-	ExpiresAt     time.Time `json:"expires_at"`
-}
-
-// MaskedTarget 是授权目标的脱敏视图；Digest 为服务端比对用的目标摘要，
-// 不回传完整登录凭据，序列化时永不外泄。
-type MaskedTarget struct {
-	Email     string `json:"email_masked"`
-	AccountID string `json:"account_masked"`
-	Digest    string `json:"-"`
-}
-
-// Grant 是上游受限授权引用的核验结果。真实授权线协议未确认前不绑定猜测字段。
-type Grant struct {
-	Ref         string
-	Target      MaskedTarget
-	IssuedAt    time.Time
-	ExpiresAt   time.Time
-	ChallengeID string
-}
-
-// Valid 校验授权在 now 仍有效，且目标摘要与期望一致；空引用、过期、目标不符分别返回分类错误。
-// expectedDigest 为空时只校验授权自身完整性。
-func (g Grant) Valid(now time.Time, expectedDigest string) error {
-	if g.Ref == "" || g.Target.Digest == "" {
-		return ErrGrantInvalid
-	}
-	if !g.ExpiresAt.After(now) {
-		return ErrGrantExpired
-	}
-	if expectedDigest != "" && g.Target.Digest != expectedDigest {
-		return ErrGrantTargetMismatch
-	}
-	return nil
 }
 
 // CreateInput 创建上游充值订单输入。首发仅 card_key 模式，
@@ -336,48 +280,13 @@ func (r Result) NeedsManualReview() bool {
 	}
 }
 
-// 实证来源标识：安全换号 / 退款准入只接受可核验证据；人工备注本身不构成证据。
+// 实证来源标识：退款准入与人工复核只接受可核验证据；人工备注本身不构成证据。
 const (
 	// EvidenceMerchantQuery 上游商户查询返回的终止 / 未建单证据。
 	EvidenceMerchantQuery = "merchant_query"
 	// EvidenceLocalRecord 本地留证（受理记录、事件、库存事实）。
 	EvidenceLocalRecord = "local_record"
-	// EvidenceControlledReview 受控人工登记的终止证据（已登记留痕，非随手备注）。
-	EvidenceControlledReview = "controlled_review"
 )
-
-// AttemptProof 是一次提交代次的安全留证，供安全换号 / 退款准入复核。
-// 全部标记必须来自可核验证据；人工备注、自查结论本身不能置位任一标记。
-type AttemptProof struct {
-	// EvidenceSource 实证来源（EvidenceMerchantQuery / EvidenceLocalRecord / EvidenceControlledReview），空表示无证据。
-	EvidenceSource string
-	// TaskID 任务 ID。
-	TaskID uint
-	// AttemptNo 留证对应的提交代次。
-	AttemptNo int
-	// NoOrderCreated 上游未为本代次建立订单（无 UUID，或查询确认不存在）。
-	NoOrderCreated bool
-	// CardNotConsumed 预留内部卡未被核销（仍处于预留状态）。
-	CardNotConsumed bool
-	// GrantTerminated 旧授权已不可逆撤销或彻底失效，迟醒 Worker 无法继续使用。
-	GrantTerminated bool
-	// NoPendingAttempt 不存在其他在途或未决的提交尝试。
-	NoPendingAttempt bool
-}
-
-// CanChangeAccount 仅当未建单、未耗卡、旧授权不可继续且无在途尝试全部成立时，
-// 才允许安全换号；证据来源不可识别或任一标记缺失一律拒绝，人工备注不能绕过。
-func CanChangeAccount(proof AttemptProof) bool {
-	switch proof.EvidenceSource {
-	case EvidenceMerchantQuery, EvidenceLocalRecord, EvidenceControlledReview:
-	default:
-		return false
-	}
-	return proof.NoOrderCreated &&
-		proof.CardNotConsumed &&
-		proof.GrantTerminated &&
-		proof.NoPendingAttempt
-}
 
 // planPrefixes 是充值内部卡的保留前缀到套餐编码的固定映射，与卡密模块导入时的
 // 前缀策略同一口径（PLUS- / PRO5- / PRO20- / PRO50-）。归属校验用它从可信卡体

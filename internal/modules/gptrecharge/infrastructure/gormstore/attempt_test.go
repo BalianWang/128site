@@ -407,33 +407,6 @@ func TestTransferOnRecoveryKeepsDispatchedOrders(t *testing.T) {
 	}
 }
 
-// R02-O1 同类出口：安全换号撤销旧挑战与授权时，也必须擦除授权目标邮箱密文。
-func TestRevokeAndAdvanceAttemptClearsTargetEmailCiphertext(t *testing.T) {
-	db := setupAttemptDB(t)
-	store := gptgormstore.New(db, attemptTestSecret)
-	now := time.Now().UTC()
-	task := seedRecoveryTask(t, db, gptdomain.StatusQueued, 2, 0, "digest-current", true)
-	if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
-		Update("target_email_ciphertext", "cipher-target").Error; err != nil {
-		t.Fatal(err)
-	}
-
-	ok, err := store.RevokeAndAdvanceAttempt(task.ID, task.Version, now)
-	if err != nil || !ok {
-		t.Fatalf("revoke ok=%v err=%v", ok, err)
-	}
-	after := reloadAttemptTask(t, db, task.ID)
-	if after.Status != gptdomain.StatusAwaitingAuth {
-		t.Errorf("status=%s, want awaiting_auth", after.Status)
-	}
-	if after.TargetEmailCiphertext != "" {
-		t.Errorf("target email ciphertext survived revoke: %q", after.TargetEmailCiphertext)
-	}
-	if after.GrantRefCiphertext != "" || after.GrantExpiresAt != nil || after.TargetAccountID != nil {
-		t.Errorf("grant not revoked: %+v", after)
-	}
-}
-
 // TestReviewS02ReleaseExpiredGrantCASMatrix 缺陷 2 / N08 复审补例（S02-O1/O2/O3）：撤销领取是
 // "外发前最后一道闸门"的反向动作，它的条件与清理列必须被独立钉住——版本错位、代次错位、
 // 已冻结、已绑定上游 UUID 四种行一律 0 行且不被改写；命中时版本与提交代次前进、在途授权材料

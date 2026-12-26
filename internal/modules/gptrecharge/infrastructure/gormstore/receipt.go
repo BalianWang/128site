@@ -215,3 +215,21 @@ func (s *Store) GetReceiptByTrade(provider, merchantAccount, channelTradeNo stri
 	}
 	return &receipt, nil
 }
+
+// GetAttributedReceipt 按履约父单查询已归属实收；不存在返回 (nil, nil)。
+func (s *Store) GetAttributedReceipt(fulfillmentOrderID uint) (*domain.Receipt, error) {
+	if fulfillmentOrderID == 0 {
+		return nil, nil
+	}
+	var receipt domain.Receipt
+	err := s.db.Where("fulfillment_order_id = ? AND disposition = ? AND deleted_at IS NULL",
+		fulfillmentOrderID, domain.ReceiptDispositionAttributed).
+		First(&receipt).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &receipt, nil
+}
