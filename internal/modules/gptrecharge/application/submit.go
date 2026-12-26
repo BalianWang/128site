@@ -163,6 +163,22 @@ func (s *SubmitService) requeueAuthorization(task *gptdomain.Task, reason string
 	return ErrSubmitInvalid
 }
 
+// releaseExpiredClaim 用本次领取代次撤销"领取后才发现授权已过期"的提交，把任务退回
+// 待授权（推进版本与代次、清空在途授权材料与幂等键），使本次领取彻底作废。
+// CAS 未命中说明任务已被并发推进（例如受理回包已落库）：此时不改写、不撤销，按冲突返回。
+func (s *SubmitService) releaseExpiredClaim(task *gptdomain.Task, reason string) error {
+	now := s.now()
+	released, err := s.store.ReleaseSubmitForExpiredGrant(task.ID, task.Version+1, task.AttemptNo, reason, now)
+	if err != nil {
+		return ErrSubmitNotReady
+	}
+	if !released {
+		return ErrSubmitConflict
+	}
+	s.alert("requeue_authorization", task.ID, task.AttemptNo, "grant_expired_after_claim:"+reason)
+	return ErrSubmitInvalid
+}
+
 // Submit 领取一个排队任务并向上游建单。同代次仅一个 Worker 领取成功；
 // 外呼失败、无受理 UUID 或结果不确定一律转人工留证，绝不重放建单。
 func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64) error {
@@ -241,6 +257,14 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	}
 	if !claimed {
 		return ErrSubmitConflict
+	}
+
+	// 领取本身是一次数据库事务（真实 I/O），时钟可能就在它内部越过授权过期点，而此前
+	// 所有复核都发生在领取之前。外呼前最后一道闸门固定在这里——用**当前时钟**重核授权，
+	// 不成立就用本次领取得到的版本 / 代次 CAS 撤销领取、退回待授权，绝不外呼（缺陷 N08 / S02）。
+	// 撤销只在 Create 之前发生；已经外发的调用结果不明时只按原单查证，不撤销、不重放。
+	if reason := authorizationGap(task, s.now()); reason != "" {
+		return s.releaseExpiredClaim(task, reason)
 	}
 
 	// 充值目标必须是已核验的授权目标邮箱：联系方式仅用于找回与售后（缺陷 19）。

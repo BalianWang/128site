@@ -1456,7 +1456,7 @@ func TestReview94ManualRequery(t *testing.T) {
 		t.Fatal("not in manual review")
 	}
 	poll := gptapplication.NewPollService(gptapplication.PollOptions{Store: gptgormstore.New(db, testSubmitSecret), Merchant: m, Gate: &fakeSubmitGate{enabled: true, slot: true}, Alerts: alerts})
-	if err := poll.Requery(context.Background(), task.ID, 0); err != nil {
+	if _, err := poll.Requery(context.Background(), task.ID, 0); err != nil {
 		t.Fatalf("accepted UUID present in receipt but read-only query rejected: %v", err)
 	}
 }
@@ -1566,7 +1566,7 @@ func TestManualRequeryUsesAcceptedEvidenceFromAttributionMismatch(t *testing.T) 
 		Store: gptgormstore.New(db, testSubmitSecret), Merchant: m,
 		Gate: &fakeSubmitGate{enabled: true, slot: true}, Alerts: &fakeSubmitAlerts{},
 	})
-	if err := poll.Requery(context.Background(), task.ID, 0); err != nil {
+	if _, err := poll.Requery(context.Background(), task.ID, 0); err != nil {
 		t.Fatalf("manual requery rejected: %v", err)
 	}
 	queried, ids := m.queries()
@@ -1607,10 +1607,191 @@ func TestManualRequeryRejectsWhenOnlyErrorTextExists(t *testing.T) {
 		Store: gptgormstore.New(db, testSubmitSecret), Merchant: m,
 		Gate: &fakeSubmitGate{enabled: true, slot: true}, Alerts: &fakeSubmitAlerts{},
 	})
-	if err := poll.Requery(context.Background(), task.ID, 0); !errors.Is(err, gptapplication.ErrRequeryNotAllowed) {
+	if _, err := poll.Requery(context.Background(), task.ID, 0); !errors.Is(err, gptapplication.ErrRequeryNotAllowed) {
 		t.Fatalf("requery err=%v, want ErrRequeryNotAllowed", err)
 	}
 	if queried, _ := m.queries(); queried != 0 {
 		t.Fatalf("merchant queried %d times without an accepted ref", queried)
+	}
+}
+
+type delayedClaimA5 struct {
+	gptcontract.Store
+	clock *time.Time
+}
+
+func (d delayedClaimA5) ClaimSubmit(id uint, v uint64, a int, key string, l, n time.Time) (bool, error) {
+	*d.clock = d.clock.Add(time.Minute)
+	return d.Store.ClaimSubmit(id, v, a, key, l, n)
+}
+
+type cardsA5 struct{}
+
+func (cardsA5) ReservedRechargeCard(_ uint) (gptcontract.ReservedCard, error) {
+	return gptcontract.ReservedCard{CardID: 19, SKUID: 29, CardKey: "PLUS-cdk-19"}, nil
+}
+func TestReleaseA5ExpiredWhileClaiming(t *testing.T) {
+	task, db, _, m, alerts := seedTargetSubmitTask(t, "buyer@example.test", "target@example.test")
+	now := time.Now().UTC()
+	if err := db.Model(task).Update("grant_expires_at", now.Add(10*time.Second)).Error; err != nil {
+		t.Fatal(err)
+	}
+	svc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{Store: delayedClaimA5{gptgormstore.New(db, testSubmitSecret), &now}, Merchant: m, Gate: &fakeSubmitGate{enabled: true, slot: true}, Cards: cardsA5{}, Alerts: alerts, Reader: &fakeSubmitSnapshotReader{}, Secret: testSubmitSecret, Now: func() time.Time { return now }})
+	err := svc.Submit(context.Background(), task.ID, 0)
+	if m.calls() != 0 {
+		t.Errorf("merchant calls after expiry=%d err=%v", m.calls(), err)
+	}
+}
+
+// TestReviewS02CrashAfterClaimKeepsNoEgress 缺陷 N08 / S02 时序补例：领取成功之后、外呼之前
+// 进程消失（既没有外发也没有撤销）。不变式是两条：① 一次外呼都没有；② 任务停在 submitting
+// 且租约到期后能被 ListExpiredSubmitting 扫到——崩溃不能留下永远推不动的任务，
+// 也不能让"领了但没发"变成一次静默的成功。
+func TestReviewS02CrashAfterClaimKeepsNoEgress(t *testing.T) {
+	task, db, _, m, _ := seedTargetSubmitTask(t, "buyer@example.test", "target@example.test")
+	store := gptgormstore.New(db, testSubmitSecret)
+	now := time.Now().UTC()
+	lease := now.Add(time.Minute)
+	claimed, err := store.ClaimSubmit(task.ID, task.Version, task.AttemptNo, "idem-crash-a5", lease, now)
+	if err != nil || !claimed {
+		t.Fatalf("claim failed: claimed=%v err=%v", claimed, err)
+	}
+	if m.calls() != 0 {
+		t.Fatalf("merchant calls after crash=%d, want 0", m.calls())
+	}
+	stored, err := store.GetTaskByID(task.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("reload task: %v", err)
+	}
+	if stored.Status != gptdomain.StatusSubmitting || stored.NextActionAt == nil || !stored.NextActionAt.Equal(lease) {
+		t.Fatalf("claimed task must wait for lease: status=%s next=%v", stored.Status, stored.NextActionAt)
+	}
+	due, err := store.ListExpiredSubmitting(now, 0, 10)
+	if err != nil {
+		t.Fatalf("scan before lease: %v", err)
+	}
+	for _, got := range due {
+		if got.ID == task.ID {
+			t.Fatal("task must not be treated as expired before its lease ends")
+		}
+	}
+	due, err = store.ListExpiredSubmitting(lease.Add(time.Second), 0, 10)
+	if err != nil {
+		t.Fatalf("scan after lease: %v", err)
+	}
+	found := false
+	for _, got := range due {
+		if got.ID == task.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("crashed claim must be recoverable once the lease expires")
+	}
+}
+
+// expiredAfterCreateA5 在受理成功后把时钟推过授权过期点：钉住"已外发且成功"的调用不得被撤销。
+type expiredAfterCreateA5 struct {
+	*fakeSubmitMerchant
+	clock *time.Time
+}
+
+func (e expiredAfterCreateA5) Create(ctx context.Context, input gptcontract.CreateInput) (gptcontract.Accepted, error) {
+	accepted, err := e.fakeSubmitMerchant.Create(ctx, input)
+	*e.clock = e.clock.Add(time.Hour)
+	return accepted, err
+}
+
+// TestReviewS02ExpiryAfterSuccessfulCreateIsNotRevoked 缺陷 N08 / S02 时序补例：授权在
+// **外呼成功之后**才过期，撤销绝不能发生——上游已经建了单，撤销本地领取会把一条真实
+// 受理掩盖成"没发出去"，随后按原单查证的前提也没了。撤销只属于"领取后、外发前"。
+func TestReviewS02ExpiryAfterSuccessfulCreateIsNotRevoked(t *testing.T) {
+	task, db, _, m, alerts := seedTargetSubmitTask(t, "buyer@example.test", "target@example.test")
+	now := time.Now().UTC()
+	if err := db.Model(task).Update("grant_expires_at", now.Add(10*time.Second)).Error; err != nil {
+		t.Fatal(err)
+	}
+	svc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+		Store:    gptgormstore.New(db, testSubmitSecret),
+		Merchant: expiredAfterCreateA5{fakeSubmitMerchant: m, clock: &now},
+		Gate:     &fakeSubmitGate{enabled: true, slot: true},
+		Cards:    cardsA5{},
+		Alerts:   alerts,
+		Reader:   &fakeSubmitSnapshotReader{},
+		Secret:   testSubmitSecret,
+		Now:      func() time.Time { return now },
+	})
+	if err := svc.Submit(context.Background(), task.ID, 0); err != nil {
+		t.Fatalf("submit after successful create must succeed: %v", err)
+	}
+	if m.calls() != 1 {
+		t.Fatalf("merchant calls=%d, want 1", m.calls())
+	}
+	stored, err := gptgormstore.New(db, testSubmitSecret).GetTaskByID(task.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("reload task: %v", err)
+	}
+	if stored.Status != gptdomain.StatusProcessing || stored.UpstreamUUID == nil || *stored.UpstreamUUID != "UP-19" {
+		t.Fatalf("accepted task must keep processing with uuid: status=%s uuid=%v", stored.Status, stored.UpstreamUUID)
+	}
+	var requeued int64
+	if err := db.Model(&gptdomain.Event{}).
+		Where("task_id = ? AND event = ?", task.ID, "requeue_authorization").
+		Count(&requeued).Error; err != nil {
+		t.Fatalf("count requeue events: %v", err)
+	}
+	if requeued != 0 {
+		t.Fatalf("accepted submit must not be revoked into awaiting_auth: requeue events=%d", requeued)
+	}
+}
+
+// TestReviewS02ExpiryReleasesClaimBackToAwaitingAuth 缺陷 2 / N08 复审补例（S02-O1 调用侧）：
+// 外发前重核发现授权过期时，撤销必须**真的命中**——调用方传给撤销 CAS 的版本必须是领取之后
+// 的新版本。把 `task.Version+1` 写回 `task.Version` 这类错位不会让外呼次数变化，只会把任务
+// 卡在 submitting 直到租约到期转人工，因此这里直接断言撤销的落地结果：状态回到 awaiting_auth、
+// 版本与提交代次各前进一代、在途授权与幂等键被作废、留一条 requeue_authorization 事件。
+func TestReviewS02ExpiryReleasesClaimBackToAwaitingAuth(t *testing.T) {
+	task, db, _, m, alerts := seedTargetSubmitTask(t, "buyer@example.test", "target@example.test")
+	now := time.Now().UTC()
+	if err := db.Model(task).Update("grant_expires_at", now.Add(10*time.Second)).Error; err != nil {
+		t.Fatal(err)
+	}
+	store := gptgormstore.New(db, testSubmitSecret)
+	svc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+		Store:    delayedClaimA5{store, &now},
+		Merchant: m,
+		Gate:     &fakeSubmitGate{enabled: true, slot: true},
+		Cards:    cardsA5{},
+		Alerts:   alerts,
+		Reader:   &fakeSubmitSnapshotReader{},
+		Secret:   testSubmitSecret,
+		Now:      func() time.Time { return now },
+	})
+	if err := svc.Submit(context.Background(), task.ID, 0); err == nil {
+		t.Fatal("expired grant must not be submitted")
+	}
+	if m.calls() != 0 {
+		t.Fatalf("merchant calls after expiry=%d, want 0", m.calls())
+	}
+	stored, err := store.GetTaskByID(task.ID)
+	if err != nil || stored == nil {
+		t.Fatalf("reload task: %v", err)
+	}
+	if stored.Status != gptdomain.StatusAwaitingAuth {
+		t.Fatalf("expired claim must be released back to awaiting_auth, got %s", stored.Status)
+	}
+	if stored.Version != task.Version+2 || stored.AttemptNo != task.AttemptNo+1 {
+		t.Fatalf("release must advance version and generation: version=%d attempt=%d", stored.Version, stored.AttemptNo)
+	}
+	if stored.GrantExpiresAt != nil || (stored.IdempotencyKey != nil && *stored.IdempotencyKey != "") {
+		t.Fatalf("release must void the expired grant and claim key: %+v", stored)
+	}
+	var events int64
+	if err := db.Model(&gptdomain.Event{}).
+		Where("task_id = ? AND event = ?", task.ID, "requeue_authorization").Count(&events).Error; err != nil {
+		t.Fatal(err)
+	}
+	if events != 1 {
+		t.Fatalf("release must record exactly one requeue_authorization event, got %d", events)
 	}
 }

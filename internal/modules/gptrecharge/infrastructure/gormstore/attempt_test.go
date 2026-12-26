@@ -433,3 +433,128 @@ func TestRevokeAndAdvanceAttemptClearsTargetEmailCiphertext(t *testing.T) {
 		t.Errorf("grant not revoked: %+v", after)
 	}
 }
+
+// TestReviewS02ReleaseExpiredGrantCASMatrix 缺陷 2 / N08 复审补例（S02-O1/O2/O3）：撤销领取是
+// "外发前最后一道闸门"的反向动作，它的条件与清理列必须被独立钉住——版本错位、代次错位、
+// 已冻结、已绑定上游 UUID 四种行一律 0 行且不被改写；命中时版本与提交代次前进、在途授权材料
+// 与幂等键一并作废、写 requeue_authorization 事件。仓储层任一处放宽或被删列，本用例必红。
+func TestReviewS02ReleaseExpiredGrantCASMatrix(t *testing.T) {
+	now := time.Now().UTC()
+	db := setupAttemptDB(t)
+	s := gptgormstore.New(db, attemptTestSecret)
+	seq := 0
+	prep := func(t *testing.T, version uint64, attemptNo int, frozen bool, uuid string) gptdomain.Task {
+		t.Helper()
+		seq++
+		grantExpires := now.Add(10 * time.Minute)
+		nextAction := now.Add(5 * time.Minute)
+		target := fmt.Sprintf("acct-%d", seq)
+		idem := fmt.Sprintf("idem-%d", seq)
+		challenge := fmt.Sprintf("digest-challenge-%d", seq)
+		item := gptdomain.Task{
+			TenantID:              "main.example.test",
+			ChildOrderID:          uint(4000 + seq),
+			RequestKey:            fmt.Sprintf("req-s02-%d", seq),
+			Status:                gptdomain.StatusSubmitting,
+			AttemptNo:             attemptNo,
+			Version:               version,
+			BrowserDigest:         "digest-A",
+			Contact:               "buyer@example.com",
+			GrantRefCiphertext:    "grant-ref",
+			GrantExpiresAt:        &grantExpires,
+			TargetAccountID:       &target,
+			TargetEmailCiphertext: "cipher-target",
+			IdempotencyKey:        &idem,
+			ChallengeDigest:       &challenge,
+			NextActionAt:          &nextAction,
+			CreatedAt:             now,
+			UpdatedAt:             now,
+		}
+		if frozen {
+			item.FrozenReason = "manual_review"
+		}
+		if uuid != "" {
+			item.UpstreamUUID = &uuid
+		}
+		if err := db.Create(&item).Error; err != nil {
+			t.Fatalf("seed submitting task failed: %v", err)
+		}
+		return item
+	}
+
+	t.Run("released", func(t *testing.T) {
+		task := prep(t, 1, 0, false, "")
+		ok, err := s.ReleaseSubmitForExpiredGrant(task.ID, 1, 0, "grant_expired", now)
+		if err != nil || !ok {
+			t.Fatalf("release must hit: ok=%v err=%v", ok, err)
+		}
+		got := reloadAttemptTask(t, db, task.ID)
+		if got.Status != gptdomain.StatusAwaitingAuth || got.Version != 2 || got.AttemptNo != 1 {
+			t.Fatalf("released task must be awaiting_auth v2 a1: %+v", got)
+		}
+		if got.GrantExpiresAt != nil || got.GrantRefCiphertext != "" || got.TargetEmailCiphertext != "" ||
+			got.ChallengeDigest != nil || got.NextActionAt != nil {
+			t.Fatalf("release must clear in-flight authorization material: %+v", got)
+		}
+		if got.IdempotencyKey != nil && *got.IdempotencyKey != "" {
+			t.Fatalf("release must void the claim idempotency key: %q", *got.IdempotencyKey)
+		}
+		var events int64
+		if err := db.Model(&gptdomain.Event{}).
+			Where("task_id = ? AND event = ?", task.ID, "requeue_authorization").Count(&events).Error; err != nil {
+			t.Fatal(err)
+		}
+		if events != 1 {
+			t.Fatalf("release must record exactly one requeue_authorization event, got %d", events)
+		}
+	})
+
+	t.Run("stale version", func(t *testing.T) {
+		task := prep(t, 1, 0, false, "")
+		ok, err := s.ReleaseSubmitForExpiredGrant(task.ID, 0, 0, "grant_expired", now)
+		if err != nil || ok {
+			t.Fatalf("stale version must not release: ok=%v err=%v", ok, err)
+		}
+		got := reloadAttemptTask(t, db, task.ID)
+		if got.Status != gptdomain.StatusSubmitting || got.Version != 1 || got.AttemptNo != 0 {
+			t.Fatalf("stale-version row must be untouched: %+v", got)
+		}
+		if got.IdempotencyKey == nil || *got.IdempotencyKey == "" || got.GrantExpiresAt == nil {
+			t.Fatalf("stale-version row must keep its claim: %+v", got)
+		}
+	})
+
+	t.Run("stale attempt", func(t *testing.T) {
+		task := prep(t, 1, 0, false, "")
+		ok, err := s.ReleaseSubmitForExpiredGrant(task.ID, 1, 5, "grant_expired", now)
+		if err != nil || ok {
+			t.Fatalf("stale attempt must not release: ok=%v err=%v", ok, err)
+		}
+		if got := reloadAttemptTask(t, db, task.ID); got.Status != gptdomain.StatusSubmitting || got.AttemptNo != 0 {
+			t.Fatalf("stale-attempt row must be untouched: %+v", got)
+		}
+	})
+
+	t.Run("frozen", func(t *testing.T) {
+		task := prep(t, 1, 0, true, "")
+		ok, err := s.ReleaseSubmitForExpiredGrant(task.ID, 1, 0, "grant_expired", now)
+		if err != nil || ok {
+			t.Fatalf("frozen task must not be released: ok=%v err=%v", ok, err)
+		}
+		got := reloadAttemptTask(t, db, task.ID)
+		if got.Status != gptdomain.StatusSubmitting || got.FrozenReason == "" {
+			t.Fatalf("frozen protection lost: %+v", got)
+		}
+	})
+
+	t.Run("upstream already bound", func(t *testing.T) {
+		task := prep(t, 1, 0, false, "uuid-bound")
+		ok, err := s.ReleaseSubmitForExpiredGrant(task.ID, 1, 0, "grant_expired", now)
+		if err != nil || ok {
+			t.Fatalf("bound task must not be released: ok=%v err=%v", ok, err)
+		}
+		if got := reloadAttemptTask(t, db, task.ID); got.Status != gptdomain.StatusSubmitting || got.UpstreamUUID == nil {
+			t.Fatalf("bound row must be untouched: %+v", got)
+		}
+	})
+}

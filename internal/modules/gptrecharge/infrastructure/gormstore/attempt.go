@@ -166,6 +166,80 @@ func (s *Store) RequeueForAuthorization(id uint, expectedVersion uint64, attempt
 	return requeued, nil
 }
 
+// ReleaseSubmitForExpiredGrant 事务内撤销一次"授权在本代次领取之后过期"的提交（缺陷
+// N08 / S02）。外呼前的最后一道闸门只允许在领取之后用当前时钟复核，撤销就必须是这条
+// 闸门的反向动作：条件更新要求版本 / 代次 / submitting / 未绑定 UUID / 未冻结全部匹配，
+// 命中才退回 awaiting_auth，并推进版本与提交代次把本次领取、租约与幂等键一并作废，
+// 同时清空在途授权材料——下代次必须重新授权，不能拿旧授权再领一次。
+func (s *Store) ReleaseSubmitForExpiredGrant(id uint, expectedVersion uint64, attemptNo int, reason string, now time.Time) (bool, error) {
+	if id == 0 {
+		return false, nil
+	}
+	if !gptdomain.CanTransition(gptdomain.StatusSubmitting, gptdomain.StatusAwaitingAuth) {
+		return false, nil
+	}
+
+	released := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var task gptdomain.Task
+		if err := tx.Where("deleted_at IS NULL").First(&task, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+
+		result := tx.Model(&gptdomain.Task{}).
+			Where("id = ? AND version = ? AND attempt_no = ? AND status = ? AND frozen_reason = ? "+
+				"AND upstream_uuid IS NULL AND deleted_at IS NULL",
+				id, expectedVersion, attemptNo, string(gptdomain.StatusSubmitting), "").
+			Updates(map[string]any{
+				"status":               string(gptdomain.StatusAwaitingAuth),
+				"version":              expectedVersion + 1,
+				"attempt_no":           task.AttemptNo + 1,
+				"challenge_digest":     nil,
+				"challenge_expires_at": nil,
+				"target_digest":        nil,
+				"target_account_id":    nil,
+				// 过期授权本身就是不可再用的事实：引用、期限与目标邮箱密文一起清掉，
+				// 免得下一次提交拿一份已经失效的授权继续外呼（缺陷 19 / R02-O1）。
+				"target_email_ciphertext": "",
+				"grant_ref_ciphertext":    "",
+				"grant_expires_at":        nil,
+				"idempotency_key":         "",
+				"next_action_at":          nil,
+				"reason":                  strings.TrimSpace(reason),
+				"updated_at":              now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return nil
+		}
+
+		event := gptdomain.Event{
+			TaskID:      id,
+			AttemptNo:   task.AttemptNo,
+			Event:       "requeue_authorization",
+			FromStatus:  gptdomain.StatusSubmitting,
+			ToStatus:    gptdomain.StatusAwaitingAuth,
+			Operator:    "worker",
+			EvidenceRef: strings.TrimSpace(reason),
+			At:          now,
+		}
+		if err := tx.Create(&event).Error; err != nil {
+			return err
+		}
+		released = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return released, nil
+}
+
 // RecordAccepted 事务内保存受理 UUID、擦除在途授权与挑战，并 submitting→processing。
 // 版本 / 状态 / 已绑定 UUID 不匹配返回 (false, nil)。
 func (s *Store) RecordAccepted(id uint, expectedVersion uint64, accepted gptcontract.Accepted, attribution gptcontract.Attribution, now time.Time) (bool, error) {
