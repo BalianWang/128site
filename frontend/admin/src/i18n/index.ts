@@ -1128,6 +1128,15 @@ export const messages = {
           evidenceConflict: '证据冲突待核',
         },
         // 只读补查结论：只在本次查询/详情里回读，不构成任何核销依据。
+        requery: {
+          title: '最近补查结论',
+          notFound: '未查到（上游无此单）',
+          conflict: '结果冲突（上游回执互相矛盾）',
+          upstreamSucceeded: '上游称成功（未落账，待人工裁决）',
+          upstreamStatus: '上游其它状态',
+          attempt: '代次',
+          dismiss: '关闭',
+        },
       },
       orders: {
         title: '订单管理',
@@ -6028,6 +6037,15 @@ export const messages = {
           exception: '異常款',
           evidenceConflict: '證據衝突待核',
         },
+        requery: {
+          title: '最近補查結論',
+          notFound: '未查到（上游無此單）',
+          conflict: '結果衝突（上游回執互相矛盾）',
+          upstreamSucceeded: '上游稱成功（未落賬，待人工裁決）',
+          upstreamStatus: '上游其它狀態',
+          attempt: '代次',
+          dismiss: '關閉',
+        },
       },
       orders: {
         title: '訂單管理',
@@ -10927,6 +10945,15 @@ export const messages = {
           attributed: 'Attributed',
           exception: 'Exception',
           evidenceConflict: 'Evidence conflict – pending review',
+        },
+        requery: {
+          title: 'Last re-query conclusion',
+          notFound: 'Not found upstream',
+          conflict: 'Conflicting upstream responses',
+          upstreamSucceeded: 'Upstream reports success (not settled, needs review)',
+          upstreamStatus: 'Other upstream status',
+          attempt: 'Attempt',
+          dismiss: 'Dismiss',
         },
       },
       orders: {

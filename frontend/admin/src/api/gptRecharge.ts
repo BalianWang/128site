@@ -33,6 +33,15 @@ export interface RechargeTaskItem {
   created_at?: string
   updated_at?: string
   events?: RechargeEventItem[]
+  last_requery?: RechargeRequeryConclusion | null
+}
+
+/** 只读补查的脱敏结论（后端 contract.RequeryConclusion）：只描述查到什么，不含上游自由文本。 */
+export interface RechargeRequeryConclusion {
+  outcome: string
+  status?: string
+  attempt_no: number
+  at: string
 }
 
 export interface RechargeReceiptItem {
@@ -125,6 +134,7 @@ export const gptRechargeAPI = {
   inventory: (productId: number) =>
     api.get('/admin/gpt-recharge/inventory', { params: { product_id: productId } }),
   revealContact: (id: number) => api.post(`/admin/gpt-recharge/orders/${id}/contact`, {}),
+  // 补查响应带回本次脱敏结论（未查到 / 结果冲突 / 上游称成功），供后台直接展示。
   queryOrder: (id: number) => api.post(`/admin/gpt-recharge/orders/${id}/query`, {}),
   reviewOrder: (id: number, body: RechargeReviewPayload) =>
     api.post(`/admin/gpt-recharge/orders/${id}/review`, body),

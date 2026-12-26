@@ -133,6 +133,23 @@ func (s *Store) RecordRequeryEvidence(id uint, attemptNo int, detail string, now
 	}).Error
 }
 
+// LatestRequeryEvidence 读取任务最近一次只读补查留痕；没有返回 (nil, nil)。
+func (s *Store) LatestRequeryEvidence(taskID uint) (*gptdomain.Event, error) {
+	if taskID == 0 {
+		return nil, nil
+	}
+	var event gptdomain.Event
+	err := s.db.Where("task_id = ? AND event = ?", taskID, "manual_requery").
+		Order("id DESC").Limit(1).Find(&event).Error
+	if err != nil {
+		return nil, err
+	}
+	if event.ID == 0 {
+		return nil, nil
+	}
+	return &event, nil
+}
+
 // ListDueQueued 列出到期可提交的排队任务（next_action_at 为空或已到期），按主键升序、afterID 之后分页。
 // 授权已过期或已冻结的任务不参与排队，减少无效扫描。
 func (s *Store) ListDueQueued(now time.Time, afterID uint, limit int) ([]*gptdomain.Task, error) {

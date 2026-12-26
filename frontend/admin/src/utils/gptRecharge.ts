@@ -103,6 +103,20 @@ export function hasReceiptEvidenceConflict(receipt: GptReceiptLike | null | unde
   return String(receipt.audit_reason || '').includes(RECEIPT_EVIDENCE_CONFLICT)
 }
 
+/** 只读补查结论的 i18n 键：未查到 / 结果冲突 / 上游称成功 / 上游其它状态。 */
+export function requeryOutcomeLabelKey(outcome: string | null | undefined): string {
+  switch (String(outcome || '')) {
+    case 'not_found':
+      return 'admin.gptRecharge.requery.notFound'
+    case 'conflict':
+      return 'admin.gptRecharge.requery.conflict'
+    case 'upstream_succeeded':
+      return 'admin.gptRecharge.requery.upstreamSucceeded'
+    default:
+      return 'admin.gptRecharge.requery.upstreamStatus'
+  }
+}
+
 export interface GptReceiptLike {
   disposition?: string | null
   audit_reason?: string | null

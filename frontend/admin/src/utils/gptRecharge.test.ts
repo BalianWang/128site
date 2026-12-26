@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   canReverseReceipt,
   hasReceiptEvidenceConflict,
+  requeryOutcomeLabelKey,
   isRechargeAdminTabVisible,
   permissionKeys,
   rechargeEntryPermissions,
@@ -93,5 +94,22 @@ describe('gptRecharge 证据冲突标记（缺陷 1A）', () => {
   it('冲突行不给任何自动核销入口（仍按 attributed/exception 白名单判定）', () => {
     const conflicted = { disposition: 'pending_evidence', audit_reason: 'evidence_conflict' }
     expect(canReverseReceipt(conflicted)).toBe(false)
+  })
+})
+
+describe('gptRecharge 补查结论标签（缺陷 5 / S04）', () => {
+  it('三种结论各有独立文案键，不能糊成一个"查过了"', () => {
+    const keys = new Set([
+      requeryOutcomeLabelKey('not_found'),
+      requeryOutcomeLabelKey('conflict'),
+      requeryOutcomeLabelKey('upstream_succeeded'),
+    ])
+    expect(keys.size).toBe(3)
+    expect(requeryOutcomeLabelKey('upstream_succeeded')).toBe('admin.gptRecharge.requery.upstreamSucceeded')
+  })
+
+  it('其它上游状态与非补查值回落到中性文案', () => {
+    expect(requeryOutcomeLabelKey('upstream_status')).toBe('admin.gptRecharge.requery.upstreamStatus')
+    expect(requeryOutcomeLabelKey(undefined)).toBe('admin.gptRecharge.requery.upstreamStatus')
   })
 })

@@ -79,7 +79,9 @@ type RechargeRefundService interface {
 // 在途任务走 Poll（可推进状态）；转人工 / 冻结任务只能走 Requery（只查原请求、只留证据）。
 type RechargeQueryService interface {
 	Poll(ctx context.Context, taskID uint, attempt uint64) error
-	Requery(ctx context.Context, taskID uint, attempt uint64) error
+	Requery(ctx context.Context, taskID uint, attempt uint64) (gptcontract.RequeryConclusion, error)
+	// LatestRequery 回读最近一次只读补查的脱敏结论（详情页回读用）；没有留痕时 ok=false。
+	LatestRequery(taskID uint) (gptcontract.RequeryConclusion, bool, error)
 }
 
 // followUpThreshold 付款后超过该时长仍等待授权即标为待跟进；按 paid_at 实时计算。
@@ -146,7 +148,15 @@ func (h *AdminHandler) GetTask(c *gin.Context) {
 		return
 	}
 	summaries := h.batchOrderSummaries([]uint{parentOrderID(task)})
-	response.Success(c, taskView(task, summaries[parentOrderID(task)], time.Now().UTC()))
+	view := taskView(task, summaries[parentOrderID(task)], time.Now().UTC())
+	// 详情页回读最近一次只读补查结论：刷新后仍能看到"上次查到了什么"，而不是只剩
+	// 一次性的弹窗。取不到就留空，不猜结论（缺陷 5 / S04）。
+	if h.query != nil {
+		if conclusion, ok, err := h.query.LatestRequery(task.ID); err == nil && ok {
+			view["last_requery"] = conclusion
+		}
+	}
+	response.Success(c, view)
 }
 
 // parsePaging 解析 page / page_size；页码 ≥1，页大小默认 20、上限 100，越界收敛。
@@ -281,17 +291,23 @@ func (h *AdminHandler) Query(c *gin.Context) {
 	}
 	// 已冻结 / 转人工的任务没有可推进的状态，只能补查原请求取证（缺陷 22）：
 	// 补查不落账、不换卡、不退款、不放卡，证据交人工复核裁决。
-	var err error
+	var conclusion *gptcontract.RequeryConclusion
 	if task.FrozenReason != "" || task.Status == gptdomain.StatusManualReview {
-		err = h.query.Requery(c.Request.Context(), task.ID, uint64(task.AttemptNo))
+		got, err := h.query.Requery(c.Request.Context(), task.ID, uint64(task.AttemptNo))
+		if err != nil {
+			ginutil.RespondError(c, response.CodeInternal, "error.recharge_query_failed", err)
+			return
+		}
+		// 只读补查的结论直接回给后台：查到了什么（未查到 / 结果冲突 / 上游称成功）
+		// 是人工裁决的依据，不能只留在日志与告警里（缺陷 5 / S04）。
+		conclusion = &got
 	} else {
-		err = h.query.Poll(c.Request.Context(), task.ID, uint64(task.AttemptNo))
+		if err := h.query.Poll(c.Request.Context(), task.ID, uint64(task.AttemptNo)); err != nil {
+			ginutil.RespondError(c, response.CodeInternal, "error.recharge_query_failed", err)
+			return
+		}
 	}
-	if err != nil {
-		ginutil.RespondError(c, response.CodeInternal, "error.recharge_query_failed", err)
-		return
-	}
-	response.Success(c, gin.H{"queried": true})
+	response.Success(c, gin.H{"queried": true, "conclusion": conclusion})
 }
 
 // Review 登记人工复核结论并落账（integration）；非法状态 / 空结论拒绝。

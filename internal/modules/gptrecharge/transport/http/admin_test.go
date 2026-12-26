@@ -406,11 +406,13 @@ func TestAdminListReceiptsFiltersAndPaginates(t *testing.T) {
 
 // fakeQueryService 记录后台补查走了哪条通道（Poll 推进状态 / Requery 只取证）。
 type fakeQueryService struct {
-	polled    bool
-	requeried bool
-	taskID    uint
-	attempt   uint64
-	err       error
+	polled     bool
+	requeried  bool
+	taskID     uint
+	attempt    uint64
+	err        error
+	conclusion gptcontract.RequeryConclusion
+	hasLatest  bool
 }
 
 func (f *fakeQueryService) Poll(_ context.Context, taskID uint, attempt uint64) error {
@@ -420,11 +422,21 @@ func (f *fakeQueryService) Poll(_ context.Context, taskID uint, attempt uint64) 
 	return f.err
 }
 
-func (f *fakeQueryService) Requery(_ context.Context, taskID uint, attempt uint64) error {
+func (f *fakeQueryService) Requery(_ context.Context, taskID uint, attempt uint64) (gptcontract.RequeryConclusion, error) {
 	f.requeried = true
 	f.taskID = taskID
 	f.attempt = attempt
-	return f.err
+	if f.err != nil {
+		return gptcontract.RequeryConclusion{}, f.err
+	}
+	return f.conclusion, nil
+}
+
+func (f *fakeQueryService) LatestRequery(_ uint) (gptcontract.RequeryConclusion, bool, error) {
+	if f.err != nil || !f.hasLatest {
+		return gptcontract.RequeryConclusion{}, false, f.err
+	}
+	return f.conclusion, true, nil
 }
 
 func doAdminQueryRequest(handler *AdminHandler, taskID string) *httptest.ResponseRecorder {
@@ -527,5 +539,44 @@ func TestAdminListReceiptsScopesParentTaskToAttributedRows(t *testing.T) {
 	}
 	if exceptionTask := tasks["T-EXC"]; exceptionTask != nil {
 		t.Fatalf("exception row carries parent task %v: its own disposition must decide the actions", exceptionTask)
+	}
+}
+
+// TestReviewS04QueryReturnsConclusionAndDetailReadsBack 缺陷 5 / S04：补查响应必须带回
+// 脱敏结论，任务详情必须能回读到最近一条结论（刷新后仍可见）。此前后台只拿到
+// {"queried":true}，查到了什么全靠猜。
+func TestReviewS04QueryReturnsConclusionAndDetailReadsBack(t *testing.T) {
+	conclusion := gptcontract.RequeryConclusion{
+		Outcome:   gptcontract.RequeryOutcomeUpstreamSucceeded,
+		Status:    "succeeded",
+		AttemptNo: 2,
+		At:        time.Now().UTC(),
+	}
+	store := &fakeAdminReadStore{task: &gptdomain.Task{
+		ID: 61, AttemptNo: 2, Status: gptdomain.StatusManualReview, FrozenReason: "result_conflict",
+	}}
+	query := &fakeQueryService{conclusion: conclusion, hasLatest: true}
+	handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, &fakeRefundService{}, query, &fakeReviewService{})
+
+	rec := doAdminQueryRequest(handler, "61")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("query http code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, gptcontract.RequeryOutcomeUpstreamSucceeded) {
+		t.Fatalf("query response lost the conclusion: %s", body)
+	}
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/gpt-recharge/orders/:id", handler.GetTask)
+	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/orders/61", nil)
+	detail := httptest.NewRecorder()
+	router.ServeHTTP(detail, req)
+	if detail.Code != http.StatusOK {
+		t.Fatalf("detail http code=%d body=%s", detail.Code, detail.Body.String())
+	}
+	if !strings.Contains(detail.Body.String(), gptcontract.RequeryOutcomeUpstreamSucceeded) {
+		t.Fatalf("task detail must surface last requery conclusion: %s", detail.Body.String())
 	}
 }

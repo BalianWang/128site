@@ -484,7 +484,7 @@ func TestReviewRequeryManualReviewOnlyCollectsEvidence(t *testing.T) {
 		}})
 		svc := newPollService(db, merchant, &fakePollCards{})
 
-		if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
+		if _, err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
 			t.Fatalf("requery returned error: %v", err)
 		}
 		if len(merchant.queried) != 1 || merchant.queried[0] != "UP-MR" {
@@ -511,7 +511,7 @@ func TestReviewRequeryManualReviewOnlyCollectsEvidence(t *testing.T) {
 		})
 		svc := newPollService(db, merchant, &fakePollCards{})
 
-		if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
+		if _, err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
 			t.Fatalf("requery returned error: %v", err)
 		}
 		var event gptdomain.Event
@@ -535,7 +535,7 @@ func TestReviewRequeryManualReviewOnlyCollectsEvidence(t *testing.T) {
 		}})
 		svc, alerts := newPollServiceWithAlerts(db, merchant, &fakePollCards{})
 
-		if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
+		if _, err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
 			t.Fatalf("requery returned error: %v", err)
 		}
 		var event gptdomain.Event
@@ -552,7 +552,7 @@ func TestReviewRequeryManualReviewOnlyCollectsEvidence(t *testing.T) {
 		db, task, merchant := build(t, nil)
 		svc := newPollService(db, merchant, &fakePollCards{})
 
-		if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
+		if _, err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
 			t.Fatalf("requery returned error: %v", err)
 		}
 		var event gptdomain.Event
@@ -568,7 +568,7 @@ func TestReviewRequeryManualReviewOnlyCollectsEvidence(t *testing.T) {
 		db, task, merchant := build(t, nil)
 		svc := newPollService(db, merchant, &fakePollCards{})
 
-		if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)+1); !errors.Is(err, gptapplication.ErrStaleAttempt) {
+		if _, err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)+1); !errors.Is(err, gptapplication.ErrStaleAttempt) {
 			t.Fatalf("err=%v, want ErrStaleAttempt", err)
 		}
 		if len(merchant.queried) != 0 {
@@ -595,7 +595,7 @@ func TestReviewRequeryManualReviewOnlyCollectsEvidence(t *testing.T) {
 			}
 			svc := newPollService(db, merchant, &fakePollCards{})
 
-			if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
+			if _, err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
 				t.Fatalf("%s requery returned error: %v", status, err)
 			}
 			if len(merchant.queried) != 1 || merchant.queried[0] != "UP-MR" {
@@ -633,7 +633,7 @@ func TestReviewRequeryManualReviewOnlyCollectsEvidence(t *testing.T) {
 		merchant := &fakePollMerchant{}
 		svc := newPollService(db, merchant, &fakePollCards{})
 
-		if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); !errors.Is(err, gptapplication.ErrRequeryNotAllowed) {
+		if _, err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); !errors.Is(err, gptapplication.ErrRequeryNotAllowed) {
 			t.Fatalf("err=%v, want ErrRequeryNotAllowed", err)
 		}
 		if len(merchant.queried) != 0 {
@@ -790,7 +790,7 @@ func TestReAuditRequeryUsesLateAcceptedEvidence(t *testing.T) {
 	}}}
 	svc := newPollService(db, merchant, &fakePollCards{})
 
-	if err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
+	if _, err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo)); err != nil {
 		t.Fatalf("requery over late evidence returned error: %v", err)
 	}
 	if len(merchant.queried) != 1 || merchant.queried[0] != "UP-LATE-1" {
@@ -884,6 +884,106 @@ func assertNoUpstreamText(t *testing.T, db *gorm.DB, taskID uint, alerts *fakePo
 	for _, detail := range alerts.details {
 		if contains(detail) {
 			t.Fatalf("upstream text %q leaked into alerts: %v", text, alerts.details)
+		}
+	}
+}
+
+// seedRequeryTask 造一条"转人工待补查"的任务：只读补查的唯一合法入口。
+func seedRequeryTask(t *testing.T, db *gorm.DB, uuid string) gptdomain.Task {
+	t.Helper()
+	task := &gptdomain.Task{
+		TenantID:     "test",
+		RequestKey:   "RK-S04-" + uuid,
+		ChildOrderID: 9301,
+		Status:       gptdomain.StatusManualReview,
+		FrozenReason: "result_conflict",
+		AttemptNo:    1,
+		Version:      3,
+		UpstreamUUID: &uuid,
+	}
+	if err := db.Create(task).Error; err != nil {
+		t.Fatalf("seed requery task failed: %v", err)
+	}
+	return *task
+}
+
+// TestReviewS04RequeryConclusionIsReturnedAndReadable 缺陷 5 / S04：补查必须把脱敏结论
+// 直接交回后台，而且刷新详情后还能回读（结论落在任务事件上，不只是一次性响应）。
+// 同时钉住"只读"：任务状态 / 冻结原因 / 版本 / 代次一律不动。
+func TestReviewS04RequeryConclusionIsReturnedAndReadable(t *testing.T) {
+	uuid := "UP-S04"
+	db := setupPollDB(t)
+	task := seedRequeryTask(t, db, uuid)
+	merchant := &fakePollMerchant{results: []gptcontract.Result{{
+		UpstreamUUID:     uuid,
+		Status:           gptcontract.MerchantStatusSuccess,
+		PaymentConfirmed: true,
+		CardKey:          "PLUS-CDK-1",
+		OrderType:        "card_key",
+		PlanType:         "plus",
+		Email:            "buyer@example.com",
+	}}}
+	svc := newPollService(db, merchant, &fakePollCards{card: gptcontract.ReservedCard{CardID: 1, SKUID: 2, CardKey: "PLUS-CDK-1"}})
+
+	conclusion, err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo))
+	if err != nil {
+		t.Fatalf("requery failed: %v", err)
+	}
+	if conclusion.Outcome != gptcontract.RequeryOutcomeUpstreamSucceeded {
+		t.Fatalf("outcome=%q, want upstream_succeeded", conclusion.Outcome)
+	}
+	if conclusion.AttemptNo != task.AttemptNo || conclusion.At.IsZero() {
+		t.Fatalf("conclusion must carry attempt and time: %+v", conclusion)
+	}
+	// 脱敏：结论里不得出现上游自由文本或卡密。
+	blob := fmt.Sprintf("%+v", conclusion)
+	if strings.Contains(blob, "buyer@example.com") || strings.Contains(blob, "PLUS-CDK-1") {
+		t.Fatalf("conclusion leaked upstream free text / card key: %s", blob)
+	}
+
+	// 刷新详情回读：新服务实例（等价进程重启）仍能读出同一条结论。
+	read, ok, err := newPollService(db, merchant, &fakePollCards{}).LatestRequery(task.ID)
+	if err != nil || !ok {
+		t.Fatalf("latest requery missing: ok=%v err=%v", ok, err)
+	}
+	if read.Outcome != conclusion.Outcome || read.Status != conclusion.Status {
+		t.Fatalf("read back=%+v, want %+v", read, conclusion)
+	}
+	after := reloadPollTask(t, db, task.ID)
+	if after.Status != task.Status || after.FrozenReason != task.FrozenReason ||
+		after.Version != task.Version || after.AttemptNo != task.AttemptNo {
+		t.Fatalf("read-only requery changed task: %+v", after)
+	}
+}
+
+// TestReviewS04RequeryConclusionDistinguishesMissingAndConflict：未查到与结果冲突必须能分开，
+// 否则后台看到的仍是"查过了"这一个布尔。
+func TestReviewS04RequeryConclusionDistinguishesMissingAndConflict(t *testing.T) {
+	cases := []struct {
+		name    string
+		results []gptcontract.Result
+		want    string
+	}{
+		{"missing", nil, gptcontract.RequeryOutcomeNotFound},
+		{"conflict", []gptcontract.Result{
+			{UpstreamUUID: "UP-S04B", Status: gptcontract.MerchantStatusSuccess, PaymentConfirmed: true, CardKey: "PLUS-CDK-1"},
+			{UpstreamUUID: "UP-S04B", Status: gptcontract.MerchantStatusFailed, PaymentConfirmed: false},
+		}, gptcontract.RequeryOutcomeConflict},
+	}
+	for _, tc := range cases {
+		db := setupPollDB(t)
+		task := seedRequeryTask(t, db, "UP-S04B")
+		merchant := &fakePollMerchant{results: tc.results}
+		svc := newPollService(db, merchant, &fakePollCards{})
+		conclusion, err := svc.Requery(context.Background(), task.ID, uint64(task.AttemptNo))
+		if err != nil {
+			t.Fatalf("%s: requery failed: %v", tc.name, err)
+		}
+		if conclusion.Outcome != tc.want {
+			t.Fatalf("%s: outcome=%q, want %q", tc.name, conclusion.Outcome, tc.want)
+		}
+		if read, ok, err := svc.LatestRequery(task.ID); err != nil || !ok || read.Outcome != tc.want {
+			t.Fatalf("%s: read back=%+v ok=%v err=%v", tc.name, read, ok, err)
 		}
 	}
 }

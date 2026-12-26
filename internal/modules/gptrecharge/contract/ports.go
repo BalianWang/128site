@@ -10,6 +10,67 @@ import (
 	"github.com/dujiao-next/internal/shared/money"
 )
 
+// 只读补查的脱敏结论（缺陷 5 / S04）。后台此前只能看到"已经查过"这个布尔，
+// 查到了什么（未查到 / 结果冲突 / 上游称成功）要么只进日志、要么只进告警，
+// 运营在详情页拿不到判断依据。结论只描述"这次查到了什么"，不含上游自由文本与
+// 任何支付凭据，也不改变账务事实（不自动核销）。
+const (
+	RequeryOutcomeNotFound          = "not_found"
+	RequeryOutcomeConflict          = "conflict"
+	RequeryOutcomeUpstreamSucceeded = "upstream_succeeded"
+	RequeryOutcomeUpstreamStatus    = "upstream_status"
+)
+
+// RequeryConclusion 是一次只读补查的结论。
+type RequeryConclusion struct {
+	Outcome   string    `json:"outcome"`
+	Status    string    `json:"status,omitempty"`
+	AttemptNo int       `json:"attempt_no"`
+	At        time.Time `json:"at"`
+}
+
+// Detail 返回写入任务事件的证据串：沿用既有 manual_requery: 前缀口径，
+// 使历史留痕与新版结论可以互相还原。
+func (c RequeryConclusion) Detail() string {
+	switch c.Outcome {
+	case RequeryOutcomeNotFound:
+		return "manual_requery:missing"
+	case RequeryOutcomeConflict:
+		return "manual_requery:conflict"
+	case RequeryOutcomeUpstreamSucceeded:
+		return "manual_requery:" + c.Status + ":deliverable"
+	default:
+		return "manual_requery:" + c.Status
+	}
+}
+
+// RequeryConclusionFromDetail 从任务事件的证据串还原结论（详情页回读用）。
+// 不认识的形态返回 ok=false：宁可什么都不显示，也不猜一个结论。
+func RequeryConclusionFromDetail(detail string, attemptNo int, at time.Time) (RequeryConclusion, bool) {
+	text := strings.TrimSpace(detail)
+	const prefix = "manual_requery:"
+	if !strings.HasPrefix(text, prefix) {
+		return RequeryConclusion{}, false
+	}
+	rest := strings.TrimPrefix(text, prefix)
+	conclusion := RequeryConclusion{AttemptNo: attemptNo, At: at}
+	switch {
+	case rest == "missing":
+		conclusion.Outcome = RequeryOutcomeNotFound
+	case rest == "conflict":
+		conclusion.Outcome = RequeryOutcomeConflict
+	case strings.HasSuffix(rest, ":deliverable"):
+		conclusion.Outcome = RequeryOutcomeUpstreamSucceeded
+		conclusion.Status = strings.TrimSuffix(rest, ":deliverable")
+	case rest != "":
+		conclusion.Outcome = RequeryOutcomeUpstreamStatus
+		conclusion.Status = rest
+	default:
+		return RequeryConclusion{}, false
+	}
+	return conclusion, true
+}
+
 // Store 是充值领域在持久化端口上的窄接口。绑定同一事务的实现由
 // gormstore 提供，应用层不感知具体 ORM 连接。
 type Store interface {
@@ -166,6 +227,9 @@ type Store interface {
 	// RecordRequeryEvidence 只追加一条人工补查证据事件（不改状态、版本、代次与卡片事实）；
 	// 供"已外发只允许查原请求"的补查留痕使用（缺陷 22）。
 	RecordRequeryEvidence(id uint, attemptNo int, detail string, now time.Time) error
+	// LatestRequeryEvidence 读取任务最近一次只读补查留痕（事件 manual_requery），供后台
+	// 详情页回读脱敏结论；没有则返回 (nil, nil)。只读，不产生任何状态变化。
+	LatestRequeryEvidence(taskID uint) (*domain.Event, error)
 	// ReleaseExpiredQueued 原子撤销过期授权：queued 且未外发（无上游 UUID）的任务回到
 	// awaiting_auth，清挑战 / 授权 / 目标，推进版本与代次，写事件 grant_expired_release。
 	// 条件复核版本 / 状态 / 冻结 / 未外发；未命中返回 (false, nil)。

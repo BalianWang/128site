@@ -2,7 +2,7 @@
 import { onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { gptRechargeAPI, type RechargeInventoryRow, type RechargeReceiptItem, type RechargeTaskItem } from '@/api/gptRecharge'
+import { gptRechargeAPI, type RechargeInventoryRow, type RechargeReceiptItem, type RechargeRequeryConclusion, type RechargeTaskItem } from '@/api/gptRecharge'
 import { adminAPI } from '@/api/admin'
 import type { AdminProduct } from '@/api/types'
 import { useAdminAuthStore } from '@/stores/auth'
@@ -20,6 +20,7 @@ import {
   hasReceiptEvidenceConflict,
   isSettleEligible,
   permissionKeys,
+  requeryOutcomeLabelKey,
   resolveRechargeAdminTab,
   toRfc3339,
   validateRechargeProof,
@@ -122,6 +123,8 @@ const changeOrderPage = (page: number) => fetchOrders(page)
 const changeReceiptPage = (page: number) => fetchReceipts(page)
 
 
+// 最近一次只读补查的结论：只在本次页面会话内提示，刷新后以详情页 last_requery 为准。
+const queryConclusion = ref<RechargeRequeryConclusion | null>(null)
 
 // ── 任务详情（时间线 + 脱敏联系方式审计查看）──────────────────────────────────
 
@@ -196,7 +199,10 @@ const handleQuery = async (order: RechargeTaskItem) => {
   busyAction.value = `query:${order.id}`
   actionError.value = ''
   try {
-    await gptRechargeAPI.queryOrder(order.id)
+    const response = await gptRechargeAPI.queryOrder(order.id)
+    // 后端把本次只读补查的脱敏结论直接回给后台（未查到 / 结果冲突 / 上游称成功）。
+    // 只展示，不据此核销任何东西——裁决仍走人工复核（缺陷 5 / S04）。
+    queryConclusion.value = response.data.data?.conclusion || null
     await fetchOrders(ordersPagination.value.page)
   } catch (error) {
     actionError.value = error instanceof Error ? error.message : String(error)
@@ -579,6 +585,15 @@ onMounted(() => {
         </div>
       </div>
 
+      <div v-if="queryConclusion" class="flex items-start justify-between gap-3 rounded-xl border border-border bg-muted/30 p-3 text-sm">
+        <div>
+          <div class="text-xs uppercase text-muted-foreground">{{ t('admin.gptRecharge.requery.title') }}</div>
+          <div>{{ t(requeryOutcomeLabelKey(queryConclusion.outcome)) }}</div>
+          <div v-if="queryConclusion.status" class="font-mono text-xs text-muted-foreground">{{ queryConclusion.status }}</div>
+        </div>
+        <Button size="xs" variant="ghost" @click="queryConclusion = null">{{ t('admin.gptRecharge.requery.dismiss') }}</Button>
+      </div>
+
       <div class="rounded-xl border border-border bg-card overflow-x-auto relative">
         <Table class="min-w-[880px]">
           <TableHeader class="bg-muted/40 text-xs uppercase text-muted-foreground">
@@ -876,6 +891,17 @@ onMounted(() => {
         <div v-if="detailOrder" class="space-y-3">
           <div v-if="detailOrder.frozen_reason" role="alert" class="rounded-xl border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">
             {{ t('admin.gptRecharge.detail.frozenReason') }}: {{ detailOrder.frozen_reason }}
+          </div>
+          <div v-if="detailOrder.last_requery" class="rounded-xl border border-border bg-muted/30 p-3 text-sm">
+            <div class="text-xs uppercase text-muted-foreground">{{ t('admin.gptRecharge.requery.title') }}</div>
+            <div>{{ t(requeryOutcomeLabelKey(detailOrder.last_requery.outcome)) }}</div>
+            <div class="text-xs text-muted-foreground">
+              {{ t('admin.gptRecharge.requery.attempt') }} #{{ detailOrder.last_requery.attempt_no }} ·
+              {{ formatDate(detailOrder.last_requery.at) }}
+            </div>
+            <div v-if="detailOrder.last_requery.status" class="font-mono text-xs text-muted-foreground">
+              {{ detailOrder.last_requery.status }}
+            </div>
           </div>
           <div class="grid grid-cols-2 gap-3 text-sm">
             <div>

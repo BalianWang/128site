@@ -438,17 +438,17 @@ var ErrRequeryNotAllowed = errors.New("recharge requery not allowed")
 // 结果只记证据。未外发（无上游 UUID）的任务一律拒绝——那种任务应走授权回收，
 // 补查无意义且会凭空造外呼。未证实未建单且未耗卡前，换号 / 退款 / 放卡仍由各自
 // 端口的前置条件拒绝，不靠这里放行。
-func (s *PollService) Requery(ctx context.Context, taskID uint, attempt uint64) error {
+func (s *PollService) Requery(ctx context.Context, taskID uint, attempt uint64) (gptcontract.RequeryConclusion, error) {
 	now := s.now().UTC()
 	task, err := s.store.GetTaskByID(taskID)
 	if err != nil {
-		return err
+		return gptcontract.RequeryConclusion{}, err
 	}
 	if task == nil {
-		return ErrPollNotReady
+		return gptcontract.RequeryConclusion{}, ErrPollNotReady
 	}
 	if uint64(task.AttemptNo) != attempt {
-		return ErrStaleAttempt
+		return gptcontract.RequeryConclusion{}, ErrStaleAttempt
 	}
 	uuid := ""
 	if task.UpstreamUUID != nil {
@@ -460,29 +460,29 @@ func (s *PollService) Requery(ctx context.Context, taskID uint, attempt uint64) 
 		// 只读核查入口（缺陷 N08）。按本代次找回证据里的原请求标识再补查，仍不落账。
 		late, err := s.store.LatestLateAccepted(task.ID, task.AttemptNo)
 		if err != nil {
-			return ErrPollNotReady
+			return gptcontract.RequeryConclusion{}, ErrPollNotReady
 		}
 		if late == "" {
-			return ErrRequeryNotAllowed
+			return gptcontract.RequeryConclusion{}, ErrRequeryNotAllowed
 		}
 		uuid = late
 	}
 	if task.Status != gptdomain.StatusProcessing && task.Status != gptdomain.StatusVerification &&
 		task.Status != gptdomain.StatusManualReview {
-		return ErrPollNotReady
+		return gptcontract.RequeryConclusion{}, ErrPollNotReady
 	}
 	// 额度闸门与单笔查询同口径：缺失 / 不足一律不外呼。
 	if s.gate == nil {
-		return ErrPollNotReady
+		return gptcontract.RequeryConclusion{}, ErrPollNotReady
 	}
 	slot, err := s.gate.TakeMerchantSlot(ctx, pollEgress(task))
 	if err != nil || !slot {
-		return ErrRequeryNotAllowed
+		return gptcontract.RequeryConclusion{}, ErrRequeryNotAllowed
 	}
 	results, err := s.merchant.Query(ctx, []string{uuid})
 	if err != nil {
 		s.alert("requery_failed", task, gptcontract.SafeErrorDetail(err))
-		return err
+		return gptcontract.RequeryConclusion{}, err
 	}
 	matched := make([]gptcontract.Result, 0, len(results))
 	for i := range results {
@@ -490,25 +490,45 @@ func (s *PollService) Requery(ctx context.Context, taskID uint, attempt uint64) 
 			matched = append(matched, results[i])
 		}
 	}
-	detail := "manual_requery:missing"
+	conclusion := gptcontract.RequeryConclusion{
+		Outcome:   gptcontract.RequeryOutcomeNotFound,
+		AttemptNo: task.AttemptNo,
+		At:        now,
+	}
 	if len(matched) > 0 {
 		result, conflict := pickConsistentResult(matched)
 		if conflict {
-			detail = "manual_requery:conflict"
+			conclusion.Outcome = gptcontract.RequeryOutcomeConflict
 			s.alert("requery_conflict", task, uuid)
 		} else {
-			detail = "manual_requery:" + gptcontract.UpstreamStatusToken(result.Status)
+			conclusion.Status = gptcontract.UpstreamStatusToken(result.Status)
+			conclusion.Outcome = gptcontract.RequeryOutcomeUpstreamStatus
 			if result.IsDeliverable() {
 				// 明确标记"上游称成功但未落账"，供人工复核裁决。
-				detail += ":deliverable"
+				conclusion.Outcome = gptcontract.RequeryOutcomeUpstreamSucceeded
 			}
 		}
 	}
+	detail := conclusion.Detail()
 	if err := s.store.RecordRequeryEvidence(task.ID, task.AttemptNo, detail, now); err != nil {
-		return err
+		return gptcontract.RequeryConclusion{}, err
 	}
 	s.alert("manual_requery", task, detail)
-	return nil
+	return conclusion, nil
+}
+
+// LatestRequery 回读任务最近一次只读补查的脱敏结论（详情页刷新后仍要能看到）；
+// 没有留痕或留痕无法还原时 ok=false，前端不显示任何结论。
+func (s *PollService) LatestRequery(taskID uint) (gptcontract.RequeryConclusion, bool, error) {
+	event, err := s.store.LatestRequeryEvidence(taskID)
+	if err != nil || event == nil {
+		return gptcontract.RequeryConclusion{}, false, err
+	}
+	conclusion, ok := gptcontract.RequeryConclusionFromDetail(event.EvidenceRef, event.AttemptNo, event.At)
+	if !ok {
+		return gptcontract.RequeryConclusion{}, false, nil
+	}
+	return conclusion, true, nil
 }
 
 // RecordReview 登记后台人工复核结论；任务不存在、已终态或原因为空时拒绝。
