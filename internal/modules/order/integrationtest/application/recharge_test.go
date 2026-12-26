@@ -23,6 +23,7 @@ import (
 	settingsapp "github.com/dujiao-next/internal/modules/settings/application"
 	"github.com/dujiao-next/internal/testkit/memorysettings"
 
+	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	productgormstore "github.com/dujiao-next/internal/modules/catalog/product/store/gormstore"
 
@@ -1098,18 +1099,20 @@ func (noopPromotionRepo) List(filter promotioncontract.ListFilter) ([]promotiond
 	return nil, 0, nil
 }
 
-// allowRechargeCollectability 收款资格替身：默认放行，用例可按需换实现验证拒绝分支。
+// allowRechargeCollectability 收款资格替身：默认放行且不限金额，用例可按需换实现验证拒绝分支。
 type allowRechargeCollectability struct{}
 
-// RechargeCollectable 永远报告可收款。
-func (allowRechargeCollectability) RechargeCollectable(decimal.Decimal) error { return nil }
+// RechargeAmountLimits 报告可收款且不限金额。
+func (allowRechargeCollectability) RechargeAmountLimits() (decimal.Decimal, decimal.Decimal, error) {
+	return decimal.Zero, decimal.Zero, nil
+}
 
 // rejectRechargeCollectability 模拟支付渠道停用 / 配置不全。
 type rejectRechargeCollectability struct{}
 
-// RechargeCollectable 永远报告收不到钱。
-func (rejectRechargeCollectability) RechargeCollectable(decimal.Decimal) error {
-	return errors.New("channel disabled")
+// RechargeAmountLimits 永远报告收不到钱。
+func (rejectRechargeCollectability) RechargeAmountLimits() (decimal.Decimal, decimal.Decimal, error) {
+	return decimal.Zero, decimal.Zero, errors.New("channel disabled")
 }
 
 // TestRechargeCheckoutStopsWhenNotCollectable 缺陷 N20：收款资格不成立时必须在下单前
@@ -1160,4 +1163,129 @@ func TestRechargeCheckoutStopsWhenNotCollectable(t *testing.T) {
 			t.Fatalf("non-CNY checkout must not reserve cards, got %d", len(cards))
 		}
 	})
+}
+
+// limitRechargeCollectability 复现支付侧 RechargeAmountLimits 的真实语义：静态资格成立
+// （返回上下限，零值表示不限），或整体不可收款（返回错误）。
+type limitRechargeCollectability struct {
+	minAmount decimal.Decimal
+	maxAmount decimal.Decimal
+	err       error
+}
+
+// RechargeAmountLimits 返回配置的上下限或不可收款错误。
+func (l limitRechargeCollectability) RechargeAmountLimits() (decimal.Decimal, decimal.Decimal, error) {
+	return l.minAmount, l.maxAmount, l.err
+}
+
+// TestRechargeCheckoutEnforcesChannelLimitOnFinalPrice 缺陷 N20 残留：
+// 下单只按零值判静态资格，等于跳过限额——旧页面（价 100）在渠道上限调到 50 之后仍能占卡
+// 落单，买家付款时才被 payment 侧拦下。限额必须按事务内最终价判，失败不留父子单与占位。
+func TestRechargeCheckoutEnforcesChannelLimitOnFinalPrice(t *testing.T) {
+	t.Run("above_limit_leaves_no_order_and_no_reserved_card", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-r08-limit")
+		f.svc.SetRechargeCollectability(limitRechargeCollectability{maxAmount: decimal.NewFromInt(50)})
+
+		_, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-r08-limit", "buyer@example.com"))
+		if !errors.Is(err, ErrRechargeUnavailable) {
+			t.Fatalf("err=%v, want ErrRechargeUnavailable", err)
+		}
+		if n := f.countOrders(t); n != 0 {
+			t.Fatalf("orders=%d, want 0", n)
+		}
+		if n := f.countTasks(t); n != 0 {
+			t.Fatalf("tasks=%d, want 0", n)
+		}
+		if cards := f.reservedCards(t); len(cards) != 0 {
+			t.Fatalf("reserved cards=%d, want 0", len(cards))
+		}
+	})
+
+	t.Run("below_channel_minimum_also_rejected", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-r08-min")
+		f.svc.SetRechargeCollectability(limitRechargeCollectability{minAmount: decimal.NewFromInt(500)})
+
+		_, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-r08-min", "buyer@example.com"))
+		if !errors.Is(err, ErrRechargeUnavailable) {
+			t.Fatalf("err=%v, want ErrRechargeUnavailable", err)
+		}
+		if cards := f.reservedCards(t); len(cards) != 0 {
+			t.Fatalf("reserved cards=%d, want 0", len(cards))
+		}
+	})
+
+	t.Run("within_limit_still_creates_order", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-r08-ok")
+		f.svc.SetRechargeCollectability(limitRechargeCollectability{maxAmount: decimal.NewFromInt(200)})
+
+		order, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-r08-ok", "buyer@example.com"))
+		if err != nil {
+			t.Fatalf("create order failed: %v", err)
+		}
+		if order == nil {
+			t.Fatal("order is nil")
+		}
+		if cards := f.reservedCards(t); len(cards) != 1 {
+			t.Fatalf("reserved cards=%d, want 1", len(cards))
+		}
+	})
+
+	t.Run("limits_unavailable_stops_before_reserving", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-r08-nolimits")
+		f.svc.SetRechargeCollectability(limitRechargeCollectability{err: errors.New("channel read failed")})
+
+		_, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-r08-nolimits", "buyer@example.com"))
+		if !errors.Is(err, ErrRechargeUnavailable) {
+			t.Fatalf("err=%v, want ErrRechargeUnavailable", err)
+		}
+		if cards := f.reservedCards(t); len(cards) != 0 {
+			t.Fatalf("reserved cards=%d, want 0", len(cards))
+		}
+	})
+}
+
+// TestRechargeCheckoutChecksLimitAgainstLockedPrice 缺陷 N20 残留（与 N13 的交集）：
+// 限额必须按事务内锁后重读的最终价判。锁外读到 100（在 200 上限内），并发改价把锁后价
+// 抬到 250 时仍按 100 放行，就是同一处"占卡后付款才被拦"的漏。
+func TestRechargeCheckoutChecksLimitAgainstLockedPrice(t *testing.T) {
+	f := newRechargeFixture(t, 15, nil, nil)
+	f.addInternalCard(t, "PLUS", "fp-r08-locked")
+	store := interleavedStore{
+		Store: ordergormstore.New(f.db, "test-guest-credential-secret-with-32-bytes"),
+		skus: func(repo productcontract.SKURepository) productcontract.SKURepository {
+			return &hookSKURepository{SKURepository: repo, afterLookup: func() {
+				bound := f.skus["PLUS"]
+				bound.PriceAmount = money.FromDecimal(decimal.NewFromInt(250))
+				if err := repo.Update(&bound); err != nil {
+					t.Fatalf("concurrent repricing failed: %v", err)
+				}
+			}}
+		},
+	}
+	svc := NewOrderService(OrderServiceOptions{
+		OrderStore:        store,
+		ProductStore:      productgormstore.NewProductStore(f.db),
+		ProductSKUStore:   productgormstore.NewSKUStore(f.db),
+		PromotionRepo:     noopPromotionRepo{},
+		Queue:             f.queue,
+		ExpireMinutes:     15,
+		RechargeProductID: f.product.ID,
+	})
+	svc.SetRechargeCollectability(limitRechargeCollectability{maxAmount: decimal.NewFromInt(200)})
+	input := f.checkoutInput("", "req-r08-locked", "buyer@example.com")
+	input.SKUID = strconv.FormatUint(uint64(f.skus["PLUS"].ID), 10)
+
+	if _, err := svc.CreateRechargeOrder(input); !errors.Is(err, ErrRechargeUnavailable) {
+		t.Fatalf("err=%v, want ErrRechargeUnavailable (locked price 250 above limit 200)", err)
+	}
+	if n := f.countOrders(t); n != 0 {
+		t.Fatalf("orders=%d, want 0", n)
+	}
+	if cards := f.reservedCards(t); len(cards) != 0 {
+		t.Fatalf("reserved cards=%d, want 0", len(cards))
+	}
 }

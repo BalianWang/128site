@@ -1,9 +1,11 @@
 package application
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
+	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 
 	orderapp "github.com/dujiao-next/internal/modules/order/application"
@@ -180,23 +182,22 @@ func shouldUseCNYPaymentCurrency(channel *paymentdomain.PaymentChannel) bool {
 	return channelType == constants.PaymentChannelTypeWechat || channelType == constants.PaymentChannelTypeAlipay
 }
 
+// validatePaymentAmountForChannel 把渠道实体折成上下限交给唯一规则实现
+// （paymentcontract.ValidateAmountWithinLimits）：下单侧在事务内也调同一函数，
+// 两处不得各自复写限额规则（缺陷 N20 残留）。
 func validatePaymentAmountForChannel(amount decimal.Decimal, channel *paymentdomain.PaymentChannel) error {
 	if channel == nil {
 		return nil
 	}
-	amountOverflow20_2 := decimal.NewFromInt(1000000000000000000)
-	if amount.GreaterThanOrEqual(amountOverflow20_2) {
-		return ErrPaymentAmountTooLarge
-	}
-	minAmount := channel.MinAmount.Decimal
-	maxAmount := channel.MaxAmount.Decimal
-	if minAmount.GreaterThan(decimal.Zero) && amount.LessThan(minAmount) {
+	err := paymentcontract.ValidateAmountWithinLimits(amount, channel.MinAmount.Decimal, channel.MaxAmount.Decimal)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, paymentcontract.ErrAmountBelowChannelMinimum):
 		return ErrPaymentAmountTooSmall
-	}
-	if maxAmount.GreaterThan(decimal.Zero) && amount.GreaterThan(maxAmount) {
+	default:
 		return ErrPaymentAmountTooLarge
 	}
-	return nil
 }
 
 func validatePaymentCurrencyForChannel(currency string, channel *paymentdomain.PaymentChannel) error {

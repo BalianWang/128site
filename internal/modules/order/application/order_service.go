@@ -21,6 +21,7 @@ import (
 	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	orderriskcontract "github.com/dujiao-next/internal/modules/orderrisk/contract"
+	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	promotioncontract "github.com/dujiao-next/internal/modules/promotion/contract"
 	resellercontract "github.com/dujiao-next/internal/modules/reseller/contract"
 	settingsapp "github.com/dujiao-next/internal/modules/settings/application"
@@ -98,11 +99,14 @@ type RechargeExpiryChecker interface {
 	RecheckRechargeOrderPending(ctx context.Context, orderID uint) (bool, error)
 }
 
-// RechargeCollectability 是"按当前配置这笔金额现在能不能收到钱"的窄端口，
-// 由支付侧实现（渠道启用、版本/商户/网关齐备、无费率与换算、CNY、限额）。
-// 目录与下单必须与发起支付同口径，否则会"标可售、能下单、付款才拒"（缺陷 N20）。
+// RechargeCollectability 是"按当前配置这笔金额现在能不能收到钱"的窄端口，由支付侧实现
+// （渠道启用、版本/商户/网关齐备、无费率与换算、CNY）。目录与下单必须与发起支付同口径，
+// 否则会"标可售、能下单、付款才拒"（缺陷 N20）。
+// 限额只能按真实订单金额判，而真实金额要到事务内锁后才有，渠道配置又只能在事务外读
+// （单连接池下事务内跨连接读会自锁），因此这里取"上下限快照"，事务内用支付侧的同一个
+// 纯规则函数（paymentcontract.ValidateAmountWithinLimits）复核最终价。
 type RechargeCollectability interface {
-	RechargeCollectable(amount decimal.Decimal) error
+	RechargeAmountLimits() (minAmount decimal.Decimal, maxAmount decimal.Decimal, err error)
 }
 
 // OrderServiceOptions 订单服务构造参数
@@ -365,7 +369,8 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 	// 收款资格与目录、发起支付同口径（缺陷 N20）：站点币种必须是 CNY（收款路径固定
 	// CNY，改币种后展示价与实收价不一致），且按当前支付渠道配置确实收得到钱。
 	// 资格判定读的是支付渠道与全局设置，必须在事务外完成（事务只持有唯一连接，
-	// 事务内跨连接读会锁等待）；它是开售前的软闸门，最终价与库存仍由事务内锁重查裁决。
+	// 事务内跨连接读会锁等待）；静态资格是开售前的软闸门，金额是否在限额内则由事务内
+	// 锁后最终价复核，库存仍由事务内重查裁决。
 	if !strings.EqualFold(strings.TrimSpace(currency), constants.SiteCurrencyDefault) {
 		logger.Warnw("recharge_order_currency_unsupported", "currency", currency)
 		return nil, ErrRechargeUnavailable
@@ -374,8 +379,11 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 		// 收款链路未装配：宁可停卖，也不留下"占卡成功、付款必败"的订单。
 		return nil, ErrRechargeUnavailable
 	}
-	if err := s.rechargeCollectability.RechargeCollectable(decimal.Zero); err != nil {
-		logger.Warnw("recharge_order_not_collectable", "error", err)
+	// 静态资格与渠道金额上下限一起在事务外取（都读渠道配置）；快照只用于事务内复核，
+	// 事务内绝不再读渠道（单连接池下跨连接读会自锁）。
+	channelMinAmount, channelMaxAmount, collectErr := s.rechargeCollectability.RechargeAmountLimits()
+	if collectErr != nil {
+		logger.Warnw("recharge_order_not_collectable", "error", collectErr)
 		return nil, ErrRechargeUnavailable
 	}
 
@@ -495,6 +503,14 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 		}
 
 		total := unitPrice.Mul(decimal.NewFromInt(1)).Round(2)
+		// 限额按事务内锁后确定的最终价判（缺陷 N20 残留）：事务外只按零值判静态资格，
+		// 等于跳过限额，旧页面趁改价/调额窗口仍能占卡落单，买家付款时才被拦下。这里复用
+		// 支付侧的同一规则函数，失败整体回滚，不留父子单也不留占位。
+		if err := paymentcontract.ValidateAmountWithinLimits(total, channelMinAmount, channelMaxAmount); err != nil {
+			logger.Warnw("recharge_order_amount_outside_channel_limits", "amount", total.String(),
+				"min_amount", channelMinAmount.String(), "max_amount", channelMaxAmount.String(), "error", err)
+			return ErrRechargeUnavailable
+		}
 
 		parentOrder := &orderdomain.Order{
 			OrderNo:          generateOrderNo(),

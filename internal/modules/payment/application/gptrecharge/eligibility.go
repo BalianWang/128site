@@ -6,6 +6,7 @@ import (
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
 	paymentapp "github.com/dujiao-next/internal/modules/payment/application"
+	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 
 	"github.com/shopspring/decimal"
@@ -69,25 +70,37 @@ func validateRechargeChannelForPayment(cfg Config, channel *paymentdomain.Paymen
 // 是否展示可售，下单用它决定是否允许占卡，与发起支付共用同一条件（缺陷 N20）。
 // 币种不属于渠道判定：站点币种由调用方按各自读到的当前设置比较。
 func (s *Service) RechargeCollectable(amount decimal.Decimal) error {
-	if s == nil || !s.cfg.Enabled || s.cfg.EpayChannelID == 0 {
-		return ErrRechargeChannel
-	}
-	if s.channelStore == nil {
-		return ErrRechargeChannel
-	}
-	channel, err := s.channelStore.GetByID(s.cfg.EpayChannelID)
-	if err != nil || channel == nil {
-		return ErrRechargeChannel
-	}
-	if err := validateRechargeChannelForPayment(s.cfg, channel); err != nil {
+	minAmount, maxAmount, err := s.RechargeAmountLimits()
+	if err != nil {
 		return err
 	}
-	// 金额限额只在拿到真实金额时判：下单侧在解析出套餐价格之前就要停卖，
-	// 传零值表示"只判静态资格"；真实金额的限额仍由目录与发起支付各自带入。
+	// 金额限额只在拿到真实金额时判：传零值表示"只判静态资格"；真实金额的限额仍由
+	// 目录与发起支付各自带入。规则实现只有一份（paymentcontract.ValidateAmountWithinLimits）。
 	if amount.IsPositive() {
-		if err := paymentapp.ValidatePaymentAmountForChannel(amount.Round(2), channel); err != nil {
+		if err := paymentcontract.ValidateAmountWithinLimits(amount.Round(2), minAmount, maxAmount); err != nil {
 			return ErrRechargeChannel
 		}
 	}
 	return nil
+}
+
+// RechargeAmountLimits 在事务外快照当前渠道的金额上下限（零值表示不限），并完成与
+// RechargeCollectable 完全相同的静态资格判定（渠道启用、版本/商户/网关齐备、无费率与
+// 换算、CNY）。下单侧需要它是因为限额必须按事务内锁后的最终价判：渠道配置又在事务外
+// 才读得到（单连接池下事务内跨连接读会自锁），所以取快照 → 事务内纯规则复核。
+func (s *Service) RechargeAmountLimits() (decimal.Decimal, decimal.Decimal, error) {
+	if s == nil || !s.cfg.Enabled || s.cfg.EpayChannelID == 0 {
+		return decimal.Zero, decimal.Zero, ErrRechargeChannel
+	}
+	if s.channelStore == nil {
+		return decimal.Zero, decimal.Zero, ErrRechargeChannel
+	}
+	channel, err := s.channelStore.GetByID(s.cfg.EpayChannelID)
+	if err != nil || channel == nil {
+		return decimal.Zero, decimal.Zero, ErrRechargeChannel
+	}
+	if err := validateRechargeChannelForPayment(s.cfg, channel); err != nil {
+		return decimal.Zero, decimal.Zero, err
+	}
+	return channel.MinAmount.Decimal, channel.MaxAmount.Decimal, nil
 }
