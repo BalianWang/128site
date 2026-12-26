@@ -627,4 +627,39 @@ func TestSettleRequiresAllSixConditions(t *testing.T) {
 			t.Fatalf("seed existing fulfillment: %v", err)
 		}
 	}, baseline)
+
+	// ⑤ 预留卡与本子单不一致：子单上挂了两张可发预留卡，身份不唯一，不得核销。
+	mustNotSettle("reserved_card_not_unique", "", false, func(t *testing.T, db *gorm.DB, fx deliveryFixture) {
+		second := cardsecretdomain.Secret{
+			ProductID:   9001,
+			SKUID:       fx.skuID,
+			Secret:      "sealed-ciphertext-2",
+			Status:      cardsecretdomain.StatusReserved,
+			OrderID:     &fx.childID,
+			Purpose:     cardsecretdomain.PurposeRecharge,
+			Fingerprint: ptr("FP-2"),
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		if err := db.Create(&second).Error; err != nil {
+			t.Fatalf("seed second reserved card: %v", err)
+		}
+	}, baseline)
+
+	// ⑤ 预留卡绑在别的子单上（SKU 一致但身份不符），不得核销。
+	mustNotSettle("reserved_card_bound_other_order", "", false, func(t *testing.T, db *gorm.DB, fx deliveryFixture) {
+		if err := db.Model(&cardsecretdomain.Secret{}).Where("id = ?", fx.card.ID).
+			Update("order_id", fx.parentID).Error; err != nil {
+			t.Fatalf("rebind reserved card to parent: %v", err)
+		}
+	}, baseline)
+
+	// ⑥d 收款行存在在途退款认领（refund_pending），退款互斥，不得核销。
+	mustNotSettle("receipt_inflight_refund", "", false, func(t *testing.T, db *gorm.DB, fx deliveryFixture) {
+		requestNo := "RFD-1"
+		if err := db.Model(&gptdomain.Receipt{}).Where("fulfillment_order_id = ?", fx.parentID).
+			Update("refund_request_no", requestNo).Error; err != nil {
+			t.Fatalf("mark receipt inflight refund: %v", err)
+		}
+	}, baseline)
 }

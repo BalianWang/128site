@@ -1143,6 +1143,107 @@ func TestRecordRefundDecisionAcceptsEligibleReason(t *testing.T) {
 	}
 }
 
+// TestQueryFailureFreezeReasonAlignsRefundWhitelist 查询侧失败冻结原因必须与提交侧同一命名空间：
+// 可裁决类别逐字落 failure_<class> 以命中退款白名单；不可裁决类别保持 upstream_failed:*，
+// 裁决登记被拒。三条路径都走真实任务 / 收款行事务。
+func TestQueryFailureFreezeReasonAlignsRefundWhitelist(t *testing.T) {
+	cases := []struct {
+		name             string
+		failureReason    string
+		wantFrozen       string
+		isolate          bool
+		decisionAccepted bool
+	}{
+		{name: "business_rejected", failureReason: "40020", wantFrozen: "failure_business_rejected", isolate: false, decisionAccepted: true},
+		{name: "card_unusable", failureReason: "40902", wantFrozen: "failure_card_unusable", isolate: true, decisionAccepted: true},
+		{name: "protocol", failureReason: "40904", wantFrozen: "failure_protocol", isolate: false, decisionAccepted: true},
+		{name: "unknown_keeps_upstream_failed", failureReason: "42902", wantFrozen: "", isolate: false, decisionAccepted: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupPollDB(t)
+			parentID := uint(9200 + len(tc.name))
+			childID := uint(9300 + len(tc.name))
+			upstream := "UP-" + tc.name
+			task := &gptdomain.Task{
+				TenantID:      "test",
+				ParentOrderID: &parentID,
+				RequestKey:    "RK-" + tc.name,
+				ChildOrderID:  childID,
+				Status:        gptdomain.StatusProcessing,
+				AttemptNo:     0,
+				BrowserDigest: "digest-1",
+				UpstreamUUID:  &upstream,
+			}
+			if err := db.Create(task).Error; err != nil {
+				t.Fatalf("seed task: %v", err)
+			}
+			receipt := &gptdomain.Receipt{
+				Provider:        "epay",
+				MerchantAccount: "merchant-001",
+				ChannelTradeNo:  "DEC-" + tc.name,
+				GatewayOrderNo:  "DEC-GW-" + tc.name,
+				Currency:        "CNY",
+				OrderID:         &parentID,
+				Disposition:     gptdomain.ReceiptDispositionAttributed,
+			}
+			if err := db.Create(receipt).Error; err != nil {
+				t.Fatalf("seed receipt: %v", err)
+			}
+			cards := &fakePollCards{card: gptcontract.ReservedCard{CardID: 21, SKUID: 7, CardKey: "PLUS-CDK-1"}}
+			merchant := &fakePollMerchant{results: []gptcontract.Result{{
+				UpstreamUUID:  upstream,
+				Status:        gptcontract.MerchantStatusFailed,
+				FailureReason: tc.failureReason,
+			}}}
+			svc := newPollService(db, merchant, cards)
+
+			if err := svc.Poll(context.Background(), task.ID, 0); err != nil {
+				t.Fatalf("poll returned error: %v", err)
+			}
+			got := reloadPollTask(t, db, task.ID)
+			if got.Status != gptdomain.StatusManualReview {
+				t.Fatalf("status = %q, want manual_review", got.Status)
+			}
+			if tc.decisionAccepted {
+				if got.FrozenReason != tc.wantFrozen {
+					t.Fatalf("frozen reason = %q, want %q", got.FrozenReason, tc.wantFrozen)
+				}
+			} else {
+				if !strings.HasPrefix(got.FrozenReason, "upstream_failed:") {
+					t.Fatalf("frozen reason = %q, want upstream_failed:*", got.FrozenReason)
+				}
+			}
+			if tc.isolate != cards.isolatedFor(childID, 21) {
+				t.Fatalf("isolate record = %v, want %v", cards.isolated, tc.isolate)
+			}
+
+			err := svc.RecordRefundDecision(task.ID, receipt.ID, "ev-decision", "admin:7")
+			if tc.decisionAccepted {
+				if err != nil {
+					t.Fatalf("eligible decision must be accepted: %v", err)
+				}
+				var verdict gptdomain.Event
+				if err := db.Where("task_id = ? AND event = ?", task.ID, "refund_decision").First(&verdict).Error; err != nil {
+					t.Fatalf("verdict event missing: %v", err)
+				}
+			} else {
+				if !errors.Is(err, gptapplication.ErrDecisionInvalid) {
+					t.Fatalf("ineligible decision err = %v, want ErrDecisionInvalid", err)
+				}
+				var decisions int64
+				if err := db.Model(&gptdomain.Event{}).Where("task_id = ? AND event = ?", task.ID, "refund_decision").Count(&decisions).Error; err != nil {
+					t.Fatalf("count decisions: %v", err)
+				}
+				if decisions != 0 {
+					t.Fatal("ineligible decision must not write verdict event")
+				}
+			}
+		})
+	}
+}
+
 // --- Task 14：查询结果分级处理 + 核销六条件 + 残留密文兜底擦除 ---
 
 type pollSettleFixture struct {
@@ -1259,7 +1360,7 @@ func countPollFulfillments(t *testing.T, db *gorm.DB, orderID uint) int64 {
 }
 
 // TestInProgressKeepsPollingWithoutSideEffects 一级 pending / processing / checking 属于
-// 中间态：继续轮询，任务状态 / 冻结 / 卡 / 退款 / 交付一律不变。
+// 中间态：继续轮询，任务状态 / 冻结 / 卡 / 退款 / 交付 / 下次动作时间一律不变。
 func TestInProgressKeepsPollingWithoutSideEffects(t *testing.T) {
 	for _, status := range []string{
 		gptcontract.MerchantStatusPending,
@@ -1268,8 +1369,9 @@ func TestInProgressKeepsPollingWithoutSideEffects(t *testing.T) {
 	} {
 		db := setupPollDB(t)
 		task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
+		cards := &fakePollCards{}
 		merchant := &fakePollMerchant{results: []gptcontract.Result{{UpstreamUUID: "UP-A", Status: status}}}
-		svc := newPollService(db, merchant, &fakePollCards{})
+		svc := newPollService(db, merchant, cards)
 
 		if err := svc.Poll(context.Background(), task.ID, 0); err != nil {
 			t.Fatalf("%s: poll returned error: %v", status, err)
@@ -1281,11 +1383,17 @@ func TestInProgressKeepsPollingWithoutSideEffects(t *testing.T) {
 		if got.FrozenReason != "" {
 			t.Fatalf("%s: frozen_reason = %q, want empty", status, got.FrozenReason)
 		}
+		if got.NextActionAt != nil {
+			t.Fatalf("%s: next_action_at advanced to %v, want unchanged", status, got.NextActionAt)
+		}
 		if countPollReceipts(t, db) != 0 {
 			t.Fatalf("%s: in-progress must not create receipt", status)
 		}
 		if countPollFulfillments(t, db, task.ChildOrderID) != 0 {
 			t.Fatalf("%s: in-progress must not write fulfillment", status)
+		}
+		if len(cards.isolated) != 0 {
+			t.Fatalf("%s: in-progress must not isolate reserved card", status)
 		}
 		if len(merchant.queried) != 1 || merchant.queried[0] != "UP-A" {
 			t.Fatalf("%s: queried = %v", status, merchant.queried)
@@ -1323,8 +1431,8 @@ func TestSuccessWithoutPaymentConfirmedGoesManual(t *testing.T) {
 	}
 }
 
-// TestQueryFailedGoesManualNotRefund 上游明确失败：转人工且不产生退款行；卡仅在卡不可用
-// 类隔离，其余保持预占。
+// TestQueryFailedGoesManualNotRefund 上游明确失败：转人工且不产生退款行 / 裁决事件；卡仅在
+// 卡不可用类隔离，其余保持预占。可裁决类冻结原因逐字落在 failure_<class>，与提交侧同串。
 func TestQueryFailedGoesManualNotRefund(t *testing.T) {
 	t.Run("card_unusable_isolated", func(t *testing.T) {
 		db := setupPollDB(t)
@@ -1344,21 +1452,16 @@ func TestQueryFailedGoesManualNotRefund(t *testing.T) {
 		if got.Status != gptdomain.StatusManualReview {
 			t.Fatalf("status = %q, want manual_review", got.Status)
 		}
-		if !strings.HasPrefix(got.FrozenReason, "upstream_failed:") {
-			t.Fatalf("frozen reason = %q, want upstream_failed:*", got.FrozenReason)
+		if got.FrozenReason != "failure_card_unusable" {
+			t.Fatalf("frozen reason = %q, want failure_card_unusable", got.FrozenReason)
 		}
 		if !cards.isolatedFor(task.ChildOrderID, 12) {
 			t.Fatal("card unusable must isolate reserved card")
 		}
-		if countPollReceipts(t, db) != 0 {
-			t.Fatal("failed must not create receipt")
-		}
-		if countPollFulfillments(t, db, task.ChildOrderID) != 0 {
-			t.Fatal("failed must not write fulfillment")
-		}
+		assertNoRefundLedgerEntry(t, db, task.ID)
 	})
 
-	t.Run("other_failure_keeps_hold", func(t *testing.T) {
+	t.Run("business_rejected_keeps_hold", func(t *testing.T) {
 		db := setupPollDB(t)
 		task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
 		cards := &fakePollCards{card: gptcontract.ReservedCard{CardID: 13, SKUID: 7, CardKey: "PLUS-CDK-1"}}
@@ -1376,73 +1479,80 @@ func TestQueryFailedGoesManualNotRefund(t *testing.T) {
 		if got.Status != gptdomain.StatusManualReview {
 			t.Fatalf("status = %q, want manual_review", got.Status)
 		}
+		if got.FrozenReason != "failure_business_rejected" {
+			t.Fatalf("frozen reason = %q, want failure_business_rejected", got.FrozenReason)
+		}
 		if len(cards.isolated) != 0 {
-			t.Fatal("non card-unusable failure must keep reserved hold, no isolate")
+			t.Fatal("business rejected must keep reserved hold, no isolate")
 		}
-		if countPollReceipts(t, db) != 0 {
-			t.Fatal("failed must not create receipt")
-		}
-		if countPollFulfillments(t, db, task.ChildOrderID) != 0 {
-			t.Fatal("failed must not write fulfillment")
-		}
+		assertNoRefundLedgerEntry(t, db, task.ID)
 	})
+}
+
+// assertNoRefundLedgerEntry 断言失败结局没有新增实收行、交付记录或退款裁决事件。
+func assertNoRefundLedgerEntry(t *testing.T, db *gorm.DB, taskID uint) {
+	t.Helper()
+	if countPollReceipts(t, db) != 0 {
+		t.Fatal("failed must not create receipt")
+	}
+	var decisions int64
+	if err := db.Model(&gptdomain.Event{}).Where("task_id = ? AND event = ?", taskID, "refund_decision").Count(&decisions).Error; err != nil {
+		t.Fatalf("count refund_decision events: %v", err)
+	}
+	if decisions != 0 {
+		t.Fatal("failed must not record refund decision")
+	}
 }
 
 // TestPendingVerificationBySubstate 一级 pending_verification 完全由核验子状态分流：
 // pending / checking 继续查原单退避；needs_attention / failed / 缺失 / 无法识别转人工。
-// 两种 payment_confirmed 都不参与本分支决策。
+// 两种 payment_confirmed 都不参与本分支决策；人工组冻结原因是受控枚举 token，卡保持预占。
 func TestPendingVerificationBySubstate(t *testing.T) {
-	continueSubstates := []string{"pending", "checking"}
-	reviewSubstates := []string{"needs_attention", "failed", "", "bogus"}
+	type verifyCase struct {
+		substate   string
+		wantStatus gptdomain.Status
+		wantFrozen string
+	}
+	cases := []verifyCase{
+		{substate: "pending", wantStatus: gptdomain.StatusVerification},
+		{substate: "checking", wantStatus: gptdomain.StatusVerification},
+		{substate: "needs_attention", wantStatus: gptdomain.StatusManualReview, wantFrozen: "verification:needs_attention"},
+		{substate: "failed", wantStatus: gptdomain.StatusManualReview, wantFrozen: "verification:failed"},
+		{substate: "", wantStatus: gptdomain.StatusManualReview, wantFrozen: "verification:unrecognized"},
+		{substate: "bogus", wantStatus: gptdomain.StatusManualReview, wantFrozen: "verification:unrecognized"},
+	}
 
 	for _, payment := range []bool{true, false} {
-		for _, substate := range continueSubstates {
-			db := setupPollDB(t)
-			task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
-			merchant := &fakePollMerchant{results: []gptcontract.Result{{
-				UpstreamUUID:      "UP-A",
-				Status:            gptcontract.MerchantStatusPendingVerification,
-				PaymentConfirmed:  payment,
-				VerificationState: substate,
-			}}}
-			svc := newPollService(db, merchant, &fakePollCards{})
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("payment=%v/substate=%q", payment, tc.substate), func(t *testing.T) {
+				db := setupPollDB(t)
+				task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
+				cards := &fakePollCards{}
+				merchant := &fakePollMerchant{results: []gptcontract.Result{{
+					UpstreamUUID:      "UP-A",
+					Status:            gptcontract.MerchantStatusPendingVerification,
+					PaymentConfirmed:  payment,
+					VerificationState: tc.substate,
+				}}}
+				svc := newPollService(db, merchant, cards)
 
-			if err := svc.Poll(context.Background(), task.ID, 0); err != nil {
-				t.Fatalf("payment=%v substate=%q: poll error: %v", payment, substate, err)
-			}
-			got := reloadPollTask(t, db, task.ID)
-			if got.Status != gptdomain.StatusVerification {
-				t.Fatalf("payment=%v substate=%q: status = %q, want verification", payment, substate, got.Status)
-			}
-			if got.FrozenReason != "" {
-				t.Fatalf("payment=%v substate=%q: frozen = %q", payment, substate, got.FrozenReason)
-			}
-			if countPollReceipts(t, db) != 0 || countPollFulfillments(t, db, task.ChildOrderID) != 0 {
-				t.Fatalf("payment=%v substate=%q: must have no receipt / fulfillment", payment, substate)
-			}
-		}
-
-		for _, substate := range reviewSubstates {
-			db := setupPollDB(t)
-			task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
-			merchant := &fakePollMerchant{results: []gptcontract.Result{{
-				UpstreamUUID:      "UP-A",
-				Status:            gptcontract.MerchantStatusPendingVerification,
-				PaymentConfirmed:  payment,
-				VerificationState: substate,
-			}}}
-			svc := newPollService(db, merchant, &fakePollCards{})
-
-			if err := svc.Poll(context.Background(), task.ID, 0); err != nil {
-				t.Fatalf("payment=%v substate=%q: poll error: %v", payment, substate, err)
-			}
-			got := reloadPollTask(t, db, task.ID)
-			if got.Status != gptdomain.StatusManualReview {
-				t.Fatalf("payment=%v substate=%q: status = %q, want manual_review", payment, substate, got.Status)
-			}
-			if countPollReceipts(t, db) != 0 || countPollFulfillments(t, db, task.ChildOrderID) != 0 {
-				t.Fatalf("payment=%v substate=%q: must have no receipt / fulfillment", payment, substate)
-			}
+				if err := svc.Poll(context.Background(), task.ID, 0); err != nil {
+					t.Fatalf("payment=%v substate=%q: poll error: %v", payment, tc.substate, err)
+				}
+				got := reloadPollTask(t, db, task.ID)
+				if got.Status != tc.wantStatus {
+					t.Fatalf("payment=%v substate=%q: status = %q, want %q", payment, tc.substate, got.Status, tc.wantStatus)
+				}
+				if got.FrozenReason != tc.wantFrozen {
+					t.Fatalf("payment=%v substate=%q: frozen = %q, want %q", payment, tc.substate, got.FrozenReason, tc.wantFrozen)
+				}
+				if len(cards.isolated) != 0 {
+					t.Fatalf("payment=%v substate=%q: must not isolate reserved card", payment, tc.substate)
+				}
+				if countPollReceipts(t, db) != 0 || countPollFulfillments(t, db, task.ChildOrderID) != 0 {
+					t.Fatalf("payment=%v substate=%q: must have no receipt / fulfillment", payment, tc.substate)
+				}
+			})
 		}
 	}
 

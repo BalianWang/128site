@@ -122,6 +122,46 @@ func TestReviewBatchConflictGoesToReview(t *testing.T) {
 	}
 }
 
+// TestReviewBatchConflictErasesBoundSession 批量冲突转人工与单笔冲突走同一擦除口径：
+// CAS 命中后兜底擦除绑定会话（manual_review），不保留残留凭据。
+func TestReviewBatchConflictErasesBoundSession(t *testing.T) {
+	db := setupPollDB(t)
+	parentID := uint(7701)
+	task := seedBatchTask(t, db, gptdomain.StatusProcessing, "uuid-A")
+	if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+		Update("parent_order_id", parentID).Error; err != nil {
+		t.Fatalf("bind parent order: %v", err)
+	}
+	session := seedPollSession(t, db, parentID, "payload-ciphertext-9")
+
+	svc, _ := newBatchPollService(t, db, nil)
+	expected := []gptcontract.QueryExpectation{{
+		UUID: "uuid-A", TaskID: task.ID, Version: task.Version, AttemptNo: task.AttemptNo,
+	}}
+	results := []gptcontract.Result{
+		{UpstreamUUID: "uuid-A", Status: gptcontract.MerchantStatusFailed, FailureReason: "boom"},
+		{UpstreamUUID: "uuid-A", Status: gptcontract.MerchantStatusPendingVerification},
+	}
+	if err := svc.ApplyResults(context.Background(), expected, results); err != nil {
+		t.Fatalf("apply results failed: %v", err)
+	}
+
+	after := reloadPollTask(t, db, task.ID)
+	if after.Status != gptdomain.StatusManualReview || after.FrozenReason != "result_conflict" {
+		t.Fatalf("conflict must freeze for review, got status=%s frozen=%q", after.Status, after.FrozenReason)
+	}
+	var stored gptdomain.Session
+	if err := db.First(&stored, session.ID).Error; err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if stored.PayloadCiphertext != "" {
+		t.Fatal("batch conflict must clear bound session ciphertext")
+	}
+	if stored.State != gptdomain.SessionErased || stored.EraseReason != gptdomain.EraseReasonManualReview {
+		t.Fatalf("session = %s/%q, want erased/manual_review", stored.State, stored.EraseReason)
+	}
+}
+
 // TestReviewBatchIdenticalDuplicatesAccepted 完全重复的结果去重后正常推进。
 func TestReviewBatchIdenticalDuplicatesAccepted(t *testing.T) {
 	db := setupPollDB(t)

@@ -190,7 +190,7 @@ func (s *PollService) ApplyResults(ctx context.Context, expected []gptcontract.Q
 		}
 		result, conflict := pickConsistentResult(grouped[uuid])
 		if conflict {
-			s.conflictToReview(exp, "result_conflict", now)
+			s.conflictToReview(ctx, exp, "result_conflict", now)
 			continue
 		}
 		task, err := s.store.GetTaskByID(exp.TaskID)
@@ -233,11 +233,19 @@ func batchResultAppliesToTask(task *gptdomain.Task, exp gptcontract.QueryExpecta
 
 // conflictToReview 把结论冲突的一批结果转人工：按请求侧版本 / 代次做 CAS，
 // 不落账、不换卡、不重发；CAS 未命中说明任务已被并发推进，交由那一轮负责。
-func (s *PollService) conflictToReview(exp gptcontract.QueryExpectation, reason string, now time.Time) {
+// CAS 命中后与单笔冲突走同一擦除口径（manual_review），不保留残留会话凭据。
+func (s *PollService) conflictToReview(ctx context.Context, exp gptcontract.QueryExpectation, reason string, now time.Time) {
+	task, err := s.store.GetTaskByID(exp.TaskID)
+	if err != nil {
+		s.alert("apply_lookup_failed", nil, gptcontract.SafeErrorDetail(err))
+		return
+	}
 	ok, err := s.store.MarkReviewAfterQuery(exp.TaskID, exp.Version, exp.AttemptNo, reason, gptcontract.EvidenceMerchantQuery, now)
 	if err != nil || !ok {
 		s.alert("apply_review_failed", nil, reason)
+		return
 	}
+	s.eraseBoundSession(ctx, task, gptdomain.EraseReasonManualReview)
 }
 
 // pickConsistentResult 归并同一 UUID 的多条结果：结论完全一致时取首条，
@@ -461,9 +469,28 @@ func (s *PollService) dispatchFailed(ctx context.Context, task *gptdomain.Task, 
 	if class.CardRule() == gptdomain.CardIsolate {
 		s.isolateReservedCard(task)
 	}
-	// 冻结原因只留受控类别 + 不可逆指纹，上游失败原文不落库（缺陷 N18）。
-	reason := "upstream_failed:" + gptcontract.UpstreamFailureReasonToken(result.FailureReason)
-	return s.markReviewErase(ctx, task, reason, result.UpstreamUUID, now)
+	reason, evidenceRef := failedReviewFacts(class, result)
+	return s.markReviewErase(ctx, task, reason, evidenceRef, now)
+}
+
+// failedReviewFacts 产出查询失败转人工的冻结原因与证据引用。
+//
+// 可裁决类别（业务拒绝 / 卡不可用 / 协议错误）的 frozen_reason 逐字写 "failure_<class>"，
+// 与提交侧同一字符串、逐字命中退款裁决白名单；失败指纹只进事件证据引用，不粘进
+// frozen_reason。其余不可裁决类别保持 "upstream_failed:<受控 token>"。
+func failedReviewFacts(class gptdomain.FailureClass, result gptcontract.Result) (reason, evidenceRef string) {
+	token := gptcontract.UpstreamFailureReasonToken(result.FailureReason)
+	evidenceRef = result.UpstreamUUID
+	switch class {
+	case gptdomain.FailureBusinessRejected, gptdomain.FailureCardUnusable, gptdomain.FailureProtocol:
+		reason = "failure_" + string(class)
+		if token != "" && token != gptcontract.UpstreamTokenUnspecified {
+			evidenceRef = result.UpstreamUUID + "|query_failed:" + token
+		}
+	default:
+		reason = "upstream_failed:" + token
+	}
+	return
 }
 
 // upstreamFailureCode 从失败原因文本中提取上游业务码；无法解析返回 0（归入 unknown，保持预占）。
