@@ -157,7 +157,12 @@ func Detect() Capability {
 // ExecutablePath 返回当前可执行文件解析软链后的绝对路径。
 // 必须解析软链：常见部署会用 /usr/local/bin/dujiao-next -> /opt/dujiao-next/dujiao-next，
 // 直接替换软链会把链接本身变成普通文件。
-func ExecutablePath() (string, error) {
+func ExecutablePath() (string, error) { return installationPath, installationPathErr }
+
+// Linux 的 /proc/self/exe 会跟随重命名。固定启动时的安装路径，防止重启前操作 .backup。
+var installationPath, installationPathErr = resolveExecutablePath()
+
+func resolveExecutablePath() (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return "", fmt.Errorf("locate executable: %w", err)

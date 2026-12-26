@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -101,6 +102,11 @@ func (m *Manager) Start(ctx context.Context) error {
 		return err
 	}
 
+	// 运行中的仍是上个版本，不能再把尚未启动的候选覆盖到唯一备份。
+	if m.Snapshot().RestartRequired {
+		m.releaseBusy()
+		return ErrUpdateInProgress
+	}
 	execPath := c.ExecPath
 	if execPath == "" {
 		var err error
@@ -161,7 +167,7 @@ func (m *Manager) Start(ctx context.Context) error {
 func (m *Manager) acquire() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.running {
+	if m.running || RestartRequested() {
 		return ErrUpdateInProgress
 	}
 	m.running = true
@@ -236,4 +242,26 @@ func (m *Manager) Running() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.running
+}
+
+// RequestRestart 在真正重启前再次检查磁盘上的程序及当前配置，覆盖下载后配置变更。
+func (m *Manager) RequestRestart(ctx context.Context) error {
+	if err := m.acquire(); err != nil {
+		return err
+	}
+	defer m.releaseBusy()
+	c := m.detect()
+	if !c.CanRestart || c.ExecPath == "" {
+		return ErrNotSupported
+	}
+	unlock, err := acquireBinaryLock(c.ExecPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := checkCandidateConfig(ctx, c.ExecPath, os.Args[1:]...); err != nil {
+		return err
+	}
+	Restart()
+	return nil
 }

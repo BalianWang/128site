@@ -86,21 +86,18 @@ func (h *AdminHandler) RollbackUpdate(c *gin.Context) {
 // 没有守护进程时拒绝执行 —— 那种情况下退出等于停服。
 // POST /api/v1/admin/system/restart
 func (h *AdminHandler) RestartService(c *gin.Context) {
-	if h.updates.Running() {
-		ginutil.RespondError(c, response.CodeBadRequest, "error.update_in_progress", selfupdate.ErrUpdateInProgress)
-		return
+	err := h.updates.RequestRestart(c.Request.Context())
+	switch {
+	case errors.Is(err, selfupdate.ErrUpdateInProgress):
+		ginutil.RespondError(c, response.CodeBadRequest, "error.update_in_progress", err)
+	case errors.Is(err, selfupdate.ErrNotSupported):
+		ginutil.RespondError(c, response.CodeBadRequest, "error.restart_not_supported", err)
+	case err != nil:
+		ginutil.RespondError(c, response.CodeInternal, "error.update_check_failed", err)
+	default:
+		logOperation(c, "self_update_restart_requested")
+		response.Success(c, gin.H{"restarting": true})
 	}
-	if !selfupdate.Detect().CanRestart {
-		ginutil.RespondError(c, response.CodeBadRequest, "error.restart_not_supported", selfupdate.ErrNotSupported)
-		return
-	}
-
-	logOperation(c, "self_update_restart_requested")
-
-	// 先应答再退出：Restart 内部延迟半秒发 SIGTERM，
-	// 保证这条响应能写回客户端，前端才知道该进入等待重连状态。
-	response.Success(c, gin.H{"restarting": true})
-	selfupdate.Restart()
 }
 
 // logOperation 记录升级类操作的操作者。这类接口会替换程序文件或重启进程，

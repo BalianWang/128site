@@ -2,6 +2,8 @@ package selfupdate
 
 import (
 	"archive/tar"
+	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -12,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -137,20 +140,12 @@ func (u *Updater) applyLocked(ctx context.Context, release *version.Release, exe
 		return fmt.Errorf("chmod new binary: %w", err)
 	}
 
-	report(StageSwapping, 0)
-	if err := swapBinary(execPath, newBinary); err != nil {
+	// 候选版本继承当前工作目录与环境。失败时旧二进制和回滚元数据均保持不变。
+	if err := checkCandidateConfig(ctx, newBinary, os.Args[1:]...); err != nil {
 		return err
 	}
-
-	// 元数据写失败不让整个升级失败：二进制已经就位，回滚也只依赖 .backup 文件本身。
-	// 丢掉的仅仅是「回滚会退到哪个版本、退回去安不安全」这部分提示信息。
-	_ = writeBackupInfo(execPath, BackupInfo{
-		PreviousVersion: version.Version,
-		TargetVersion:   release.TagName,
-		SwappedAt:       time.Now(),
-	})
-
-	return nil
+	report(StageSwapping, 0)
+	return swapBinary(execPath, newBinary, BackupInfo{PreviousVersion: version.Version, TargetVersion: release.TagName, SwappedAt: time.Now()})
 }
 
 // Rollback 用备份还原上一版本二进制。
@@ -175,7 +170,23 @@ func rollbackAt(execPath string, force bool) error {
 		return err
 	}
 	defer unlock()
+	return rollbackLocked(execPath, force)
+}
 
+// RollbackBeforeMigration 仅处理本次自更新的启动失败。保持启动锁直到替换完成。
+func (g *StartupGuard) RollbackBeforeMigration() (bool, error) {
+	if g == nil || !g.active || g.released || rollbackUnsafe(g.info, g.known) ||
+		strings.TrimSpace(g.info.TargetVersion) != strings.TrimSpace(g.currentVersion) || strings.TrimSpace(g.info.PreviousVersion) == "" {
+		return false, nil
+	}
+	if err := rollbackLocked(g.execPath, false); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// rollbackLocked 要求持有二进制锁，恢复前再次核对磁盘迁移状态。
+func rollbackLocked(execPath string, force bool) error {
 	backup := backupPath(execPath)
 	if _, err := os.Stat(backup); err != nil {
 		return ErrNoBackup
@@ -201,49 +212,38 @@ func rollbackAt(execPath string, force bool) error {
 		return fmt.Errorf("prepare rollback marker: %w", err)
 	}
 
-	// 先把当前（新）二进制挪走，失败时还能放回去
-	stash := execPath + ".rollback-tmp"
-	_ = os.Remove(stash)
-	if err := os.Rename(execPath, stash); err != nil {
-		removeRollbackMarker(execPath)
-		return fmt.Errorf("stash current binary: %w", err)
-	}
+	// 同目录原子替换，失败时原可执行文件仍在原位。
 	if err := os.Rename(backup, execPath); err != nil {
-		if restoreErr := os.Rename(stash, execPath); restoreErr != nil {
-			// 当前二进制与恢复都失败时保留 marker，阻止任何仍在内存里的
-			// 新版本继续碰数据库，等待运维人工恢复文件。
-			return fmt.Errorf("rollback failed and restore failed: %w (restore: %v)", err, restoreErr)
-		}
 		removeRollbackMarker(execPath)
-		return fmt.Errorf("rollback failed (current binary restored): %w", err)
+		return fmt.Errorf("restore backup: %w", err)
 	}
-	_ = os.Remove(stash)
-	// 备份已被 rename 消耗掉，元数据描述的对象不复存在，留着只会让下次探测误判还有备份
 	removeBackupInfo(execPath)
-	return nil
+	return syncInstallDir(execPath)
 }
 
-// swapBinary 以 rename 两步完成原子替换。
-// 不能直接向运行中的可执行文件写入——内核会返回 ETXTBSY；
-// 但把它 rename 走是允许的，已 mmap 的旧 inode 继续供当前进程使用。
-func swapBinary(execPath, newBinary string) error {
+// swapBinary 在同一文件系统内保留旧文件硬链接，先持久化回滚信息，再原子切换入口。
+// 无法建立备份或写入元数据时旧程序仍在原位，不存在两次 rename 之间入口消失的窗口。
+func swapBinary(execPath, newBinary string, info BackupInfo) error {
 	backup := backupPath(execPath)
-	_ = os.Remove(backup)
-	// 旧备份及其描述一起失效；若本次元数据写入失败，缺失会被按 unsafe
-	// 处理，不能让上一轮 metadata 假装描述新生成的 backup。
-	removeBackupInfo(execPath)
-	removeRollbackMarker(execPath)
-
-	if err := os.Rename(execPath, backup); err != nil {
+	if err := os.Remove(backup); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(rollbackMarkerPath(execPath)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := writeBackupInfo(execPath, info); err != nil {
+		return fmt.Errorf("prepare rollback metadata: %w", err)
+	}
+	if err := os.Link(execPath, backup); err != nil {
+		removeBackupInfo(execPath)
 		return fmt.Errorf("backup current binary: %w", err)
 	}
 	if err := os.Rename(newBinary, execPath); err != nil {
-		if restoreErr := os.Rename(backup, execPath); restoreErr != nil {
-			return fmt.Errorf("swap failed and restore failed: %w (restore: %v)", err, restoreErr)
-		}
-		return fmt.Errorf("swap failed (old binary restored): %w", err)
+		_ = os.Remove(backup)
+		removeBackupInfo(execPath)
+		return fmt.Errorf("swap binary: %w", err)
 	}
-	return nil
+	return syncInstallDir(execPath)
 }
 
 // archivePrefix 归档文件名前缀。发行版里同时存在 dujiao-all_* 等其它归档，
@@ -515,4 +515,44 @@ func extractBinary(archivePath, dest string) error {
 		}
 		return nil
 	}
+}
+
+// ConfigCheckOK 同时作为离线预检协议标识。仅用于确认版本能力，不能替代发布包校验。
+const ConfigCheckOK = "Configuration valid [dujiao-next/check-config/v1]"
+
+// 老版本会把未知子命令当成服务启动并迁移数据库。必须先检查协议，再执行候选程序。
+func supportsConfigCheck(binary string) bool {
+	file, err := os.Open(binary)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	reader := bufio.NewReaderSize(file, 64*1024)
+	for {
+		block, err := reader.Peek(reader.Size())
+		if bytes.Contains(block, []byte(ConfigCheckOK)) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		// 跨块标识也要识别。
+		_, _ = reader.Discard(len(block) - len(ConfigCheckOK) + 1)
+	}
+}
+
+// checkCandidateConfig 在校验发布包后、替换二进制前运行。子进程不接触升级锁。
+func checkCandidateConfig(ctx context.Context, binary string, args ...string) error {
+	if !supportsConfigCheck(binary) {
+		return errors.New("无法确认目标程序支持 check-config，已中止操作")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, append([]string{"check-config"}, args...)...)
+	cmd.Stderr = os.Stderr
+	output, err := cmd.Output()
+	if err != nil || strings.TrimSpace(string(output)) != ConfigCheckOK {
+		return errors.New("候选版本配置预检失败，已保留当前版本，请查看服务错误日志")
+	}
+	return nil
 }

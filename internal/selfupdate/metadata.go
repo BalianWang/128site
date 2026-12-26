@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -66,15 +67,35 @@ func writeJSONAtomically(path string, value any) error {
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", filepathBase(path), err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return fmt.Errorf("write %s: %w", filepathBase(path), err)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".update-state-*")
+	if err != nil {
+		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(data); err == nil {
+		err = tmp.Sync()
+	}
+	closeErr := tmp.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
 		return fmt.Errorf("commit %s: %w", filepathBase(path), err)
 	}
-	return nil
+	return syncInstallDir(path)
+}
+
+// 迁移开始前必须保证状态文件内容和目录项均已持久化。
+func syncInstallDir(path string) error {
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 // filepathBase 只用于错误信息，避免把部署绝对路径完整写进低层错误。
@@ -141,9 +162,13 @@ func ReadBackupInfo(execPath string) (info BackupInfo, known bool, err error) {
 	if jsonErr := json.Unmarshal(data, &info); jsonErr != nil {
 		return BackupInfo{}, false, nil
 	}
-	if info.TargetVersion == "" {
-		// 结构合法但没有目标版本，同样无法据此判断安全性
-		return info, false, nil
+	// 缺字段或 null 不能借 Go 的布尔零值证明“尚未迁移”。
+	var flags struct {
+		Migration *bool `json:"migration_started"`
+		Started   *bool `json:"new_version_started"`
+	}
+	if strings.TrimSpace(info.TargetVersion) == "" || json.Unmarshal(data, &flags) != nil || flags.Migration == nil || flags.Started == nil {
+		return BackupInfo{}, false, nil
 	}
 	return info, true, nil
 }
@@ -155,7 +180,7 @@ func removeBackupInfo(execPath string) {
 
 // rollbackUnsafe 是所有回滚入口的唯一安全判断，避免 HTTP、CLI 与前端各自推导。
 func rollbackUnsafe(info BackupInfo, known bool) bool {
-	return !known || info.MigrationStarted || info.NewVersionStarted
+	return !known || info.MigrationStarted || info.NewVersionStarted || info.MigrationStartedAt != nil || info.NewVersionStartedAt != nil
 }
 
 // StartupGuard 把一次新版本启动与 CLI/HTTP 回滚串行化。
@@ -278,17 +303,19 @@ func (g *StartupGuard) MarkMigrationStarted() error {
 	}
 
 	now := time.Now()
+	next := g.info
 	if !g.known {
-		g.info = BackupInfo{
+		next = BackupInfo{
 			TargetVersion: g.currentVersion,
 			SwappedAt:     now,
 		}
 	}
-	g.info.MigrationStarted = true
-	g.info.MigrationStartedAt = &now
-	if err := writeBackupInfo(g.execPath, g.info); err != nil {
+	next.MigrationStarted = true
+	next.MigrationStartedAt = &now
+	if err := writeBackupInfo(g.execPath, next); err != nil {
 		return fmt.Errorf("persist migration-started state: %w", err)
 	}
+	g.info = next
 	g.known = true
 	return nil
 }

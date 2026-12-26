@@ -362,6 +362,9 @@ func TestStartupGuardReadOnlyStateFailsClosedBeforeMigration(t *testing.T) {
 	if err := guard.MarkMigrationStarted(); err == nil {
 		t.Fatal("MarkMigrationStarted on read-only update state = nil, want fail-closed error before AutoMigrate")
 	}
+	if err := guard.MarkMigrationStarted(); err == nil {
+		t.Fatal("retry bypassed failed migration marker write")
+	}
 
 	info, known, err := ReadBackupInfo(exec)
 	if err != nil || !known {
@@ -598,5 +601,49 @@ func TestStartupGuardNoBackupIsNoop(t *testing.T) {
 	}
 	if _, err := os.Stat(exec + ".lock"); !os.IsNotExist(err) {
 		t.Error("normal startup without update state must not create a binary lock")
+	}
+}
+
+func TestStartupRollbackOnlyBeforeMigration(t *testing.T) {
+	for _, tc := range []struct {
+		name, version     string
+		migrated, restore bool
+	}{
+		{"pending", "v2", false, true}, {"migrated", "v2", true, false}, {"foreign", "v3", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := seedUpgraded(t, BackupInfo{PreviousVersion: "v1", TargetVersion: "v2"})
+			g, err := acquireStartupGuardAt(path, tc.version)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer g.Release()
+			if tc.migrated {
+				if err := g.MarkMigrationStarted(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			restored, err := g.RollbackBeforeMigration()
+			if err != nil || restored != tc.restore {
+				t.Fatalf("restored=%v err=%v", restored, err)
+			}
+			want := "new-binary"
+			if tc.restore {
+				want = "old-binary"
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != want {
+				t.Fatalf("binary=%s err=%v", data, err)
+			}
+		})
+	}
+}
+
+func TestMissingMigrationStateNeverPermitsRollback(t *testing.T) {
+	path := seedUpgraded(t, BackupInfo{PreviousVersion: "v1", TargetVersion: "v2"})
+	if err := os.WriteFile(metadataPath(path), []byte(`{"previous_version":"v1","target_version":"v2","new_version_started":false}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := rollbackAt(path, false); !errors.Is(err, ErrRollbackUnsafe) {
+		t.Fatalf("missing migration state: %v", err)
 	}
 }

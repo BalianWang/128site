@@ -141,3 +141,22 @@ func TestManagerStartRejectsMalformedReleaseVersion(t *testing.T) {
 	}
 	unlock()
 }
+
+func TestNoSecondSwapUntilRestart(t *testing.T) {
+	m := NewManager()
+	m.detect = func() Capability { return Capability{CanUpdate: true} }
+	m.state.RestartRequired = true
+	m.fetchLatest = func(context.Context) (*version.Release, error) { t.Fatal("reached release lookup"); return nil, nil }
+	if err := m.Start(context.Background()); !errors.Is(err, ErrUpdateInProgress) || m.Running() {
+		t.Fatalf("update error=%v, busy=%v", err, m.Running())
+	}
+}
+
+func TestRestartRefusesUncheckedBinary(t *testing.T) {
+	m := NewManager()
+	path := seedUpgraded(t, BackupInfo{PreviousVersion: "v1", TargetVersion: "v2"})
+	m.detect = func() Capability { return Capability{CanRestart: true, ExecPath: path} }
+	if err := m.RequestRestart(context.Background()); err == nil || RestartRequested() || m.Running() {
+		t.Fatalf("restart err=%v", err)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
 	"strings"
 	"syscall"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/dujiao-next/internal/admincmd"
 	"github.com/dujiao-next/internal/app"
 	databasemigrations "github.com/dujiao-next/internal/bootstrap/database/migrations"
+	gptbootstrap "github.com/dujiao-next/internal/bootstrap/gptrecharge"
 	"github.com/dujiao-next/internal/config"
 	"github.com/dujiao-next/internal/logger"
 	adminapplication "github.com/dujiao-next/internal/modules/identity/admin/application"
@@ -54,6 +56,29 @@ func main() {
 		return
 	}
 
+	// 预检与正式启动共用参数和配置校验。预检不取得升级锁、不连接外部服务。
+	args := os.Args[1:]
+	checkOnly := len(args) > 0 && args[0] == "check-config"
+	if checkOnly {
+		args = args[1:]
+	}
+	fs := flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+	file := fs.String("c", "", "配置文件路径，省略时使用默认搜索规则")
+	mode := fs.String("mode", app.ModeAll, "启动模式: all (默认), api, worker")
+	fs.Parse(args)
+	if fs.NArg() != 0 || (*mode != app.ModeAll && *mode != app.ModeAPI && *mode != app.ModeWorker) {
+		fmt.Fprintln(os.Stderr, "用法: dujiao-next [check-config] [-c config.yml] [-mode all|api|worker]")
+		os.Exit(2)
+	}
+	if checkOnly {
+		if _, err := loadValidatedConfig(*file, *mode); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(selfupdate.ConfigCheckOK)
+		return
+	}
+
 	// 正常服务启动要尽可能早地与 CLI/HTTP 回滚争同一把跨进程锁。
 	// 若回滚已经把磁盘二进制换回旧版本，当前这个已加载进内存的新进程必须
 	// 在加载配置、连接数据库和执行迁移之前退出，等待 systemd 拉起旧版本。
@@ -81,37 +106,19 @@ func main() {
 
 	printStartupBanner()
 
-	// 加载配置
-	cfg := config.Load()
-	// 拼错的 mode（如 prod）会静默走 debug 分支：默认管理员不拦截、GORM 记录带参数值的完整 SQL。
-	// 在初始化日志前检查，报错直接进 stderr，不会只落在日志文件里
-	if cfg.Server.Mode != "debug" && cfg.Server.Mode != "release" {
-		fmt.Fprintf(os.Stderr, "server.mode 只能是 debug 或 release，当前为 %q\n", cfg.Server.Mode)
-		os.Exit(1)
+	cfg, err := loadValidatedConfig(*file, *mode)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		restorePreviousVersion(startupGuard)
+		os.Exit(78) // EX_CONFIG，systemd 等待人工修复配置
 	}
 	logger.Init(cfg.Server.Mode, cfg.Log.ToLoggerOptions())
 	stdLog := logger.StdLogger()
-
-	weakSecrets := weakRuntimeSecretNames(cfg)
-	if len(weakSecrets) > 0 {
-		stdLog.Fatalf("以下运行时密钥过弱、重复或仍为默认值，请配置彼此独立的强随机密钥: %s", strings.Join(weakSecrets, ", "))
-	}
 	defaultAdminUser, defaultAdminPass := resolveDefaultAdminCredentials(cfg)
 	if unsafeBootstrapAdminPassword(cfg, defaultAdminPass) {
-		if cfg.Server.Mode == "release" {
-			stdLog.Fatalf("bootstrap.default_admin_password 为已知默认值或不符合密码策略；请配置强密码，或留空由首次启动随机生成")
-		}
 		stdLog.Printf("警告: bootstrap.default_admin_password 为已知默认值或不符合密码策略")
 	}
-
-	// admin_path 的校验必须赶在数据库初始化和 AutoMigrate 之前。
-	// 它原本发生在路由注册阶段，也就是迁移跑完之后 —— 那样一个配置字符串不合法
-	// 就会留下「schema 已经前进、进程却起不来」的半吊子状态，回滚旧二进制还要面对新库。
-	// 提前到这里，配置有问题就干净地退出，什么都没动。
 	if web.Enabled() {
-		if err := web.ValidateAdminPath(cfg.Web.AdminPath); err != nil {
-			stdLog.Fatalf("web.admin_path 配置错误: %v", err)
-		}
 		fmt.Println(ansiGreen + "Embedded SPAs: admin (" + cfg.Web.AdminPath + "), user (/)" + ansiReset)
 	}
 
@@ -134,7 +141,9 @@ func main() {
 		ConnMaxLifetimeSeconds: cfg.Database.Pool.ConnMaxLifetimeSeconds,
 		ConnMaxIdleTimeSeconds: cfg.Database.Pool.ConnMaxIdleTimeSeconds,
 	}, cfg.Server.Mode); err != nil {
-		stdLog.Fatalf("数据库初始化失败: %v", err)
+		stdLog.Printf("数据库初始化失败: %v", err)
+		restorePreviousVersion(startupGuard)
+		os.Exit(1)
 	}
 
 	// 在第一条迁移 SQL 之前先持久化 migration_started。若迁移部分成功后报错，
@@ -171,16 +180,11 @@ func main() {
 	}
 	startupGuard.Release()
 
-	// 解析命令行参数
-	var mode string
-	flag.StringVar(&mode, "mode", app.ModeAll, "启动模式: all (默认), api, worker")
-	flag.Parse()
-
 	if err := app.Run(app.Options{
 		Config:  cfg,
 		Logger:  logger.S(),
 		Signals: []os.Signal{syscall.SIGINT, syscall.SIGTERM},
-		Mode:    mode,
+		Mode:    *mode,
 	}); err != nil {
 		stdLog.Fatalf("服务运行失败: %v", err)
 	}
@@ -369,7 +373,11 @@ func runRollbackCommand(args []string) {
 // runAdminSubcommand 处理 ./dujiao-api admin <subcommand>，仅初始化 DB
 // 后委托给 internal/admincmd 包，不启动 HTTP / worker / web 等服务。
 func runAdminSubcommand(args []string) {
-	cfg := config.Load()
+	cfg, err := config.Load("")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	if err := gormdb.InitDB(cfg.Database.Driver, cfg.Database.DSN, gormdb.DBPoolConfig{
 		MaxOpenConns:           cfg.Database.Pool.MaxOpenConns,
 		MaxIdleConns:           cfg.Database.Pool.MaxIdleConns,
@@ -398,4 +406,62 @@ func resolveDefaultAdminCredentials(cfg *config.Config) (string, string) {
 		pass = strings.TrimSpace(cfg.Bootstrap.DefaultAdminPassword)
 	}
 	return user, pass
+}
+
+// loadValidatedConfig 在初始化日志、数据库、迁移和管理员之前完成静态校验。
+func loadValidatedConfig(path, mode string) (*config.Config, error) {
+	cfg, err := config.Load(path)
+	if err != nil {
+		return nil, err
+	}
+	if mode != app.ModeAPI && !cfg.Queue.Enabled {
+		return nil, errors.New("all 和 worker 模式要求 queue.enabled=true，仅启动 HTTP 请使用 -mode api")
+	}
+	if err := cfg.CORS.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.Server.Mode != "debug" && cfg.Server.Mode != "release" {
+		return nil, errors.New("server.mode 只能是 debug 或 release")
+	}
+	if _, err := cfg.Server.ListenAddress(); err != nil {
+		return nil, err
+	}
+	if err := config.ValidateTrustedProxies(cfg.Server.TrustedProxies); err != nil {
+		return nil, err
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.Database.Driver)) {
+	case "sqlite", "postgres", "postgresql":
+	default:
+		return nil, errors.New("database.driver 仅支持 sqlite 或 postgres")
+	}
+	if strings.TrimSpace(cfg.Database.DSN) == "" {
+		return nil, errors.New("database.dsn 不能为空")
+	}
+	if weak := weakRuntimeSecretNames(cfg); len(weak) > 0 {
+		return nil, fmt.Errorf("以下密钥过弱、重复或仍为默认值，请分别设置独立强随机值: %s", strings.Join(weak, ", "))
+	}
+	_, password := resolveDefaultAdminCredentials(cfg)
+	if cfg.Server.Mode == "release" && unsafeBootstrapAdminPassword(cfg, password) {
+		return nil, errors.New("bootstrap.default_admin_password 不符合密码策略，请配置强密码或留空随机生成")
+	}
+	if web.Enabled() {
+		if err := web.ValidateAdminPath(cfg.Web.AdminPath); err != nil {
+			return nil, fmt.Errorf("web.admin_path 配置错误: %w", err)
+		}
+	}
+	if err := gptbootstrap.ValidateStartup(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func restorePreviousVersion(guard *selfupdate.StartupGuard) {
+	restored, err := guard.RollbackBeforeMigration()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "迁移前恢复旧版本失败", err)
+	}
+	if restored {
+		fmt.Fprintln(os.Stderr, "已在迁移前恢复旧二进制，等待进程管理器重启")
+		os.Exit(selfupdate.RestartExitCode)
+	}
 }

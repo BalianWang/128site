@@ -3,11 +3,13 @@ package selfupdate
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -246,7 +248,7 @@ func TestSwapBinaryAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := swapBinary(exec, newBin); err != nil {
+	if err := swapBinary(exec, newBin, BackupInfo{PreviousVersion: "v1", TargetVersion: "v2"}); err != nil {
 		t.Fatalf("swapBinary: %v", err)
 	}
 
@@ -369,5 +371,66 @@ func writeTarGz(t *testing.T, path string, entries map[string]string) {
 		if _, err := tw.Write([]byte(content)); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestCandidateConfigGate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	for _, tc := range []struct {
+		body string
+		ok   bool
+	}{
+		{`test "$1" = check-config && echo "$CHECK_OK"`, true},
+		{`echo "$CHECK_OK"; exit 1`, false},
+		{`exit 0`, false},
+	} {
+		t.Setenv("CHECK_OK", ConfigCheckOK)
+		path := filepath.Join(t.TempDir(), "candidate")
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n# "+ConfigCheckOK+"\n"+tc.body+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkCandidateConfig(context.Background(), path); (err == nil) != tc.ok {
+			t.Fatalf("%s: %v", tc.body, err)
+		}
+	}
+}
+
+func TestUnknownCandidateIsNeverExecuted(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "legacy")
+	t.Setenv("LEGACY_STARTED", filepath.Join(dir, "started"))
+	if err := os.WriteFile(path, []byte("#!/bin/sh\ntouch \"$LEGACY_STARTED\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkCandidateConfig(context.Background(), path); err == nil {
+		t.Fatal("legacy candidate accepted")
+	}
+	if _, err := os.Stat(os.Getenv("LEGACY_STARTED")); !os.IsNotExist(err) {
+		t.Fatal("legacy candidate executed")
+	}
+}
+
+func TestSwapRequiresRollbackMetadata(t *testing.T) {
+	dir := t.TempDir()
+	path, next := filepath.Join(dir, binaryName), filepath.Join(dir, "candidate")
+	if err := os.WriteFile(path, []byte("old"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(next, []byte("new"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(metadataPath(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := swapBinary(path, next, BackupInfo{PreviousVersion: "v1", TargetVersion: "v2"}); err == nil {
+		t.Fatal("ignored metadata error")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "old" {
+		t.Fatal("old binary replaced")
 	}
 }
