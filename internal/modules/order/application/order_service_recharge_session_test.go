@@ -38,6 +38,12 @@ type wbRechargeFixture struct {
 }
 
 func setupWBRechargeFixture(t *testing.T, name string) wbRechargeFixture {
+	return setupWBRechargeFixtureWithRechargeStore(t, name, nil)
+}
+
+// setupWBRechargeFixtureWithRechargeStore 可替换事务内充值仓储工厂，用于走 CAS 竞争等
+// 纯真实仓储难以触发的分支。factory 为 nil 时回落默认 gpt 仓储。
+func setupWBRechargeFixtureWithRechargeStore(t *testing.T, name string, rechargeFactory func(*gorm.DB) gptcontract.Store) wbRechargeFixture {
 	t.Helper()
 	dsn := fmt.Sprintf("file:%s_%d?mode=memory&cache=shared", name, time.Now().UnixNano())
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
@@ -94,8 +100,12 @@ func setupWBRechargeFixture(t *testing.T, name string) wbRechargeFixture {
 	}
 
 	queue := &fakeOrderTimeoutQueue{}
+	orderStore := ordergormstore.New(db, wbSessionSecret)
+	if rechargeFactory != nil {
+		orderStore = orderStore.WithRechargeTxStore(rechargeFactory)
+	}
 	svc := NewOrderService(OrderServiceOptions{
-		OrderStore:        ordergormstore.New(db, wbSessionSecret),
+		OrderStore:        orderStore,
 		ProductStore:      productgormstore.NewProductStore(db),
 		ProductSKUStore:   productgormstore.NewSKUStore(db),
 		PromotionRepo:     noopPromotionRepo{},
@@ -347,7 +357,7 @@ func TestCreateRechargeOrderRejectsUnknownSession(t *testing.T) {
 	}
 }
 
-// TestCreateRechargeOrderRejectsMissingSession 未携带会话引用返回 Required 哨兵。
+// TestCreateRechargeOrderRejectsMissingSession 未携带会话引用的新单返回 Required 哨兵。
 func TestCreateRechargeOrderRejectsMissingSession(t *testing.T) {
 	f := setupWBRechargeFixture(t, "missing")
 	f.addCard(t, "PLUS", "fp-wb-missing")
@@ -359,6 +369,66 @@ func TestCreateRechargeOrderRejectsMissingSession(t *testing.T) {
 	if n := f.countOrders(t); n != 0 {
 		t.Fatalf("missing session must leave no orders, orders=%d", n)
 	}
+}
+
+// TestCreateRechargeOrderBindConflictReturnsUnusable 绑定 CAS 未命中（并发竞争 / 被他单抢先
+// 绑定）必须映射到对外不可用哨兵，事务整体回滚：不留订单、不留占卡。
+func TestCreateRechargeOrderBindConflictReturnsUnusable(t *testing.T) {
+	factory := func(tx *gorm.DB) gptcontract.Store {
+		return &conflictBindRechargeStore{Store: gptgormstore.New(tx, wbSessionSecret)}
+	}
+	f := setupWBRechargeFixtureWithRechargeStore(t, "bind-conflict", factory)
+	f.addCard(t, "PLUS", "fp-wb-conflict")
+	const sessionRef = "t-ref-conflict"
+	f.seedSession(t, sessionRef, "browser-wb-1", time.Now().Add(gptdomain.SessionTTL))
+
+	if _, err := f.svc.CreateRechargeOrder(f.checkout("PLUS", "req-wb-conflict", "buyer@example.com", "browser-wb-1", sessionRef)); !errors.Is(err, ErrRechargeSessionUnusable) {
+		t.Fatalf("bind CAS conflict must be ErrRechargeSessionUnusable, got %v", err)
+	}
+	if n := f.countOrders(t); n != 0 {
+		t.Fatalf("rolled-back conflict must leave no orders, orders=%d", n)
+	}
+	if cards := f.reservedCards(t); len(cards) != 0 {
+		t.Fatalf("rolled-back conflict must leave no reserved cards, got %d", len(cards))
+	}
+}
+
+// TestReplayHitIgnoresMissingSessionRef 回放命中（同 request_key）时即使 body 不带
+// session_ref 也按原语义返回原单，不校验会话、不产生新订单或新占卡。
+func TestReplayHitIgnoresMissingSessionRef(t *testing.T) {
+	f := setupWBRechargeFixture(t, "replay-no-ref")
+	f.addCard(t, "PLUS", "fp-wb-replay")
+	const sessionRef = "t-ref-replay"
+	f.seedSession(t, sessionRef, "browser-wb-1", time.Now().Add(gptdomain.SessionTTL))
+
+	first, err := f.svc.CreateRechargeOrder(f.checkout("PLUS", "req-wb-replay", "buyer@example.com", "browser-wb-1", sessionRef))
+	if err != nil {
+		t.Fatalf("first checkout failed: %v", err)
+	}
+
+	replay, err := f.svc.CreateRechargeOrder(f.checkout("PLUS", "req-wb-replay", "buyer@example.com", "browser-wb-1", ""))
+	if err != nil {
+		t.Fatalf("replay hit without ref must return original order, got %v", err)
+	}
+	if replay.ID != first.ID {
+		t.Fatalf("replay must return original order %d, got %d", first.ID, replay.ID)
+	}
+	if n := f.countOrders(t); n != 2 {
+		t.Fatalf("replay must not create new orders, orders=%d", n)
+	}
+	if cards := f.reservedCards(t); len(cards) != 1 {
+		t.Fatalf("replay must not reserve another card, got %d", len(cards))
+	}
+}
+
+// conflictBindRechargeStore 包装真实 gpt 仓储，仅把绑定方法替换为 CAS 竞争失败，
+// 用于走通绑定冲突分支（纯真实仓储单线程下无法制造并发抢先绑定）。
+type conflictBindRechargeStore struct {
+	gptcontract.Store
+}
+
+func (s *conflictBindRechargeStore) BindSessionToOrder(_, _ uint, _ time.Time) (bool, error) {
+	return false, gptcontract.ErrSessionOrderConflict
 }
 
 // noopPromotionRepo 不下发任何活动规则，避免充值下单测试依赖活动库。

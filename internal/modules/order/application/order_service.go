@@ -346,9 +346,6 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 		}
 		return nil, ErrRechargeCheckoutInvalid
 	}
-	if req.SessionRef == "" {
-		return nil, ErrRechargeSessionRequired
-	}
 
 	riskParams := orderCreateParams{
 		UserID:  0,
@@ -470,7 +467,13 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			return ErrRechargeCheckoutInvalid
 		}
 
-		// 2b) 新单路径：事务内校验会话可用（attached、未绑单、未过期、浏览器与站点归属），
+		// 2b) 新单路径：必须携带会话引用。回放命中已在上一步返回原单、不校验会话；
+		// 这里只拦截新单缺 ref。
+		if req.SessionRef == "" {
+			return ErrRechargeSessionRequired
+		}
+
+		// 2c) 事务内校验会话可用（attached、未绑单、未过期、浏览器与站点归属），
 		// 再进入建单占卡；任一条件不成立整体回滚，不留父子单也不留占卡。明文 ref 只在这里
 		// 派生摘要，不写库、不进日志或事件。
 		refDigest, err := rechargeStore.SessionRefDigest(req.SessionRef)
@@ -600,9 +603,13 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 		}
 
 		// 会话与订单 1:1 绑定：CAS 仅命中 attached 且未绑单的会话行；绑定竞争失败整体回滚，
-		// 已建父子单与已占卡一并撤销。
+		// 已建父子单与已占卡一并撤销。CAS 未命中（并发竞争 / 已被他单抢先绑定）归对外不可用
+		// 哨兵；其余持久化错误仍是服务端故障，原样上抛走 5xx。
 		bound, err := rechargeStore.BindSessionToOrder(session.ID, childOrder.ID, now)
 		if err != nil {
+			if errors.Is(err, gptcontract.ErrSessionOrderConflict) {
+				return ErrRechargeSessionUnusable
+			}
 			return err
 		}
 		if !bound {
