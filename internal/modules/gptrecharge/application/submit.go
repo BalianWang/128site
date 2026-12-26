@@ -41,6 +41,15 @@ const submitLeaseTTL = 5 * time.Minute
 // 冻结原因：一律冻结转人工，不重发、不退款、不回池；后台按此原因检索待人工单量。
 const UnknownOutcomeReason = "upstream_unknown"
 
+// 结局不明冻结的告警名族；两条来源（建单失败分流 / 租约回收）共用同一冻结入口，
+// 告警名由入口参数决定，不在各分支内硬编码。
+const (
+	// alertSubmitUnknown 建单外呼结局不明（超时 / 无响应 / 5xx / 429 / 未识别码）。
+	alertSubmitUnknown = "submit_unknown"
+	// alertSubmitUnknownResolved 领取后崩溃 / 租约过期的任务按未知请求处置。
+	alertSubmitUnknownResolved = "submit_unknown_resolved"
+)
+
 // submitDeferDelay 领取前暂时失败的退避窗口。额度按滚动窗口发放，立刻重试没有意义；
 // 但也不能拖到分钟级补偿扫描才恢复——短授权窗口可能就此错过（缺陷 38）。
 const submitDeferDelay = 20 * time.Second
@@ -436,10 +445,11 @@ func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain
 	if class == gptdomain.FailureUnknown {
 		// 结果不确定：不重放，按原请求留证转人工。留证与告警只写安全描述——上游原文可能
 		// 回显卡密或目标邮箱，绝不落库、不落日志（缺陷 28）。凭据本体一并清零：人工后续
-		// 核查 / 补查都不需要会话凭据（设计 §7.4）。
-		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, UnknownOutcomeReason, safeDetail, now)
-		s.eraseUnknownSession(ctx, task)
-		s.alert("submit_unknown", task.ID, task.AttemptNo, alertDetail)
+		// 核查 / 补查都不需要会话凭据（设计 §7.4）。冻结编排与租约回收共用同一入口。
+		subReason := "submit_unknown"
+		if marked, err := s.freezeUnknownOutcome(ctx, task, task.Version+1, subReason, unknownEvidence(subReason, safeDetail), alertSubmitUnknown, alertDetail, now); err != nil || !marked {
+			s.alert("manual_review_failed", task.ID, task.AttemptNo, UnknownOutcomeReason)
+		}
 		return
 	}
 	reason := "failure_" + string(class)
@@ -462,7 +472,8 @@ func (s *SubmitService) isolateReservedCard(task *gptdomain.Task, card gptcontra
 }
 
 // ResolveUnknown 把领取后崩溃、租约过期或结果不确定的任务转入人工核查；
-// 只按原代次核实，不恢复 queued、不重发建单、不退款、不回池。
+// 只按原代次核实，不恢复 queued、不重发建单、不退款、不回池。本函数只保留独有的
+// 前置代次 / 状态校验，冻结编排走共享入口 freezeUnknownOutcome。
 func (s *SubmitService) ResolveUnknown(ctx context.Context, taskID uint, attempt uint64, reason string) error {
 	now := s.now()
 	task, err := s.store.GetTaskByID(taskID)
@@ -482,26 +493,57 @@ func (s *SubmitService) ResolveUnknown(ctx context.Context, taskID uint, attempt
 	if subReason == "" {
 		subReason = "unknown_attempt"
 	}
-	marked, err := s.store.MarkManualReview(task.ID, task.Version, task.AttemptNo, UnknownOutcomeReason, subReason, now)
+	marked, err := s.freezeUnknownOutcome(ctx, task, task.Version, subReason, unknownEvidence(subReason, ""), alertSubmitUnknownResolved, subReason, now)
 	if err != nil {
 		return err
 	}
 	if !marked {
 		return ErrSubmitConflict
 	}
-	s.eraseUnknownSession(ctx, task)
-	s.alert("submit_unknown_resolved", task.ID, task.AttemptNo, subReason)
 	return nil
+}
+
+// freezeUnknownOutcome 是结局不明冻结转人工的唯一编排入口：CAS submitting→manual_review
+// （frozen_reason=UnknownOutcomeReason）→ 写证据 → 擦除绑定会话凭据 → 告警。建单失败分流
+// 与租约回收复用同一口径，不重发、不退款、不回池。
+//
+// expectedVersion 为 CAS 期望版本：建单失败分流的任务是领取后内存快照（版本 +1），
+// 租约回收的任务是仓储新鲜读取（当前版本），由调用方传入。subReason 为受控子因
+// （submit_unknown / lease_expired / unknown_attempt）；evidence 为脱敏证据串；
+// alertKind 取告警常量族；alertDetail 为告警明细；now 由调用方取当下时钟。
+// 返回 CAS 结果：marked=false 表示版本 / 状态已被并发推进，仓储错误经 err 上抛，
+// 由调用方按各自语义处理（ResolveUnknown 上抛 ErrSubmitConflict，失败分流尽力而为吞掉）。
+func (s *SubmitService) freezeUnknownOutcome(ctx context.Context, task *gptdomain.Task, expectedVersion uint64, subReason, evidence, alertKind, alertDetail string, now time.Time) (bool, error) {
+	marked, err := s.store.MarkManualReview(task.ID, expectedVersion, task.AttemptNo, UnknownOutcomeReason, evidence, now)
+	if err != nil {
+		return false, err
+	}
+	if !marked {
+		return false, nil
+	}
+	s.eraseUnknownSession(ctx, task)
+	s.alert(alertKind, task.ID, task.AttemptNo, alertDetail)
+	return true, nil
+}
+
+// unknownEvidence 统一未知冻结的证据串口径：首段固定带 sub_reason，脱敏描述作为次段，
+// 两条来源（建单失败 / 租约回收）共用同一格式。
+func unknownEvidence(subReason, safeDetail string) string {
+	evidence := "sub_reason=" + subReason
+	if detail := strings.TrimSpace(safeDetail); detail != "" {
+		evidence += ";detail=" + truncate(detail, 200)
+	}
+	return evidence
 }
 
 // eraseUnknownSession 结局不明时善后擦除绑定会话凭据本体：密文清零、erase_reason=manual_review。
 // 凭据本体不进人工留证——人工后续核查与补查都不需要凭据（设计 §7.4）。擦除是尽力而为：
 // 失败只告警，不回滚冻结事实；无绑定会话（legacy 授权路径）为 no-op。
 func (s *SubmitService) eraseUnknownSession(ctx context.Context, task *gptdomain.Task) {
-	if task == nil || task.ParentOrderID == nil {
+	if task == nil {
 		return
 	}
-	session, err := s.store.GetSessionByOrderID(*task.ParentOrderID)
+	session, err := s.lookupSession(task)
 	if err != nil {
 		s.alert("session_erase_failed", task.ID, task.AttemptNo, "unknown session lookup failed")
 		return

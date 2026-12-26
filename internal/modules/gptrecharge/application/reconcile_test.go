@@ -1013,3 +1013,136 @@ func TestExpiredSubmittingNeverReplays(t *testing.T) {
 		t.Fatalf("erase_reason=%q, want %q", erased.EraseReason, gptdomain.EraseReasonManualReview)
 	}
 }
+
+// recordingSessionSource 记录擦除调用并把密文写回真实仓储，用于断言租约回收走 Sessions 端口
+// 擦除分支（而非 store 回退分支）。
+type recordingSessionSource struct {
+	mu      sync.Mutex
+	erased  []uint
+	reasons []string
+	db      *gorm.DB
+	secret  string
+}
+
+func (f *recordingSessionSource) LoadForSubmit(_ context.Context, _ uint) (gptcontract.Credential, uint, error) {
+	return gptcontract.Credential{}, 0, nil
+}
+
+func (f *recordingSessionSource) EraseAfterSubmit(_ context.Context, sessionID uint, reason string) error {
+	f.mu.Lock()
+	f.erased = append(f.erased, sessionID)
+	f.reasons = append(f.reasons, reason)
+	f.mu.Unlock()
+	_, err := gptgormstore.New(f.db, f.secret).EraseSession(sessionID, reason, time.Now().UTC())
+	return err
+}
+
+func (f *recordingSessionSource) snapshot() ([]uint, []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]uint(nil), f.erased...), append([]string(nil), f.reasons...)
+}
+
+// TestExpiredSubmittingErasesViaSessionPort 租约过期的 submitting 在已装配 Sessions 端口时，
+// 擦除必须走 EraseAfterSubmit 端口分支（记录调用 + 密文清零），不能只靠 store 回退。
+func TestExpiredSubmittingErasesViaSessionPort(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	db := setupExpiredOrdersDB(t)
+	store := gptgormstore.New(db, "expired-scope-secret")
+
+	parentID, childID := uint(4511), uint(5511)
+	session := seedRechargeSession(t, db, seedRechargeSessionSpec{
+		tenant:     "main.example.test",
+		refDigest:  "digest-sess-expired-port",
+		state:      gptdomain.SessionAttached,
+		expiresAt:  now.Add(20 * time.Minute),
+		orderID:    &parentID,
+		keepCipher: true,
+	})
+
+	lease := now.Add(-time.Minute)
+	task := &gptdomain.Task{
+		TenantID:      "main.example.test",
+		ParentOrderID: &parentID,
+		ChildOrderID:  childID,
+		RequestKey:    "RK-EXP-PORT-1",
+		Status:        gptdomain.StatusSubmitting,
+		AttemptNo:     0,
+		Version:       0,
+		BrowserDigest: "digest-A",
+		Contact:       "buyer@example.com",
+		NextActionAt:  &lease,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := db.Create(task).Error; err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+	receipt := &gptdomain.Receipt{
+		Provider:           "epay",
+		MerchantAccount:    "merchant-001",
+		ChannelTradeNo:     "trade-4511",
+		FulfillmentOrderID: &parentID,
+		Amount:             money.FromDecimal(decimal.NewFromInt(100)),
+		Currency:           "CNY",
+		Disposition:        gptdomain.ReceiptDispositionAttributed,
+		EvidenceSource:     "callback",
+	}
+	if err := store.CreateReceipt(receipt); err != nil {
+		t.Fatalf("seed receipt: %v", err)
+	}
+
+	source := &recordingSessionSource{db: db, secret: "expired-scope-secret"}
+	merchant := &recordingReconcileMerchant{}
+	coord := &recordingSubmitCoordinator{}
+	submit := NewSubmitService(SubmitOptions{
+		Store:    store,
+		Merchant: merchant,
+		Gate:     coord,
+		Alerts:   &fakeExpiredAlerts{},
+		Sessions: source,
+		Secret:   "expired-scope-secret",
+	})
+	svc := NewReconcileService(ReconcileOptions{
+		Store:          store,
+		Submitter:      submit,
+		Coordinator:    coord,
+		Alerts:         &fakeExpiredAlerts{},
+		AuthCapability: fakeExpiredAuthCapability{ready: true},
+	})
+
+	if err := svc.Reconcile(ctx, now); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	var reloaded gptdomain.Task
+	if err := db.First(&reloaded, task.ID).Error; err != nil {
+		t.Fatalf("reload task: %v", err)
+	}
+	if reloaded.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", reloaded.Status)
+	}
+	if merchant.creates() != 0 {
+		t.Fatalf("租约过期不得重发建单, Create calls=%d", merchant.creates())
+	}
+
+	erased, reasons := source.snapshot()
+	if len(erased) != 1 || erased[0] != session.ID {
+		t.Fatalf("EraseAfterSubmit calls=%v, want [%d]", erased, session.ID)
+	}
+	if reasons[0] != gptdomain.EraseReasonManualReview {
+		t.Fatalf("erase reason=%q, want %q", reasons[0], gptdomain.EraseReasonManualReview)
+	}
+
+	var erasedRow gptdomain.Session
+	if err := db.Where("order_id = ?", parentID).First(&erasedRow).Error; err != nil {
+		t.Fatalf("reload session: %v", err)
+	}
+	if erasedRow.PayloadCiphertext != "" {
+		t.Fatalf("结局不明必须清零会话密文, payload=%q", erasedRow.PayloadCiphertext)
+	}
+	if erasedRow.EraseReason != gptdomain.EraseReasonManualReview {
+		t.Fatalf("erase_reason=%q, want %q", erasedRow.EraseReason, gptdomain.EraseReasonManualReview)
+	}
+}

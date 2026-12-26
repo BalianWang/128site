@@ -1324,7 +1324,7 @@ func TestRechargeRefundRejectsStaleDecisionAfterConflict(t *testing.T) {
 // 不被半认领。
 func TestRechargeRefundRejectsIneligibleFrozenReason(t *testing.T) {
 	ineligible := []string{
-		"submit_upstream_error",
+		"upstream_unknown",
 		"submit_attribution_mismatch",
 		"result_conflict",
 		"card_key_mismatch",
