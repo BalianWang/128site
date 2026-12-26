@@ -1125,7 +1125,9 @@ export const messages = {
         disposition: {
           attributed: '已归属',
           exception: '异常款',
+          evidenceConflict: '证据冲突待核',
         },
+        // 只读补查结论：只在本次查询/详情里回读，不构成任何核销依据。
       },
       orders: {
         title: '订单管理',
@@ -6024,6 +6026,7 @@ export const messages = {
         disposition: {
           attributed: '已歸屬',
           exception: '異常款',
+          evidenceConflict: '證據衝突待核',
         },
       },
       orders: {
@@ -10923,6 +10926,7 @@ export const messages = {
         disposition: {
           attributed: 'Attributed',
           exception: 'Exception',
+          evidenceConflict: 'Evidence conflict – pending review',
         },
       },
       orders: {

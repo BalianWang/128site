@@ -25,6 +25,13 @@ const (
 	ReceiptDispositionPendingEvidence = "pending_evidence"
 )
 
+// ReceiptAuditReasonEvidenceConflict 是"同一渠道交易号上出现过互相矛盾的证据"的持久标记
+// （缺陷 1A）：它与 disposition=pending_evidence 一起构成读取侧硬闸——行本身仍是待核行
+// （既没归属也没形成实收资格），但任何一侧的重放都不得再按单侧证据把它转正。
+// 标记落在 audit_reason 上是因为它就是"这条待核行为什么还不能裁决"的结论，
+// 与 promotedAuditReason 的因果链同一口径，无需新增列。
+const ReceiptAuditReasonEvidenceConflict = "evidence_conflict"
+
 // transitions 记录设计 §5 状态表中明确允许的下一步迁移。终态集合为空，
 // succeeded / closed 不可重开。
 var transitions = map[Status]map[Status]struct{}{

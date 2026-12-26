@@ -43,6 +43,8 @@ func (s *Store) CreateReceipt(receipt *domain.Receipt) error {
 // PromotePendingReceipt 把同号的待核证据行原子转正为已归属实收（缺陷 N09）。
 // 只有处置仍为 pending_evidence 的行才能被转正：并发下另一条路径若已把它处置成
 // 异常款/已归属，本次影响行数为 0，调用方按冲突回滚，绝不覆盖既有账务结论。
+// 已被打上"证据冲突"标记（domain.ReceiptAuditReasonEvidenceConflict）的待核行同样不成立：
+// 冲突结论只能由人工核对改写，不能被任何一侧的重放覆盖（缺陷 1A）。
 // 金额与币种属于原待核事实，转正不改写；渠道交易号即唯一索引键，同样不动。
 func (s *Store) PromotePendingReceipt(pendingID uint, receipt *domain.Receipt) (bool, error) {
 	if pendingID == 0 || receipt == nil || receipt.PaymentID == nil || receipt.OrderID == nil ||
@@ -50,7 +52,8 @@ func (s *Store) PromotePendingReceipt(pendingID uint, receipt *domain.Receipt) (
 		return false, nil
 	}
 	result := s.db.Model(&domain.Receipt{}).
-		Where("id = ? AND deleted_at IS NULL AND disposition = ?", pendingID, domain.ReceiptDispositionPendingEvidence).
+		Where("id = ? AND deleted_at IS NULL AND disposition = ? AND audit_reason NOT LIKE ?",
+			pendingID, domain.ReceiptDispositionPendingEvidence, "%"+domain.ReceiptAuditReasonEvidenceConflict+"%").
 		Updates(map[string]any{
 			"disposition":          receipt.Disposition,
 			"payment_id":           *receipt.PaymentID,
@@ -71,12 +74,14 @@ func (s *Store) PromotePendingReceipt(pendingID uint, receipt *domain.Receipt) (
 // PromotePendingReceiptToException 把同号的待核证据行原子转成异常实收行（缺陷 N09 / R01）。
 // 只改处置与归属：金额、币种、渠道交易号属于原待核事实，已在调用方逐项核对一致，不再改写；
 // 履约归属显式置空——异常款不得参与履约，也不能占用按履约单唯一的位置。
+// 带"证据冲突"标记的待核行同样不参与转异常：先由人工核实判定归属（缺陷 1A）。
 func (s *Store) PromotePendingReceiptToException(pendingID uint, receipt *domain.Receipt) (bool, error) {
 	if pendingID == 0 || receipt == nil || receipt.PaymentID == nil || receipt.OrderID == nil {
 		return false, nil
 	}
 	result := s.db.Model(&domain.Receipt{}).
-		Where("id = ? AND deleted_at IS NULL AND disposition = ?", pendingID, domain.ReceiptDispositionPendingEvidence).
+		Where("id = ? AND deleted_at IS NULL AND disposition = ? AND audit_reason NOT LIKE ?",
+			pendingID, domain.ReceiptDispositionPendingEvidence, "%"+domain.ReceiptAuditReasonEvidenceConflict+"%").
 		Updates(map[string]any{
 			"disposition":          receipt.Disposition,
 			"payment_id":           *receipt.PaymentID,
@@ -87,6 +92,30 @@ func (s *Store) PromotePendingReceiptToException(pendingID uint, receipt *domain
 			"proof_kind":           receipt.ProofKind,
 			"audit_reason":         receipt.AuditReason,
 			"updated_at":           receipt.UpdatedAt,
+		})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	return result.RowsAffected == 1, nil
+}
+
+// MarkPendingReceiptConflict 在待核证据行上落持久冲突标记（缺陷 1A）。
+// 冲突是持久裁决状态：原行的金额、币种、归属、渠道交易号都是当初的待核事实，一律不改写，
+// 只把"这条流水上出现过矛盾证据"写进 audit_reason（因果链：原待核原因 -> evidence_conflict）
+// 并留痕差异金额与脱敏来源；处置仍是 pending_evidence，转正 / 转异常的条件更新从此不再成立，
+// 于是此后任何一侧的重放都在读取时撞上硬闸，而不是重新按单侧证据裁决一遍。
+func (s *Store) MarkPendingReceiptConflict(pendingID uint, conflict *domain.Receipt) (bool, error) {
+	if pendingID == 0 || conflict == nil {
+		return false, nil
+	}
+	result := s.db.Model(&domain.Receipt{}).
+		Where("id = ? AND deleted_at IS NULL AND disposition = ? AND audit_reason NOT LIKE ?",
+			pendingID, domain.ReceiptDispositionPendingEvidence, "%"+domain.ReceiptAuditReasonEvidenceConflict+"%").
+		Updates(map[string]any{
+			"audit_reason":          conflict.AuditReason,
+			"conflict_amount":       conflict.ConflictAmount,
+			"conflict_evidence_ref": strings.TrimSpace(conflict.ConflictEvidenceRef),
+			"updated_at":            conflict.UpdatedAt,
 		})
 	if result.Error != nil {
 		return false, result.Error

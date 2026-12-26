@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   canReverseReceipt,
+  hasReceiptEvidenceConflict,
   isRechargeAdminTabVisible,
   permissionKeys,
   rechargeEntryPermissions,
@@ -72,5 +73,25 @@ describe('充值后台入口与视图裁剪（缺陷 N21：运营库存入口）
     expect(resolveRechargeAdminTab(superAdmin)).toBe('orders')
     const receiptsOnly = (key: string) => key === permissionKeys.receiptsRead || key === permissionKeys.inventoryRead
     expect(resolveRechargeAdminTab(receiptsOnly)).toBe('receipts')
+  })
+})
+
+describe('gptRecharge 证据冲突标记（缺陷 1A）', () => {
+  it('审计原因带 evidence_conflict 的待核行必须被识别为冲突待核', () => {
+    // 标记是持久裁决状态（后端落在 audit_reason 因果链里），不是一次调用的错误。
+    expect(hasReceiptEvidenceConflict({ disposition: 'pending_evidence', audit_reason: 'unexpected_trade_status -> evidence_conflict' })).toBe(true)
+    expect(hasReceiptEvidenceConflict({ disposition: 'pending_evidence', audit_reason: 'evidence_conflict' })).toBe(true)
+  })
+
+  it('普通待核 / 已归属 / 异常款不得被误标为冲突', () => {
+    expect(hasReceiptEvidenceConflict({ disposition: 'pending_evidence', audit_reason: 'unmatched' })).toBe(false)
+    expect(hasReceiptEvidenceConflict({ disposition: 'attributed', audit_reason: '' })).toBe(false)
+    expect(hasReceiptEvidenceConflict({ disposition: 'exception', audit_reason: 'ip_evidence_absent' })).toBe(false)
+    expect(hasReceiptEvidenceConflict(null)).toBe(false)
+  })
+
+  it('冲突行不给任何自动核销入口（仍按 attributed/exception 白名单判定）', () => {
+    const conflicted = { disposition: 'pending_evidence', audit_reason: 'evidence_conflict' }
+    expect(canReverseReceipt(conflicted)).toBe(false)
   })
 })

@@ -387,3 +387,120 @@ func TestReAuditRefundHistoryRecordsHandoff(t *testing.T) {
 		t.Fatalf("confirm fact lost channel refund no: %+v", facts[1])
 	}
 }
+
+// TestReviewS01StoreCASRefusesMarkedConflictRow 缺陷 1A 复审补例（F1）：读取侧硬闸与 DB 级
+// 条件更新是两道互不替代的闸，必须各自被用例独立钉住。本用例绕开 ApplyRechargeReceipt 的
+// 读取闸，直接在一条"已落证据冲突标记"的待核行上尝试转正与转异常，断言两次 CAS 都返回
+// 0 行、行不被改写、归属仍为空——仓储层任一处丢掉 audit_reason NOT LIKE 双保险时本用例必红。
+func TestReviewS01StoreCASRefusesMarkedConflictRow(t *testing.T) {
+	db := setupRechargeSchemaDB(t)
+	s := gs.New(db, "test")
+	now := time.Now().UTC()
+	rec := &gptdomain.Receipt{
+		Provider:        "epay",
+		MerchantAccount: "M1",
+		ChannelTradeNo:  "T-MARKED",
+		Amount:          money.FromDecimal(decimal.RequireFromString("100.00")),
+		Currency:        "CNY",
+		Disposition:     gptdomain.ReceiptDispositionPendingEvidence,
+		AuditReason:     "audit_ip_evidence_absent",
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if err := s.CreateReceipt(rec); err != nil {
+		t.Fatal(err)
+	}
+	conflictAmount := money.FromDecimal(decimal.RequireFromString("100.00"))
+	hit, err := s.MarkPendingReceiptConflict(rec.ID, &gptdomain.Receipt{
+		AuditReason:         "audit_ip_evidence_absent -> " + gptdomain.ReceiptAuditReasonEvidenceConflict,
+		ConflictAmount:      &conflictAmount,
+		ConflictEvidenceRef: "callback/gw:T-MARKED/" + now.Format(time.RFC3339),
+		UpdatedAt:           now,
+	})
+	if err != nil || !hit {
+		t.Fatalf("first mark must hit: hit=%v err=%v", hit, err)
+	}
+	paymentID, orderID := uint(7), uint(9)
+	ok, err := s.PromotePendingReceipt(rec.ID, &gptdomain.Receipt{
+		Disposition:        gptdomain.ReceiptDispositionAttributed,
+		PaymentID:          &paymentID,
+		OrderID:            &orderID,
+		FulfillmentOrderID: &orderID,
+		UpdatedAt:          now,
+	})
+	if err != nil || ok {
+		t.Fatalf("marked row must not be promoted to attributed: ok=%v err=%v", ok, err)
+	}
+	ok, err = s.PromotePendingReceiptToException(rec.ID, &gptdomain.Receipt{
+		Disposition: gptdomain.ReceiptDispositionException,
+		PaymentID:   &paymentID,
+		OrderID:     &orderID,
+		UpdatedAt:   now,
+	})
+	if err != nil || ok {
+		t.Fatalf("marked row must not be promoted to exception: ok=%v err=%v", ok, err)
+	}
+	var kept gptdomain.Receipt
+	if err := db.First(&kept, rec.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if kept.Disposition != gptdomain.ReceiptDispositionPendingEvidence || kept.PaymentID != nil ||
+		kept.OrderID != nil || kept.FulfillmentOrderID != nil || kept.ChannelTradeNo != "T-MARKED" ||
+		!strings.Contains(kept.AuditReason, gptdomain.ReceiptAuditReasonEvidenceConflict) {
+		t.Fatalf("marked row rewritten by a refused CAS: %+v", kept)
+	}
+}
+
+// TestReviewS01MarkConflictIsIdempotent 缺陷 1A 复审补例（F2）：同一行二次落标必须 0 行，
+// 且第一次的差异金额与来源不被后来的证据覆盖——幂等守卫若被去掉，最后到的那份矛盾证据会
+// 悄悄冲掉第一份留痕，人工复核看到的金额与来源就是错的。
+func TestReviewS01MarkConflictIsIdempotent(t *testing.T) {
+	db := setupRechargeSchemaDB(t)
+	s := gs.New(db, "test")
+	now := time.Now().UTC()
+	rec := &gptdomain.Receipt{
+		Provider:        "epay",
+		MerchantAccount: "M1",
+		ChannelTradeNo:  "T-TWICE",
+		Amount:          money.FromDecimal(decimal.RequireFromString("100.00")),
+		Currency:        "CNY",
+		Disposition:     gptdomain.ReceiptDispositionPendingEvidence,
+		AuditReason:     "audit_ip_evidence_absent",
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if err := s.CreateReceipt(rec); err != nil {
+		t.Fatal(err)
+	}
+	first := money.FromDecimal(decimal.RequireFromString("100.00"))
+	firstRef := "callback/gw:T-TWICE/" + now.Format(time.RFC3339)
+	if hit, err := s.MarkPendingReceiptConflict(rec.ID, &gptdomain.Receipt{
+		AuditReason:         "audit_ip_evidence_absent -> " + gptdomain.ReceiptAuditReasonEvidenceConflict,
+		ConflictAmount:      &first,
+		ConflictEvidenceRef: firstRef,
+		UpdatedAt:           now,
+	}); err != nil || !hit {
+		t.Fatalf("first mark must hit: hit=%v err=%v", hit, err)
+	}
+	second := money.FromDecimal(decimal.RequireFromString("90.00"))
+	hit, err := s.MarkPendingReceiptConflict(rec.ID, &gptdomain.Receipt{
+		AuditReason:         "audit_ip_evidence_absent -> " + gptdomain.ReceiptAuditReasonEvidenceConflict,
+		ConflictAmount:      &second,
+		ConflictEvidenceRef: "query/gw:T-TWICE/" + now.Add(time.Minute).Format(time.RFC3339),
+		UpdatedAt:           now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hit {
+		t.Fatal("second mark must not hit an already-marked row")
+	}
+	var kept gptdomain.Receipt
+	if err := db.First(&kept, rec.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if kept.ConflictAmount == nil || kept.ConflictAmount.String() != "100.00" ||
+		kept.ConflictEvidenceRef != firstRef {
+		t.Fatalf("second mark overwrote first evidence: amount=%v ref=%q", kept.ConflictAmount, kept.ConflictEvidenceRef)
+	}
+}

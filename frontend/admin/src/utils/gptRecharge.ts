@@ -90,8 +90,22 @@ export function isSettleEligible(status: string | undefined | null): boolean {
   return SETTLE_ELIGIBLE_STATUSES.includes(String(status || ''))
 }
 
+/** 审计原因里"证据冲突"标记（与后端 domain.ReceiptAuditReasonEvidenceConflict 同值）。 */
+export const RECEIPT_EVIDENCE_CONFLICT = 'evidence_conflict'
+
+/**
+ * 该收款行是否被持久标记为"同一交易号证据互相矛盾"（缺陷 1A）。
+ * 这类行仍是待核行（未归属、不形成实收），只能人工核实后裁决；后台只做展示，不给任何
+ * 自动核销入口——把标记摆出来是为了让人看得见，而不是让 UI 替人做判断。
+ */
+export function hasReceiptEvidenceConflict(receipt: GptReceiptLike | null | undefined): boolean {
+  if (!receipt) return false
+  return String(receipt.audit_reason || '').includes(RECEIPT_EVIDENCE_CONFLICT)
+}
+
 export interface GptReceiptLike {
   disposition?: string | null
+  audit_reason?: string | null
   refund_request_no?: string | null
   channel_refund_no?: string | null
 }

@@ -17,6 +17,7 @@ import {
   canResolveUnpaid,
   canReverseReceipt,
   isRechargeAdminTabVisible,
+  hasReceiptEvidenceConflict,
   isSettleEligible,
   permissionKeys,
   resolveRechargeAdminTab,
@@ -119,6 +120,8 @@ const handleReceiptSearch = () => fetchReceipts(1)
 
 const changeOrderPage = (page: number) => fetchOrders(page)
 const changeReceiptPage = (page: number) => fetchReceipts(page)
+
+
 
 // ── 任务详情（时间线 + 脱敏联系方式审计查看）──────────────────────────────────
 
@@ -714,6 +717,10 @@ onMounted(() => {
               <TableCell class="px-4 py-3 text-xs font-mono">{{ receipt.gateway_order_no || '-' }}</TableCell>
               <TableCell class="px-4 py-3">
                 <span class="inline-flex rounded-full border px-2 py-0.5 text-xs">{{ dispositionLabel(receipt.disposition) }}</span>
+                <span
+                  v-if="hasReceiptEvidenceConflict(receipt)"
+                  class="ml-1 inline-flex rounded-full border border-destructive/40 px-2 py-0.5 text-xs text-destructive"
+                >{{ t('admin.gptRecharge.disposition.evidenceConflict') }}</span>
               </TableCell>
               <TableCell class="px-4 py-3 font-mono text-xs">{{ formatMoney(receipt.amount, receipt.currency) }}</TableCell>
               <TableCell class="px-4 py-3 text-xs font-mono">{{ receipt.refund_request_no || '-' }}</TableCell>

@@ -3,6 +3,7 @@ package contract
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/dujiao-next/internal/modules/gptrecharge/domain"
@@ -52,6 +53,13 @@ type Store interface {
 	// 绑定原支付与父单、履约归属保持为空（异常款不参与履约），处置改为 exception。
 	// 只在原行仍是 pending_evidence 时更新，命中一行返回 true（缺陷 N09 / R01）。
 	PromotePendingReceiptToException(pendingID uint, receipt *domain.Receipt) (bool, error)
+	// MarkPendingReceiptConflict 在待核证据行上落持久冲突标记（缺陷 1A）：同一渠道交易号
+	// 出现互相矛盾的证据时，冲突事实必须在拒绝本次调用之前**落库并提交**，否则下一次重放
+	// 只看单侧证据就能推翻上一次判定并把订单推进。标记写到 audit_reason（
+	// domain.ReceiptAuditReasonEvidenceConflict，与既有原因串成因果链）并留痕差异金额与
+	// 脱敏来源；处置仍是 pending_evidence——它既没归属、也不形成实收资格，但 Promote*
+	// 的条件更新会因该标记而不再成立。条件更新要求原行仍是待核行且尚未标记，命中返回 true。
+	MarkPendingReceiptConflict(pendingID uint, conflict *domain.Receipt) (bool, error)
 	// RecordReceiptAmountConflict 在同一交易号的既有收款行上留痕最近一次矛盾观测
 	// （差异金额 + 脱敏来源），不改写原金额/币种，也不改变处置（缺陷 N10）。
 	RecordReceiptAmountConflict(receiptID uint, amount money.Amount, evidenceRef string, now time.Time) error
@@ -106,6 +114,12 @@ type Store interface {
 	// ClaimSubmit 事务内把 queued 原子领取到 submitting，固化本代次幂等键、
 	// 执行租约与不可变意图事件；版本 / 状态 / 冻结 / 在途条件不匹配返回 (false, nil)。
 	ClaimSubmit(id uint, expectedVersion uint64, attemptNo int, idempotencyKey string, leaseAt, now time.Time) (bool, error)
+	// ReleaseSubmitForExpiredGrant 撤销一次"授权已过期"的领取（缺陷 N08 / S02）：把
+	// submitting 退回 awaiting_auth，推进版本与提交代次并清空在途授权材料、幂等键与租约，
+	// 使本次领取彻底作废、下代次重新走授权。这是外呼前的最后一道闸门的反向动作：只有
+	// 本次领取（版本 / 代次 / 状态 / 未绑定 UUID / 未冻结）全部匹配才生效，命中返回 true；
+	// 不匹配说明已被并发推进（例如受理回包已落库），调用方按冲突处理，绝不撤销。
+	ReleaseSubmitForExpiredGrant(id uint, expectedVersion uint64, attemptNo int, reason string, now time.Time) (bool, error)
 	// RecordAccepted 事务内保存受理 UUID、擦除在途授权与挑战，并 submitting→processing；
 	// 版本 / 状态 / 已绑定 UUID 不匹配返回 (false, nil)。
 	RecordAccepted(id uint, expectedVersion uint64, accepted Accepted, attribution Attribution, now time.Time) (bool, error)

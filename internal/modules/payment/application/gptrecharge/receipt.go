@@ -31,6 +31,9 @@ var (
 	ErrRechargeChannelMismatch  = errors.New("gpt recharge channel mismatch")
 	ErrRechargeLookupMissing    = errors.New("gpt recharge lookup capability missing")
 	ErrRechargeUpdateFailed     = errors.New("gpt recharge persistence failed")
+	// ErrRechargeReceiptConflict 同一渠道交易号上存在互相矛盾的证据：该行已被持久标记为
+	// conflict，人工确认归属之前，回调与主动查询两侧的重放一律按此哨兵拒绝（缺陷 1A）。
+	ErrRechargeReceiptConflict = errors.New("gpt recharge receipt evidence conflict")
 	// ErrRechargeTradeStatusUnexpected 渠道回传了已完成但**不是** ZPay 契约成功值的状态
 	// （如 TRADE_FINISHED）。这类通知不能当成功入账，也不能当无效证据丢弃，只能待核。
 	ErrRechargeTradeStatusUnexpected = errors.New("gpt recharge trade status not contractual success")
@@ -99,7 +102,71 @@ func (s *Service) ApplyRechargeReceipt(ctx context.Context, evidence paymentcont
 		applied = payment
 		return nil
 	})
+	var conflict *receiptEvidenceConflict
+	if errors.As(err, &conflict) {
+		// 记账事务已回滚：冲突标记必须在**另一个事务**里提交，否则"拒绝返回时标记已提交"
+		// 这条硬要求无从成立（缺陷 1A 三次修复的共同失效点）。
+		if markErr := s.commitReceiptConflict(conflict); markErr != nil {
+			return nil, markErr
+		}
+		return nil, fmt.Errorf("%w: %w", paymentcontract.ErrRechargeEvidencePending, ErrRechargeReceiptConflict)
+	}
 	return applied, err
+}
+
+// receiptEvidenceConflict 是事务内发现"同号待核行与本次证据互相矛盾"时带出事务的信号：
+// 它携带落库所需的待核行 ID 与本次观测（差异金额 + 脱敏来源 + 时间），由
+// ApplyRechargeReceipt 在记账事务回滚之后单独提交为 conflict 处置。
+type receiptEvidenceConflict struct {
+	receiptID   uint
+	amount      decimal.Decimal
+	evidenceRef string
+	auditReason string
+	cause       error
+}
+
+func (e *receiptEvidenceConflict) Error() string {
+	return "recharge receipt evidence conflict: " + e.cause.Error()
+}
+
+func (e *receiptEvidenceConflict) Unwrap() error { return e.cause }
+
+// commitReceiptConflict 在独立事务里把待核行标记为 conflict 并提交。条件更新未命中说明
+// 并发路径已把这行处置成别的结论（例如同时被转正），此时不改写、按"重查后重试"拒绝。
+func (s *Service) commitReceiptConflict(conflict *receiptEvidenceConflict) error {
+	if conflict == nil || conflict.receiptID == 0 {
+		return ErrRechargeReceiptConflict
+	}
+	conflictAmount := money.FromDecimal(conflict.amount)
+	marked := false
+	err := s.paymentStore.WithinTransaction(func(tx paymentcontract.Transaction) error {
+		rechargePort, ok := any(tx).(gptcontract.RechargeTx)
+		if !ok {
+			return ErrRechargeTxAdapterMissing
+		}
+		hit, markErr := rechargePort.Recharge().MarkPendingReceiptConflict(conflict.receiptID, &gptdomain.Receipt{
+			AuditReason:         conflict.auditReason,
+			ConflictAmount:      &conflictAmount,
+			ConflictEvidenceRef: conflict.evidenceRef,
+			UpdatedAt:           time.Now().UTC(),
+		})
+		if markErr != nil {
+			return markErr
+		}
+		marked = hit
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !marked {
+		return ErrRechargeAttemptConflict
+	}
+	logger.Errorw("gpt_recharge_receipt_conflict_recorded",
+		"receipt_id", conflict.receiptID,
+		"evidence_ref", conflict.evidenceRef,
+	)
+	return nil
 }
 
 // recordPendingEvidence 落一条待核证据行：脱敏（只保留渠道 / 商户 / 网关单号 / 金额 /
@@ -565,6 +632,19 @@ func (s *Service) applyReceiptInTx(
 	// 只有金额与币种与本笔可信证据逐项一致才允许后续转正；不一致说明渠道对同一
 	// 交易号给了两种金额，待核行原样保留（可人工核对），本笔按待核冲突拒绝。
 	var pendingReceipt *gptdomain.Receipt
+	if existing != nil && receiptEvidenceConflictMarked(existing) {
+		// 持久冲突标记是硬闸：这行已被判过"同一交易号证据互相矛盾"，人工确认归属之前，
+		// 任何一侧的重放（回调 / 查单 / 孤儿扫描）都不得推进订单、也不得改写这行。
+		// 标记在库里，所以进程重启、换一条入口、隔天重放都逃不掉（缺陷 1A）。
+		logger.Warnw("gpt_recharge_receipt_conflict_blocked",
+			"order_no", parent.OrderNo,
+			"task_id", task.ID,
+			"receipt_id", existing.ID,
+			"trade_no", strings.TrimSpace(evidence.TradeNo),
+			"evidence_source", strings.TrimSpace(evidence.Source),
+		)
+		return nil, fmt.Errorf("%w: %w", paymentcontract.ErrRechargeEvidencePending, ErrRechargeReceiptConflict)
+	}
 	if existing != nil && existing.Disposition == gptdomain.ReceiptDispositionPendingEvidence {
 		if conflict := pendingEvidenceConflict(existing, evidence, amount, currency); conflict != nil {
 			logger.Warnw("gpt_recharge_pending_evidence_conflict",
@@ -577,7 +657,15 @@ func (s *Service) applyReceiptInTx(
 				"pending_amount", existing.Amount.String(),
 				"evidence_amount", amount.String(),
 			)
-			return nil, fmt.Errorf("%w: %w", paymentcontract.ErrRechargeEvidencePending, conflict)
+			// 冲突结论必须落库：带着待核行 ID 与本次观测冒出事务，由调用方在回滚之后
+			// 单独提交（缺陷 1A——把冲突表达成纯 error 会被记账事务一起回滚掉）。
+			return nil, &receiptEvidenceConflict{
+				receiptID:   existing.ID,
+				amount:      amount,
+				evidenceRef: receiptConflictEvidenceRef(evidence, time.Now().UTC()),
+				auditReason: conflictAuditReason(existing.AuditReason),
+				cause:       conflict,
+			}
 		}
 		pendingReceipt = existing
 	}
@@ -1023,6 +1111,38 @@ func (s *Service) recordReceiptAmountConflict(
 }
 
 // amountConflictEvidence 只保留渠道、证明类型与观测时刻，不写付款人联系方式或 IP。
+// receiptEvidenceConflictMarked 判断待核行是否已带持久冲突标记：标记在 audit_reason 的
+// 因果链里（原待核原因 -> evidence_conflict），只要出现过一次矛盾证据，这条流水就不再
+// 允许由任何单侧证据自动裁决。
+func receiptEvidenceConflictMarked(receipt *gptdomain.Receipt) bool {
+	if receipt == nil {
+		return false
+	}
+	return strings.Contains(receipt.AuditReason, gptdomain.ReceiptAuditReasonEvidenceConflict)
+}
+
+// conflictAuditReason 把"证据冲突"接在原有待核原因后面，保留完整因果链（复审 R01-O1 的
+// 同一口径）：事后复核要能看到这条行先是因什么进待核、后来又被什么判成冲突。
+func conflictAuditReason(pendingReason string) string {
+	pending := strings.TrimSpace(pendingReason)
+	switch {
+	case pending == "":
+		return gptdomain.ReceiptAuditReasonEvidenceConflict
+	case strings.Contains(pending, gptdomain.ReceiptAuditReasonEvidenceConflict):
+		return pending
+	default:
+		return pending + " -> " + gptdomain.ReceiptAuditReasonEvidenceConflict
+	}
+}
+
+// receiptConflictEvidenceRef 记录"是哪一次证据在什么时候对不上"：来源 / 证据等级 /
+// 网关单号 / 时间。脱敏口径与其它留痕一致——不写付款人联系方式，也不写上游自由文本。
+func receiptConflictEvidenceRef(evidence paymentcontract.EpayEvidence, at time.Time) string {
+	return fmt.Sprintf("%s/%s/gw:%s/%s",
+		strings.TrimSpace(evidence.Source), strings.TrimSpace(evidence.ProofKind),
+		strings.TrimSpace(evidence.GatewayOrderNo), at.Format(time.RFC3339))
+}
+
 func amountConflictEvidence(evidence paymentcontract.EpayEvidence, at time.Time) string {
 	return fmt.Sprintf("%s/%s/%s",
 		strings.TrimSpace(evidence.Source), strings.TrimSpace(evidence.ProofKind), at.Format(time.RFC3339))
