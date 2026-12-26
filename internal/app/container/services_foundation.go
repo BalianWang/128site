@@ -2,6 +2,8 @@ package container
 
 import (
 	"context"
+	"errors"
+
 	"github.com/dujiao-next/internal/authz"
 	catalogproductbootstrap "github.com/dujiao-next/internal/bootstrap/catalogproduct"
 	mailbrandwiring "github.com/dujiao-next/internal/bootstrap/mailbrand"
@@ -145,11 +147,15 @@ func (c *Container) initIdentityAndCatalogServices() {
 	c.ProductWriteService = productServices.Write
 }
 
-// Ready 仅检查整站必须依赖的主库，队列与渠道可用性由各业务入口判断。
-func (c *Container) Ready(ctx context.Context) bool {
+// DBPingContext 探测主库（读写连接）是否可用，供 /ready 的硬依赖检查使用。
+// 调用方负责给 ctx 设超时；nil 容器或尚未初始化的数据库直接返回错误。
+func (c *Container) DBPingContext(ctx context.Context) error {
 	if c == nil || gormdb.DB == nil {
-		return false
+		return errors.New("database not initialized")
 	}
 	db, err := gormdb.DB.DB()
-	return err == nil && db.PingContext(ctx) == nil
+	if err != nil {
+		return err
+	}
+	return db.PingContext(ctx)
 }

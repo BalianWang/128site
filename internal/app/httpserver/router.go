@@ -12,6 +12,7 @@ import (
 
 	"github.com/dujiao-next/internal/app/container"
 	"github.com/dujiao-next/internal/app/httpserver/middleware"
+	"github.com/dujiao-next/internal/app/probe"
 	"github.com/dujiao-next/internal/authz"
 	adminauthwiring "github.com/dujiao-next/internal/bootstrap/adminauth"
 	adminauthzwiring "github.com/dujiao-next/internal/bootstrap/adminauthz"
@@ -278,20 +279,43 @@ func SetupRouter(cfg *config.Config, c *container.Container) *gin.Engine {
 	registerPaymentCallbackRoutes(apiV1, paymentCallbackHandler, paymentWebhookHandler, paymentEpayRedirectHandler, redisClient, callbackRule)
 	registerAdminRoutes(r, apiV1, cfg, c, adminLoginHandler, admin2FAHandler, adminUser2FAHandler, adminUserHandler, adminAuthzHandler, adminFulfillmentHandler, adminOrderHandler, adminOrderRefundHandler, adminContentHandler, adminDashboardHandler, adminMemberLevelHandler, adminApiCredentialHandler, adminAuditLogHandler, adminCardSecretHandler, adminCatalogCategoryHandler, adminCatalogProductHandler, adminCatalogProductMappingHandler, adminCouponHandler, adminGiftCardHandler, adminPromotionHandler, adminNotificationHandler, adminProcurementHandler, adminResellerManagementHandler, adminResellerProfileDetailHandler, adminResellerSiteConfigHandler, adminResellerProductSettingHandler, adminResellerOperationsHandler, adminResellerFinanceHandler, adminSettingsHandler, adminWalletHandler, adminPaymentHandler, adminPaymentChannelHandler, redisClient, adminLoginRule)
 
-	// 健康检查
+	// ---- 探针：两个端点语义严格分层，不要混用 ----
+	//
+	// /health 是 liveness：只回答"进程活着、HTTP 循环在转"，不碰任何外部依赖
+	// （数据库、Redis、队列、商户接口一律不查），因此它失败才意味着进程需要重启。
+	// 调用者：容器 healthcheck、systemd。
 	r.GET("/health", func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 
+	// /ready 是 readiness：回答"现在能不能正确服务请求"，只用于摘流量与告警，
+	// 绝不作为重启判据（否则依赖抖动会变成重启风暴）。
+	// 依赖分层：主库（读写探测）是硬依赖，不可用即 503；Redis 不是硬依赖——
+	// 限流中间件在 Redis 故障时退回进程内计数继续放行（fail-open），所以 Redis
+	// 不可用仍返回 200，只在 payload 里记 degraded 并打 warn 日志。
+	// 响应兼容性：status=ready/unavailable 的语义与取值保持不变，checks/degraded
+	// 只是增量字段，部署脚本与 CI 按 status 判定即可。
+	readiness := &probe.Probe{DBPing: c.DBPingContext}
+	if redisClient != nil {
+		readiness.RedisPing = func(ctx context.Context) error { return redisClient.Ping(ctx).Err() }
+	}
 	r.GET("/ready", func(req *gin.Context) {
-		ctx, cancel := context.WithTimeout(req.Request.Context(), time.Second)
+		ctx, cancel := context.WithTimeout(req.Request.Context(), probe.Budget)
 		defer cancel()
 		req.Header("Cache-Control", "no-store")
-		if !c.Ready(ctx) {
-			req.JSON(http.StatusServiceUnavailable, gin.H{"status": "unavailable"})
+		report := readiness.Run(ctx, time.Now())
+		payload := gin.H{
+			"status":   "unavailable",
+			"checks":   report.Checks,
+			"degraded": report.Degraded,
+		}
+		if !report.Ready {
+			req.JSON(http.StatusServiceUnavailable, payload)
 			return
 		}
-		req.JSON(http.StatusOK, gin.H{"status": "ready"})
+		payload["status"] = "ready"
+		req.JSON(http.StatusOK, payload)
 	})
 
 	// 嵌入式前端资源（仅在 -tags fullstack 构建时生效）

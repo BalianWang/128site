@@ -1,6 +1,8 @@
 package middleware
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -170,6 +172,52 @@ func TestRateLimitMiddlewareFallsBackLocallyWhenRedisIsUnavailable(t *testing.T)
 	r.ServeHTTP(second, httptest.NewRequest(http.MethodGet, "/ping", nil))
 	if second.Code != http.StatusTooManyRequests {
 		t.Fatalf("second fallback request status = %d, want 429", second.Code)
+	}
+}
+
+// rejectCommandHook 让已连通的 Redis 客户端在"执行命令"阶段失败，用于模拟 LOADING、
+// 只读副本、ACL 拒绝等运行时故障（区别于连不上）。
+type rejectCommandHook struct{ err error }
+
+func (h rejectCommandHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h rejectCommandHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(context.Context, redis.Cmder) error { return h.err }
+}
+
+func (h rejectCommandHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+// TestRateLimitMiddlewareFailsOpenWhenRedisRejectsCommand 证明"Redis 在线但命令失败"
+// 同样是 fail-open：请求继续被受理，只是计数退回进程内实现，因此 Redis 不是请求
+// 服务的硬依赖（/ready 只把它记为降级依赖，不判定不就绪）。
+func TestRateLimitMiddlewareFailsOpenWhenRedisRejectsCommand(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379"})
+	client.AddHook(rejectCommandHook{err: errors.New("redis: command rejected")})
+	t.Cleanup(func() { _ = client.Close() })
+
+	r := gin.New()
+	r.Use(RateLimitMiddleware(client, RateLimitRule{
+		Prefix:        "redis-command-error-test",
+		WindowSeconds: 60,
+		MaxRequests:   1,
+	}, KeyByIP))
+	r.GET("/ping", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+
+	first := httptest.NewRecorder()
+	r.ServeHTTP(first, httptest.NewRequest(http.MethodGet, "/ping", nil))
+	if first.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200 (Redis 命令失败必须 fail-open)", first.Code)
+	}
+
+	second := httptest.NewRecorder()
+	r.ServeHTTP(second, httptest.NewRequest(http.MethodGet, "/ping", nil))
+	if second.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request status = %d, want 429（进程内兜底仍要计数）", second.Code)
 	}
 }
 

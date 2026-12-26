@@ -286,9 +286,40 @@ and enable `cors.allow_credentials`. Omit default ports (80 for HTTP, 443 for HT
 Keep recharge pages and their API on the same origin through the reverse proxy. A wildcard only works on its own with credentials
 disabled. Keep request authentication and CSRF checks enabled.
 
-Use `GET /health` for liveness and `GET /ready` for HTTP and primary database
-readiness. A 503 keeps the instance out of rotation. Check Redis, queue consumers and
-recharge availability separately. Self-update preflights the candidate before swapping.
+The two probes have deliberately different jobs — do not swap them:
+
+- `GET /health` is **liveness**: it answers only "the process is alive and the HTTP loop is
+  turning". It touches no external dependency (database, Redis, queue, merchant APIs), so it
+  is the only probe allowed to drive a restart. Container healthchecks and systemd use it.
+- `GET /ready` is **readiness**: it answers "can this instance serve requests correctly right
+  now". The primary database (read/write ping) is a hard dependency — unavailable returns
+  `503`. Redis is **not** a hard dependency: the rate limiter fails open onto in-process
+  counters when Redis is missing or erroring, so a Redis outage still returns `200` with
+  `"degraded": ["redis"]` and a throttled warn log. Only the flows that own a Redis-backed
+  gate (GPT recharge sale gate, Google OAuth redirect intent) refuse on their own; the
+  site-level request path does not. A `503` therefore means "take this
+  instance out of rotation and alert"; it must never be wired to a restart, and it is not
+  used as a reverse-proxy upstream check (pulling traffic would surface as 502).
+
+Both probes answer within a second or two — every dependency ping runs under its own
+deadline. The `/ready` body keeps `status` (`ready` / `unavailable`) for deploy scripts and CI
+and adds `checks` (per-dependency `name` / `ok` / `required` / `detail`) plus `degraded`
+incrementally. Compose healthcheck for the app container:
+
+```yaml
+    healthcheck:
+      # liveness only: must stay on /health, never /ready
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+```
+
+`start_period` must cover cold start plus database migration/bootstrap; failing probes in that
+window do not count against `retries`.
+
+Self-update preflights the candidate before swapping.
 A configuration or database initialization failure can restore the previous binary only
 when matching upgrade metadata proves migration has not begun. Once migration starts,
 inspect the database state before any manual rollback. Configuration failures exit with

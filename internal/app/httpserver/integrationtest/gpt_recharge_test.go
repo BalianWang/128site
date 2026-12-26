@@ -1582,18 +1582,56 @@ func rechargeMessage(t *testing.T, rec *httptest.ResponseRecorder) string {
 	return body.Msg
 }
 
+// TestReadinessTracksPrimaryDB 锁定探针语义分层：
+//   - /ready 以主库为硬依赖：主库不可用返回 503，并在 checks 里给出 database 明细；
+//   - /health 是 liveness：不碰任何外部依赖，主库关闭后仍必须 200；
+//   - /ready 的 status 取值（ready/unavailable）保持兼容，checks/degraded 只是增量字段。
 func TestReadinessTracksPrimaryDB(t *testing.T) {
 	c := setupRechargeContainer(t)
 	engine := httpserver.SetupRouter(c.Config, c)
-	probe := func(path string) int {
+	probe := func(path string) (int, map[string]interface{}) {
 		rec := httptest.NewRecorder()
 		engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
-		return rec.Code
+		var payload map[string]interface{}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+		return rec.Code, payload
 	}
-	require.Equal(t, http.StatusOK, probe("/ready"))
+	readinessCheck := func(t *testing.T, payload map[string]interface{}, name string) map[string]interface{} {
+		t.Helper()
+		checks, ok := payload["checks"].([]interface{})
+		require.True(t, ok, "checks 必须存在且为数组: %v", payload)
+		for _, raw := range checks {
+			check, isMap := raw.(map[string]interface{})
+			require.True(t, isMap, "checks 元素必须是对象: %v", raw)
+			if check["name"] == name {
+				return check
+			}
+		}
+		t.Fatalf("checks 缺少 %q: %v", name, checks)
+		return nil
+	}
+
+	code, payload := probe("/ready")
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, "ready", payload["status"])
+	require.Equal(t, true, readinessCheck(t, payload, "database")["ok"])
+	require.Equal(t, true, readinessCheck(t, payload, "database")["required"])
+	_, hasDegraded := payload["degraded"]
+	require.True(t, hasDegraded, "degraded 必须是稳定字段: %v", payload)
+
 	db, err := gormdb.DB.DB()
 	require.NoError(t, err)
 	require.NoError(t, db.Close())
-	require.Equal(t, http.StatusServiceUnavailable, probe("/ready"))
-	require.Equal(t, http.StatusOK, probe("/health"))
+
+	code, payload = probe("/ready")
+	require.Equal(t, http.StatusServiceUnavailable, code)
+	require.Equal(t, "unavailable", payload["status"])
+	database := readinessCheck(t, payload, "database")
+	require.Equal(t, false, database["ok"])
+	require.Equal(t, true, database["required"])
+	require.NotEmpty(t, database["detail"], "主库不可用应给出原因明细")
+
+	healthCode, healthPayload := probe("/health")
+	require.Equal(t, http.StatusOK, healthCode, "/health 不得依赖主库")
+	require.Equal(t, "ok", healthPayload["status"])
 }
