@@ -539,7 +539,11 @@ func receiptViews(receipts []*gptdomain.Receipt, summaries map[uint]OrderSummary
 		if receipt.OrderID != nil {
 			orderID := *receipt.OrderID
 			summary = summaries[orderID]
-			if task, ok := tasksByParent[orderID]; ok {
+			// 父单任务只属于"已归属正常款"。异常实收 / 待核流水没有订单归属，把它们
+			// 也挂上这条任务，后台就会把正常款的冻结原因套到独立收款行上，退款与冲正
+			// 按钮被连带禁用，运营无法处置本该单独处理的重复实收（缺陷 N15 残留）。
+			if task, ok := tasksByParent[orderID]; ok &&
+				receipt.Disposition == string(gptdomain.ReceiptDispositionAttributed) {
 				taskJSON = taskView(task, summary, now)
 			}
 		}

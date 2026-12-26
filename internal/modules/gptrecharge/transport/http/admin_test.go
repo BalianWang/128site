@@ -20,6 +20,7 @@ import (
 type fakeAdminReadStore struct {
 	task            *gptdomain.Task
 	tasks           []*gptdomain.Task
+	parentTasks     []*gptdomain.Task
 	receipts        []*gptdomain.Receipt
 	receiptsByOrder []*gptdomain.Receipt
 	taskFilter      gptcontract.TaskListFilter
@@ -45,7 +46,7 @@ func (f *fakeAdminReadStore) ListReceiptsByOrderID(uint) ([]*gptdomain.Receipt, 
 }
 
 func (f *fakeAdminReadStore) ListTasksByParentOrderIDs([]uint) ([]*gptdomain.Task, error) {
-	return nil, nil
+	return f.parentTasks, nil
 }
 
 // countingSummaryReader 统计批量快照读取次数，用于断言列表不产生 N+1。
@@ -477,5 +478,54 @@ func TestAdminQueryRoutesManualReviewToRequery(t *testing.T) {
 		if query.taskID != tc.task.ID || query.attempt != uint64(tc.task.AttemptNo) {
 			t.Fatalf("%s: routed task=%d attempt=%d", tc.name, query.taskID, query.attempt)
 		}
+	}
+}
+
+// R06 验收（第三轮复核 N15 残留）：同一父单下"正常款已冻结"时，独立异常款的收款行
+// 不能被挂上那条任务——挂上去后台就把正常款的冻结原因套到异常款身上，退款/冲正按钮
+// 一起变灰，运营再怎么点也操作不了本该独立处理的重复实收。
+func TestAdminListReceiptsScopesParentTaskToAttributedRows(t *testing.T) {
+	orderID := uint(101)
+	frozen := &gptdomain.Task{
+		ID:            9,
+		ParentOrderID: &orderID,
+		Status:        gptdomain.StatusManualReview,
+		FrozenReason:  "上游冲正冻结",
+		CreatedAt:     time.Now().UTC(),
+	}
+	store := &fakeAdminReadStore{
+		parentTasks: []*gptdomain.Task{frozen},
+		receipts: []*gptdomain.Receipt{
+			{ID: 7, OrderID: &orderID, ChannelTradeNo: "T-ATT", Disposition: gptdomain.ReceiptDispositionAttributed, Currency: "CNY"},
+			{ID: 8, OrderID: &orderID, ChannelTradeNo: "T-EXC", Disposition: gptdomain.ReceiptDispositionException, Currency: "CNY"},
+		},
+	}
+	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/receipts", nil)
+	rec := httptest.NewRecorder()
+	adminListRouter(h).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Data []struct {
+			TradeNo string         `json:"channel_trade_no"`
+			Task    map[string]any `json:"task"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	tasks := map[string]map[string]any{}
+	for _, row := range body.Data {
+		tasks[row.TradeNo] = row.Task
+	}
+	attributedTask := tasks["T-ATT"]
+	if attributedTask == nil || attributedTask["frozen_reason"] != "上游冲正冻结" {
+		t.Fatalf("attributed row task=%v, want frozen parent task", attributedTask)
+	}
+	if exceptionTask := tasks["T-EXC"]; exceptionTask != nil {
+		t.Fatalf("exception row carries parent task %v: its own disposition must decide the actions", exceptionTask)
 	}
 }

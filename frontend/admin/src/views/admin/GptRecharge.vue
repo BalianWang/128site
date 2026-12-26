@@ -44,7 +44,11 @@ const router = useRouter()
 const can = (key: string) => auth.hasPermission(key)
 
 const orderFrozen = (order: RechargeTaskItem | null | undefined) => Boolean(order?.frozen_reason)
-const receiptFrozen = (receipt: RechargeReceiptItem | null | undefined) => Boolean(receipt?.task?.frozen_reason)
+// 冻结只约束"已归属正常款"：异常实收 / 待核流水没有订单归属，后端给它们也不挂
+// 父单任务。这里再显式按本行处置判定一次，避免父单任务被误挂时把正常款的冻结原因
+// 连带套到独立收款行，让退款与冲正按钮一起变灰（缺陷 N15 残留）。
+const receiptFrozen = (receipt: RechargeReceiptItem | null | undefined) =>
+  receipt?.disposition === 'attributed' && Boolean(receipt?.task?.frozen_reason)
 
 const loadingOrders = ref(true)
 const loadingReceipts = ref(true)

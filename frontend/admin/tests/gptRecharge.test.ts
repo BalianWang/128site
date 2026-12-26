@@ -597,6 +597,68 @@ describe('gpt recharge admin page', () => {
     expect(buttonIn(rowFor('T-PEND'), 'admin.gptRecharge.actions.reversal')).toBeUndefined()
   })
 
+  // R06（第三轮复核 N15 残留）：同一父单下正常款被冻结时，独立异常款的收款行必须
+  // 按自己的处置决定可用动作。列表把父单任务挂到每一行上，后台就会把正常款的冻结
+  // 原因套到异常款，退款 / 冲正按钮一起变灰，运营无法处理本该独立处置的重复实收。
+  it('keeps an independent exception row actionable when the shared parent task is frozen', async () => {
+    granted.add(permissionKeys.refundBegin)
+    granted.add(permissionKeys.reversal)
+    const frozenParentTask = { status: 'manual_review', attempt_no: 1, frozen_reason: '上游冲正冻结' }
+    const sharedParentReceipts = [
+      {
+        id: 301,
+        order_id: 900,
+        provider: 'epay',
+        merchant_account: 'M-1',
+        channel_trade_no: 'T-FRZ-ATT',
+        gateway_order_no: 'GP-301',
+        disposition: 'attributed',
+        amount: '100.00',
+        currency: 'CNY',
+        refund_request_no: null,
+        channel_refund_no: null,
+        evidence_source: 'callback',
+        proof_kind: 'signed',
+        audit_reason: '',
+        task: frozenParentTask,
+        created_at: '2026-12-25T07:10:00Z',
+      },
+      {
+        id: 302,
+        order_id: 900,
+        provider: 'epay',
+        merchant_account: 'M-1',
+        channel_trade_no: 'T-FRZ-EXC',
+        gateway_order_no: 'GP-302',
+        disposition: 'exception',
+        amount: '50.00',
+        currency: 'CNY',
+        refund_request_no: null,
+        channel_refund_no: null,
+        evidence_source: 'callback',
+        proof_kind: 'signed',
+        audit_reason: '',
+        task: frozenParentTask,
+        created_at: '2026-12-25T07:11:00Z',
+      },
+    ]
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === '/admin/gpt-recharge/orders') {
+        return { data: { data: fixtureOrders, pagination: { page: 1, page_size: 20, total: 2, total_page: 1 } } }
+      }
+      return { data: { data: sharedParentReceipts, pagination: { page: 1, page_size: 20, total: 2, total_page: 1 } } }
+    })
+    mountPage()
+    await flush()
+    await switchToReceipts()
+
+    // 正常款自己冻结：退款入口必须仍然禁用。
+    expect(buttonIn(rowFor('T-FRZ-ATT'), 'admin.gptRecharge.actions.beginRefund')?.disabled).toBe(true)
+    // 独立异常款：不因父单任务的冻结原因被连带禁用。
+    expect(buttonIn(rowFor('T-FRZ-EXC'), 'admin.gptRecharge.actions.beginRefund')?.disabled).toBe(false)
+    expect(buttonIn(rowFor('T-FRZ-EXC'), 'admin.gptRecharge.actions.reversal')?.disabled).toBe(false)
+  })
+
   it('exposes no free amount input on the refund path (full refund only)', async () => {
     mountPage()
     await flush()
@@ -741,12 +803,13 @@ describe('gpt recharge admin page', () => {
     await nextTick()
 
     const frozenPendingRow = rowFor('T-FRZ-PEND')
-    // 冲正在本地退款在途时不给入口（退款与冲正互斥）；落账与冲正改变资金归属，冻结期间
-    // 仍必须关闭。解冻是异常款唯一出口，按收款行给入口、不随任务冻结禁用（缺陷 N15）。
+    // 冲正在本地退款在途时不给入口（退款与冲正互斥，与冻结无关）。
     expect(buttonIn(frozenPendingRow, 'admin.gptRecharge.actions.reversal')).toBeUndefined()
+    // T-FRZ-PEND 是独立异常款：父单任务的冻结原因属于那笔正常款，不属于它。按本行自身
+    // 处置（退款已在途）决定可用动作——渠道退成功后必须能落账（缺陷 N15 残留 R06）。
+    // 落账仍要填渠道凭证，所以"可点"不等于"会直接发请求"。
     const confirmBtn = buttonIn(frozenPendingRow, 'admin.gptRecharge.actions.confirmRefund')!
-    expect(confirmBtn.disabled).toBe(true)
-    confirmBtn.click()
+    expect(confirmBtn.disabled).toBe(false)
     const resolveBtn = buttonIn(frozenPendingRow, 'admin.gptRecharge.actions.resolve')!
     expect(resolveBtn.disabled).toBe(false)
     // 仍然受"先确认再填终止证据"的双重拦截，点击不会直接发请求。
