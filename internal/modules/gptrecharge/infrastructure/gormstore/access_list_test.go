@@ -560,6 +560,21 @@ func TestEraseSessionClearsCiphertextAndRecordsReason(t *testing.T) {
 	require.Equal(t, gptdomain.SessionErased, otherRow.State)
 	require.Equal(t, gptdomain.EraseReasonOrderCancelled, otherRow.EraseReason)
 	require.Equal(t, "", otherRow.PayloadCiphertext)
+
+	// 二次按订单 ID 擦除：终态 miss 幂等 no-op，返回 (false, nil)，不报错、也不改写原擦除原因。
+	againByOrder, err := store.EraseSessionByOrderID(2002, gptdomain.EraseReasonRefunded, now)
+	require.NoError(t, err)
+	require.False(t, againByOrder)
+	var still gptdomain.Session
+	require.NoError(t, db.First(&still, other.ID).Error)
+	require.Equal(t, gptdomain.SessionErased, still.State)
+	require.Equal(t, gptdomain.EraseReasonOrderCancelled, still.EraseReason, "二次 no-op 不得覆盖原擦除原因")
+	require.Equal(t, "", still.PayloadCiphertext)
+
+	// 未绑定订单 ID：miss 同样幂等返回 (false, nil)，不报错。
+	miss, err := store.EraseSessionByOrderID(9999, gptdomain.EraseReasonRefunded, now)
+	require.NoError(t, err)
+	require.False(t, miss)
 }
 
 func TestListExpiredSessionsFiltersStateAndCursor(t *testing.T) {

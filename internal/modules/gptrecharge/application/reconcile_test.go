@@ -432,6 +432,19 @@ func TestExpiredPendingOrderErasesSession(t *testing.T) {
 	if coord.alive != 1 {
 		t.Fatalf("heartbeat writes=%d, want 1", coord.alive)
 	}
+
+	// 兜底二次擦除（正常情况下 order 侧已擦，此处命中终态 no-op）：不得告警、不得覆盖原擦除原因。
+	svc.eraseBoundSession(task.ChildOrderID, gptdomain.EraseReasonRefunded)
+	if alerts.has("session_erase_failed") {
+		t.Fatalf("second erase no-op must not alert, alerts=%v", alerts.kinds)
+	}
+	var again gptdomain.Session
+	if err := db.First(&again, bound.ID).Error; err != nil {
+		t.Fatalf("reload session after second erase failed: %v", err)
+	}
+	if again.EraseReason != gptdomain.EraseReasonOrderCancelled {
+		t.Fatalf("second no-op must keep original reason=%s, got %s", gptdomain.EraseReasonOrderCancelled, again.EraseReason)
+	}
 }
 
 // TestReconcileExpiredCancelFailureDoesNotAbortRound 单项取消失败只告警：其它回收项

@@ -173,6 +173,8 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 				}
 				// 关单成功后尽力而为擦除绑定会话：密文清理是尽力而为的善后，失败只告警，
 				// 不回滚关单结果、也不中断本页扫描。会话绑定在子单上，按任务子单 ID 定位。
+				// 这是兜底钩子：正常情况下 order 侧 CancelExpiredOrder 已擦，此处二次擦除
+				// 幂等 no-op（终态 miss 不告警、不重复记事件），保留以防 order 侧未走到。
 				if task, err := s.store.GetTaskByID(item.TaskID); err != nil {
 					s.alert("session_erase_failed", nil, err)
 				} else if task != nil {

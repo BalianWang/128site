@@ -278,7 +278,9 @@ type Store interface {
 	// ExpireSession TTL 到期回收：仅 attached/consumed 可命中，清空密文、置 expired、
 	// 写 erased_at 与 erase_reason=expired；状态已并发变化返回 (false, nil)，数据库错误返回 error。
 	ExpireSession(sessionID uint, now time.Time) (bool, error)
-	// EraseSessionByOrderID 按绑定订单 ID 擦除会话凭据；语义同 EraseSession。
+	// EraseSessionByOrderID 按绑定订单 ID 擦除会话凭据：清空密文、置 erased、写 erased_at
+	// 与 erase_reason。未绑定 / 已终态（并发已擦除等）幂等返回 (false, nil)，只有数据库
+	// 错误返回 error；miss 不视为失败（与按 sessionID 的 EraseSession 语义不同）。
 	EraseSessionByOrderID(orderID uint, reason string, now time.Time) (bool, error)
 	// ListExpiredSessions 列出 attached / consumed 且已到期的会话，按主键升序、afterID 之后分页；
 	// 已擦除 / 已到期终态不在扫描集合内。

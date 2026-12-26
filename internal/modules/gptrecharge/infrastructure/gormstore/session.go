@@ -184,7 +184,10 @@ func (s *Store) ExpireSession(sessionID uint, now time.Time) (bool, error) {
 	return result.RowsAffected == 1, nil
 }
 
-// EraseSessionByOrderID 按绑定订单 ID 擦除会话凭据；语义同 EraseSession。
+// EraseSessionByOrderID 按绑定订单 ID 擦除会话凭据：清空密文、置 erased、写 erased_at
+// 与 erase_reason。未绑定 / 已终态（并发已擦除等）幂等返回 (false, nil)，不视为失败；
+// 只有数据库错误返回 error。语义与按 sessionID 的 EraseSession 不同（后者 miss 返
+// ErrSessionNotAttachable）。
 func (s *Store) EraseSessionByOrderID(orderID uint, reason string, now time.Time) (bool, error) {
 	if orderID == 0 || strings.TrimSpace(reason) == "" {
 		return false, nil
@@ -202,7 +205,8 @@ func (s *Store) EraseSessionByOrderID(orderID uint, reason string, now time.Time
 		return false, result.Error
 	}
 	if result.RowsAffected != 1 {
-		return false, gptcontract.ErrSessionNotAttachable
+		// miss / 终态：幂等 no-op，不算失败，调用方不告警。
+		return false, nil
 	}
 	return true, nil
 }
