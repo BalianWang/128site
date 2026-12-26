@@ -44,20 +44,20 @@ type Task struct {
 	Contact           string `gorm:"-" json:"-"`
 	// FrozenReason 争议/冻结原因；空字符串表示未冻结。
 	FrozenReason string `gorm:"type:varchar(255);not null;default:''" json:"frozen_reason,omitempty"`
-	// ChallengeDigest 一次性授权挑战摘要；NULL 表示无在途挑战。
+	// ChallengeDigest 历史列（旧授权链遗留，已无写入方）；新链在受理/退款/释放时清空，保留仅为兼容存量 schema。
 	ChallengeDigest *string `gorm:"type:varchar(128)" json:"-"`
-	// ChallengeExpiresAt 挑战有效期截止；NULL 表示无在途挑战。
+	// ChallengeExpiresAt 历史列（旧授权链遗留，已无写入方）；新链不再使用，保留仅为兼容存量 schema。
 	ChallengeExpiresAt *time.Time `gorm:"index" json:"-"`
-	// TargetDigest 已预览授权的目标账号摘要；确认时与挑战绑定目标复核。
+	// TargetDigest 历史列（旧授权链遗留，已无写入方）；新链在受理/退款/释放时清空，保留仅为兼容存量 schema。
 	TargetDigest *string `gorm:"type:varchar(128)" json:"-"`
-	// TargetAccountID 已预览授权的目标账号 ID；账号级比对凭据，不落完整凭据。
+	// TargetAccountID 历史列（旧授权链遗留，已无写入方）；提交侧以 NULL 判定会话形状，保留仅为兼容存量 schema。
 	TargetAccountID *string `gorm:"type:varchar(128)" json:"-"`
-	// TargetEmailCiphertext 已核验授权目标的账号邮箱 AES-256-GCM 密文；空表示未绑定目标。
-	// 充值目标只来自授权，不来自买家联系方式——联系信息仅用于找回与售后（缺陷 19）。
+	// TargetEmailCiphertext 历史列（旧授权链遗留，已无写入方）。
+	// 充值目标只来自买家提交的会话，不来自联系方式——联系信息仅用于找回与售后（缺陷 19）。
 	TargetEmailCiphertext string `gorm:"type:text;not null;default:''" json:"-"`
-	// GrantRefCiphertext 受限授权引用 AES-256-GCM 密文；空表示未绑定授权。
+	// GrantRefCiphertext 历史列（旧授权链遗留，已无写入方）；提交侧以空串判定会话形状，保留仅为兼容存量 schema。
 	GrantRefCiphertext string `gorm:"type:text;not null;default:''" json:"-"`
-	// GrantExpiresAt 上游授权有效期截止；NULL 表示无在途授权。
+	// GrantExpiresAt 历史列（旧授权链遗留，已无写入方）；新链在受理/退款/释放时清空，保留仅为兼容存量 schema。
 	GrantExpiresAt *time.Time `gorm:"index" json:"-"`
 	// Attributed* 是上游受理时的不可逆归属快照：只落类型与指纹，不含卡号/邮箱明文。
 	// 核销时必须逐项复核，任一不符即视为不可证明归属，冻结待核而不落账（缺陷 15）。
