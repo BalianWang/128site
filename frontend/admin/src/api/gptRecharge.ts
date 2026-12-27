@@ -119,6 +119,12 @@ export interface RechargeReviewPayload {
   evidence_ref?: string
 }
 
+/** 退款裁决登记：绑定目标收款行 + 财务独立核实证据引用；认领（退款）仍是独立动作。 */
+export interface RechargeRefundDecisionPayload {
+  receipt_id: number
+  evidence_ref: string
+}
+
 /** 内部卡库存只读汇总行：只有 SKU 与计数，后端不返回任何码体字段。 */
 export interface RechargeInventoryRow {
   sku_id: number
@@ -156,6 +162,9 @@ export const gptRechargeAPI = {
   queryOrder: (id: number) => api.post(`/admin/gpt-recharge/orders/${id}/query`, {}),
   reviewOrder: (id: number, body: RechargeReviewPayload) =>
     api.post(`/admin/gpt-recharge/orders/${id}/review`, body),
+  // 财务登记退款裁决：绑定目标收款行与独立核实证据；后端复核资格，冲突 / 过期返回 400。
+  refundDecision: (id: number, body: RechargeRefundDecisionPayload) =>
+    api.post(`/admin/gpt-recharge/orders/${id}/refund-decision`, body),
   beginRefund: (id: number) => api.post(`/admin/gpt-recharge/receipts/${id}/begin-refund`, {}),
   confirmRefund: (id: number, body: RechargeRefundProofPayload) =>
     api.post(`/admin/gpt-recharge/receipts/${id}/confirm-refund`, body),

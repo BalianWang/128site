@@ -6,6 +6,7 @@ import { createApp, nextTick, type App } from 'vue'
 import {
   canBeginRefund,
   canConfirmRefund,
+  canRefundDecision,
   canResolveUnpaid,
   canReverseReceipt,
   canReview,
@@ -14,6 +15,7 @@ import {
   isSettleEligible,
   permissionKeys,
   toRfc3339,
+  validateRefundDecision,
   validateRechargeProof,
   validateUnpaidResolution,
 } from '../src/utils/gptRecharge'
@@ -117,6 +119,21 @@ describe('gpt refund / reversal eligibility', () => {
     expect(canResolveUnpaid({ disposition: 'refunded', refund_request_no: 'RF-3' } as any)).toBe(false)
     expect(canResolveUnpaid({ disposition: 'reversed', refund_request_no: 'RF-4' } as any)).toBe(false)
     expect(canResolveUnpaid(null)).toBe(false)
+  })
+})
+
+describe('refund decision eligibility', () => {
+  it('shows the entry only on attributed receipts with a frozen parent task', () => {
+    expect(canRefundDecision({ disposition: 'attributed', task: { frozen_reason: 'failure_upstream' } } as any)).toBe(true)
+    expect(canRefundDecision({ disposition: 'exception', task: { frozen_reason: 'x' } } as any)).toBe(false)
+    expect(canRefundDecision({ disposition: 'attributed' } as any)).toBe(false)
+    expect(canRefundDecision(null)).toBe(false)
+  })
+
+  it('requires an independent verification reference; a plain remark cannot substitute', () => {
+    expect(validateRefundDecision({ evidence_ref: '' }).ok).toBe(false)
+    expect(validateRefundDecision({ evidence_ref: '   ' }).ok).toBe(false)
+    expect(validateRefundDecision({ evidence_ref: 'ticket-7' }).ok).toBe(true)
   })
 })
 
@@ -241,6 +258,14 @@ describe('gpt recharge admin API contract', () => {
     expect(api.post).toHaveBeenCalledWith('/admin/gpt-recharge/orders/101/review', {
       reason: '渠道已核验，落账',
       evidence_ref: 'EPAY-REF-1',
+    })
+  })
+
+  it('registers a refund decision bound to the target receipt and independent evidence', async () => {
+    await gptRechargeAPI.refundDecision(104, { receipt_id: 204, evidence_ref: 'ticket-7' })
+    expect(api.post).toHaveBeenCalledWith('/admin/gpt-recharge/orders/104/refund-decision', {
+      receipt_id: 204,
+      evidence_ref: 'ticket-7',
     })
   })
 
@@ -438,7 +463,7 @@ const fixtureReceipts = [
     evidence_source: 'callback',
     proof_kind: 'signed',
     audit_reason: '',
-    task: { status: 'manual_review', attempt_no: 1, frozen_reason: '上游风控冻结' },
+    task: { id: 104, status: 'manual_review', attempt_no: 1, frozen_reason: '上游风控冻结' },
     created_at: '2026-12-25T07:04:00Z',
   },
   {
@@ -829,6 +854,64 @@ describe('gpt recharge admin page', () => {
     expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/205/confirm-refund', expect.anything())
     expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/205/reversal', expect.anything())
     expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/205/resolve-unpaid-refund', expect.anything())
+  })
+
+  it('hides the refund decision entry without the finance permission', async () => {
+    mountPage()
+    await flush()
+    await switchToReceipts()
+    expect(buttonIn(rowFor('T-FRZ-BEGIN'), 'admin.gptRecharge.actions.refundDecision')).toBeUndefined()
+  })
+
+  it('registers a decision from the frozen attributed row without posting a refund claim', async () => {
+    granted.add(permissionKeys.refundDecision)
+    mountPage()
+    await flush()
+    await switchToReceipts()
+    buttonIn(rowFor('T-FRZ-BEGIN'), 'admin.gptRecharge.actions.refundDecision')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[role="dialog"]')).toBeTruthy())
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement
+    const submitBtn = [...dialog.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('admin.common.confirm'),
+    ) as HTMLButtonElement
+    // 独立核实证据未填前提交按钮保持禁用；普通备注不能替代证据引用。
+    expect(submitBtn.disabled).toBe(true)
+    const evidenceInput = dialog.querySelector<HTMLTextAreaElement>('#gpt-decision-evidence')!
+    evidenceInput.value = 'ticket-7'
+    evidenceInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    expect(submitBtn.disabled).toBe(false)
+    submitBtn.click()
+    await vi.waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        '/admin/gpt-recharge/orders/104/refund-decision',
+        expect.objectContaining({ receipt_id: 204, evidence_ref: 'ticket-7' }),
+      ),
+    )
+    // 裁决不是退款认领：不得自动发起 begin-refund / confirm-refund。
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/204/begin-refund', expect.anything())
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/204/confirm-refund', expect.anything())
+  })
+
+  it('shows the stale-data prompt on backend rejection without posting a refund claim', async () => {
+    granted.add(permissionKeys.refundDecision)
+    vi.mocked(api.post).mockRejectedValueOnce(new Error('recharge decision invalid'))
+    mountPage()
+    await flush()
+    await switchToReceipts()
+    buttonIn(rowFor('T-FRZ-BEGIN'), 'admin.gptRecharge.actions.refundDecision')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[role="dialog"]')).toBeTruthy())
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement
+    const evidenceInput = dialog.querySelector<HTMLTextAreaElement>('#gpt-decision-evidence')!
+    evidenceInput.value = 'ticket-7'
+    evidenceInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    const submitBtn = [...dialog.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('admin.common.confirm'),
+    ) as HTMLButtonElement
+    submitBtn.click()
+    await vi.waitFor(() => expect(dialog.textContent).toContain('admin.gptRecharge.decision.stale'))
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/204/begin-refund', expect.anything())
   })
 
   it('confirm refund declines without posting when the admin cancels the confirmation', async () => {

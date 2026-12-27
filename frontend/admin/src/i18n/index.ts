@@ -1073,6 +1073,7 @@ export const messages = {
           confirmRefund: '确认退款',
           reversal: '冲正',
           resolve: '解冻',
+          refundDecision: '裁决退款',
           confirm: '确认退款到账',
         },
         detail: {
@@ -1110,6 +1111,17 @@ export const messages = {
           reason: '复核结论（必填）',
           reasonRequired: '请填写复核结论',
           evidenceRef: '经验证的证据引用',
+        },
+        decision: {
+          title: '登记退款裁决',
+          frozenReason: '可裁决原因',
+          targetReceipt: '目标收据',
+          paidAmount: '实付金额',
+          evidenceRef: '独立核实证据引用',
+          evidencePlaceholder: '工单 / 渠道核实记录（脱敏）',
+          note: '登记后仍需独立发起退款认领；资格由后端复核，资料已变化时请重新读取。',
+          stale: '资料已变化，请重新读取后再登记。',
+          missingTask: '未找到关联任务，无法登记裁决。',
         },
         proof: {
           originalTradeNo: '原渠道交易号',
@@ -5994,6 +6006,7 @@ export const messages = {
           confirmRefund: '確認退款',
           reversal: '沖正',
           resolve: '解凍',
+          refundDecision: '裁決退款',
           confirm: '確認退款到賬',
         },
         detail: {
@@ -6031,6 +6044,17 @@ export const messages = {
           reason: '複核結論（必填）',
           reasonRequired: '請填寫複核結論',
           evidenceRef: '經驗證的證據引用',
+        },
+        decision: {
+          title: '登記退款裁決',
+          frozenReason: '可裁決原因',
+          targetReceipt: '目標收據',
+          paidAmount: '實付金額',
+          evidenceRef: '獨立核實證據引用',
+          evidencePlaceholder: '工單 / 渠道核實記錄（脫敏）',
+          note: '登記後仍需獨立發起退款認領；資格由後端複核，資料已變化時請重新讀取。',
+          stale: '資料已變化，請重新讀取後再登記。',
+          missingTask: '未找到關聯任務，無法登記裁決。',
         },
         proof: {
           originalTradeNo: '原渠道交易號',
@@ -10914,6 +10938,7 @@ export const messages = {
           confirmRefund: 'Confirm refund',
           reversal: 'Reversal',
           resolve: 'Unfreeze',
+          refundDecision: 'Refund decision',
           confirm: 'Confirm refunded',
         },
         detail: {
@@ -10951,6 +10976,17 @@ export const messages = {
           reason: 'Review conclusion (required)',
           reasonRequired: 'Please enter the review conclusion',
           evidenceRef: 'Verified evidence reference',
+        },
+        decision: {
+          title: 'Register refund decision',
+          frozenReason: 'Decision-eligible reason',
+          targetReceipt: 'Target receipt',
+          paidAmount: 'Paid amount',
+          evidenceRef: 'Independent verification reference',
+          evidencePlaceholder: 'Ticket / channel verification record (redacted)',
+          note: 'A refund claim must still be initiated separately. Eligibility is rechecked by the backend; reread if the data has changed.',
+          stale: 'Data has changed. Please reread before registering.',
+          missingTask: 'No linked task found; cannot register the decision.',
         },
         proof: {
           originalTradeNo: 'Original channel trade no.',

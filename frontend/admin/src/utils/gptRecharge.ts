@@ -31,6 +31,7 @@ export const permissionKeys = {
   sessionReveal: 'POST:/admin/gpt-recharge/orders/:id/reveal-session',
   orderQuery: 'POST:/admin/gpt-recharge/orders/:id/query',
   orderReview: 'POST:/admin/gpt-recharge/orders/:id/review',
+  refundDecision: 'POST:/admin/gpt-recharge/orders/:id/refund-decision',
   receiptsRead: 'GET:/admin/gpt-recharge/receipts',
   /** 内部卡只读库存汇总（只有计数，无码体与导出）。 */
   inventoryRead: 'GET:/admin/gpt-recharge/inventory',
@@ -123,6 +124,7 @@ export interface GptReceiptLike {
   audit_reason?: string | null
   refund_request_no?: string | null
   channel_refund_no?: string | null
+  task?: { frozen_reason?: string | null; status?: string | null } | null
 }
 
 /** 可发起退款认领：attributed/exception 且尚无在途认领。 */
@@ -182,6 +184,28 @@ export function canResolveUnpaid(receipt: GptReceiptLike | null | undefined): bo
     return false
   }
   return Boolean(receipt.refund_request_no)
+}
+
+/**
+ * 可登记退款裁决：已归属收款行且父单任务处于失败冻结（冻结原因非空）。裁决资格最终由
+ * 后端按"冻结原因 + 同尝试受控证据"复核；前端门禁只决定是否展示入口，无证 / 其它代次
+ * 证据由后端拒绝。
+ */
+export function canRefundDecision(receipt: GptReceiptLike | null | undefined): boolean {
+  if (!receipt) return false
+  if (receipt.disposition !== 'attributed') return false
+  return Boolean(receipt.task?.frozen_reason)
+}
+
+/** 退款裁决登记输入校验：财务必须附独立核实证据引用（操作人由后端从会话身份取）。 */
+export interface RefundDecisionInput {
+  evidence_ref: string
+}
+
+export function validateRefundDecision(input: RefundDecisionInput): { ok: boolean; missing: string[] } {
+  const missing: string[] = []
+  if (!String(input.evidence_ref || '').trim()) missing.push('evidence_ref')
+  return { ok: missing.length === 0, missing }
 }
 
 export interface UnpaidResolutionInput {
