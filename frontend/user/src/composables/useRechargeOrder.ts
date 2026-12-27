@@ -70,7 +70,13 @@ export interface RechargeOrderDeps {
 export function useRechargeOrder(deps: RechargeOrderDeps) {
   const { api, t, query, params } = deps
   const locale = deps.locale ?? 'zh-CN'
-  const timers = deps.timers ?? { setInterval, clearInterval }
+  // 浏览器里 setInterval/clearInterval 是 window 的方法：存进普通对象再以「对象.方法()」
+  // 调用，this 就是那个对象而不是 window，浏览器会抛 TypeError: Illegal invocation。
+  // 所以默认实现必须先把它们绑到 globalThis（测试可注入 deps.timers 覆盖）。
+  const timers = deps.timers ?? {
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+  }
   const openUrl = deps.openUrl ?? ((url: string) => window.open(url, '_blank', 'noopener'))
   const replaceUrl = deps.replaceUrl
 
@@ -157,6 +163,12 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     if (status === 404) return t('gptRecharge.notFound')
     if (status === 429) return t('gptRecharge.errors.rateLimited')
     if (err?.name === 'AbortError') return t('gptRecharge.errors.network')
+    // 没有 status/statusCode 的是纯 JS 异常（代码缺陷、浏览器拒绝调用等），
+    // 它们的 message 是英文原文（例如 "Illegal invocation"），不能直接甩给买家。
+    if (status === undefined || status === null) {
+      console.error('[recharge] unexpected error', err)
+      return t('gptRecharge.errors.generic')
+    }
     return err?.message || t('gptRecharge.errors.generic')
   }
 

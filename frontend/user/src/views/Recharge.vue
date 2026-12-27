@@ -184,6 +184,11 @@ const resolveErrorMessage = (err: any): string => {
   const status = err?.status ?? err?.statusCode
   if (status === 429) return t('gptRecharge.errors.rateLimited')
   if (err?.name === 'AbortError') return t('gptRecharge.errors.network')
+  // 纯 JS 异常（没有 status）的 message 是英文原文，不进买家视野，只留痕。
+  if (status === undefined || status === null) {
+    console.error('[recharge] unexpected error', err)
+    return t('gptRecharge.errors.generic')
+  }
   return err?.message || t('gptRecharge.errors.generic')
 }
 
