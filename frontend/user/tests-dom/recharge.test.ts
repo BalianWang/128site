@@ -323,6 +323,38 @@ describe('充值页：账号确认卡', () => {
     wrapper.unmount()
   })
 
+  it('下单遇到核验不可用（HTTP 503）：页面显示后端本地化文案，不是"网络错误"或通用兜底', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    const backendMsg = '暂时无法核验账号订阅状态，请稍后重试。'
+    hoisted.submitSession.mockResolvedValue({
+      data: {
+        data: {
+          session_ref: 'sess-1',
+          expires_at: '',
+          account: { subscription_status: 'unknown', check_status: 'unavailable', checked_at: '' },
+        },
+      },
+    })
+    // 真实传输层（src/api/client.ts）对非 2xx + JSON body 的产出：Error 带 status/statusCode 与后端 msg。
+    hoisted.createOrder.mockRejectedValue(Object.assign(new Error(backendMsg), { status: 503, statusCode: 503 }))
+
+    await wrapper.find('input[type="text"]').setValue('buyer@example.com')
+    await wrapper.find('textarea').setValue(validSession())
+    await wrapper.find('[role="checkbox"]').trigger('click')
+    await flushPromises()
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    const alerts = wrapper.findAll('[role="alert"]')
+    const shown = alerts.find((a: any) => a.text().includes(backendMsg))
+    expect(shown, '必须原样展示后端文案').toBeTruthy()
+    expect(wrapper.text()).not.toContain(zhCN.gptRecharge.errors.network)
+    expect(wrapper.text()).not.toContain(zhCN.gptRecharge.errors.generic)
+    // 会话引用仍在，买家可以点重试（不跳走、不清空联系方式）。
+    expect(wrapper.find('input[type="text"]').element.value).toBe('buyer@example.com')
+    wrapper.unmount()
+  })
+
   it('响应没有 account 对象（旧后端）：不渲染卡片、不抛异常', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const { wrapper } = await mountPage('/recharge?plan=plus')

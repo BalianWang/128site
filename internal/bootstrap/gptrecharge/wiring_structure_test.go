@@ -173,3 +173,24 @@ func TestAssemblyBlockerSeparatesSaleFromCapability(t *testing.T) {
 		require.ErrorIs(t, Assemble(rechargeContainerWithVerifier(cfg, false)), errWiringConfigMissing)
 	})
 }
+
+// TestWiringAccountGateAlwaysInjected 结构守卫：账号核验闸门必须无条件注入订单侧。
+// 核验关闭时注入的是拒售闸门（DisabledGate），而不是"不装配 = nil = 跳过核验"——
+// nil 端口在订单侧等于放行，一次误配置就会变成给在订账号重复收款。
+func TestWiringAccountGateAlwaysInjected(t *testing.T) {
+	raw, err := os.ReadFile("wiring.go")
+	require.NoError(t, err)
+	src := string(raw)
+
+	require.Contains(t, src, "gptaccountcheck.NewDisabledGate()",
+		"核验关闭时必须装配拒售闸门，而不是留 nil")
+	require.Contains(t, src, "c.OrderService.SetRechargeAccountChecker(accountGate)",
+		"闸门必须注入订单侧")
+	// 注入语句不得再被"开关打开"的分支包起来：两分支都要走到同一句注入。
+	assembleAt := strings.Index(src, "accountGate = gptaccountcheck.NewSessionGate(")
+	injectAt := strings.Index(src, "c.OrderService.SetRechargeAccountChecker(accountGate)")
+	require.GreaterOrEqual(t, assembleAt, 0)
+	require.Greater(t, injectAt, assembleAt, "注入语句必须在两分支汇合之后")
+	between := src[assembleAt:injectAt]
+	require.Contains(t, between, "} else {", "真核验与拒售闸门应是同一处 if/else 的两个分支")
+}

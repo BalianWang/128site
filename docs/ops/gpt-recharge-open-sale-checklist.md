@@ -85,7 +85,10 @@ rm -f /root/cdk-plus.txt
 - [ ] `GET /api/v1/public/products` 不含 `chatgpt-plus`、`probe-001`；
 - [ ] 空 session 提交 `POST /api/v1/gpt-recharge/sessions {"session":""}` → 400；
 - [ ] 库存 `available=1`（PLUS），`reserved=0`；
-- [ ] 观察 5 分钟日志：无 5xx、无 `40022`/`40012` 连击；熔断保持 `open=false`。
+- [ ] 观察 5 分钟日志：无 5xx、无 `40022`/`40012` 连击；熔断保持 `open=false`；
+- [ ] **账号核验在岗**：日志无 `gpt_recharge_account_probe_disabled`（该行是 error 级 = 充值单会被全拒）；
+- [ ] 用一个**仍在订阅有效期**的 session 试一次下单：必须被拒且 HTTP 状态码是 `503` 或 body `status_code=400`（按原因而定），**绝不能建单**；
+- [ ] 用一个 **free** 账号 session 试一次：应正常建单进支付（真付则按第 7 节走）。
 
 ## 7. 买家侧操作（用户自己付款，我们不代点）
 

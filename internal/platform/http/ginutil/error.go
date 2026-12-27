@@ -104,3 +104,23 @@ func RespondErrorWithMsg(c *gin.Context, code int, msg string, err error) {
 	}
 	response.Error(c, appErr.Code, appErr.Message)
 }
+
+// RespondStatusError 返回"真实 HTTP 状态码 + 统一 body 结构"的错误响应。
+//
+// 全站业务错误约定是 HTTP 200 + body 里的 status_code（见 RespondError），本函数是
+// 该约定的**唯一**破例入口，且只允许给"某个依赖整体不可用、必须让调用方与网关看到
+// 非 2xx"这一种情况用（当前唯一使用者：账号核验不可用 → 503 拒售充值单）。
+// 不要照抄它去回业务错误：那会让前端的非 2xx 处理、网关重试与监控口径全部错位。
+func RespondStatusError(c *gin.Context, httpStatus, code int, key string, err error) {
+	locale := i18n.ResolveLocale(c)
+	msg := i18n.T(locale, key)
+	appErr := response.WrapError(code, msg, err)
+	if err != nil {
+		RequestLog(c).Errorw("handler_error",
+			"code", appErr.Code,
+			"message", appErr.Message,
+			"error", err,
+		)
+	}
+	response.ErrorWithHTTPStatus(c, httpStatus, appErr.Code, appErr.Message)
+}

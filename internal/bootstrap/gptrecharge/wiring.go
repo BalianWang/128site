@@ -128,7 +128,9 @@ func Assemble(c *container.Container) error {
 	})
 
 	// 账号订阅核验：独立探测客户端 + 60s 内存缓存用例；适配器同时服务提交回执快照与
-	// 下单闸门。开关关闭时不装配：下单跳过核验（保持既有行为），提交回执不带 account 对象。
+	// 下单闸门。上游只接受 Free（无有效订阅）账号充值，所以"读不到订阅状态"绝不放行：
+	// 开关关闭时装配拒售闸门（结论恒为不可用），关掉核验等于停售充值单，而不是跳过核验。
+	var accountGate container.GptRechargeAccountGate
 	if cfg.AccountProbeEnabled() {
 		probeClient, err := gptaccountprobe.NewClient(gptaccountprobe.Config{
 			BaseURL: cfg.AccountProbeBaseURL,
@@ -138,20 +140,21 @@ func Assemble(c *container.Container) error {
 			return fmt.Errorf("%w: account probe base url", errWiringConfigMissing)
 		}
 		accountChecker := gptaccountcheck.NewService(gptaccountcheck.Options{Probe: probeClient})
-		accountGate := gptaccountcheck.NewSessionGate(sessionSvc, accountChecker)
-		c.GptRechargeAccountGate = accountGate
-		// 漏注入等于闸门静默失效（fail-open），所以装配期就报错，不留静默降级。
-		if c.OrderService == nil {
-			return fmt.Errorf("%w: order service required by account gate", errWiringConfigMissing)
-		}
-		c.OrderService.SetRechargeAccountChecker(accountGate)
+		accountGate = gptaccountcheck.NewSessionGate(sessionSvc, accountChecker)
 	} else {
-		// 关闭核验等于允许给仍在订阅有效期内的账号下单：要么是本地 / 演练环境，要么是
-		// 误配。误配必须能在日志里一眼看见，不能安静地少一层资金保护。
-		logger.Warnw("gpt_recharge_account_probe_disabled",
-			"effect", "recharge orders skip subscription check",
-			"config", "gpt_recharge.account_probe_enabled")
+		// 拒售也要喊出来：值班的人要知道"充值单全被拒"是开关造成的，不是故障。
+		logger.Errorw("gpt_recharge_account_probe_disabled",
+			"effect", "all recharge orders are rejected with error.recharge_account_check_unavailable",
+			"config", "gpt_recharge.account_probe_enabled",
+			"action", "re-enable account probe to resume sales")
+		accountGate = gptaccountcheck.NewDisabledGate()
 	}
+	c.GptRechargeAccountGate = accountGate
+	// 漏注入等于闸门静默失效（fail-open），所以装配期就报错，不留静默降级。
+	if c.OrderService == nil {
+		return fmt.Errorf("%w: order service required by account gate", errWiringConfigMissing)
+	}
+	c.OrderService.SetRechargeAccountChecker(accountGate)
 
 	// 确认即投建单、受理即投查询：两条即时通道复用同一个协调器，省掉一次分钟级空档，
 	// 短授权窗口才赶得上（缺陷 38）。
@@ -211,9 +214,9 @@ func Assemble(c *container.Container) error {
 		Sessions:   store,
 	})
 	// 订单取消 / 超时关单后尽力而为擦除绑定会话；擦除失败不阻断关单结果。
-	if c.OrderService != nil {
-		c.OrderService.SetRechargeSessionEraser(store)
-	}
+	// 这里不写 if-nil 保护：assemblyBlocker 已断言 OrderService 非空，写成条件注入只会
+	// 让"端口漏接 = 凭据永不擦除"这一类静默失效重新有机会发生。
+	c.OrderService.SetRechargeSessionEraser(store)
 
 	// 启动期非空断言：协调器 / 版本解析器 / 闸门任一缺失即拒绝装配，
 	// 禁止运行时静默 nil。心跳新鲜度由 ReadyForSale 在入口处 fail-closed 判断。

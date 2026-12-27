@@ -3,6 +3,7 @@ package gpthttp
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 
 	"github.com/dujiao-next/internal/modules/gptrecharge/application"
@@ -330,8 +331,11 @@ func (h *StorefrontHandler) mapOrderError(c *gin.Context, err error) {
 	}
 	switch {
 	case errors.Is(err, gptcontract.ErrAccountCheckUnavailable):
-		// 核验服务不可用：fail-closed 拒绝，但属预期拒绝，不带 err 记 handler_error 噪音。
-		ginutil.RespondError(c, response.CodeServiceUnavailable, "error.recharge_account_check_unavailable", nil)
+		// 核验不可用（含核验被运维关闭）：fail-closed 拒售，且回真实 HTTP 503 —— 这是全站
+		// "HTTP 200 + body status_code" 约定的唯一破例，让调用方与网关都能看出是依赖不可用。
+		// 属预期拒绝，不带 err 记 handler_error 噪音。
+		ginutil.RespondStatusError(c, http.StatusServiceUnavailable,
+			response.CodeServiceUnavailable, "error.recharge_account_check_unavailable", nil)
 		return
 	case errors.Is(err, gptcontract.ErrAccountActiveSubscription):
 		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_account_active_subscription", nil)

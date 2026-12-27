@@ -387,17 +387,19 @@ func newCheckoutRouter(orders CheckoutOrderService) *gin.Engine {
 	return router
 }
 
-// 下单闸门三个核验哨兵映射到 400/400/503；文案走 i18n，不带 err 噪音。
+// 下单闸门三个核验哨兵：已订阅 / 状态未知回 HTTP 200 + status_code 400（全站约定），
+// 核验不可用回**真实 HTTP 503**（唯一破例，让调用方与网关看出是依赖不可用），body 仍是统一结构。
 func TestCheckoutMapsAccountGateErrors(t *testing.T) {
 	cases := []struct {
 		name     string
 		err      error
+		wantHTTP int
 		wantCode int
 		wantMsg  string
 	}{
-		{"active subscription → 400", gptcontract.ErrAccountActiveSubscription, http.StatusBadRequest, "未到期"},
-		{"status unknown → 400", gptcontract.ErrAccountStatusUnknown, http.StatusBadRequest, "无法确认"},
-		{"unavailable → 503", gptcontract.ErrAccountCheckUnavailable, http.StatusServiceUnavailable, "无法核验"},
+		{"active subscription → 400", gptcontract.ErrAccountActiveSubscription, http.StatusOK, http.StatusBadRequest, "未到期"},
+		{"status unknown → 400", gptcontract.ErrAccountStatusUnknown, http.StatusOK, http.StatusBadRequest, "无法确认"},
+		{"unavailable → 真实 HTTP 503", gptcontract.ErrAccountCheckUnavailable, http.StatusServiceUnavailable, http.StatusServiceUnavailable, "无法核验"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -416,6 +418,9 @@ func TestCheckoutMapsAccountGateErrors(t *testing.T) {
 			}
 			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 				t.Fatalf("decode: %v body=%s", err, rec.Body.String())
+			}
+			if rec.Code != tc.wantHTTP {
+				t.Fatalf("HTTP status=%d, want %d (body=%s)", rec.Code, tc.wantHTTP, rec.Body.String())
 			}
 			if out.StatusCode != tc.wantCode {
 				t.Fatalf("status_code=%d body=%s, want %d", out.StatusCode, rec.Body.String(), tc.wantCode)

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
+	gptaccountcheck "github.com/dujiao-next/internal/modules/gptrecharge/application/accountcheck"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 )
@@ -78,6 +80,8 @@ func TestRechargeOrderGateRejectsWithoutSideEffects(t *testing.T) {
 }
 
 // 未装配闸门（nil）时保持既有行为：不拦截下单。
+// nil 只可能出现在测试夹具里：生产装配由 bootstrap 保证一定注入闸门（核验关闭时注入拒售闸门），
+// 见 internal/app/httpserver/integrationtest 的账号闸门装配用例与 bootstrap 的结构守卫。
 func TestRechargeOrderGateNilSkipsCheck(t *testing.T) {
 	f := setupWBRechargeFixture(t, "account-gate-nil")
 	f.addCard(t, "PLUS", "fp-gate-nil")
@@ -93,4 +97,39 @@ func TestRechargeOrderGateNilSkipsCheck(t *testing.T) {
 		t.Fatalf("orders=%d, want parent+child 2", n)
 	}
 	_ = order
+}
+
+// 核验被运维关闭（account_probe_enabled=false）时装配的是拒售闸门：下单必须被拒，
+// 且与"探测失败"完全同一条路径——不建父子单、不占卡、不落任务、不消耗 CDK。
+// 用真实 DisabledGate 而不是替身，防止"关开关 = 跳过核验"的语义被静默改回来。
+func TestRechargeOrderGateDisabledProbeRejects(t *testing.T) {
+	f := setupWBRechargeFixture(t, "account-gate-disabled")
+	const fingerprint = "fp-gate-disabled"
+	f.addCard(t, "PLUS", fingerprint)
+	const sessionRef = "t-ref-gate-disabled"
+	f.seedSession(t, sessionRef, "browser-gate-1", time.Now().Add(gptdomain.SessionTTL))
+
+	f.svc.SetRechargeAccountChecker(gptaccountcheck.NewDisabledGate())
+
+	_, err := f.svc.CreateRechargeOrder(f.checkout("PLUS", "req-gate-disabled", "buyer@example.com", "browser-gate-1", sessionRef))
+	if !errors.Is(err, gptcontract.ErrAccountCheckUnavailable) {
+		t.Fatalf("err = %v, want ErrAccountCheckUnavailable", err)
+	}
+	if n := f.countOrders(t); n != 0 {
+		t.Fatalf("拒售路径不得建单, orders=%d", n)
+	}
+	if n := f.countTasks(t); n != 0 {
+		t.Fatalf("拒售路径不得落任务, tasks=%d", n)
+	}
+	if cards := f.reservedCards(t); len(cards) != 0 {
+		t.Fatalf("拒售路径不得占卡, reserved=%d", len(cards))
+	}
+	// 卡必须仍是可售状态（未被消耗、未被预留），否则停售期间会白白烧掉库存。
+	var card cardsecretdomain.Secret
+	if err := f.db.Where("fingerprint = ?", fingerprint).First(&card).Error; err != nil {
+		t.Fatalf("load card failed: %v", err)
+	}
+	if card.Status != cardsecretdomain.StatusAvailable {
+		t.Fatalf("拒售路径不得消耗卡密, status=%s", card.Status)
+	}
 }

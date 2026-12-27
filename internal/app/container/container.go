@@ -90,6 +90,13 @@ import (
 )
 
 // Container 声明应用运行期共享的依赖表面；具体构造过程按职责拆分在同包装配文件中。
+// GptRechargeAccountGate 是账号核验闸门的两条消费侧能力：下单拦截 + 提交回执快照。
+// 真实核验（SessionGate）与核验关闭时的拒售闸门（DisabledGate）都满足它。
+type GptRechargeAccountGate interface {
+	gptcontract.SessionAccountChecker
+	gptcontract.SessionAccountSnapshotter
+}
+
 type Container struct {
 	Config      *config.Config
 	QueueClient *queue.Client
@@ -180,7 +187,7 @@ type Container struct {
 	GptRechargeReconcile          *gptapplication.ReconcileService
 	GptRechargeBreaker            *gptapplication.Breaker
 	GptRechargeSaleSwitch         *gptapplication.SaleSwitch
-	GptRechargeAccountGate        gptcontract.SessionAccountSnapshotter
+	GptRechargeAccountGate        GptRechargeAccountGate
 	GptRechargeRefund             *orderrefund.RechargeRefundService
 	CardSecretService             *cardsecretapp.Service
 	GiftCardService               *giftcardapp.Service
