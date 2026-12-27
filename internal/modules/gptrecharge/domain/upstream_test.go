@@ -20,12 +20,18 @@ func TestClassifyUpstreamFailureTable(t *testing.T) {
 		{400, 40012, FailureUpstream, DisposeManualReview, CardHold},
 		{409, 40902, FailureCardUnusable, DisposeManualReview, CardIsolate},
 		{409, 40903, FailureCardUnusable, DisposeManualReview, CardIsolate},
-		{409, 40904, FailureProtocol, DisposeManualReview, CardHold},
+		// 40904 同键不同请求：原请求是否受理不明，归未决，不进协议明确拒绝类。
+		{409, 40904, FailureUnknown, DisposeManualReview, CardHold},
+		// 42200 参数不合法：明确参数拒绝，仍走协议类。
 		{422, 42200, FailureProtocol, DisposeManualReview, CardHold},
+		// 5xx 优先级高于正文业务码：5xx 携带业务拒绝码仍按未决冻结。
+		{503, 40020, FailureUnknown, DisposeManualReview, CardHold},
+		{500, 42200, FailureUnknown, DisposeManualReview, CardHold},
 		{429, 42902, FailureUnknown, DisposeManualReview, CardHold}, // 未知→冻结人工（T13）
 		{503, 50300, FailureUnknown, DisposeManualReview, CardHold},
 		{500, 50001, FailureUnknown, DisposeManualReview, CardHold},
-		{0, 0, FailureUnknown, DisposeManualReview, CardHold}, // 超时/无响应
+		{0, 40904, FailureUnknown, DisposeManualReview, CardHold}, // 无响应/无码 → 未决
+		{0, 0, FailureUnknown, DisposeManualReview, CardHold},     // 超时/无响应
 	}
 	for _, c := range cases {
 		class := ClassifyUpstreamFailure(c.status, c.code)

@@ -465,8 +465,11 @@ func (s *PollService) dispatchPendingVerification(ctx context.Context, task *gpt
 
 // dispatchFailed 上游明确失败：落证据转人工；卡按失败分类处置——仅卡不可用类隔离，
 // 其余保持预占。不自动退款、不自动换卡；退款只能由财务 BeginRefund 裁决后发起。
+//
+// 查询回执没有受控 HTTP 状态与业务码字段，failure_reason 只是自由文本；其中的数字
+// 不参与分类（B03），一律按未决冻结。可恢复 / 可裁决类别只能来自提交回执的受控证据。
 func (s *PollService) dispatchFailed(ctx context.Context, task *gptdomain.Task, result gptcontract.Result, now time.Time) error {
-	class := gptdomain.ClassifyUpstreamFailure(0, upstreamFailureCode(result.FailureReason))
+	class := gptdomain.ClassifyUpstreamFailure(0, 0)
 	if class.CardRule() == gptdomain.CardIsolate {
 		s.isolateReservedCard(task)
 	}
@@ -494,34 +497,6 @@ func failedReviewFacts(class gptdomain.FailureClass, result gptcontract.Result) 
 		reason = "upstream_failed:" + token
 	}
 	return
-}
-
-// upstreamFailureCode 从失败原因文本中提取上游业务码；无法解析返回 0（归入 unknown，保持预占）。
-// 失败原因可能是纯码（"40902"）或带前缀（"code=40902"），只提取首个数字段，不回显原文。
-func upstreamFailureCode(reason string) int {
-	reason = strings.TrimSpace(reason)
-	if code, err := strconv.Atoi(reason); err == nil {
-		return code
-	}
-	start := -1
-	for i := 0; i < len(reason); i++ {
-		if reason[i] >= '0' && reason[i] <= '9' {
-			if start < 0 {
-				start = i
-			}
-		} else if start >= 0 {
-			break
-		}
-	}
-	if start < 0 {
-		return 0
-	}
-	end := start
-	for end < len(reason) && reason[end] >= '0' && reason[end] <= '9' {
-		end++
-	}
-	code, _ := strconv.Atoi(reason[start:end])
-	return code
 }
 
 // isolateReservedCard 把本子单预留卡标记为风险隔离；端口缺失、无卡或卡已不持有本子单时

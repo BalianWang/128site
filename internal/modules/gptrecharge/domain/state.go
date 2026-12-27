@@ -1,5 +1,7 @@
 package domain
 
+import "strings"
+
 // Status 是充值任务的核心状态。字符串原值与设计 §5 状态表逐字对应。
 type Status string
 
@@ -31,6 +33,37 @@ const (
 // 标记落在 audit_reason 上是因为它就是"这条待核行为什么还不能裁决"的结论，
 // 与 promotedAuditReason 的因果链同一口径，无需新增列。
 const ReceiptAuditReasonEvidenceConflict = "evidence_conflict"
+
+// 冻结事件经办人标签：渠道事实冻结（收款行冲突 / 外部冲正）与 worker 自查事件区分，
+// 供裁决登记与认领时独立识别"未解决的冲突 / 冲正事实"。
+const (
+	// FreezeOperatorPayment 同一流水实收事实互相矛盾（收款行冲突）冻结。
+	FreezeOperatorPayment = "payment"
+	// FreezeOperatorReversal 渠道外部全额 / 部分冲正冻结。
+	FreezeOperatorReversal = "reversal"
+)
+
+// ReceiptBlockedForRefundDecision 复核收款行是否存在未解决的实收冲突 / 冲正事实：
+// 非 attributed 处置、已登记冲正、留有矛盾观测金额或证据冲突标记的行，不得作为
+// 退款裁决对象。裁决登记与认领两处锁内复核共用这一口径。
+func ReceiptBlockedForRefundDecision(r *Receipt) bool {
+	if r == nil {
+		return true
+	}
+	if r.Disposition != ReceiptDispositionAttributed {
+		return true
+	}
+	if r.ReversalAmount != nil {
+		return true
+	}
+	if r.ConflictAmount != nil {
+		return true
+	}
+	if strings.Contains(r.AuditReason, ReceiptAuditReasonEvidenceConflict) {
+		return true
+	}
+	return false
+}
 
 // transitions 记录设计 §5 状态表中明确允许的下一步迁移。终态集合为空，
 // succeeded / closed 不可重开。

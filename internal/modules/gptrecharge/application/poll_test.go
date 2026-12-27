@@ -1139,25 +1139,20 @@ func TestRecordRefundDecisionAcceptsEligibleReason(t *testing.T) {
 	}
 }
 
-// TestQueryFailureFreezeReasonAlignsRefundWhitelist 查询侧失败冻结原因必须与提交侧同一命名空间：
-// 可裁决类别逐字落 failure_<class> 以命中退款白名单；不可裁决类别保持 upstream_failed:*，
-// 裁决登记被拒。三条路径都走真实任务 / 收款行事务。
+// TestQueryFailureFreezeReasonAlignsRefundWhitelist B03：查询回执的自由文本失败说明不参与
+// 分类，任意数字（含业务拒绝 / 卡不可用 / 协议 / 会话过期码）都只能落 upstream_failed:*，
+// 保持卡预占，且裁决登记被拒。三条路径都走真实任务 / 收款行事务。
 func TestQueryFailureFreezeReasonAlignsRefundWhitelist(t *testing.T) {
 	cases := []struct {
-		name             string
-		failureReason    string
-		wantFrozen       string
-		isolate          bool
-		decisionAccepted bool
-		wantUpstream     bool
+		name          string
+		failureReason string
 	}{
-		{name: "business_rejected", failureReason: "40020", wantFrozen: "failure_business_rejected", isolate: false, decisionAccepted: true},
-		{name: "card_unusable", failureReason: "40902", wantFrozen: "failure_card_unusable", isolate: true, decisionAccepted: true},
-		{name: "protocol", failureReason: "40904", wantFrozen: "failure_protocol", isolate: false, decisionAccepted: true},
-		// 会话过期类查询失败：落受控 failure_session_expired（与提交侧同串，可被补交恢复），
-		// 但不进退款裁决白名单——RecordRefundDecision 仍被拒。
-		{name: "session_expired", failureReason: "40005", wantFrozen: "failure_session_expired", isolate: false, decisionAccepted: false, wantUpstream: false},
-		{name: "unknown_keeps_upstream_failed", failureReason: "42902", wantFrozen: "", isolate: false, decisionAccepted: false, wantUpstream: true},
+		{name: "business_rejected", failureReason: "40020"},
+		{name: "card_unusable", failureReason: "40902"},
+		{name: "idempotency_conflict", failureReason: "40904"},
+		{name: "protocol", failureReason: "42200"},
+		{name: "session_expired", failureReason: "40005"},
+		{name: "unknown", failureReason: "42902"},
 	}
 
 	for _, tc := range cases {
@@ -1206,37 +1201,26 @@ func TestQueryFailureFreezeReasonAlignsRefundWhitelist(t *testing.T) {
 			if got.Status != gptdomain.StatusManualReview {
 				t.Fatalf("status = %q, want manual_review", got.Status)
 			}
-			if tc.wantUpstream {
-				if !strings.HasPrefix(got.FrozenReason, "upstream_failed:") {
-					t.Fatalf("frozen reason = %q, want upstream_failed:*", got.FrozenReason)
-				}
-			} else if got.FrozenReason != tc.wantFrozen {
-				t.Fatalf("frozen reason = %q, want %q", got.FrozenReason, tc.wantFrozen)
+			if !strings.HasPrefix(got.FrozenReason, "upstream_failed:") {
+				t.Fatalf("frozen reason = %q, want upstream_failed:*", got.FrozenReason)
 			}
-			if tc.isolate != cards.isolatedFor(childID, 21) {
-				t.Fatalf("isolate record = %v, want %v", cards.isolated, tc.isolate)
+			if gptdomain.RefundDecisionEligibleReason(got.FrozenReason) {
+				t.Fatalf("free-text failure must not be refund-eligible: %q", got.FrozenReason)
+			}
+			if cards.isolatedFor(childID, 21) {
+				t.Fatal("free-text failure must keep card hold")
 			}
 
 			err := svc.RecordRefundDecision(task.ID, receipt.ID, "ev-decision", "admin:7")
-			if tc.decisionAccepted {
-				if err != nil {
-					t.Fatalf("eligible decision must be accepted: %v", err)
-				}
-				var verdict gptdomain.Event
-				if err := db.Where("task_id = ? AND event = ?", task.ID, "refund_decision").First(&verdict).Error; err != nil {
-					t.Fatalf("verdict event missing: %v", err)
-				}
-			} else {
-				if !errors.Is(err, gptapplication.ErrDecisionInvalid) {
-					t.Fatalf("ineligible decision err = %v, want ErrDecisionInvalid", err)
-				}
-				var decisions int64
-				if err := db.Model(&gptdomain.Event{}).Where("task_id = ? AND event = ?", task.ID, "refund_decision").Count(&decisions).Error; err != nil {
-					t.Fatalf("count decisions: %v", err)
-				}
-				if decisions != 0 {
-					t.Fatal("ineligible decision must not write verdict event")
-				}
+			if !errors.Is(err, gptapplication.ErrDecisionInvalid) {
+				t.Fatalf("ineligible decision err = %v, want ErrDecisionInvalid", err)
+			}
+			var decisions int64
+			if err := db.Model(&gptdomain.Event{}).Where("task_id = ? AND event = ?", task.ID, "refund_decision").Count(&decisions).Error; err != nil {
+				t.Fatalf("count decisions: %v", err)
+			}
+			if decisions != 0 {
+				t.Fatal("ineligible decision must not write verdict event")
 			}
 		})
 	}
@@ -1429,17 +1413,18 @@ func TestSuccessWithoutPaymentConfirmedGoesManual(t *testing.T) {
 	}
 }
 
-// TestQueryFailedGoesManualNotRefund 上游明确失败：转人工且不产生退款行 / 裁决事件；卡仅在
-// 卡不可用类隔离，其余保持预占。可裁决类冻结原因逐字落在 failure_<class>，与提交侧同串。
+// TestQueryFailedGoesManualNotRefund 上游失败回执：转人工且不产生退款行 / 裁决事件，卡保持
+// 预占。B03：查询回执只有自由文本 failure_reason，其中数字不参与分类，一律按未决冻结；
+// 可裁决类别只能来自提交回执的受控 HTTP 状态与业务码。
 func TestQueryFailedGoesManualNotRefund(t *testing.T) {
-	t.Run("card_unusable_isolated", func(t *testing.T) {
+	for _, failureReason := range []string{"40902", "40020", "40904", "code=42200 correlation=c-1"} {
 		db := setupPollDB(t)
 		task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
 		cards := &fakePollCards{card: gptcontract.ReservedCard{CardID: 12, SKUID: 7, CardKey: "PLUS-CDK-1"}}
 		merchant := &fakePollMerchant{results: []gptcontract.Result{{
 			UpstreamUUID:  "UP-A",
 			Status:        gptcontract.MerchantStatusFailed,
-			FailureReason: "40902",
+			FailureReason: failureReason,
 		}}}
 		svc := newPollService(db, merchant, cards)
 
@@ -1448,43 +1433,19 @@ func TestQueryFailedGoesManualNotRefund(t *testing.T) {
 		}
 		got := reloadPollTask(t, db, task.ID)
 		if got.Status != gptdomain.StatusManualReview {
-			t.Fatalf("status = %q, want manual_review", got.Status)
+			t.Fatalf("failure_reason=%q status=%s, want manual_review", failureReason, got.Status)
 		}
-		if got.FrozenReason != "failure_card_unusable" {
-			t.Fatalf("frozen reason = %q, want failure_card_unusable", got.FrozenReason)
+		if !strings.HasPrefix(got.FrozenReason, "upstream_failed:") {
+			t.Fatalf("failure_reason=%q frozen_reason=%q, want upstream_failed:*", failureReason, got.FrozenReason)
 		}
-		if !cards.isolatedFor(task.ChildOrderID, 12) {
-			t.Fatal("card unusable must isolate reserved card")
-		}
-		assertNoRefundLedgerEntry(t, db, task.ID)
-	})
-
-	t.Run("business_rejected_keeps_hold", func(t *testing.T) {
-		db := setupPollDB(t)
-		task := seedPollTask(t, db, gptdomain.StatusProcessing, "UP-A")
-		cards := &fakePollCards{card: gptcontract.ReservedCard{CardID: 13, SKUID: 7, CardKey: "PLUS-CDK-1"}}
-		merchant := &fakePollMerchant{results: []gptcontract.Result{{
-			UpstreamUUID:  "UP-A",
-			Status:        gptcontract.MerchantStatusFailed,
-			FailureReason: "40020",
-		}}}
-		svc := newPollService(db, merchant, cards)
-
-		if err := svc.Poll(context.Background(), task.ID, 0); err != nil {
-			t.Fatalf("poll returned error: %v", err)
-		}
-		got := reloadPollTask(t, db, task.ID)
-		if got.Status != gptdomain.StatusManualReview {
-			t.Fatalf("status = %q, want manual_review", got.Status)
-		}
-		if got.FrozenReason != "failure_business_rejected" {
-			t.Fatalf("frozen reason = %q, want failure_business_rejected", got.FrozenReason)
+		if gptdomain.RefundDecisionEligibleReason(got.FrozenReason) {
+			t.Fatalf("free-text failure must not be refund-eligible: %q", got.FrozenReason)
 		}
 		if len(cards.isolated) != 0 {
-			t.Fatal("business rejected must keep reserved hold, no isolate")
+			t.Fatalf("free-text failure must keep reserved hold, isolated=%d", len(cards.isolated))
 		}
 		assertNoRefundLedgerEntry(t, db, task.ID)
-	})
+	}
 }
 
 // assertNoRefundLedgerEntry 断言失败结局没有新增实收行、交付记录或退款裁决事件。

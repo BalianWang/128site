@@ -13,7 +13,7 @@ const (
 	FailureBusinessRejected FailureClass = "business_rejected"
 	// FailureCardUnusable 预留卡已被使用 / 停用或被上游判为不可用。
 	FailureCardUnusable FailureClass = "card_unusable"
-	// FailureProtocol 线协议层错误（幂等冲突、参数非法），本地无消耗证据。
+	// FailureProtocol 请求参数类型 / 必填 / 格式不合法（42200）：明确参数拒绝，本地无消耗证据。
 	FailureProtocol FailureClass = "protocol"
 	// FailureThrottled 上游限流；本期归入未知处置，保留常量供后续细分。
 	FailureThrottled FailureClass = "throttled"
@@ -60,12 +60,19 @@ var upstreamCodes = map[int]struct{}{40022: {}, 40012: {}}
 // cardUnusableCodes 卡已用 / 不可用码。
 var cardUnusableCodes = map[int]struct{}{40902: {}, 40903: {}}
 
-// protocolCodes 协议层错误码。
-var protocolCodes = map[int]struct{}{40904: {}, 42200: {}}
+// protocolCodes 明确参数拒绝码（42200：字段类型 / 必填 / 格式无效）。
+// 40904（同幂等键不同请求）不属此类：原请求是否受理无法证明，归未决。
+var protocolCodes = map[int]struct{}{42200: {}}
 
 // ClassifyUpstreamFailure 按 HTTP 状态与上游业务码分类失败。未识别码一律归 unknown，
 // 不得按 4xx 字面推断为可重试或可释放。
+//
+// 传输可信度优先：无响应（0）或 5xx 时正文业务码不可信，结果一律按未决冻结；
+// 状态与业务码矛盾的组合同样归未决。4xx 才信任正文中的受控业务码。
 func ClassifyUpstreamFailure(httpStatus, code int) FailureClass {
+	if httpStatus == 0 || httpStatus >= 500 {
+		return FailureUnknown
+	}
 	switch {
 	case containsCode(sessionExpiredCodes, code):
 		return FailureSessionExpired

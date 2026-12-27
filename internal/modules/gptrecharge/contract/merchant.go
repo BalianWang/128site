@@ -71,15 +71,24 @@ type MerchantFailure struct {
 	Correlation string // 上游关联号（已按字符白名单与长度约束）
 }
 
-// Error 只输出安全字段：类别、标签、数值码、关联号。
+// Error 只输出安全字段：类别、标签、HTTP 状态、数值码、关联号。HTTP 状态与业务码一并
+// 留存，供人工复核追溯原始证据；超时 / 无响应时状态为 0，不输出。
 func (f *MerchantFailure) Error() string {
 	if f == nil {
 		return ErrMerchantProtocol.Error()
 	}
-	if f.Correlation != "" {
-		return fmt.Sprintf("%s: %s code=%d correlation=%s", f.Kind.Error(), f.Reason, f.Code, f.Correlation)
+	var b strings.Builder
+	b.WriteString(f.Kind.Error())
+	b.WriteString(": ")
+	b.WriteString(f.Reason)
+	if f.HTTPStatus != 0 {
+		fmt.Fprintf(&b, " status=%d", f.HTTPStatus)
 	}
-	return fmt.Sprintf("%s: %s code=%d", f.Kind.Error(), f.Reason, f.Code)
+	fmt.Fprintf(&b, " code=%d", f.Code)
+	if f.Correlation != "" {
+		fmt.Fprintf(&b, " correlation=%s", f.Correlation)
+	}
+	return b.String()
 }
 
 // Unwrap 让 errors.Is(err, ErrMerchantRejected/ErrMerchantProtocol) 继续成立。

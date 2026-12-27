@@ -191,6 +191,10 @@ type Store interface {
 	// 原因 / 收款行后 manual_review → refund_pending，清除本次失败冻结（审计事件保留），
 	// 版本 +1；条件不命中返回 (false, nil)。
 	ClaimRefundAfterDecision(task *domain.Task, receiptID uint, operator string, now time.Time) (bool, error)
+	// RestoreManualReviewAfterUnpaid 已外发任务被证实未打款后退回人工复核：按审计恢复的
+	// 失败类别重新冻结并推进版本，旧裁决随之失效；CAS 绑定 refund_pending + 当前版本 /
+	// 代次，条件不命中返回 (false, nil)。未恢复出失败类别时由调用方传入阻断用冻结原因。
+	RestoreManualReviewAfterUnpaid(task *domain.Task, frozenReason, operator string, now time.Time) (bool, error)
 
 	// GetTaskByID 按主键查询任务；不存在返回 (nil, nil)。
 	GetTaskByID(id uint) (*domain.Task, error)

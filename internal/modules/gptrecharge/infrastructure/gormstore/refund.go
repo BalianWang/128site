@@ -379,8 +379,9 @@ func parseDecisionDedupKey(key string) (receiptID uint, version uint64, attemptN
 	return uint(id), version, attemptNo, true
 }
 
-// RecordRefundDecision 同事务登记可退款裁决事件；终态任务、非失败冻结或收款行不匹配
-// 一律不登记。裁决不改动任务状态、版本、代次与其他冻结。
+// RecordRefundDecision 同事务登记可退款裁决事件；终态任务、快照过期、非失败冻结、
+// 收款行不匹配 / 存在未解决冲突或冲正事实时一律不登记。裁决不改动任务状态、版本、
+// 代次与其他冻结。预期版本条件不命中即拒绝，不用重读版本覆盖经办人看到的快照版本。
 func (s *Store) RecordRefundDecision(task *gptdomain.Task, receiptID uint, evidenceRef, operator string, now time.Time) (bool, error) {
 	if task == nil || task.ID == 0 || receiptID == 0 {
 		return false, nil
@@ -393,14 +394,39 @@ func (s *Store) RecordRefundDecision(task *gptdomain.Task, receiptID uint, evide
 	recorded := false
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		var current gptdomain.Task
-		if err := tx.Where("deleted_at IS NULL").First(&current, task.ID).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("deleted_at IS NULL").First(&current, task.ID).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return nil
 			}
 			return err
 		}
+		// 预期版本 / 代次条件：调用方快照已被并发推进即拒绝登记。
+		if current.Version != task.Version || current.AttemptNo != task.AttemptNo {
+			return nil
+		}
 		if gptdomain.IsTerminalReview(current.Status) ||
 			!gptdomain.RefundDecisionEligibleReason(current.FrozenReason) {
+			return nil
+		}
+		// 收款行归属与未解决冲突 / 冲正事实锁内复核：首因白名单通过不代表裁决可受理，
+		// 收据行上的矛盾观测、冲正金额或证据冲突标记独立阻断。
+		var receipt gptdomain.Receipt
+		rerr := tx.Where("id = ? AND deleted_at IS NULL", receiptID).First(&receipt).Error
+		if errors.Is(rerr, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if rerr != nil {
+			return rerr
+		}
+		if gptdomain.ReceiptBlockedForRefundDecision(&receipt) {
+			return nil
+		}
+		blocked, err := hasChannelFreezeEvent(tx, current.ID)
+		if err != nil {
+			return err
+		}
+		if blocked {
 			return nil
 		}
 		event := gptdomain.Event{
@@ -424,6 +450,22 @@ func (s *Store) RecordRefundDecision(task *gptdomain.Task, receiptID uint, evide
 		return false, err
 	}
 	return recorded, nil
+}
+
+// hasChannelFreezeEvent 是否存在渠道事实冻结（收款行冲突 / 外部冲正）事件。FreezeTask
+// 保留首因用于审计，后续冲突只补空原因，未解决的冲突 / 冲正事实只能从冻结事件识别。
+func hasChannelFreezeEvent(tx *gorm.DB, taskID uint) (bool, error) {
+	var count int64
+	err := tx.Model(&gptdomain.Event{}).
+		Where("task_id = ? AND operator IN ?", taskID, []string{
+			gptdomain.FreezeOperatorPayment,
+			gptdomain.FreezeOperatorReversal,
+		}).
+		Count(&count).Error
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 // LatestRefundDecision 读取任务最近一条裁决；没有或格式损坏时返回 (nil, nil)。
@@ -456,8 +498,9 @@ func (s *Store) LatestRefundDecision(taskID uint) (*gptcontract.RefundDecision, 
 	}, nil
 }
 
-// ClaimRefundAfterDecision 已裁决失败冻结的专用 CAS：只认版本 / 代次 / 原状态 / 冻结
-// 原因 / 收款行全部匹配的裁决，命中后 manual_review → refund_pending 并清除本次失败冻结。
+// ClaimRefundAfterDecision 已裁决失败冻结的专用 CAS：只认裁决绑定的同一收款行 / 版本 /
+// 代次 / 原状态 / 冻结原因全部匹配的裁决，命中后 manual_review → refund_pending 并清除
+// 本次失败冻结。收款行存在未解决冲突 / 冲正事实时整笔不命中、随事务回滚。
 func (s *Store) ClaimRefundAfterDecision(task *gptdomain.Task, receiptID uint, operator string, now time.Time) (bool, error) {
 	if task == nil || task.ID == 0 || receiptID == 0 {
 		return false, nil
@@ -465,7 +508,7 @@ func (s *Store) ClaimRefundAfterDecision(task *gptdomain.Task, receiptID uint, o
 	if !gptdomain.CanTransition(gptdomain.StatusManualReview, gptdomain.StatusRefundPending) {
 		return false, nil
 	}
-	// 纵深防御：认领前在仓储层复核最近一条裁决仍绑定本收款行与本代次，不只靠应用层比对。
+	// 纵深防御：认领前在仓储层复核最近一条裁决仍绑定本收款行 / 版本 / 代次，不只靠应用层比对。
 	var verdict gptdomain.Event
 	err := s.db.Where("task_id = ? AND event = ?", task.ID, eventRefundDecision).
 		Order("id DESC").First(&verdict).Error
@@ -475,8 +518,19 @@ func (s *Store) ClaimRefundAfterDecision(task *gptdomain.Task, receiptID uint, o
 	if err != nil {
 		return false, err
 	}
-	verdictReceipt, _, verdictAttempt, ok := parseDecisionDedupKey(derefStr(verdict.DedupKey))
-	if !ok || verdictReceipt != receiptID || verdictAttempt != task.AttemptNo {
+	verdictReceipt, verdictVersion, verdictAttempt, ok := parseDecisionDedupKey(derefStr(verdict.DedupKey))
+	if !ok || verdictReceipt != receiptID || verdictAttempt != task.AttemptNo || verdictVersion != task.Version {
+		return false, nil
+	}
+	var receipt gptdomain.Receipt
+	rerr := s.db.Where("id = ? AND deleted_at IS NULL", receiptID).First(&receipt).Error
+	if errors.Is(rerr, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if rerr != nil {
+		return false, rerr
+	}
+	if gptdomain.ReceiptBlockedForRefundDecision(&receipt) {
 		return false, nil
 	}
 	updates := map[string]any{
@@ -503,8 +557,10 @@ func (s *Store) ClaimRefundAfterDecision(task *gptdomain.Task, receiptID uint, o
 		FromStatus: gptdomain.StatusManualReview,
 		ToStatus:   gptdomain.StatusRefundPending,
 		Operator:   strings.TrimSpace(operator),
-		DedupKey:   strPtr("receipt:" + strconv.FormatUint(uint64(receiptID), 10)),
-		At:         now,
+		DedupKey: strPtr("claim:" + strconv.FormatUint(uint64(receiptID), 10) +
+			"/v:" + strconv.FormatUint(task.Version, 10) +
+			"/a:" + strconv.Itoa(task.AttemptNo)),
+		At: now,
 	}
 	if err := s.db.Create(&event).Error; err != nil {
 		return false, err
@@ -512,12 +568,78 @@ func (s *Store) ClaimRefundAfterDecision(task *gptdomain.Task, receiptID uint, o
 	return true, nil
 }
 
+// RestoreManualReviewAfterUnpaid 已外发任务被证实未打款后退回人工复核：按审计恢复的失败
+// 类别重新冻结并推进版本，旧裁决随之失效。CAS 绑定 refund_pending + 当前版本 / 代次，
+// 条件不命中返回 (false, nil)；未恢复出失败类别时由调用方传入阻断用冻结原因。
+func (s *Store) RestoreManualReviewAfterUnpaid(task *gptdomain.Task, frozenReason, operator string, now time.Time) (bool, error) {
+	if task == nil || task.ID == 0 || strings.TrimSpace(frozenReason) == "" {
+		return false, nil
+	}
+	operator = strings.TrimSpace(operator)
+	if operator == "" {
+		operator = "worker"
+	}
+	restored := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var current gptdomain.Task
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("deleted_at IS NULL").First(&current, task.ID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if current.Status != gptdomain.StatusRefundPending {
+			return nil
+		}
+		if current.Version != task.Version || current.AttemptNo != task.AttemptNo {
+			return nil
+		}
+		result := tx.Model(&gptdomain.Task{}).
+			Where("id = ? AND version = ? AND attempt_no = ? AND status = ? AND deleted_at IS NULL",
+				task.ID, task.Version, task.AttemptNo, string(gptdomain.StatusRefundPending)).
+			Updates(map[string]any{
+				"status":         string(gptdomain.StatusManualReview),
+				"frozen_reason":  frozenReason,
+				"reason":         frozenReason,
+				"version":        current.Version + 1,
+				"next_action_at": nil,
+				"updated_at":     now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return nil
+		}
+		event := gptdomain.Event{
+			TaskID:      current.ID,
+			AttemptNo:   current.AttemptNo,
+			Event:       string(gptdomain.StatusManualReview),
+			FromStatus:  current.Status,
+			ToStatus:    gptdomain.StatusManualReview,
+			Operator:    operator,
+			EvidenceRef: "unpaid_restored:" + frozenReason,
+			At:          now,
+		}
+		if err := tx.Create(&event).Error; err != nil {
+			return err
+		}
+		restored = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return restored, nil
+}
+
 // operatorForFreeze 冻结事件经办人标签：按冻结来源区分，便于审计回溯。
 func operatorForFreeze(reason string) string {
 	if reason == gptcontract.FreezeReasonReceiptConflict {
-		return "payment"
+		return gptdomain.FreezeOperatorPayment
 	}
-	return "reversal"
+	return gptdomain.FreezeOperatorReversal
 }
 
 // refundFact 是一条追加式退款事实；Action 取值 claim / resolve_unpaid / confirm /
