@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -153,6 +154,15 @@ func doAdminRequest(handler *AdminHandler, method, path string, adminID uint, bo
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	return rec
+}
+
+func keysOf(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func decodeAdminBody(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
@@ -752,7 +762,7 @@ func doAdminRevealRequest(handler *AdminHandler, taskID string, adminID uint, co
 func TestAdminListCarriesSessionMaskFacts(t *testing.T) {
 	store := &fakeAdminReadStore{tasks: []*gptdomain.Task{adminTask(1, 101), adminTask(2, 102)}}
 	sessions := &fakeSessionAdminSource{listFacts: []gptcontract.SessionFact{
-		{OrderID: 101, State: "attached", EmailMasked: "b***@example.com", AccountMasked: "acc***", ErasedAt: nil},
+		{OrderID: 101, State: "attached", EmailMasked: "b***@e***.com", AccountMasked: "acc***", ErasedAt: nil},
 		{OrderID: 102, State: "erased", EmailMasked: "", AccountMasked: "", ErasedAt: ptrTime(time.Now().UTC())},
 	}}
 	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, sessions)
@@ -777,7 +787,7 @@ func TestAdminListCarriesSessionMaskFacts(t *testing.T) {
 		t.Fatalf("data=%v", body.Data)
 	}
 	first := body.Data[0]
-	if first["session_state"] != "attached" || first["session_email_masked"] != "b***@example.com" {
+	if first["session_state"] != "attached" || first["session_email_masked"] != "b***@e***.com" {
 		t.Fatalf("first row session facts=%v", first)
 	}
 	if first["session_erased_at"] != nil {
@@ -835,6 +845,18 @@ func TestRevealSessionReturnsControlledFactsAndAudits(t *testing.T) {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	data := decodeAdminBody(t, rec)
+	wantKeys := map[string]bool{
+		"session_state": true, "email": true, "account": true,
+		"erased_at": true, "evidence_fingerprint": true, "revealable": true,
+	}
+	if len(data) != len(wantKeys) {
+		t.Fatalf("reveal body keys=%v, want exactly six keys: %v", keysOf(data), keysOf(data))
+	}
+	for k := range wantKeys {
+		if _, ok := data[k]; !ok {
+			t.Fatalf("reveal body missing key %q, keys=%v", k, keysOf(data))
+		}
+	}
 	if data["email"] != "buyer@example.com" || data["account"] != "acc***" {
 		t.Fatalf("reveal facts=%v", data)
 	}

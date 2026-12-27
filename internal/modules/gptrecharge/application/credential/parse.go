@@ -80,8 +80,8 @@ func ValidateCredential(c gptcontract.Credential, now time.Time) error {
 	return nil
 }
 
-// MaskEmail 脱敏邮箱：保留首字符与域名，输出 b***@example.com；绝不回显完整邮箱。
-// 输入不是合法邮箱时返回固定占位 "***"。
+// MaskEmail 脱敏邮箱：本地部分只留首字符，域名只留首字符与公共后缀，输出 b***@e***.com；
+// 绝不回显完整邮箱或完整域名。输入不是合法邮箱时返回固定占位 "***"。
 func MaskEmail(email string) string {
 	email = strings.TrimSpace(email)
 	at := strings.Index(email, "@")
@@ -89,7 +89,12 @@ func MaskEmail(email string) string {
 		return "***"
 	}
 	local, domain := email[:at], email[at+1:]
-	return local[:1] + "***@" + domain
+	labels := strings.Split(domain, ".")
+	if len(labels) < 2 || labels[0] == "" || labels[len(labels)-1] == "" {
+		return "***"
+	}
+	maskedDomain := labels[0][:1] + "***." + labels[len(labels)-1]
+	return local[:1] + "***@" + maskedDomain
 }
 
 // tokenExpiry 解析 JWT 中段取 exp；不验签，签名段留空也接受。

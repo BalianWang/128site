@@ -9,6 +9,7 @@ import (
 	"github.com/dujiao-next/internal/constants"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	cartdomain "github.com/dujiao-next/internal/modules/cart/domain"
+	gptrechargedomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	externalidentitydomain "github.com/dujiao-next/internal/modules/identity/externalidentity/domain"
 
 	categorydomain "github.com/dujiao-next/internal/modules/catalog/category/domain"
@@ -1048,4 +1049,23 @@ func ensureCategoryParentMigration() error {
 		},
 	}
 	return gormdb.DB.Save(&doneMarker).Error
+}
+
+// ensureRechargeSessionMaskedColumns 为 gpt_recharge_sessions 补齐不可逆展示列
+// email_masked / account_masked。AutoMigrate 已按模型补列，这里经 GORM Migrator 做幂等兜底：
+// 只走跨库抽象、不含数据库方言 SQL，SQLite 与 PostgreSQL 均可执行。
+func ensureRechargeSessionMaskedColumns(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	model := &gptrechargedomain.Session{}
+	for _, col := range []string{"email_masked", "account_masked"} {
+		if db.Migrator().HasColumn(model, col) {
+			continue
+		}
+		if err := db.Migrator().AddColumn(model, col); err != nil {
+			return err
+		}
+	}
+	return nil
 }

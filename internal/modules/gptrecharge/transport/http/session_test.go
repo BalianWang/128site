@@ -73,7 +73,7 @@ func TestSessionHTTPResponseNeverEchoesCredential(t *testing.T) {
 	svc := &fakeSessionService{submitResult: gptcredential.Result{
 		SessionRef:      "ref-9f3a",
 		ExpiresAt:       time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC),
-		EmailMasked:     "b***@example.com",
+		EmailMasked:     "b***@e***.com",
 		AccountIDMasked: "acc***",
 	}}
 	router := newSessionRouter(svc)
@@ -95,7 +95,7 @@ func TestSessionHTTPResponseNeverEchoesCredential(t *testing.T) {
 			t.Fatalf("响应泄露 %q: %s", leak, out)
 		}
 	}
-	if !strings.Contains(out, "ref-9f3a") || !strings.Contains(out, "b***@example.com") || !strings.Contains(out, "acc***") {
+	if !strings.Contains(out, "ref-9f3a") || !strings.Contains(out, "b***@e***.com") || !strings.Contains(out, "acc***") {
 		t.Fatalf("响应缺少掩码回执: %s", out)
 	}
 }

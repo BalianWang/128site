@@ -913,6 +913,108 @@ describe('gpt recharge admin page', () => {
     expect(api.post.mock.calls.filter(([p]) => p === '/admin/gpt-recharge/receipts/203/resolve-unpaid-refund')).toHaveLength(1)
   })
 
+  // ── 会话脱敏查看（reveal-session）：二次确认 / 确认头 / 410 擦除 / 权限门禁 ─────────────
+
+  const revealSessionPath = '/admin/gpt-recharge/orders/101/reveal-session'
+
+  function buttonByLabel(container: HTMLElement, label: string): HTMLButtonElement | undefined {
+    return [...container.querySelectorAll('button')].find((b) => b.textContent?.includes(label)) as
+      | HTMLButtonElement
+      | undefined
+  }
+
+  async function openOrderDetail(): Promise<HTMLElement> {
+    const row = rowFor('RGP-101')
+    buttonIn(row, 'admin.gptRecharge.actions.detail')!.click()
+    await vi.waitFor(() => expect(api.get).toHaveBeenCalledWith('/admin/gpt-recharge/orders/101'))
+    await nextTick()
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement
+    expect(dialog).not.toBeNull()
+    return dialog
+  }
+
+  function mockOrderDetail() {
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === '/admin/gpt-recharge/orders/101') {
+        return { data: { data: { ...fixtureOrders[0], session_email_masked: 'b***@e***.com' } } }
+      }
+      if (path === '/admin/gpt-recharge/orders') {
+        return { data: { data: fixtureOrders, pagination: { page: 1, page_size: 20, total: 2, total_page: 1 } } }
+      }
+      return { data: { data: fixtureReceipts, pagination: { page: 1, page_size: 20, total: 3, total_page: 1 } } }
+    })
+  }
+
+  it('reveal session asks for confirmation first and does not post when cancelled', async () => {
+    granted.add(permissionKeys.orderRead)
+    granted.add(permissionKeys.sessionReveal)
+    mockOrderDetail()
+    vi.mocked(confirmAction).mockResolvedValueOnce(false)
+    mountPage()
+    await flush()
+
+    const dialog = await openOrderDetail()
+    buttonByLabel(dialog, 'admin.gptRecharge.actions.revealSession')!.click()
+    await nextTick()
+
+    expect(confirmAction).toHaveBeenCalledTimes(1)
+    expect(api.post).not.toHaveBeenCalledWith(revealSessionPath, expect.anything())
+  })
+
+  it('reveal session sends the X-Confirm-Reveal header after confirmation', async () => {
+    granted.add(permissionKeys.orderRead)
+    granted.add(permissionKeys.sessionReveal)
+    mockOrderDetail()
+    vi.mocked(api.post).mockResolvedValueOnce({
+      data: {
+        data: {
+          session_state: 'attached',
+          email: 'buyer@example.com',
+          account: 'acc***',
+          erased_at: null,
+          evidence_fingerprint: 'fp-123',
+          revealable: true,
+        },
+      },
+    })
+    mountPage()
+    await flush()
+
+    const dialog = await openOrderDetail()
+    buttonByLabel(dialog, 'admin.gptRecharge.actions.revealSession')!.click()
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith(revealSessionPath, {}, expect.objectContaining({
+      headers: { 'X-Confirm-Reveal': '1' },
+    })))
+  })
+
+  it('reveal session shows the erased message and never displays the email on 410', async () => {
+    granted.add(permissionKeys.orderRead)
+    granted.add(permissionKeys.sessionReveal)
+    mockOrderDetail()
+    vi.mocked(api.post).mockRejectedValueOnce(new Error('凭据已按策略擦除'))
+    mountPage()
+    await flush()
+
+    const dialog = await openOrderDetail()
+    buttonByLabel(dialog, 'admin.gptRecharge.actions.revealSession')!.click()
+    await vi.waitFor(() => expect(dialog.textContent).toContain('凭据已按策略擦除'))
+
+    // 410 后 detailSession 不落地，会话子块（状态 / 账号 / 指纹）不出现，也不带出完整邮箱。
+    expect(dialog.textContent).not.toContain('admin.gptRecharge.detail.sessionState')
+    expect(dialog.textContent).not.toContain('buyer@example.com')
+  })
+
+  it('hides the reveal-session button without the session reveal permission', async () => {
+    granted.add(permissionKeys.orderRead)
+    mockOrderDetail()
+    mountPage()
+    await flush()
+
+    const dialog = await openOrderDetail()
+    expect(buttonByLabel(dialog, 'admin.gptRecharge.actions.revealSession')).toBeUndefined()
+    expect(api.post).not.toHaveBeenCalledWith(revealSessionPath, expect.anything())
+  })
+
   it('passes receipt filters through to the receipts API', async () => {
     mountPage()
     await flush()

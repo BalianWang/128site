@@ -154,15 +154,18 @@ func TestValidateCredentialRejectsExpiredAccessToken(t *testing.T) {
 }
 
 func TestMaskEmail(t *testing.T) {
-	if got := credential.MaskEmail("buyer@example.com"); got != "b***@example.com" {
+	if got := credential.MaskEmail("buyer@example.com"); got != "b***@e***.com" {
 		t.Fatalf("got %q", got)
 	}
-	// 不回显完整邮箱：掩码结果不得包含原本地部分。
+	// 不回显完整邮箱：掩码结果不得包含原本地部分或完整域名。
 	masked := credential.MaskEmail("buyer@example.com")
 	if strings.Contains(masked, "buyer") {
-		t.Fatalf("掩码回显了完整邮箱: %q", masked)
+		t.Fatalf("掩码回显了完整本地部分: %q", masked)
 	}
-	if got := credential.MaskEmail("Buyer@Example.com"); got != "B***@Example.com" {
+	if strings.Contains(masked, "example.com") {
+		t.Fatalf("掩码回显了完整域名: %q", masked)
+	}
+	if got := credential.MaskEmail("Buyer@Example.com"); got != "B***@E***.com" {
 		t.Fatalf("got %q", got)
 	}
 }

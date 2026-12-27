@@ -153,6 +153,8 @@ func (s *Service) Submit(ctx context.Context, tenantID, browserDigest, raw strin
 		BrowserDigest:     browserDigest,
 		PayloadCiphertext: ciphertext,
 		EmailIndex:        emailIndex,
+		EmailMasked:       MaskEmail(cred.Email),
+		AccountMasked:     MaskAccountID(cred.AccountID),
 		State:             gptdomain.SessionAttached,
 		ExpiresAt:         now.Add(gptdomain.SessionTTL),
 	}
@@ -336,8 +338,8 @@ func (s *Service) EraseAfterSubmit(ctx context.Context, sessionID uint, reason s
 	return nil
 }
 
-// ListSessionFacts 后台列表批量回读会话脱敏事实：只取状态 / 掩码邮箱 / 掩码账号 / 擦除时点，
-// 令牌字段解密后立即丢弃，不带出调用方。批量查询失败向上返回，不静默降级为空表。
+// ListSessionFacts 后台列表批量回读会话脱敏事实：只读状态 / 不可逆展示列 / 擦除时点，
+// 不解密任何行——明文只在提交上游调用栈内存在。批量查询失败向上返回，不静默降级为空表。
 func (s *Service) ListSessionFacts(ctx context.Context, orderIDs []uint) ([]gptcontract.SessionFact, error) {
 	rows, err := s.store.ListSessionsByOrderIDs(orderIDs)
 	if err != nil {
@@ -349,15 +351,13 @@ func (s *Service) ListSessionFacts(ctx context.Context, orderIDs []uint) ([]gptc
 			continue
 		}
 		fact := gptcontract.SessionFact{
-			State:    string(row.State),
-			ErasedAt: row.ErasedAt,
+			State:         string(row.State),
+			EmailMasked:   row.EmailMasked,
+			AccountMasked: row.AccountMasked,
+			ErasedAt:      row.ErasedAt,
 		}
 		if row.OrderID != nil {
 			fact.OrderID = *row.OrderID
-		}
-		if email, account, ok := s.decryptIdentity(row); ok {
-			fact.EmailMasked = MaskEmail(email)
-			fact.AccountMasked = MaskAccountID(account)
 		}
 		facts = append(facts, fact)
 	}

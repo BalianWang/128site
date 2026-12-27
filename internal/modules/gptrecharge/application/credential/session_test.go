@@ -246,7 +246,7 @@ func TestSubmitStoresOnlyCiphertextAndReturnsRef(t *testing.T) {
 	if len(res.SessionRef) < 43 {
 		t.Fatalf("SessionRef 长度 = %d, want >= 43", len(res.SessionRef))
 	}
-	if res.EmailMasked != "b***@example.com" {
+	if res.EmailMasked != "b***@e***.com" {
 		t.Fatalf("EmailMasked = %q", res.EmailMasked)
 	}
 	if res.AccountIDMasked != "acc***" {

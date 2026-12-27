@@ -41,20 +41,24 @@ const (
 // 字段与设计 §6.1 一一对应；PayloadCiphertext 是唯一密文列，
 // 会话原文（accessToken / sessionToken）不落库、不设独立明文列。
 type Session struct {
-	ID                uint         `gorm:"primarykey"`
-	TenantID          string       `gorm:"type:varchar(64);not null;index:idx_gpt_sessions_tenant_state,priority:1"`
-	RefDigest         string       `gorm:"type:varchar(128);not null;uniqueIndex"`
-	BrowserDigest     string       `gorm:"type:varchar(128);not null;index"`
-	PayloadCiphertext string       `gorm:"type:text;not null"`
-	EmailIndex        string       `gorm:"type:varchar(128);not null;index"`
-	State             SessionState `gorm:"type:varchar(16);not null;index:idx_gpt_sessions_tenant_state,priority:2"`
-	OrderID           *uint        `gorm:"uniqueIndex"`
-	ExpiresAt         time.Time    `gorm:"not null;index"`
-	ConsumedAt        *time.Time
-	ErasedAt          *time.Time
-	EraseReason       string `gorm:"type:varchar(32);not null;default:''"`
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	ID                uint   `gorm:"primarykey"`
+	TenantID          string `gorm:"type:varchar(64);not null;index:idx_gpt_sessions_tenant_state,priority:1"`
+	RefDigest         string `gorm:"type:varchar(128);not null;uniqueIndex"`
+	BrowserDigest     string `gorm:"type:varchar(128);not null;index"`
+	PayloadCiphertext string `gorm:"type:text;not null"`
+	EmailIndex        string `gorm:"type:varchar(128);not null;index"`
+	// EmailMasked / AccountMasked 是不可逆展示值：在提交受理成功那一刻由已解密内存值就地算好，
+	// 供后台队列识别；不含完整邮箱 / 账号，不可由密文回推。擦除密文时保留这两列。
+	EmailMasked   string       `gorm:"type:varchar(128);not null;default:''"`
+	AccountMasked string       `gorm:"type:varchar(128);not null;default:''"`
+	State         SessionState `gorm:"type:varchar(16);not null;index:idx_gpt_sessions_tenant_state,priority:2"`
+	OrderID       *uint        `gorm:"uniqueIndex"`
+	ExpiresAt     time.Time    `gorm:"not null;index"`
+	ConsumedAt    *time.Time
+	ErasedAt      *time.Time
+	EraseReason   string `gorm:"type:varchar(32);not null;default:''"`
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 // TableName 返回会话表名。
