@@ -25,15 +25,15 @@ export type PlanKey = (typeof PLAN_KEYS)[number]
 
 /**
  * 月费（分）。唯一事实源是设计文档 §16.1 的套餐表，与后台 SKU 单价逐档一致：
- * Plus 128 / Pro100 658 / Pro200 1088 / Pro500 3088。
+ * Plus 128 / Pro100 658 / Pro200 1128 / Pro500 3128。
  * 改价必须同时改后台 SKU 与本表——回归用例会钉住这四组数字，避免再出现
  * 「页面写着暂定 598、后台实际 658」的漂移。
  */
 export const PLAN_PRICES_CENTS: Record<PlanKey, number> = {
   plus: 12800,
   pro100: 65800,
-  pro200: 108800,
-  pro500: 308800,
+  pro200: 112800,
+  pro500: 312800,
 }
 
 /** 运营推荐档位：默认选中，并打「最受欢迎」（默认推最便宜的 128 元 Plus 档） */
@@ -54,7 +54,7 @@ export const PLAN_BENEFIT_ICONS: Record<PlanKey, Component[]> = {
  * 月费展示：分 → 整额金额。
  * narrowSymbol 保证任何 locale 下人民币都是 ¥（不会变成 en-US 的 CN¥），
  * 小数位抹掉是因为套餐价是整额，标价不该出现 128.00；
- * useGrouping 关掉是因为四位数档位（1088 / 3088）要按价目表的写法原样呈现，
+ * useGrouping 关掉是因为四位数档位（1128 / 3128）要按价目表的写法原样呈现，
  * 不该被 Intl 按 locale 插成 ¥1,088（同一张卡片在不同语言下位数分隔不一致）。
  */
 export const formatPlanPrice = (cents: number, currency: string, locale: string): string =>
