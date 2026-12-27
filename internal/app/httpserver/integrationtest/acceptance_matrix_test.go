@@ -1210,22 +1210,47 @@ func TestAcceptanceMatrix(t *testing.T) {
 			require.ErrorIs(t, fifthErr, gptapplication.ErrSaleBreakerUnavailable, "write uncertainty must propagate, not be swallowed as success")
 			require.True(t, alerts.hasKind("breaker_unavailable"))
 
-			view, err := b.Status()
+			// 1. 写不确定期间 Open fail-closed：必须返回不可用，不得 <nil> 放行。
+			require.ErrorIs(t, b.Open(ctx), gptapplication.ErrSaleBreakerUnavailable, "uncertain breaker must stop sale on Open")
+
+			// 2. 健康门 ReadyForSale 同步不可用：其余运行条件就绪，只在熔断闸门被不确定态阻断。
+			coord := &flowCoordinator{queueEnabled: true, submissionOn: true}
+			require.NoError(t, coord.MarkAlive(context.Background()))
+			reconcile := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+				Store:          gptgormstore.New(db, flowRechargeSecret),
+				Coordinator:    coord,
+				Alerts:         alerts,
+				AuthCapability: readyAuthContract{},
+				Breaker:        b,
+			})
+			require.ErrorIs(t, reconcile.ReadyForSale(context.Background()), gptapplication.ErrSaleBreakerUnavailable,
+				"uncertain breaker must stop sale on the health gate")
+
+			// 3. 持久化旧行未被改写：open=false、streak 保留 4；旧行可读不得作为恢复依据。
+			// 用无不确定标记的新实例读旧行（等价重启后的持久事实），确认落库事实仍为关闭 / 旧计数。
+			persistedView, err := gptapplication.NewBreaker(realStore, alerts, nil).Status()
 			require.NoError(t, err)
-			require.Equal(t, 4, view.Streak[gptcontract.Signal40022], "failed fifth trip keeps prior streak")
-			require.False(t, view.Open, "write uncertainty must not trip the breaker")
+			require.False(t, persistedView.Open, "persisted row stays closed after failed fifth trip")
+			require.Equal(t, 4, persistedView.Streak[gptcontract.Signal40022], "failed fifth trip keeps prior streak")
+			// 不确定态下本实例 Status 同样 fail-closed：不读旧行当作恢复依据。
+			_, statusErr := b.Status()
+			require.ErrorIs(t, statusErr, gptapplication.ErrSaleBreakerUnavailable)
 
-			// 代码事实记录（评审 B07 差异观察，不在本轮改生产语义）：写不确定后 Open 闸门
-			// 仍按持久化旧行判定；此处只读记录返回值，不把旧行可读当成自动恢复依据。
-			preRecoverOpenErr := b.Open(ctx)
-			t.Logf("post-write-failure Open() = %v (persisted row stays closed)", preRecoverOpenErr)
-
-			// 故障解除：未被点亮的熔断不会自动翻态；人工 Recover 才清零计数并解闸。
+			// 4. 解除条件：受权 Recover 成功（一次成功写入）后才恢复可售。
 			fault.mutateErr = nil
 			recovered, err := b.Recover(1, "manual acceptance recovery")
 			require.NoError(t, err)
 			require.False(t, recovered.Open)
-			require.NoError(t, b.Open(ctx))
+			require.NoError(t, b.Open(ctx), "successful recovery clears the uncertain stop-sale")
+			require.NoError(t, reconcile.ReadyForSale(context.Background()), "health gate admits sale after successful recovery")
+
+			// 解除后持久行留痕字段齐备：不确定发生时间 / 类别 / 解除时间。
+			afterRecover, err := realStore.GetByKey(constants.SettingKeyGptRechargeSubmitBreaker)
+			require.NoError(t, err)
+			require.NotNil(t, afterRecover)
+			require.NotEmpty(t, afterRecover["uncertain_at"], "uncertain_at trace retained")
+			require.Equal(t, "trip_write", afterRecover["uncertain_reason"], "uncertain_reason is the trip write category")
+			require.NotEmpty(t, afterRecover["uncertain_cleared_at"], "uncertain_cleared_at trace retained")
 		})
 
 		// 初始化竞争（屏障交错，无 sleep）：A 的读被暂停期间 B 完成五次 Trip 点亮熔断；
