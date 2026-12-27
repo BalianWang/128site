@@ -6,9 +6,10 @@
 ## BASE / HEAD
 
 - BASE：`184b2e62`（fix(gptrecharge): 熔断键禁止通用设置接口直写，T20-I1）
-- HEAD（验收代码提交点）：`ac81dac9`
+- HEAD（Round 2 代码提交点）：`7f542af9`（本记录提交紧随其后）
 - 分支：`feat/gpt-recharge-session`
 - 执行时间：2026-12-27（Asia/Shanghai），本机 darwin/arm64，Go 1.26.5
+- Round 2 复审：`Request Changes`（0 Critical / 2 Important / 9 Minor），本轮闭环 I-1、I-2。
 
 ## COMMITS（BASE..HEAD）
 
@@ -17,10 +18,16 @@
 | `caf91a09` | test(gptrecharge): Task 21 生产验收矩阵 12 项（真实 PG + Redis） |
 | `1f0d065d` | feat(gptrecharge): Task 21 验收矩阵结果核对门禁与离线自测 |
 | `ac81dac9` | ci(gptrecharge): Task 21 门禁脚本纳入 installer 作业（bash -n / shellcheck / 自测） |
+| `d33a0d7b` | docs(gptrecharge): Task 21 生产验收矩阵执行记录（12 项证据表 + 门禁自测矩阵） |
+| `6424d814` | docs(gptrecharge): 验收矩阵记录耗时对齐 committed-tree 最终运行 |
+| `a894cef3` | fix(settings): Mutate 原子 upsert + 行锁，消除并发首写丢计数（I-1） |
+| `7f542af9` | test(gptrecharge): #09 去 Open 预热直测并发首写；#12 断言协调器未注入构造期 panic（I-1/I-2） |
 
 ## FILES
 
 - `internal/app/httpserver/integrationtest/acceptance_matrix_test.go`（`//go:build acceptance`，package `integrationtest`）
+- `internal/modules/settings/infrastructure/gormstore/store.go`（Round 2：Mutate 原子 upsert 修复）
+- `internal/modules/settings/infrastructure/gormstore/store_test.go`（Round 2：Mutate 并发累加 / 回滚用例）
 - `scripts/verify-acceptance-matrix.sh`（结果核对门禁）
 - `scripts/tests/verify-acceptance-matrix_test.sh`（门禁离线自测）
 - `.github/workflows/ci.yml`（installer 作业纳入 bash -n / shellcheck / 自测）
@@ -40,7 +47,7 @@
 ```bash
 export GPT_RECHARGE_TEST_PG_DSN="host=127.0.0.1 port=55432 user=dujiao dbname=dujiao_t21 sslmode=disable"
 export GPT_RECHARGE_TEST_REDIS_ADDR="127.0.0.1:56379"
-bash scripts/verify-acceptance-matrix.sh --json-out /tmp/acc_matrix_final.json
+bash scripts/verify-acceptance-matrix.sh --json-out /tmp/acc_fix.json
 ```
 
 门禁内部执行的测试命令：
@@ -55,15 +62,31 @@ go test -count=1 -json -tags acceptance ./internal/app/httpserver/integrationtes
 bash scripts/tests/verify-acceptance-matrix_test.sh
 ```
 
-## RED（首轮返工记录）
+## RED（返工记录）
 
-首轮在真实 PG 上暴露出以下问题，均在本轮闭环：
+首轮在真实 PG 上暴露出以下问题：
 
 1. 并发核销 / 归属链路：种子支付的网关单号必须与已落收款行一致；缺 `merchant_id` / `epay_version` 快照会被渠道身份核对拒绝。已按既有 flow 夹具补齐快照字段。
 2. 核销回包必须携带与受理快照一致的 `Email`，否则命中 `result_email_mismatch` 转人工。已补受控买家邮箱。
-3. 熔断并发计数：熔断行未初始化时，并发 `Mutate` 在“行不存在”路径上竞争首写；先惰性初始化熔断行后，并发 `Mutate` 走行锁串行累加。
+3. 裁决 / 退款链路：种子成功支付的 `GatewayOrderNo` 必须等于收款行 `GatewayOrderNo`，否则实收身份核对拒绝（`refund proof invalid`）。
 4. 损坏 JSON 分组：需先落初始化行再改写为损坏值，否则读不到行被当作默认关闭。
-5. 裁决 / 退款链路：种子成功支付的 `GatewayOrderNo` 必须等于收款行 `GatewayOrderNo`，否则实收身份核对拒绝（`refund proof invalid`）。
+
+### Round 2 复审 Important（I-1 / I-2）与变异自证
+
+**I-1 `settings.Mutate` 非原子 upsert 丢计数（根因已修，不再用预热掩盖）**
+
+- 旧实现：事务内先 `SELECT … FOR UPDATE`，未命中行后分支 `tx.Create`；并发首写撞主键冲突，本次读改写整体丢弃，计数丢失。复审竞态实验（无预热、5 并发 `Trip`、3 波）实测 streak = `5 / 5 / 1`。
+- 修复：`internal/modules/settings/infrastructure/gormstore/store.go` `Mutate` 在事务内先 `INSERT … ON CONFLICT (key) DO NOTHING`（`clause.OnConflict{DoNothing: true}`，PG 与 SQLite 均支持）占位，再 `SELECT … FOR UPDATE` 锁行，最后执行 `fn`；`fn` 报错整体回滚。`fn` 与 `found` 语义不变，此路径拿到的是「已确保存在」的行。
+- 变异 RED 证据（临时还原旧 `First→Create` 写法，PG 隔离库、20 并发累加同一键、先清键）：用例 `TestMutateConcurrentIncrementNoPreWarm` 转红，rc=1，断言报
+  `ERROR: duplicate key value violates unique constraint "settings_pkey" (SQLSTATE 23505)`；还原修复后再跑该用例 PG / SQLite 两条路径均通过。
+- 验收 #09 已**去掉 `Open()` 预热**：5 并发 `Trip("40022")` 在无预热首写下直接断言 `streak[40022]==5` 且 `open==true`。
+
+**I-2 「目录门禁未注入」未被真实覆盖（口径：启动期 fail-closed）**
+
+- `NewReconcileService` 构造器对 `Coordinator` 做 `requireNonNil` 硬校验，缺省即构造期 panic；未把 panic 改造成运行时哨兵（避免掩盖装配错误）。
+- 推理链：协调器未注入 = 服务在装配阶段就无法构造，进程不可能起来；目录、下单、支付三个入口都由该服务的 `ReadyForSale` 闸门放行，构造不成立则三入口不可能被打开。`ReadyForSale` 里的 nil 协调器分支是防御性死代码，不在运行期承担兜底。
+- #12 显式断言：`NewReconcileService` 缺 Coordinator 时 panic（`recover` 捕获），panic 信息包含 `coordinator`，且不含 `127.0.0.1` / `password` / `dsn`。保留「闸门关闭替身 → `ErrSaleDisabled`」的副作用断言，与「未注入」区分。
+- panic 信息来源（`application/deps.go`）：`gpt recharge: coordinator is nil`，不含地址 / 凭据 / 连接串。
 
 ## GREEN（最终结论）
 
@@ -73,18 +96,18 @@ bash scripts/tests/verify-acceptance-matrix_test.sh
 
 | # | 场景 | 断言要点 | 实际断言 | 耗时(s) | 证据位置 | 覆盖用户点名项 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 01 | `callback_concurrency` | 20 并发同笔回调，归属只落一条、成功支付只记一笔、任务推进到 awaiting_auth、不交付、卡仍预留 | 归属收款行=1，成功支付=1，状态 awaiting_auth，交付=0，预留卡 1 张 reserved | 2.68 | `acceptance_matrix_test.go` `01_callback_concurrency`；`/tmp/acc_matrix_final.json` | — |
-| 02 | `crash_recovery` | 进程重启后任务状态、归属收款行、预留卡可从持久层恢复；二次句柄不重算、不交付 | 两个全新仓储句柄读到同一 queued 任务与归属收款行，交付=0，预留卡 reserved | 8.64 | `02_crash_recovery`；`/tmp/acc_matrix_final.json` | 迁移幂等校验见下 |
-| 03 | `response_lost` | 外呼结果不确定 → 冻结 manual_review，外呼只一次，不交付、不退款、卡仍预留 | manual_review，交付=0，`createCount=1`，无退款请求号，预留卡 reserved | 5.89 | `03_response_lost`；`/tmp/acc_matrix_final.json` | — |
-| 04 | `settlement_recovery` | 首次核销落账一条；重复回包被 CAS / 终态拒收，不二次核销、不二次交付 | 交付=1，卡 consumed once；重放被拒（CAS 冲突或终态），交付仍=1 | 1.42 | `04_settlement_recovery`；`/tmp/acc_matrix_final.json` | — |
-| 05 | `decision_exclusivity` | 可裁决失败冻结登记裁决；并发认领同一收款行只成功一次；非白名单原因不可裁决 | 认领 1 胜 1 拒；白名单：`upstream_unknown`、`session_expired` 拒绝，`business_rejected`/`card_unusable`/`protocol` 放行 | 1.48 | `05_decision_exclusivity`；`/tmp/acc_matrix_final.json` | T12 退款认领 CAS + 白名单 |
-| 06 | `refund_idempotency` | 认领后重复认领被拒；重复确认幂等；退款账本只写一条；任务关闭 | 二次认领 `ErrRefundAlreadyPending`；两次确认均幂等返回；退款账本=1，任务 closed | 1.65 | `06_refund_idempotency`；`/tmp/acc_matrix_final.json` | T12 退款认领 CAS |
-| 07 | `inventory_evidence` | 未耗预留卡退款后释放回池一次；隔离卡不回池、保留隔离标记 | 场景 A 卡 released 为 available 且解绑；场景 B 卡仍 reserved 且保留 quarantine 标记 | 1.23 | `07_inventory_evidence`；`/tmp/acc_matrix_final.json` | — |
-| 08 | `auto_verification` | 并发两 goroutine 满足六条件只核销一次、交付一条、库存消费一次；未确认 / 待核验 / 关注态不交付 | 1 胜 1 冲突，交付=1，卡 used；3 个变体交付均=0 | 4.14 | `08_auto_verification`；`/tmp/acc_matrix_final.json` | T14 六条件并发核销 |
-| 09 | `breaker_recovery` | 并发 5 次 40022 点亮；新实例仍 open；清计数不解闸；40012/5xx 阈值 5；42902 单次只告警；损坏 JSON fail-closed；人工恢复才解闸 | 见下条明细；各组独立 schema 隔离 | 7.02 | `09_breaker_recovery`；`/tmp/acc_matrix_final.json` | T20 熔断阈值 / fail-closed / 人工恢复 |
-| 10 | `legacy_link_payment` | 总开关关闭下，旧链接收款回调仍归属并推进，不产生新外呼 | 归属=1，任务 awaiting_auth，交付=0 | 3.80 | `10_legacy_link_payment`；`/tmp/acc_matrix_final.json` | — |
-| 11 | `overdue_todo` | 付款满 3h 且时间列很新 → 进待办与告警；未满 3h 即便 `updated_at` 很旧也不触发；不迁移 / 冻结任务 | A 列入待办并告警，B 不列入；A 仍 awaiting_auth | 9.77 | `11_overdue_todo`；`/tmp/acc_matrix_final.json` | T15-M4 `paid_at` SQL 窗口 |
-| 12 | `runtime_dependencies` | 授权缺失、门禁关闭、Redis 故障、心跳过期分别拒绝；真实 Redis 心跳新鲜放行；既有归属收款仍可查 | 4 类故障各自命中对应停售错误；真实 Redis 协调器心跳新鲜放行；既有归属收款行可查 | 6.20 | `12_runtime_dependencies`；`/tmp/acc_matrix_final.json` | — |
+| 01 | `callback_concurrency` | 20 并发同笔回调，归属只落一条、成功支付只记一笔、任务推进到 awaiting_auth、不交付、卡仍预留 | 归属收款行=1，成功支付=1，状态 awaiting_auth，交付=0，预留卡 1 张 reserved | 1.67 | `acceptance_matrix_test.go` `01_callback_concurrency`；`/tmp/acc_fix.json` | — |
+| 02 | `crash_recovery` | 进程重启后任务状态、归属收款行、预留卡可从持久层恢复；二次句柄不重算、不交付 | 两个全新仓储句柄读到同一 queued 任务与归属收款行，交付=0，预留卡 reserved | 6.88 | `02_crash_recovery`；`/tmp/acc_fix.json` | 迁移幂等校验见下 |
+| 03 | `response_lost` | 外呼结果不确定 → 冻结 manual_review，外呼只一次，不交付、不退款、卡仍预留 | manual_review，交付=0，`createCount=1`，无退款请求号，预留卡 reserved | 12.65 | `03_response_lost`；`/tmp/acc_fix.json` | — |
+| 04 | `settlement_recovery` | 首次核销落账一条；重复回包被 CAS / 终态拒收，不二次核销、不二次交付 | 交付=1，卡 consumed once；重放被拒（CAS 冲突或终态），交付仍=1 | 1.60 | `04_settlement_recovery`；`/tmp/acc_fix.json` | — |
+| 05 | `decision_exclusivity` | 可裁决失败冻结登记裁决；并发认领同一收款行只成功一次；非白名单原因不可裁决 | 认领 1 胜 1 拒；白名单：`upstream_unknown`、`session_expired` 拒绝，`business_rejected`/`card_unusable`/`protocol` 放行 | 1.68 | `05_decision_exclusivity`；`/tmp/acc_fix.json` | T12 退款认领 CAS + 白名单 |
+| 06 | `refund_idempotency` | 认领后重复认领被拒；重复确认幂等；退款账本只写一条；任务关闭 | 二次认领 `ErrRefundAlreadyPending`；两次确认均幂等返回；退款账本=1，任务 closed | 1.72 | `06_refund_idempotency`；`/tmp/acc_fix.json` | T12 退款认领 CAS |
+| 07 | `inventory_evidence` | 未耗预留卡退款后释放回池一次；隔离卡不回池、保留隔离标记 | 场景 A 卡 released 为 available 且解绑；场景 B 卡仍 reserved 且保留 quarantine 标记 | 1.51 | `07_inventory_evidence`；`/tmp/acc_fix.json` | — |
+| 08 | `auto_verification` | 并发两 goroutine 满足六条件只核销一次、交付一条、库存消费一次；未确认 / 待核验 / 关注态不交付 | 1 胜 1 冲突，交付=1，卡 used；3 个变体交付均=0 | 6.88 | `08_auto_verification`；`/tmp/acc_fix.json` | T14 六条件并发核销 |
+| 09 | `breaker_recovery` | 无预热并发 5 次 40022 点亮；新实例仍 open；清计数不解闸；40012/5xx 阈值 5；42902 单次只告警；损坏 JSON fail-closed；人工恢复才解闸 | 无预热并发 Trip，`streak[40022]==5` 且 `open==true`；新实例仍 open；其余分组断言见下条明细；各组独立 schema 隔离 | 8.68 | `09_breaker_recovery`；`/tmp/acc_fix.json` | T20 熔断阈值 / fail-closed / 人工恢复；I-1 首写竞态 |
+| 10 | `legacy_link_payment` | 总开关关闭下，旧链接收款回调仍归属并推进，不产生新外呼 | 归属=1，任务 awaiting_auth，交付=0 | 1.95 | `10_legacy_link_payment`；`/tmp/acc_fix.json` | — |
+| 11 | `overdue_todo` | 付款满 3h 且时间列很新 → 进待办与告警；未满 3h 即便 `updated_at` 很旧也不触发；不迁移 / 冻结任务 | A 列入待办并告警，B 不列入；A 仍 awaiting_auth | 3.12 | `11_overdue_todo`；`/tmp/acc_fix.json` | T15-M4 `paid_at` SQL 窗口 |
+| 12 | `runtime_dependencies` | 授权缺失、协调器未注入、闸门关闭、Redis 故障、心跳过期分别拒绝；真实 Redis 心跳新鲜放行；既有归属收款仍可查 | 未注入 panic（启动期 fail-closed，信息不含凭据）；闸门替身 `ErrSaleDisabled`；4 类故障命中对应停售错误；真实 Redis 心跳新鲜放行；既有归属收款行可查 | 17.36 | `12_runtime_dependencies`；`/tmp/acc_fix.json` | I-2 协调器未注入 |
 
 ### 用户点名项明细
 
@@ -112,7 +135,7 @@ ORDER BY t.id ASC LIMIT $3;
 
 **T20 熔断（#09）**：
 
-- 并发 5 次 `40022` 计数不丢并点亮；新实例（新 `Breaker`，同一 settings 行）仍读到 open；`ClearAllStreaks` 不解闸。
+- 无预热（熔断行此前不存在）并发 5 次 `40022`，经 Mutate 原子 upsert 首写 + 行锁，计数不丢并点亮；新实例（新 `Breaker`，同一 settings 行）仍读到 open；`ClearAllStreaks` 不解闸。
 - `40012` 与 `upstream_5xx` 阈值同为 5：4 次不点，第 5 次点亮。
 - `42902` 单次只告警（`submit_throttle_42902`），不点熔断。
 - 损坏 JSON 行：`Status()` 与 `Open()` 均返回 `ErrSaleBreakerUnavailable`（fail-closed）。
@@ -150,17 +173,18 @@ ORDER BY t.id ASC LIMIT $3;
 | 格式 | `gofmt -l internal cmd` | 空 |
 | 常规单测（无 acceptance tag） | `env -u DYLD_LIBRARY_PATH go test -count=1 ./internal/...` | 通过（RC=0） |
 | 架构门禁 | `env -u DYLD_LIBRARY_PATH go test -count=1 ./internal/architecture/...` | 通过 |
-| 验收矩阵（真实 PG+Redis） | `bash scripts/verify-acceptance-matrix.sh --json-out /tmp/acc_matrix_final.json` | 12/12 通过，RC=0 |
+| settings Mutate 层用例 | `env -u DYLD_LIBRARY_PATH go test -count=1 ./internal/modules/settings/infrastructure/gormstore/...`（无 env 走 SQLite；注入 PG DSN 走 PG） | 通过（RC=0） |
+| 验收矩阵（真实 PG+Redis） | `bash scripts/verify-acceptance-matrix.sh --json-out /tmp/acc_fix.json` | 12/12 通过，RC=0 |
 | 门禁离线自测 | `bash scripts/tests/verify-acceptance-matrix_test.sh` | 12 passed, 0 failed |
 
 CI：`installer` 作业已纳入两个门禁脚本的 `bash -n`、`shellcheck -x -S warning` 与自测步骤；`api` 作业的常规 `go test ./...` 不带 acceptance tag，不依赖 PG/Redis。
 
 ## DEVIATIONS（与计划的偏差及理由）
 
-1. **协调器未注入**：`NewReconcileService` 构造器对 `Coordinator` 做 `requireNonNil` 硬校验，传 nil 会在构造期 panic，无法走到 `ReadyForSale` 的 nil 分支。#12 以“门禁关闭的协调器替身”建模“目录门禁未注入”，断言命中 `ErrSaleDisabled`；nil 协调器这一不可达分支保留在生产代码，未在矩阵内重复构造。
+1. **协调器未注入（I-2，已按启动期 fail-closed 口径覆盖）**：`NewReconcileService` 构造器对 `Coordinator` 做 `requireNonNil` 硬校验，缺省即 panic，进程不可能在缺协调器状态下起来；未把 panic 改造成运行时哨兵。#12 显式断言构造期 panic 且信息不含凭据；「闸门关闭」是另一个已注入但开关为关的状态，由 `ErrSaleDisabled` 用例独立覆盖。
 2. **迁移入口全局句柄**：`migrations.AutoMigrate()` 绑定全局 `gormdb.DB`；验收在隔离 schema 上临时替换该全局句柄、跑完即还原，未改动生产迁移入口签名。
 3. **重放拒收口径**：#04 重复回包在 CAS 冲突与终态已推进两种情况下都拒收；测试接受 `ErrSettleConflict` 或 `ErrPollNotReady`，断言口径为“不二次核销 / 不二次交付”。
-4. **熔断首写初始化**：真实部署中熔断行在首次放行时惰性落库；验收在并发 `Trip` 前先经 `Open()` 初始化该行，使并发 `Mutate` 走行锁串行累加，与生产稳态一致。
+4. **熔断首写（I-1，根因已修，无需预热）**：Mutate 已改为事务内原子 upsert（`ON CONFLICT DO NOTHING`）+ 行锁，首写不再有主键冲突窗口；#09 去掉 `Open()` 预热，直接在无预热首写下并发 `Trip`，不再依赖调用顺序保证计数。
 
 ## OPEN（已知未覆盖 / 观察项，不在本轮修复）
 
@@ -169,3 +193,4 @@ CI：`installer` 作业已纳入两个门禁脚本的 `bash -n`、`shellcheck -x
 - **T16b 旧授权链**：`challenge / preview-grant / confirm-grant / change-account` 已删，路由守门用例 `TestStorefrontRoutesDropLegacyGrantChain` 覆盖；本矩阵不重复验证。
 - **PRD R5 与 F03**：正文“超时同键重试”与 F03“未知不重发”冲突，用户未授权改动；当前按 v1.4 §18“未知不重发”实现。
 - 本矩阵不包含真实上游外呼、真实签名密钥、生产 Redis 持久化与多实例并发部署；以上属部署 / 联调范畴。
+- **Round 2 Minor（M-1..M-9，本轮不修，留待后续任务）**：#04 重放拒收错误口径偏宽；#07 隔离 / 无响应未走失败分类；#05/#06/#10 部分边界不变量（普通备注、旧裁决失效、后到冲正、收据冲突、渠道结果未知、无新增外呼、原单查询 / 退款不受停售影响）未覆盖；#12 目录 / 下单 / 支付零副作用未在矩阵内自证；迁移全局句柄替换的并发安全性；分层防御下单层摘除不变红（M-8）；耗时受负载影响不作为稳定基线。
