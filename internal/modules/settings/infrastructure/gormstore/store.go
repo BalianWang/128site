@@ -79,7 +79,10 @@ func (store *Store) Mutate(key string, fn func(current jsonmap.JSON, found bool)
 		case err != nil:
 			return err
 		}
-		next, err := fn(record.ValueJSON, found)
+		// 传给 fn 的 current 必须是快照副本：fn 就地改 map 不能碰到待落库的行，
+		// 保证 fn 返回 error 回滚时原行不被改动（与内存 fake 的快照口径一致）。
+		current := snapshotJSON(record.ValueJSON)
+		next, err := fn(current, found)
 		if err != nil {
 			return err
 		}
@@ -100,4 +103,16 @@ func (store *Store) Mutate(key string, fn func(current jsonmap.JSON, found bool)
 		return nil, err
 	}
 	return result, nil
+}
+
+// snapshotJSON 返回 jsonmap.JSON 的浅拷贝；nil 原样返回。
+func snapshotJSON(value jsonmap.JSON) jsonmap.JSON {
+	if value == nil {
+		return nil
+	}
+	copy := make(jsonmap.JSON, len(value))
+	for k, v := range value {
+		copy[k] = v
+	}
+	return copy
 }

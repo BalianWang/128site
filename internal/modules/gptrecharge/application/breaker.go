@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	"github.com/dujiao-next/internal/shared/jsonmap"
@@ -15,7 +16,7 @@ import (
 // 设置 API 直写放行。状态只记类别与计数，不含 token / session 原文、邮箱、卡密或
 // 上游自由文本；upstream_5xx 只记类别与计数，不记响应体。
 const (
-	breakerSettingsKey = "gpt_recharge_submit_breaker"
+	breakerSettingsKey = constants.SettingKeyGptRechargeSubmitBreaker
 	// breakerStreakThreshold 三类信号（40022 / 40012 / upstream_5xx）点亮熔断的连续次数。
 	breakerStreakThreshold = 5
 	// breakerThrottleStreakThreshold 42902 限流独立计数点亮熔断的连续次数。

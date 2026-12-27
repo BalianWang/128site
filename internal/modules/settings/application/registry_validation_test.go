@@ -191,6 +191,7 @@ func TestServiceMutateDelegatesAtomicUpdate(t *testing.T) {
 
 	if _, err := svc.Mutate("custom_key", func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
 		current["open"] = false
+		current["streak"] = jsonmap.JSON{}
 		return nil, errors.New("rollback requested")
 	}); err == nil {
 		t.Fatal("fn error must propagate")
@@ -198,6 +199,9 @@ func TestServiceMutateDelegatesAtomicUpdate(t *testing.T) {
 	stored = repo.store["custom_key"]
 	if stored["open"] != true {
 		t.Fatalf("fn error rolled back but row was mutated: %#v", stored)
+	}
+	if streak, _ := stored["streak"].(jsonmap.JSON); streak["40022"] != 3 {
+		t.Fatalf("fn in-place mutation leaked into stored row: %#v", stored)
 	}
 
 	// 行不存在时 found=false，fn 返回的新值落库。
