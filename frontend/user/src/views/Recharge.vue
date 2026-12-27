@@ -114,8 +114,14 @@
             <Checkbox v-model="consented" class="mt-1" :disabled="submitting" />
             <span>
               <span class="font-semibold">{{ t('gptRecharge.consentCheck') }}</span>
+              <!--
+                两条说明必须是同一套排版：都不带自己的 class，颜色/字重全部继承上面 ul 的
+                text-muted-foreground。曾经的第一条带着 `text-foreground font-medium`，
+                渲染出来比第二条又黑又粗，读作"一句重点一句附注"，实际两句是同等重要的承诺。
+                dom 用例锁住了「两个 li 的 class 完全一致」，别再单独给它加色或加粗。
+              -->
               <ul class="mt-2 list-disc space-y-1 pl-5 text-muted-foreground">
-                <li class="text-foreground font-medium">{{ t('gptRecharge.consentPoint1') }}</li>
+                <li>{{ t('gptRecharge.consentPoint1') }}</li>
                 <li>{{ t('gptRecharge.consentPoint2') }}</li>
               </ul>
             </span>

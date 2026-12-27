@@ -1864,7 +1864,7 @@
     "openSessionButton": "Open ChatGPT session page",
     "sessionRequired": "Paste the entire session JSON",
     "sessionExpired": "Session expired, please copy again",
-    "consentCheck": "I have read and agree to the authorization terms above",
+    "consentCheck": "I have read and agree to the notes below",
     "consentPoint1": "Credentials are used only for this recharge — not stored, not disclosed, safe and reliable",
     "consentPoint2": "30-day guarantee. If the subscription drops mid-term (the account is fine but the subscription stops working), the guarantee is pro-rated by unused days; accounts banned for abuse are not covered",
     "consentRequired": "Please read and check the authorization terms first",

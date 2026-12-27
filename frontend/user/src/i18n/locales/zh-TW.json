@@ -1864,7 +1864,7 @@
     "openSessionButton": "開啟 ChatGPT 會話頁",
     "sessionRequired": "請貼上整段會話 JSON",
     "sessionExpired": "會話已過期，請重新複製",
-    "consentCheck": "我已閱讀並同意上述授權說明",
+    "consentCheck": "我已閱讀並同意下面說明",
     "consentPoint1": "憑據僅用於本次充值，不保存不洩露，安全可靠",
     "consentPoint2": "質保30天。如果中途出現掉訂閱（帳號正常但訂閱失效）情況，按照使用天數進行質保（自身濫用帳號導致的封號不在質保範圍內）",
     "consentRequired": "請先閱讀並勾選授權說明",

@@ -227,15 +227,39 @@ describe('充值页：会话凭据区块', () => {
 })
 
 describe('充值页：授权说明与操作行', () => {
-  it('授权说明只有两条；第一条「不保存不泄露」在列表里加重显示', async () => {
+  it('授权说明只有两条，且两条排版完全一致（不再一条加粗加深、一条常规灰）', async () => {
     const { wrapper } = await mountPage('/recharge?plan=plus')
     const bullets = wrapper.findAll('ul li')
     expect(bullets).toHaveLength(2)
     expect(bullets[0].text()).toBe(zhCN.gptRecharge.consentPoint1)
     expect(bullets[1].text()).toBe(zhCN.gptRecharge.consentPoint2)
     expect(bullets[1].text()).toContain('质保30天')
-    expect(bullets[0].classes()).toContain('text-foreground')
-    expect(bullets[0].classes()).toContain('font-medium')
+
+    // 守卫：两条 li 的 class 逐字相同，且都不自带颜色/字重/行高类。
+    // 排版只由上面那个 ul（text-muted-foreground）决定 —— 任何一条被单独加 `font-semibold`
+    // 或 `text-foreground` 都会在这里断掉。
+    const classOf = (node: any) => node.attributes('class') ?? ''
+    expect(classOf(bullets[0])).toBe(classOf(bullets[1]))
+    for (const [index, bullet] of bullets.entries()) {
+      const own = bullet.classes().filter((c: string) => /^(text-|font-|leading-|tracking-)/.test(c))
+      expect(own, `第 ${index + 1} 条自己带了排版 class：${own.join(',')}`).toEqual([])
+    }
+    const list = wrapper.get('ul')
+    expect(list.classes()).toContain('text-muted-foreground')
+    expect(list.classes()).toContain('list-disc')
+    wrapper.unmount()
+  })
+
+  it('复选框文案是「我已阅读并同意下面说明」，不再出现「上述 / 授权说明」措辞', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    expect(zhCN.gptRecharge.consentCheck).toBe('我已阅读并同意下面说明')
+    // 从列表项反查它所在的 <label>，避免误取页面上别的 label
+    const consentLabel = wrapper.get('ul li').element.closest('label')
+    expect(consentLabel).not.toBeNull()
+    const labelText = consentLabel!.textContent ?? ''
+    expect(labelText).toContain(zhCN.gptRecharge.consentCheck)
+    expect(labelText).not.toContain('上述')
+    expect(labelText).not.toContain('授权说明')
     wrapper.unmount()
   })
 
