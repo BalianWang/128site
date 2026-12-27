@@ -194,7 +194,7 @@ func TestAdminRevealContactMaskedByDefaultAndAuditedPlaintext(t *testing.T) {
 	auditor := &fakeRevealAuditor{}
 	revealer := &fakeRevealer{plaintext: "buyer@example.com"}
 	reviews := &fakeReviewService{}
-	handler := NewAdminHandler(store, nil, revealer, auditor, nil, nil, reviews, nil, nil)
+	handler := NewAdminHandler(store, nil, revealer, auditor, nil, nil, reviews, nil, nil, nil)
 
 	// 默认读取：联系方式掩码，不回明文。
 	rec := doAdminRequest(handler, http.MethodGet, fmt.Sprintf("/gpt-recharge/orders/%d", task.ID), 7, "")
@@ -237,7 +237,7 @@ func TestAdminRevealContactFailsClosedOnAuditError(t *testing.T) {
 
 	// 审计写入失败：500，响应不含明文。
 	auditor := &fakeRevealAuditor{fail: errors.New("audit sink unavailable")}
-	handler := NewAdminHandler(store, nil, revealer, auditor, nil, nil, &fakeReviewService{}, nil, nil)
+	handler := NewAdminHandler(store, nil, revealer, auditor, nil, nil, &fakeReviewService{}, nil, nil, nil)
 	rec := doAdminRequest(handler, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/contact", task.ID), 7, "")
 	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
 		t.Fatalf("audit failure status=%d, want 500", got)
@@ -247,7 +247,7 @@ func TestAdminRevealContactFailsClosedOnAuditError(t *testing.T) {
 	}
 
 	// 审计端口缺失同样 fail-closed。
-	handlerNoAudit := NewAdminHandler(store, nil, revealer, nil, nil, nil, &fakeReviewService{}, nil, nil)
+	handlerNoAudit := NewAdminHandler(store, nil, revealer, nil, nil, nil, &fakeReviewService{}, nil, nil, nil)
 	rec = doAdminRequest(handlerNoAudit, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/contact", task.ID), 7, "")
 	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
 		t.Fatalf("nil auditor status=%d, want 500", got)
@@ -258,7 +258,7 @@ func TestAdminRevealContactFailsClosedOnAuditError(t *testing.T) {
 
 	// 解密失败同样不回明文。
 	revealErr := &fakeRevealer{err: errors.New("decrypt failed")}
-	handlerRevealErr := NewAdminHandler(store, nil, revealErr, &fakeRevealAuditor{}, nil, nil, &fakeReviewService{}, nil, nil)
+	handlerRevealErr := NewAdminHandler(store, nil, revealErr, &fakeRevealAuditor{}, nil, nil, &fakeReviewService{}, nil, nil, nil)
 	rec = doAdminRequest(handlerRevealErr, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/contact", task.ID), 7, "")
 	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
 		t.Fatalf("decrypt failure status=%d, want 500", got)
@@ -272,7 +272,7 @@ func TestAdminReviewPersistsConclusionAndRejectsInvalid(t *testing.T) {
 	task := &gptdomain.Task{ID: 42, Status: gptdomain.StatusManualReview}
 	store := &fakeAdminReadStore{task: task}
 	reviews := &fakeReviewService{}
-	handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews, nil, nil)
+	handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews, nil, nil, nil)
 
 	// 合法复核结论落库：原因 + 脱敏证据 + 经办人。
 	body := `{"reason":"manual check: card key mismatch","evidence_ref":"ev-admin-001"}`
@@ -289,7 +289,7 @@ func TestAdminReviewPersistsConclusionAndRejectsInvalid(t *testing.T) {
 
 	// 空结论拒绝。
 	reviews2 := &fakeReviewService{}
-	handler2 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews2, nil, nil)
+	handler2 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews2, nil, nil, nil)
 	rec = doAdminRequest(handler2, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/review", task.ID), 9, `{"reason":"  "}`)
 	if got := decodeStatus(t, rec); got != http.StatusBadRequest {
 		t.Fatalf("empty reason status=%d, want 400", got)
@@ -300,7 +300,7 @@ func TestAdminReviewPersistsConclusionAndRejectsInvalid(t *testing.T) {
 
 	// 非法状态（应用层拒绝哨兵）→ 400。
 	reviews3 := &fakeReviewService{invalid: true}
-	handler3 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews3, nil, nil)
+	handler3 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews3, nil, nil, nil)
 	rec = doAdminRequest(handler3, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/review", task.ID), 9, body)
 	if got := decodeStatus(t, rec); got != http.StatusBadRequest {
 		t.Fatalf("invalid review status=%d, want 400", got)
@@ -308,7 +308,7 @@ func TestAdminReviewPersistsConclusionAndRejectsInvalid(t *testing.T) {
 
 	// 仓储落库失败 → 500。
 	reviews4 := &fakeReviewService{storeError: errors.New("db unavailable")}
-	handler4 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews4, nil, nil)
+	handler4 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, reviews4, nil, nil, nil)
 	rec = doAdminRequest(handler4, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/review", task.ID), 9, body)
 	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
 		t.Fatalf("store error status=%d, want 500", got)
@@ -358,7 +358,7 @@ func TestAdminListTasksPaginatesFiltersAndBatchesSnapshots(t *testing.T) {
 		102: {OrderNo: "DJ-102", SKUCode: "PLUS-1", Amount: "9.90", Currency: "CNY"},
 		103: {OrderNo: "DJ-103", SKUCode: "PLUS-1", Amount: "9.90", Currency: "CNY"},
 	}}
-	h := NewAdminHandler(store, summaries, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, nil)
+	h := NewAdminHandler(store, summaries, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, nil, nil)
 	r := adminListRouter(h)
 
 	req := httptest.NewRequest(http.MethodGet,
@@ -404,7 +404,7 @@ func TestAdminListTasksPaginatesFiltersAndBatchesSnapshots(t *testing.T) {
 
 func TestAdminListTasksRejectsInvalidTime(t *testing.T) {
 	store := &fakeAdminReadStore{}
-	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, nil)
+	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, nil, nil)
 	r := adminListRouter(h)
 	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/orders?created_from=not-a-rfc3339", nil)
 	rec := httptest.NewRecorder()
@@ -416,7 +416,7 @@ func TestAdminListTasksRejectsInvalidTime(t *testing.T) {
 
 func TestAdminListTasksPageSizeClamped(t *testing.T) {
 	store := &fakeAdminReadStore{}
-	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, nil)
+	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, nil, nil)
 	r := adminListRouter(h)
 	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/orders?page_size=500", nil)
 	rec := httptest.NewRecorder()
@@ -436,7 +436,7 @@ func TestAdminOverdueFilter(t *testing.T) {
 	summaries := &countingSummaryReader{summaries: map[uint]OrderSummary{
 		101: {OrderNo: "DJ-101", SKUCode: "PLUS-1", Amount: "9.90", Currency: "CNY", PaidAt: ptrTime(time.Now().UTC())},
 	}}
-	h := NewAdminHandler(store, summaries, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, nil)
+	h := NewAdminHandler(store, summaries, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, nil, nil)
 	r := adminListRouter(h)
 
 	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/orders?overdue=1", nil)
@@ -471,7 +471,7 @@ func TestAdminListReceiptsFiltersAndPaginates(t *testing.T) {
 	orderID := uint(101)
 	receipt := &gptdomain.Receipt{ID: 7, OrderID: &orderID, ChannelTradeNo: "T-1", Disposition: "attributed", Currency: "CNY"}
 	store := &fakeAdminReadStore{receipts: []*gptdomain.Receipt{receipt}}
-	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, nil)
+	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, nil, nil)
 	r := adminListRouter(h)
 
 	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/receipts?disposition=attributed&trade_no=T-1&page=1&page_size=10", nil)
@@ -573,7 +573,7 @@ func TestAdminQueryRoutesManualReviewToRequery(t *testing.T) {
 	for _, tc := range cases {
 		store := &fakeAdminReadStore{task: tc.task}
 		query := &fakeQueryService{}
-		handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, &fakeRefundService{}, query, &fakeReviewService{}, nil, nil)
+		handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, &fakeRefundService{}, query, &fakeReviewService{}, nil, nil, nil)
 
 		rec := doAdminQueryRequest(handler, fmt.Sprintf("%d", tc.task.ID))
 		if rec.Code != http.StatusOK {
@@ -608,7 +608,7 @@ func TestAdminListReceiptsScopesParentTaskToAttributedRows(t *testing.T) {
 			{ID: 8, OrderID: &orderID, ChannelTradeNo: "T-EXC", Disposition: gptdomain.ReceiptDispositionException, Currency: "CNY"},
 		},
 	}
-	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, nil)
+	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, nil, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/receipts", nil)
 	rec := httptest.NewRecorder()
@@ -652,7 +652,7 @@ func TestReviewS04QueryReturnsConclusionAndDetailReadsBack(t *testing.T) {
 		ID: 61, AttemptNo: 2, Status: gptdomain.StatusManualReview, FrozenReason: "result_conflict",
 	}}
 	query := &fakeQueryService{conclusion: conclusion, hasLatest: true}
-	handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, &fakeRefundService{}, query, &fakeReviewService{}, nil, nil)
+	handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, &fakeRefundService{}, query, &fakeReviewService{}, nil, nil, nil)
 
 	rec := doAdminQueryRequest(handler, "61")
 	if rec.Code != http.StatusOK {
@@ -685,7 +685,7 @@ func TestAdminRefundDecisionRegistersAndRejectsInvalid(t *testing.T) {
 
 	// 有权限：合法裁决落库。
 	decisions := &fakeDecisionService{}
-	handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, decisions, nil)
+	handler := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, decisions, nil, nil)
 	body := `{"receipt_id": 17, "evidence_ref": "ev-decision-001"}`
 	rec := doAdminRequest(handler, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/refund-decision", task.ID), 9, body)
 	if rec.Code != http.StatusOK {
@@ -700,7 +700,7 @@ func TestAdminRefundDecisionRegistersAndRejectsInvalid(t *testing.T) {
 
 	// 缺收款行 → 400，不触达服务。
 	decisions2 := &fakeDecisionService{}
-	handler2 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, decisions2, nil)
+	handler2 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, decisions2, nil, nil)
 	rec = doAdminRequest(handler2, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/refund-decision", task.ID), 9, `{"evidence_ref":"ev-decision-002"}`)
 	if got := decodeStatus(t, rec); got != http.StatusBadRequest {
 		t.Fatalf("missing receipt status=%d, want 400", got)
@@ -711,7 +711,7 @@ func TestAdminRefundDecisionRegistersAndRejectsInvalid(t *testing.T) {
 
 	// 无权裁决（应用层拒绝哨兵）→ 400。
 	decisions3 := &fakeDecisionService{invalid: true}
-	handler3 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, decisions3, nil)
+	handler3 := NewAdminHandler(store, nil, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, decisions3, nil, nil)
 	rec = doAdminRequest(handler3, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/refund-decision", task.ID), 9, body)
 	if got := decodeStatus(t, rec); got != http.StatusBadRequest {
 		t.Fatalf("invalid decision status=%d, want 400", got)
@@ -765,7 +765,7 @@ func TestAdminListCarriesSessionMaskFacts(t *testing.T) {
 		{OrderID: 101, State: "attached", EmailMasked: "b***@e***.com", AccountMasked: "acc***", ErasedAt: nil},
 		{OrderID: 102, State: "erased", EmailMasked: "", AccountMasked: "", ErasedAt: ptrTime(time.Now().UTC())},
 	}}
-	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, sessions)
+	h := NewAdminHandler(store, &countingSummaryReader{}, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, sessions, nil)
 	r := adminListRouter(h)
 
 	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/orders?status=awaiting_auth", nil)
@@ -809,7 +809,7 @@ func TestRevealSessionRequiresConfirmation(t *testing.T) {
 	store := &fakeAdminReadStore{task: task}
 	auditor := &fakeRevealAuditor{}
 	sessions := &fakeSessionAdminSource{}
-	h := NewAdminHandler(store, nil, &fakeRevealer{}, auditor, nil, nil, nil, nil, sessions)
+	h := NewAdminHandler(store, nil, &fakeRevealer{}, auditor, nil, nil, nil, nil, sessions, nil)
 
 	rec := doAdminRevealRequest(h, "42", 7, false)
 	if rec.Code != http.StatusPreconditionRequired {
@@ -838,7 +838,7 @@ func TestRevealSessionReturnsControlledFactsAndAudits(t *testing.T) {
 		Fingerprint: "fp-123",
 		Revealable:  true,
 	}}
-	h := NewAdminHandler(store, nil, &fakeRevealer{}, auditor, nil, nil, nil, nil, sessions)
+	h := NewAdminHandler(store, nil, &fakeRevealer{}, auditor, nil, nil, nil, nil, sessions, nil)
 
 	rec := doAdminRevealRequest(h, "42", 7, true)
 	if rec.Code != http.StatusOK {
@@ -892,7 +892,7 @@ func TestRevealSessionAlreadyErasedAuditsRejectedAttempt(t *testing.T) {
 		State:      "erased",
 		Revealable: false,
 	}}
-	h := NewAdminHandler(store, nil, &fakeRevealer{}, auditor, nil, nil, nil, nil, sessions)
+	h := NewAdminHandler(store, nil, &fakeRevealer{}, auditor, nil, nil, nil, nil, sessions, nil)
 
 	rec := doAdminRevealRequest(h, "42", 7, true)
 	if rec.Code != http.StatusGone {
@@ -922,7 +922,7 @@ func TestRevealSessionAuditFailureFailsClosed(t *testing.T) {
 	sessions := &fakeSessionAdminSource{reveal: gptcontract.SessionReveal{
 		State: "attached", Email: "buyer@example.com", Revealable: true,
 	}}
-	h := NewAdminHandler(store, nil, &fakeRevealer{}, auditor, nil, nil, nil, nil, sessions)
+	h := NewAdminHandler(store, nil, &fakeRevealer{}, auditor, nil, nil, nil, nil, sessions, nil)
 
 	rec := doAdminRevealRequest(h, "42", 7, true)
 	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
@@ -931,5 +931,143 @@ func TestRevealSessionAuditFailureFailsClosed(t *testing.T) {
 	assertNoSessionLeak(t, rec.Body.String(), auditor.records)
 	if strings.Contains(rec.Body.String(), "buyer@example.com") {
 		t.Fatal("audit failure response must not carry email")
+	}
+}
+
+// fakeBreakerAdmin 熔断后台端口替身；记录恢复入参与调用次数，便于审计先后次序断言。
+type fakeBreakerAdmin struct {
+	view           gptcontract.BreakerView
+	err            error
+	recoverCalled  bool
+	recoverAdminID uint
+	recoverReason  string
+}
+
+func (f *fakeBreakerAdmin) Status() (gptcontract.BreakerView, error) { return f.view, f.err }
+
+func (f *fakeBreakerAdmin) Recover(adminID uint, reason string) (gptcontract.BreakerView, error) {
+	f.recoverCalled = true
+	f.recoverAdminID = adminID
+	f.recoverReason = reason
+	return f.view, f.err
+}
+
+func breakerRouter(handler *AdminHandler) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set("admin_id", uint(7))
+		c.Next()
+	})
+	router.GET("/gpt-recharge/breaker", handler.GetBreaker)
+	router.POST("/gpt-recharge/breaker/recover", handler.RecoverBreaker)
+	return router
+}
+
+// TestGetBreakerReturnsReadOnlyStatus 只读端点返回熔断视图：开关、各类计数与恢复留痕，
+// 不含凭据 / 邮箱 / 卡密。
+func TestGetBreakerReturnsReadOnlyStatus(t *testing.T) {
+	breaker := &fakeBreakerAdmin{view: gptcontract.BreakerView{
+		Open:     true,
+		Streak:   map[string]int{"40022": 5},
+		OpenedAt: "2026-12-27T01:00:00Z",
+	}}
+	handler := NewAdminHandler(nil, nil, nil, nil, nil, nil, nil, nil, nil, breaker)
+
+	rec := httptest.NewRecorder()
+	breakerRouter(handler).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/gpt-recharge/breaker", nil))
+	if code := decodeStatus(t, rec); code != 0 {
+		t.Fatalf("status_code=%d body=%s", code, rec.Body.String())
+	}
+	data := decodeAdminBody(t, rec)
+	raw, ok := data["breaker"].(map[string]any)
+	if !ok {
+		t.Fatalf("breaker view missing: %s", rec.Body.String())
+	}
+	if raw["open"] != true {
+		t.Fatalf("open=%v, want true", raw["open"])
+	}
+	streak, _ := raw["streak"].(map[string]any)
+	if streak["40022"] != float64(5) {
+		t.Fatalf("streak=%v", streak)
+	}
+}
+
+// TestRecoverBreakerRejectsEmptyReason 空 reason 拒绝，不落恢复、不写审计。
+func TestRecoverBreakerRejectsEmptyReason(t *testing.T) {
+	breaker := &fakeBreakerAdmin{}
+	auditor := &fakeRevealAuditor{}
+	handler := NewAdminHandler(nil, nil, nil, auditor, nil, nil, nil, nil, nil, breaker)
+
+	rec := httptest.NewRecorder()
+	breakerRouter(handler).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/gpt-recharge/breaker/recover", strings.NewReader(`{"reason":"  "}`)))
+	if code := decodeStatus(t, rec); code != http.StatusBadRequest {
+		t.Fatalf("status_code=%d body=%s, want 400", code, rec.Body.String())
+	}
+	if breaker.recoverCalled {
+		t.Fatal("recover must not be called with empty reason")
+	}
+	if len(auditor.records) != 0 {
+		t.Fatalf("audit must not be written for rejected recover: %#v", auditor.records)
+	}
+}
+
+// TestRecoverBreakerRejectsOversizedReason 超过 200 字的 reason 拒绝。
+func TestRecoverBreakerAdminHandlerRejectsOversizedReason(t *testing.T) {
+	breaker := &fakeBreakerAdmin{}
+	handler := NewAdminHandler(nil, nil, nil, nil, nil, nil, nil, nil, nil, breaker)
+	reason := strings.Repeat("已", 201)
+	body, _ := json.Marshal(map[string]string{"reason": reason})
+
+	rec := httptest.NewRecorder()
+	breakerRouter(handler).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/gpt-recharge/breaker/recover", strings.NewReader(string(body))))
+	if code := decodeStatus(t, rec); code != http.StatusBadRequest {
+		t.Fatalf("status_code=%d body=%s, want 400", code, rec.Body.String())
+	}
+	if breaker.recoverCalled {
+		t.Fatal("recover must not be called with oversized reason")
+	}
+}
+
+// TestRecoverBreakerAuditsThenRecovers 审计先于恢复落库：成功时记录经办人与原因，
+// 再调用恢复端口；视图回传不含敏感原文。
+func TestRecoverBreakerAuditsThenRecovers(t *testing.T) {
+	breaker := &fakeBreakerAdmin{view: gptcontract.BreakerView{Open: false, Streak: map[string]int{}}}
+	auditor := &fakeRevealAuditor{}
+	handler := NewAdminHandler(nil, nil, nil, auditor, nil, nil, nil, nil, nil, breaker)
+
+	rec := httptest.NewRecorder()
+	breakerRouter(handler).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/gpt-recharge/breaker/recover", strings.NewReader(`{"reason":"上游已恢复，复核通过"}`)))
+	if code := decodeStatus(t, rec); code != 0 {
+		t.Fatalf("status_code=%d body=%s", code, rec.Body.String())
+	}
+	if !breaker.recoverCalled || breaker.recoverAdminID != 7 || breaker.recoverReason != "上游已恢复，复核通过" {
+		t.Fatalf("recover not invoked correctly: %#v", breaker)
+	}
+	if len(auditor.records) != 1 {
+		t.Fatalf("audit records=%d, want 1", len(auditor.records))
+	}
+	entry := auditor.records[0]
+	if entry.Action != "gpt_recharge.breaker_recover" || entry.Object != "gpt_recharge/breaker" {
+		t.Fatalf("audit action/object=%#v", entry)
+	}
+	if entry.Detail["reason"] != "上游已恢复，复核通过" {
+		t.Fatalf("audit reason=%v", entry.Detail["reason"])
+	}
+}
+
+// TestRecoverBreakerAuditFailureBlocks 审计失败时 fail-closed：恢复端口不得被调用。
+func TestRecoverBreakerAuditFailureBlocks(t *testing.T) {
+	breaker := &fakeBreakerAdmin{}
+	auditor := &fakeRevealAuditor{fail: errors.New("audit sink unavailable")}
+	handler := NewAdminHandler(nil, nil, nil, auditor, nil, nil, nil, nil, nil, breaker)
+
+	rec := httptest.NewRecorder()
+	breakerRouter(handler).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/gpt-recharge/breaker/recover", strings.NewReader(`{"reason":"上游已恢复"}`)))
+	if code := decodeStatus(t, rec); code != http.StatusInternalServerError {
+		t.Fatalf("status_code=%d body=%s, want 500", code, rec.Body.String())
+	}
+	if breaker.recoverCalled {
+		t.Fatal("recover must not be called when audit fails")
 	}
 }

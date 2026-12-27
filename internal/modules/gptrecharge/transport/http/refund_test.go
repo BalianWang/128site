@@ -71,7 +71,7 @@ func TestAdminRefundAmountParsedIntoProof(t *testing.T) {
 	for _, ep := range endpoints {
 		t.Run(ep.name, func(t *testing.T) {
 			refunds := &fakeRefundService{}
-			handler := NewAdminHandler(&fakeAdminReadStore{}, nil, &fakeRevealer{}, &fakeRevealAuditor{}, refunds, nil, nil, nil, nil)
+			handler := NewAdminHandler(&fakeAdminReadStore{}, nil, &fakeRevealer{}, &fakeRevealAuditor{}, refunds, nil, nil, nil, nil, nil)
 			router := refundRouter(handler)
 
 			body := `{"refund_request_no":"RR-1","original_trade_no":"trade-1","amount":"100.00","currency":"cny","evidence_ref":"ev-1"}`
@@ -120,7 +120,7 @@ func TestAdminRefundRejectsInvalidAmount(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(ep.name+"/"+tc.name, func(t *testing.T) {
 				refunds := &fakeRefundService{}
-				handler := NewAdminHandler(&fakeAdminReadStore{}, nil, &fakeRevealer{}, &fakeRevealAuditor{}, refunds, nil, nil, nil, nil)
+				handler := NewAdminHandler(&fakeAdminReadStore{}, nil, &fakeRevealer{}, &fakeRevealAuditor{}, refunds, nil, nil, nil, nil, nil)
 				router := refundRouter(handler)
 				rec := postRefund(router, ep.path, tc.body)
 				if got := decodeStatus(t, rec); got != http.StatusBadRequest {
@@ -146,7 +146,7 @@ func TestAdminRefundMismatchReturnsBusinessError(t *testing.T) {
 	for _, ep := range endpoints {
 		t.Run(ep.name, func(t *testing.T) {
 			refunds := &fakeRefundService{err: gptcontract.ErrRefundProofInvalid}
-			handler := NewAdminHandler(&fakeAdminReadStore{}, nil, &fakeRevealer{}, &fakeRevealAuditor{}, refunds, nil, nil, nil, nil)
+			handler := NewAdminHandler(&fakeAdminReadStore{}, nil, &fakeRevealer{}, &fakeRevealAuditor{}, refunds, nil, nil, nil, nil, nil)
 			router := refundRouter(handler)
 
 			body := `{"original_trade_no":"t-1","amount":"100.00","currency":"CNY"}`

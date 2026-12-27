@@ -5,6 +5,7 @@ import (
 
 	"github.com/dujiao-next/internal/shared/jsonmap"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // SettingRecord is the persistence representation of a settings row.
@@ -61,4 +62,42 @@ func (store *Store) Upsert(key string, value jsonmap.JSON) (jsonmap.JSON, error)
 		return nil, err
 	}
 	return record.ValueJSON, nil
+}
+
+// Mutate 在事务内行锁内读改写：fn 返回的新值落库；fn 返回 error 时整体回滚，
+// 原行不被改动。SQLite（本地 / 测试）由单写连接串行化，行锁子句被驱动忽略。
+func (store *Store) Mutate(key string, fn func(current jsonmap.JSON, found bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	var result jsonmap.JSON
+	err := store.db.Transaction(func(tx *gorm.DB) error {
+		var record SettingRecord
+		err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("key = ?", key).First(&record).Error
+		found := true
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			found = false
+			record = SettingRecord{Key: key, ValueJSON: jsonmap.JSON{}}
+		case err != nil:
+			return err
+		}
+		next, err := fn(record.ValueJSON, found)
+		if err != nil {
+			return err
+		}
+		record.ValueJSON = next
+		if found {
+			if err := tx.Save(&record).Error; err != nil {
+				return err
+			}
+		} else {
+			if err := tx.Create(&record).Error; err != nil {
+				return err
+			}
+		}
+		result = next
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
 }

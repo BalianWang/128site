@@ -25,3 +25,21 @@ func (store *Store) Upsert(key string, value jsonmap.JSON) (jsonmap.JSON, error)
 	store.Values[key] = value
 	return value, nil
 }
+
+// Mutate implements settings/contract.Store：内存串行化读改写；fn 返回 error 时原行不动。
+func (store *Store) Mutate(key string, fn func(current jsonmap.JSON, found bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	current, found := store.Values[key]
+	var snapshot jsonmap.JSON
+	if current != nil {
+		snapshot = make(jsonmap.JSON, len(current))
+		for k, v := range current {
+			snapshot[k] = v
+		}
+	}
+	next, err := fn(snapshot, found)
+	if err != nil {
+		return nil, err
+	}
+	store.Values[key] = next
+	return next, nil
+}

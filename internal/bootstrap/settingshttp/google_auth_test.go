@@ -42,6 +42,25 @@ func (s *googleAuthSettingStore) Upsert(key string, value jsonmap.JSON) (jsonmap
 	return copyValue, nil
 }
 
+func (s *googleAuthSettingStore) Mutate(key string, fn func(current jsonmap.JSON, found bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, found := s.store[key]
+	var snapshot jsonmap.JSON
+	if current != nil {
+		snapshot = make(jsonmap.JSON, len(current))
+		for field, item := range current {
+			snapshot[field] = item
+		}
+	}
+	next, err := fn(snapshot, found)
+	if err != nil {
+		return nil, err
+	}
+	s.store[key] = next
+	return next, nil
+}
+
 type googleAuthRuntimeStub struct {
 	mu  sync.RWMutex
 	cfg config.GoogleAuthConfig

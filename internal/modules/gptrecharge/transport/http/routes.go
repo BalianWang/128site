@@ -62,3 +62,10 @@ func RegisterAdminFinanceWriteRoutes(admin gin.IRoutes, handler *AdminHandler) {
 func RegisterAdminInventoryRoutes(admin gin.IRoutes, handler *InventoryHandler) {
 	admin.GET("/gpt-recharge/inventory", handler.RechargeInventory)
 }
+
+// RegisterAdminBreakerRoutes 注册熔断后台路由：GET 只读状态，POST 受权人工恢复。
+// RBAC 由策略集区分：GET 为 support/integration/finance，POST recover 仅 integration。
+func RegisterAdminBreakerRoutes(admin gin.IRoutes, handler *AdminHandler) {
+	admin.GET("/gpt-recharge/breaker", handler.GetBreaker)
+	admin.POST("/gpt-recharge/breaker/recover", handler.RecoverBreaker)
+}

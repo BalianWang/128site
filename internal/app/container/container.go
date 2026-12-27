@@ -178,6 +178,7 @@ type Container struct {
 	GptRechargeSubmit             *gptapplication.SubmitService
 	GptRechargePoll               *gptapplication.PollService
 	GptRechargeReconcile          *gptapplication.ReconcileService
+	GptRechargeBreaker            *gptapplication.Breaker
 	GptRechargeRefund             *orderrefund.RechargeRefundService
 	CardSecretService             *cardsecretapp.Service
 	GiftCardService               *giftcardapp.Service

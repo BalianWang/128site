@@ -35,6 +35,23 @@ func (repository *adminSettingRepository) Upsert(key string, value jsonmap.JSON)
 	return value, nil
 }
 
+func (repository *adminSettingRepository) Mutate(key string, fn func(current jsonmap.JSON, found bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	current, found := repository.store[key]
+	var snapshot jsonmap.JSON
+	if current != nil {
+		snapshot = make(jsonmap.JSON, len(current))
+		for k, v := range current {
+			snapshot[k] = v
+		}
+	}
+	next, err := fn(snapshot, found)
+	if err != nil {
+		return nil, err
+	}
+	repository.store[key] = next
+	return next, nil
+}
+
 func TestUpdateSettingsInvalidatesCallbackRoutesFromRegistryEffect(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	repository := newAdminSettingRepository()

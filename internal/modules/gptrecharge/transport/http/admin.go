@@ -98,6 +98,13 @@ type RechargeQueryService interface {
 	LatestRequery(taskID uint) (gptcontract.RequeryConclusion, bool, error)
 }
 
+// BreakerAdminService 熔断后台只读与受权人工恢复窄端口。返回视图不含凭据 / 邮箱 /
+// 卡密 / 上游自由文本。
+type BreakerAdminService interface {
+	Status() (gptcontract.BreakerView, error)
+	Recover(adminID uint, reason string) (gptcontract.BreakerView, error)
+}
+
 // followUpThreshold 付款后超过该时长仍等待授权即标为待跟进；按 paid_at 实时计算。
 const followUpThreshold = 3 * time.Hour
 
@@ -112,14 +119,15 @@ type AdminHandler struct {
 	reviews   ReviewService
 	decisions RefundDecisionService
 	sessions  SessionAdminSource
+	breaker   BreakerAdminService
 }
 
 // NewAdminHandler 构造后台处理器；缺服务时对应入口按停卖拒绝。
 func NewAdminHandler(store AdminReadStore, orders OrderSummaryReader, revealer ContactRevealer, auditor AuditRecorder,
 	refunds RechargeRefundService, query RechargeQueryService, reviews ReviewService, decisions RefundDecisionService,
-	sessions SessionAdminSource) *AdminHandler {
+	sessions SessionAdminSource, breaker BreakerAdminService) *AdminHandler {
 	return &AdminHandler{store: store, orders: orders, revealer: revealer, auditor: auditor,
-		refunds: refunds, query: query, reviews: reviews, decisions: decisions, sessions: sessions}
+		refunds: refunds, query: query, reviews: reviews, decisions: decisions, sessions: sessions, breaker: breaker}
 }
 
 // overdueBeforeFilter 解析 `overdue=1`：返回按父单不可变 paid_at 计算的 3 小时截止时点；
@@ -736,4 +744,68 @@ func receiptViews(receipts []*gptdomain.Receipt, summaries map[uint]OrderSummary
 		})
 	}
 	return views
+}
+
+// GetBreaker 只读熔断状态（support / integration / finance）。返回视图只含开关、
+// 各类计数与恢复留痕，不含任何凭据、邮箱、卡密或上游自由文本。
+func (h *AdminHandler) GetBreaker(c *gin.Context) {
+	if h.breaker == nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
+		return
+	}
+	view, err := h.breaker.Status()
+	if err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_review_failed", err)
+		return
+	}
+	response.Success(c, gin.H{"breaker": view})
+}
+
+// RecoverBreaker 受权人工恢复熔断（integration）：body {"reason": "..."}。审计先于
+// 恢复落库；审计失败不得放行。reason 为经办人填写的人工复核结论，trim 后非空且 ≤200 字。
+func (h *AdminHandler) RecoverBreaker(c *gin.Context) {
+	if h.breaker == nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" || len([]rune(reason)) > 200 {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+		return
+	}
+	adminID := c.GetUint("admin_id")
+	if adminID == 0 {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_reveal_failed", nil)
+		return
+	}
+	if h.auditor == nil {
+		// 无审计出口时 fail-closed：不允许产生无留痕的解除熔断。
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_breaker_recover_failed", nil)
+		return
+	}
+	entry := AuditRecord{
+		OperatorAdminID: adminID,
+		Action:          "gpt_recharge.breaker_recover",
+		Object:          "gpt_recharge/breaker",
+		Method:          c.Request.Method,
+		SourceIP:        c.ClientIP(),
+		Detail:          jsonmap.JSON{"reason": reason},
+	}
+	if err := h.auditor.RecordContactReveal(entry); err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_breaker_recover_failed", err)
+		return
+	}
+	view, err := h.breaker.Recover(adminID, reason)
+	if err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_breaker_recover_failed", err)
+		return
+	}
+	response.Success(c, gin.H{"breaker": view})
 }

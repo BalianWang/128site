@@ -68,6 +68,7 @@ type SubmitOptions struct {
 	// Sessions 会话凭据端口；会话路径任务必填。未注入时会话路径 fail-closed，
 	// legacy 授权路径不消费本端口。
 	Sessions    gptcontract.SessionCredentialSource
+	Breaker     *Breaker
 	AESSecret   string
 	IndexSecret string
 	Secret      string
@@ -85,6 +86,7 @@ type SubmitService struct {
 	reader      gptcontract.OrderSnapshotReader
 	queue       gptcontract.RechargeTaskQueue
 	sessions    gptcontract.SessionCredentialSource
+	breaker     *Breaker
 	now         func() time.Time
 	aesKey      []byte
 	indexSecret string
@@ -110,6 +112,7 @@ func NewSubmitService(opts SubmitOptions) *SubmitService {
 		reader:      opts.Reader,
 		queue:       opts.Queue,
 		sessions:    opts.Sessions,
+		breaker:     opts.Breaker,
 		now:         now,
 		aesKey:      crypto.DeriveKey(aesSecret),
 		indexSecret: indexSecret,
@@ -280,6 +283,13 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		s.deferPreClaim(task, now, "submit_disabled")
 		return ErrSubmitDisabled
 	}
+	// 熔断外呼前复核：熔断开或状态不可用都不领取、不外呼，任务保持排队。
+	if s.breaker != nil {
+		if err := s.breaker.Open(ctx); errors.Is(err, ErrSaleBreakerOpen) || errors.Is(err, ErrSaleBreakerUnavailable) {
+			s.deferPreClaim(task, now, "breaker_blocked")
+			return ErrSubmitDisabled
+		}
+	}
 	slot, err := s.gate.TakeMerchantSlot(ctx, s.egress(task))
 	if err != nil {
 		s.deferPreClaim(task, now, "submit_quota_unavailable")
@@ -411,6 +421,11 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		s.alert("accepted_stale_generation", task.ID, task.AttemptNo, accepted.UpstreamUUID)
 		return nil
 	}
+	// 受理成功（submit_accepted 口径）是唯一清零连续计数的事实：一次受理成功同时清零
+	// 三类信号与限流计数；查询 / 对账 / 复审 / 退款成功都不写熔断状态。
+	if s.breaker != nil {
+		s.breaker.ClearAllStreaks()
+	}
 	logger.Infow(eventSubmitAccepted,
 		"task_id", task.ID,
 		"attempt_no", task.AttemptNo,
@@ -448,6 +463,11 @@ func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain
 	class := gptdomain.FailureUnknown
 	if errors.As(err, &failure) {
 		class = gptdomain.ClassifyUpstreamFailure(failure.HTTPStatus, failure.Code)
+	}
+	// 熔断信号只在提交链路记录：40022 / 40012 / 5xx 各计连续次数，42902 走独立限流计数。
+	// 查询、对账、复审、退款等路径一律不写熔断状态。
+	if signal := BreakerSignalFromFailure(failure); signal != "" && s.breaker != nil {
+		s.breaker.Trip(signal)
 	}
 	safeDetail := truncate(gptcontract.SafeErrorDetail(err), 250)
 	alertDetail := truncate(gptcontract.SafeErrorDetail(err), 200)

@@ -58,6 +58,15 @@ func (s *Service) GetByKey(key string) (jsonmap.JSON, error) {
 	return value, nil
 }
 
+// Mutate 透传原子读改写：用于熔断这类需要行锁内读改写、且不经过通用设置注册表
+// （不允许被通用后台设置 API 直写放行）的内部状态。fn 返回 error 时回滚原行。
+func (s *Service) Mutate(key string, fn func(current jsonmap.JSON, found bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	if s == nil || s.repo == nil {
+		return nil, nil
+	}
+	return s.repo.Mutate(key, fn)
+}
+
 // Update 设置值。
 func (s *Service) Update(key string, value map[string]interface{}) (jsonmap.JSON, error) {
 	result, err := s.UpdateWithEffects(key, value)

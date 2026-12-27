@@ -24,6 +24,11 @@ var (
 	// ErrSaleAuthorizationUnavailable 上游未提供受托授权契约，开售即"收款后无法充值"，
 	// 因此即使队列、限流与心跳全绿也必须拒绝新收款（缺陷 02）。
 	ErrSaleAuthorizationUnavailable = errors.New("recharge sale blocked: authorization contract unavailable")
+	// ErrSaleBreakerOpen 熔断已被连续失败次数点亮：拒绝新收款，待受权人工恢复。
+	ErrSaleBreakerOpen = errors.New("recharge breaker open")
+	// ErrSaleBreakerUnavailable 熔断状态读取 / 解析失败：fail-closed 拒绝新收款，
+	// 不得把损坏态当作未熔断放行。
+	ErrSaleBreakerUnavailable = errors.New("recharge breaker unavailable")
 )
 
 // 补偿扫描与查询退避参数。
@@ -93,7 +98,9 @@ type ReconcileOptions struct {
 	SaleDisabled bool
 	// AuthCapability 上游受托授权契约能力；nil 或未就绪一律停售（fail-closed）。
 	AuthCapability gptcontract.AuthCapability
-	Now            func() time.Time
+	// Breaker 熔断判定闸门；nil 表示未装配（装配处必须显式传入）。
+	Breaker gptcontract.BreakerGate
+	Now     func() time.Time
 }
 
 // ReconcileService 周期补偿编排：过期租约回收、卡死转人工、到期任务入队与合并查询。
@@ -110,6 +117,7 @@ type ReconcileService struct {
 	expired     ExpiredOrderCanceller
 	saleOff     bool
 	authCap     gptcontract.AuthCapability
+	breaker     gptcontract.BreakerGate
 	now         func() time.Time
 	rng         *rand.Rand
 }
@@ -134,6 +142,7 @@ func NewReconcileService(opts ReconcileOptions) *ReconcileService {
 		expired:     opts.ExpiredOrders,
 		saleOff:     opts.SaleDisabled,
 		authCap:     opts.AuthCapability,
+		breaker:     opts.Breaker,
 		now:         now,
 		rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
@@ -448,6 +457,18 @@ func (s *ReconcileService) ReadyForSale(ctx context.Context) error {
 	}
 	if s.now().UTC().Sub(last) > heartbeatMaxAge {
 		return ErrSaleStale
+	}
+	// 熔断判定插在既有全部运行条件之后：既有判定一条不放宽。熔断开 / 状态不可用
+	// 都拒绝新售；回调验款、在途查询、对账与售后不走本闸。
+	if s.breaker != nil {
+		switch err := s.breaker.Open(ctx); {
+		case errors.Is(err, ErrSaleBreakerOpen):
+			return ErrSaleBreakerOpen
+		case errors.Is(err, ErrSaleBreakerUnavailable):
+			return ErrSaleBreakerUnavailable
+		case err != nil:
+			return ErrSaleNotReady
+		}
 	}
 	return nil
 }

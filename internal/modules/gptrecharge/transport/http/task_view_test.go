@@ -21,7 +21,7 @@ func (f *fakeOrderSummaryReader) GetOrderSummariesByIDs(ids []uint) (map[uint]Or
 
 func taskViewRouter(store AdminReadStore, summaries OrderSummaryReader) *gin.Engine {
 	gin.SetMode(gin.TestMode)
-	handler := NewAdminHandler(store, summaries, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, nil)
+	handler := NewAdminHandler(store, summaries, &fakeRevealer{}, &fakeRevealAuditor{}, nil, nil, nil, nil, nil, nil)
 	router := gin.New()
 	router.GET("/gpt-recharge/orders/:id", handler.GetTask)
 	return router

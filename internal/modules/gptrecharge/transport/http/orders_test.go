@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	paymentrechargeapp "github.com/dujiao-next/internal/modules/payment/application/gptrecharge"
@@ -299,5 +300,69 @@ func TestPlansCatalogTightensToSaleableItems(t *testing.T) {
 	data2 := decodeContractBody(t, rec2)
 	if raw2, _ := data2["plans"].([]any); len(raw2) != 0 {
 		t.Fatalf("empty catalog must return no plans, body=%s", rec2.Body.String())
+	}
+}
+
+// TestBreakerOpenBlocksAllThreeSaleEntries 锁定熔断点亮后三处入口全部拒绝新售：
+// 目录回空、下单拒绝、支付 409；均不触达目录 / 订单 / 支付下游。
+func TestBreakerOpenBlocksAllThreeSaleEntries(t *testing.T) {
+	// 目录入口：熔断拒绝后返回空 plans，不触达目录服务。
+	plans := &fakePlanCatalog{items: []PlanItem{
+		{SKUID: 11, SKUCode: "PLUS", Name: "PLUS", Price: "199.00", Currency: "CNY", Saleable: true},
+	}}
+	contractRouter := newContractRouter(nil, fakeSaleGate{err: gptapplication.ErrSaleBreakerOpen}, plans)
+	rec := httptest.NewRecorder()
+	contractRouter.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/gpt-recharge/plans", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("plans status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	data := decodeContractBody(t, rec)
+	if raw, _ := data["plans"].([]any); len(raw) != 0 {
+		t.Fatalf("plans must be empty while breaker open: %s", rec.Body.String())
+	}
+	if plans.calls != 0 {
+		t.Fatal("plans catalog must not be reached while breaker open")
+	}
+
+	// 下单入口：熔断拒绝（业务码非成功），不触达订单服务。
+	checkout := &fakeCheckoutService{}
+	orderRouter := newContractRouter(checkout, fakeSaleGate{err: gptapplication.ErrSaleBreakerOpen}, plans)
+	rec = httptest.NewRecorder()
+	orderRouter.ServeHTTP(rec, newCreateRequest(`{"sku":"PLUS"}`, "breaker-order-key"))
+	if code := decodeOrderStatus(t, rec); code == 0 {
+		t.Fatalf("create order must be rejected while breaker open: %s", rec.Body.String())
+	}
+	if checkout.called {
+		t.Fatal("checkout service must not be reached while breaker open")
+	}
+
+	// 支付入口：409 拒绝，不触达支付服务。
+	payments := &fakeRechargePayments{}
+	resolver := &fakeOrderResolver{order: &orderdomain.Order{ID: 5001, OrderNo: "ORD-5001"}}
+	storeRouter := newStorefrontRouter(payments, resolver, fakeSaleGate{err: gptapplication.ErrSaleBreakerOpen})
+	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/ORD-5001/pay", nil)
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
+	rec = httptest.NewRecorder()
+	storeRouter.ServeHTTP(rec, req)
+	if code := decodeOrderStatus(t, rec); code != http.StatusConflict {
+		t.Fatalf("pay breaker status=%d body=%s, want 409", code, rec.Body.String())
+	}
+	if payments.called {
+		t.Fatal("payment service must not be reached while breaker open")
+	}
+}
+
+// TestBreakerUnavailableBlocksSaleEntry 熔断状态不可用同样 fail-closed：下单入口拒绝，
+// 不得把损坏态当未熔断放行。
+func TestBreakerUnavailableBlocksSaleEntry(t *testing.T) {
+	checkout := &fakeCheckoutService{}
+	router := newContractRouter(checkout, fakeSaleGate{err: gptapplication.ErrSaleBreakerUnavailable}, nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, newCreateRequest(`{"sku":"PLUS"}`, "breaker-unavailable-key"))
+	if code := decodeOrderStatus(t, rec); code == 0 {
+		t.Fatalf("create order must be rejected while breaker unavailable: %s", rec.Body.String())
+	}
+	if checkout.called {
+		t.Fatal("checkout service must not be reached while breaker unavailable")
 	}
 }

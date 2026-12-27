@@ -102,6 +102,9 @@ func Assemble(c *container.Container) error {
 	}
 	alerts := &alertSink{store: store, orders: c.OrderStore}
 
+	// 熔断：状态持久在 settings 原子行，缺行首次初始化；统计 / 告警复用同一告警出口。
+	breaker := gptapplication.NewBreaker(c.SettingService, alerts, nil)
+
 	access := gptapplication.NewService(gptapplication.Options{
 		Store:          store,
 		Reader:         reader,
@@ -128,6 +131,7 @@ func Assemble(c *container.Container) error {
 		Alerts:      alerts,
 		Reader:      reader,
 		Sessions:    sessionSvc,
+		Breaker:     breaker,
 		AESSecret:   cfg.AESSecret,
 		IndexSecret: cfg.ContactIndexSecret,
 	})
@@ -163,6 +167,7 @@ func Assemble(c *container.Container) error {
 		// 上游受托授权契约未提供时 AuthorizationContractReady() 恒 false，销售闸门据此停售；
 		// 与提交开关（coordinator.SubmissionAllowed）独立，任一不满足都停新售（缺陷 02）。
 		AuthCapability: merchantClient,
+		Breaker:        breaker,
 	})
 
 	refund := orderrefund.NewRechargeRefundService(orderrefund.RechargeRefundOptions{
@@ -200,6 +205,7 @@ func Assemble(c *container.Container) error {
 	c.GptRechargePoll = poll
 	c.GptRechargeReconcile = reconcile
 	c.GptRechargeRefund = refund
+	c.GptRechargeBreaker = breaker
 
 	return nil
 }
@@ -337,6 +343,7 @@ func New(c *container.Container) Handlers {
 			c.GptRechargePoll,
 			c.GptRechargePoll,
 			c.GptRechargeSession,
+			c.GptRechargeBreaker,
 		)
 	}
 	inventory := newRechargeInventory(c.ProductRepo, c.ProductSKURepo, c.CardSecretRepo)

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/modules/gptrecharge/domain"
+	"github.com/dujiao-next/internal/shared/jsonmap"
 	"github.com/dujiao-next/internal/shared/money"
 )
 
@@ -489,3 +490,34 @@ type InventoryReader interface {
 // 也不可转普通可售，必须转人工处置（缺陷 N14）。与"无预留卡"必须区分，
 // 否则隔离会被误报成库存缺失并触发无意义的重试。
 var ErrReservedCardQuarantined = errors.New("gpt recharge: reserved card quarantined")
+
+// 熔断信号类别：40022 / 40012 / 建单 5xx 各计连续次数；throttle_42902 是限流
+// 独立计数，不进三类阈值判定。信号名只记类别与计数，绝不携带上游自由文本。
+const (
+	Signal40022         = "40022"
+	Signal40012         = "40012"
+	SignalUpstream5xx   = "upstream_5xx"
+	SignalThrottle42902 = "throttle_42902"
+)
+
+// BreakerView 熔断只读状态快照；不含任何凭据、邮箱、卡密或上游自由文本。
+type BreakerView struct {
+	Open          bool           `json:"open"`
+	Streak        map[string]int `json:"streak"`
+	OpenedAt      string         `json:"opened_at,omitempty"`
+	RecoveredAt   string         `json:"recovered_at,omitempty"`
+	RecoveredBy   string         `json:"recovered_by,omitempty"`
+	RecoverReason string         `json:"recover_reason,omitempty"`
+}
+
+// BreakerSettingsStore 熔断状态持久化窄端口；实现为 settings 服务（经 bootstrap 适配），
+// 熔断键不进通用设置注册表，不能被通用后台设置 API 直写放行。
+type BreakerSettingsStore interface {
+	GetByKey(key string) (jsonmap.JSON, error)
+	Mutate(key string, fn func(current jsonmap.JSON, found bool) (jsonmap.JSON, error)) (jsonmap.JSON, error)
+}
+
+// BreakerGate 开售侧熔断判定闸门；熔断打开或状态不可用都拒绝新售。
+type BreakerGate interface {
+	Open(ctx context.Context) error
+}

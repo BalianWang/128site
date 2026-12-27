@@ -72,6 +72,8 @@ func rechargeAdminCases() []rechargeAdminCase {
 		{method: http.MethodPost, path: "/admin/gpt-recharge/receipts/1/confirm-refund", allowed: []string{"finance"}},
 		{method: http.MethodPost, path: "/admin/gpt-recharge/receipts/1/reversal", allowed: []string{"finance"}},
 		{method: http.MethodPost, path: "/admin/gpt-recharge/receipts/1/resolve-unpaid-refund", allowed: []string{"finance"}},
+		{method: http.MethodGet, path: "/admin/gpt-recharge/breaker", allowed: []string{"support", "integration", "finance"}},
+		{method: http.MethodPost, path: "/admin/gpt-recharge/breaker/recover", allowed: []string{"integration"}},
 	}
 }
 
