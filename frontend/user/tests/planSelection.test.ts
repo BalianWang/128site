@@ -21,18 +21,23 @@ const LOCALES = ['zh-CN', 'zh-TW', 'en-US']
  */
 test('plan lineup, prices and the recommended tier live in one module', () => {
   assert.deepEqual([...PLAN_KEYS], ['plus', 'pro100', 'pro200', 'pro500'])
-  assert.deepEqual({ ...PLAN_PRICES_CENTS }, { plus: 12800, pro100: 59800, pro200: 59800, pro500: 59800 })
-  assert.equal(POPULAR_PLAN, 'pro100')
+  // 与设计文档 §16.1 套餐表、后台 SKU 单价逐档一致；改价先改这里会当场红。
+  assert.deepEqual({ ...PLAN_PRICES_CENTS }, { plus: 12800, pro100: 65800, pro200: 108800, pro500: 308800 })
+  assert.equal(POPULAR_PLAN, 'plus', '默认推荐档是 128 元 Plus')
   assert.ok((PLAN_KEYS as readonly string[]).includes(POPULAR_PLAN), 'recommended tier is not part of the lineup')
+  // 四档必须严格递增：任何一档抄错成同一个数字都会红。
+  const prices = PLAN_KEYS.map((key) => PLAN_PRICES_CENTS[key])
+  assert.deepEqual(prices, [...prices].sort((a, b) => a - b), 'plan prices must increase with the tier')
+  assert.equal(new Set(prices).size, prices.length, 'plan prices must not repeat')
 })
 
 test('plan prices render as whole amounts with a narrow currency symbol', () => {
   assert.equal(formatPlanPrice(12800, 'CNY', 'zh-CN'), '¥128')
   // en-US 的 Intl 默认会把 CNY 写成 CN¥，narrowSymbol 抹掉这个前缀
-  assert.equal(formatPlanPrice(59800, 'CNY', 'en-US'), '¥598')
-  assert.equal(formatPlanPrice(59800, 'CNY', 'zh-TW'), '¥598')
+  assert.equal(formatPlanPrice(65800, 'CNY', 'en-US'), '¥658')
+  assert.equal(formatPlanPrice(108800, 'CNY', 'zh-TW'), '¥1088')
   // 站点币种换掉时符号跟着换
-  assert.equal(formatPlanPrice(59800, 'USD', 'en-US'), '$598')
+  assert.equal(formatPlanPrice(308800, 'USD', 'en-US'), '$3088')
   assert.equal(formatPlanPrice(12800, '', 'zh-CN'), '¥128', 'empty currency should fall back to CNY')
 })
 
