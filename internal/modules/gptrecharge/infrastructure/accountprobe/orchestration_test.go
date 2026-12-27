@@ -132,34 +132,40 @@ func TestParseSubscriptionsShapes(t *testing.T) {
 		wantPlan   string
 		wantActive bool
 		wantCancel bool
+		wantLookup gptcontract.SubscriptionLookup
 		wantErr    bool
 	}{
-		{name: "顶层数组", body: "[" + entry("") + "]", wantPlan: "plus", wantActive: true},
-		{name: "data 数组", body: `{"data":[` + entry("") + "]}", wantPlan: "plus", wantActive: true},
-		{name: "subscriptions 数组", body: `{"subscriptions":[` + entry("") + "]}", wantPlan: "plus", wantActive: true},
-		{name: "单对象 subscription", body: `{"subscription":` + entry("") + "}", wantPlan: "plus", wantActive: true},
-		{name: "嵌套 data.subscriptions", body: `{"data":{"subscriptions":[` + entry("") + "]}}", wantPlan: "plus", wantActive: true},
-		{name: "data 单对象", body: `{"data":` + entry("") + "}", wantPlan: "plus", wantActive: true},
-		{name: "以 id 为键", body: `{"sub_a":` + entry("") + "}", wantPlan: "plus", wantActive: true},
-		{name: "对象本身即条目", body: entry(""), wantPlan: "plus", wantActive: true},
-		{name: "字段别名 current_period_end", body: `{"data":[{"plan":"pro","current_period_end":` + strconv.Quote(until) + "}]}", wantPlan: "pro", wantActive: true},
-		{name: "已取消仍有效", body: `{"data":[` + entry(`,"will_renew":false`) + "]}", wantPlan: "plus", wantActive: true, wantCancel: true},
-		{name: "多订阅取最晚", body: `{"data":[{"plan_type":"plus","active_until":` + strconv.Quote(past) + "}," + entry("") + "]}", wantPlan: "plus", wantActive: true},
-		{name: "空数组沿用套餐", body: `{"data":[]}`, wantPlan: "free", wantActive: false},
-		{name: "null 容器沿用套餐", body: `{"data":null}`, wantPlan: "free", wantActive: false},
-		{name: "空对象沿用套餐", body: `{}`, wantPlan: "free", wantActive: false},
+		{name: "顶层数组", body: "[" + entry("") + "]", wantPlan: "plus", wantActive: true, wantLookup: gptcontract.SubscriptionLookupRecords},
+		{name: "data 数组", body: `{"data":[` + entry("") + "]}", wantPlan: "plus", wantActive: true, wantLookup: gptcontract.SubscriptionLookupRecords},
+		{name: "subscriptions 数组", body: `{"subscriptions":[` + entry("") + "]}", wantPlan: "plus", wantActive: true, wantLookup: gptcontract.SubscriptionLookupRecords},
+		{name: "单对象 subscription", body: `{"subscription":` + entry("") + "}", wantPlan: "plus", wantActive: true, wantLookup: gptcontract.SubscriptionLookupRecords},
+		{name: "嵌套 data.subscriptions", body: `{"data":{"subscriptions":[` + entry("") + "]}}", wantPlan: "plus", wantActive: true, wantLookup: gptcontract.SubscriptionLookupRecords},
+		{name: "data 单对象", body: `{"data":` + entry("") + "}", wantPlan: "plus", wantActive: true, wantLookup: gptcontract.SubscriptionLookupRecords},
+		{name: "以 id 为键", body: `{"sub_a":` + entry("") + "}", wantPlan: "plus", wantActive: true, wantLookup: gptcontract.SubscriptionLookupRecords},
+		{name: "对象本身即条目", body: entry(""), wantPlan: "plus", wantActive: true, wantLookup: gptcontract.SubscriptionLookupRecords},
+		{name: "字段别名 current_period_end", body: `{"data":[{"plan":"pro","current_period_end":` + strconv.Quote(until) + "}]}", wantPlan: "pro", wantActive: true, wantLookup: gptcontract.SubscriptionLookupRecords},
+		{name: "已取消仍有效", body: `{"data":[` + entry(`,"will_renew":false`) + "]}", wantPlan: "plus", wantActive: true, wantCancel: true, wantLookup: gptcontract.SubscriptionLookupRecords},
+		{name: "多订阅取最晚", body: `{"data":[{"plan_type":"plus","active_until":` + strconv.Quote(past) + "}," + entry("") + "]}", wantPlan: "plus", wantActive: true, wantLookup: gptcontract.SubscriptionLookupRecords},
+		// 空容器一律是"明确没有订阅记录"（absent），不是"读不到"，也不是错误。
+		{name: "空数组", body: `[]`, wantPlan: "free", wantLookup: gptcontract.SubscriptionLookupAbsent},
+		{name: "data 空数组沿用套餐", body: `{"data":[]}`, wantPlan: "free", wantLookup: gptcontract.SubscriptionLookupAbsent},
+		{name: "subscriptions 空数组", body: `{"subscriptions":[]}`, wantPlan: "free", wantLookup: gptcontract.SubscriptionLookupAbsent},
+		{name: "null 容器沿用套餐", body: `{"data":null}`, wantPlan: "free", wantLookup: gptcontract.SubscriptionLookupAbsent},
+		{name: "顶层 null", body: `null`, wantPlan: "free", wantLookup: gptcontract.SubscriptionLookupAbsent},
+		{name: "空对象沿用套餐", body: `{}`, wantPlan: "free", wantLookup: gptcontract.SubscriptionLookupAbsent},
 		{name: "不认识的形状判错", body: `{"unexpected":{"foo":"bar"}}`, wantErr: true},
 		// 泛化信封（只有 status）不得被当成"已识别且没有订阅"，否则就是窄条件 fail-open。
 		{name: "泛化 status 信封判错", body: `{"status":"success","message":"ok"}`, wantErr: true},
 		{name: "仅 status 的单对象判错", body: `{"status":"active"}`, wantErr: true},
 		{name: "非 JSON 判错", body: "<html>oops</html>", wantErr: true},
+		{name: "空响应判错", body: "  ", wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			plan, activeUntil, canceled, err := parseSubscriptions([]byte(tc.body), "free")
+			plan, activeUntil, canceled, lookup, err := parseSubscriptions([]byte(tc.body), "free")
 			if tc.wantErr {
 				if err == nil {
-					t.Fatalf("形状不认识时必须报错，实际 plan=%q until=%v", plan, activeUntil)
+					t.Fatalf("形状不认识时必须报错，实际 plan=%q until=%v lookup=%q", plan, activeUntil, lookup)
 				}
 				var failure *probeFailure
 				if !errors.As(err, &failure) || failure.Category() != catDecode {
@@ -181,6 +187,9 @@ func TestParseSubscriptionsShapes(t *testing.T) {
 			}
 			if canceled != tc.wantCancel {
 				t.Fatalf("canceled = %v, want %v", canceled, tc.wantCancel)
+			}
+			if lookup != tc.wantLookup {
+				t.Fatalf("lookup = %q, want %q", lookup, tc.wantLookup)
 			}
 		})
 	}
@@ -304,35 +313,183 @@ func swapLogger(buf *lockedBuffer) func() {
 
 // ---------------------------------------------------------------- 失败路径不回退
 
-// TestProbeSubscriptionHTTPErrorStaysUnavailable 守住红线：订阅段 4xx 必须整体不可用，
-// 不得因为 accounts/check 读到 plus 就放行，也不得降级成"可充"。
-func TestProbeSubscriptionHTTPErrorStaysUnavailable(t *testing.T) {
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/backend-api/me":
-			w.Write([]byte(`{"email":"a@b.com","name":"N"}`))
-		case "/backend-api/accounts/check/v4-2023-04-27":
-			w.Write([]byte(`{"default_account_id":"acc-1","accounts":[{"is_default":true,"account":{"account_id":"acc-1","plan_type":"plus"}}]}`))
-		case "/backend-api/subscriptions":
-			w.WriteHeader(http.StatusNotFound)
-			w.Write([]byte(`{"detail":"not found"}`))
+// probeStub 用固定响应模拟上游三端点，让"真实响应样本 → 探测结论"可直接断言。
+// /me 恒 200；accounts/check 与 subscriptions 按用例给状态码与响应体（线上原样片段）。
+type probeStub struct {
+	accountsStatus int
+	accountsPlan   string
+	subsStatus     int
+	subsBody       string
+	subsDelay      time.Duration
+}
+
+func (s probeStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/backend-api/me":
+		w.Write([]byte(`{"email":"buyer@example.com","name":"Balian"}`))
+	case "/backend-api/accounts/check/v4-2023-04-27":
+		if s.accountsStatus != 0 && s.accountsStatus != http.StatusOK {
+			w.WriteHeader(s.accountsStatus)
+			w.Write([]byte(`{"detail":"Not Found"}`))
+			return
 		}
-	})
-	client, _ := newTestClient(t, handler, 2*time.Second)
+		plan := s.accountsPlan
+		if plan == "" {
+			plan = "free"
+		}
+		w.Write([]byte(`{"default_account_id":"acc-1","accounts":[{"is_default":true,"account":{"account_id":"acc-1","plan_type":"` + plan + `"}}]}`))
+	case "/backend-api/subscriptions":
+		if s.subsDelay > 0 {
+			select {
+			case <-time.After(s.subsDelay):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if s.subsStatus != 0 && s.subsStatus != http.StatusOK {
+			w.WriteHeader(s.subsStatus)
+			w.Write([]byte(s.subsBody))
+			return
+		}
+		w.Write([]byte(s.subsBody))
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+// TestProbeSubscriptionPresenceFromRealSamples 钉住"订阅段结论"的传输层口径：
+// 404 与空容器是**明确的没有记录**（absent，探测成功），只有网络 / 超时 / 5xx /
+// 认不出的形状才是 read 不到（失败）。线上 Free 账号的 404 {"detail":"Not Found"}
+// 曾经被当成整体失败，直接导致 free 账号永远判不可用。
+func TestProbeSubscriptionPresenceFromRealSamples(t *testing.T) {
+	cases := []struct {
+		name        string
+		stub        probeStub
+		wantLookup  gptcontract.SubscriptionLookup
+		wantPlan    string
+		wantErrCat  string
+		wantErrCode int
+	}{
+		{
+			name:       "free + 404 detail（线上 Free 账号原样）",
+			stub:       probeStub{subsStatus: http.StatusNotFound, subsBody: `{"detail":"Not Found"}`},
+			wantLookup: gptcontract.SubscriptionLookupAbsent,
+			wantPlan:   "free",
+		},
+		{
+			name:       "free + subscriptions 空数组",
+			stub:       probeStub{subsBody: `{"subscriptions":[]}`},
+			wantLookup: gptcontract.SubscriptionLookupAbsent,
+			wantPlan:   "free",
+		},
+		{
+			name:       "free + 空对象",
+			stub:       probeStub{subsBody: `{}`},
+			wantLookup: gptcontract.SubscriptionLookupAbsent,
+			wantPlan:   "free",
+		},
+		{
+			name:       "free + null",
+			stub:       probeStub{subsBody: `null`},
+			wantLookup: gptcontract.SubscriptionLookupAbsent,
+			wantPlan:   "free",
+		},
+		{
+			name:       "free + data:null",
+			stub:       probeStub{subsBody: `{"data":null}`},
+			wantLookup: gptcontract.SubscriptionLookupAbsent,
+			wantPlan:   "free",
+		},
+		{
+			name: "plus + 404（有记录的套餐却说没有记录）",
+			stub: probeStub{accountsPlan: "plus", subsStatus: http.StatusNotFound,
+				subsBody: `{"detail":"Not Found"}`},
+			wantLookup: gptcontract.SubscriptionLookupAbsent,
+			wantPlan:   "plus",
+		},
+		{
+			name:       "plus + 顶层裸订阅对象（线上 Plus 账号原样）",
+			stub:       probeStub{accountsPlan: "plus", subsBody: `{"id":"sub_1","plan_type":"plus","active_until":"2099-01-18T00:00:00Z","is_active":true}`},
+			wantLookup: gptcontract.SubscriptionLookupRecords,
+			wantPlan:   "plus",
+		},
+		{
+			name:       "free + 500",
+			stub:       probeStub{subsStatus: http.StatusInternalServerError, subsBody: `{"error":"boom"}`},
+			wantErrCat: catHTTP5xx,
+		},
+		{
+			name:       "free + 泛化信封（认不出的形状）",
+			stub:       probeStub{subsBody: `{"status":"success"}`},
+			wantErrCat: catDecode,
+		},
+		{
+			name:       "free + 非 JSON",
+			stub:       probeStub{subsBody: `<html>oops</html>`},
+			wantErrCat: catDecode,
+		},
+		{
+			name:        "accounts/check 404 仍是硬失败（不因订阅段规则放宽）",
+			stub:        probeStub{accountsStatus: http.StatusNotFound, subsStatus: http.StatusNotFound, subsBody: `{"detail":"Not Found"}`},
+			wantErrCat:  catHTTP4xx,
+			wantErrCode: http.StatusNotFound,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _ := newTestClient(t, tc.stub, 2*time.Second)
+			profile, err := client.Probe(context.Background(), testToken)
+			if tc.wantErrCat == "" {
+				if err != nil {
+					t.Fatalf("这类响应必须能判定，不该报错: %v", err)
+				}
+				if profile.SubscriptionLookup != tc.wantLookup {
+					t.Fatalf("lookup = %q, want %q", profile.SubscriptionLookup, tc.wantLookup)
+				}
+				if profile.PlanType != tc.wantPlan {
+					t.Fatalf("plan = %q, want %q", profile.PlanType, tc.wantPlan)
+				}
+				if tc.wantLookup == gptcontract.SubscriptionLookupAbsent && !profile.ActiveUntil.IsZero() {
+					t.Fatalf("无记录时不该有到期时间: %v", profile.ActiveUntil)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("必须报错，实际 profile=%+v", profile)
+			}
+			var failure *probeFailure
+			if !errors.As(err, &failure) || failure.Category() != tc.wantErrCat {
+				t.Fatalf("期望类别 %q，实际 %v", tc.wantErrCat, err)
+			}
+			if tc.wantErrCode != 0 && failure.HTTPStatus() != tc.wantErrCode {
+				t.Fatalf("期望状态码 %d，实际 %d", tc.wantErrCode, failure.HTTPStatus())
+			}
+			if !errors.Is(err, gptcontract.ErrAccountCheckUnavailable) {
+				t.Fatalf("失败必须包成 ErrAccountCheckUnavailable，实际 %v", err)
+			}
+			// 已读到的套餐仍随部分 profile 回传（卡片展示用），但调用方必须按 err 判不可用。
+			if tc.stub.accountsStatus == 0 && profile.PlanType == "" {
+				t.Fatalf("部分 profile 丢了已解析套餐: %+v", profile)
+			}
+		})
+	}
+}
+
+// TestProbeSubscriptionTimeoutStaysUnavailable 钉住"超时仍是读不到"：
+// 订阅段超时不得降级成 absent，否则上游抖动时会静默放行全量买家。
+func TestProbeSubscriptionTimeoutStaysUnavailable(t *testing.T) {
+	stub := probeStub{subsBody: `{"subscriptions":[]}`, subsDelay: 400 * time.Millisecond}
+	client, _ := newTestClient(t, stub, 100*time.Millisecond)
 	profile, err := client.Probe(context.Background(), testToken)
 	if err == nil {
-		t.Fatalf("订阅段 404 必须报错，实际 profile=%+v", profile)
+		t.Fatalf("订阅段超时必须报错，实际 profile=%+v", profile)
 	}
 	var failure *probeFailure
-	if !errors.As(err, &failure) || failure.Category() != catHTTP4xx || failure.HTTPStatus() != 404 {
-		t.Fatalf("分类错误不对: %v", err)
+	if !errors.As(err, &failure) || failure.Category() != catTimeout {
+		t.Fatalf("期望 catTimeout，实际 %v", err)
 	}
-	// 已读到的身份字段仍随部分 profile 回传（卡片展示用），但调用方必须按 err 判不可用。
-	if profile.Email != "a@b.com" || profile.PlanType != "plus" {
-		t.Fatalf("部分 profile 丢了已解析字段: %+v", profile)
-	}
-	if !profile.ActiveUntil.IsZero() {
-		t.Fatalf("失败时不应有到期时间: %v", profile.ActiveUntil)
+	if profile.SubscriptionLookup != gptcontract.SubscriptionLookupUnset {
+		t.Fatalf("超时不得产出结论类别: %q", profile.SubscriptionLookup)
 	}
 }
 
@@ -370,9 +527,10 @@ func TestProbeRejectsEmptyToken(t *testing.T) {
 	}
 }
 
-// TestDiagnosticsShapeForHTTPErrorKeepsBody 守住"4xx/5xx 时诊断仍能拿到形状"，
-// 这是定因的关键：否则线上 404 只会显示 shape 为空。
-func TestDiagnosticsHTTPErrorBodyReachesSummary(t *testing.T) {
+// TestDiagnosticsSubscriptionAbsenceIsLogged 守住"404 也留下完整形状证据"：
+// 这是线上定因的唯一依据（http_status=404 + top_keys=detail + absent=true），
+// 且日志不得出现响应原文。
+func TestDiagnosticsSubscriptionAbsenceIsLogged(t *testing.T) {
 	buf := &lockedBuffer{}
 	restore := swapLogger(buf)
 	defer restore()
@@ -389,15 +547,22 @@ func TestDiagnosticsHTTPErrorBodyReachesSummary(t *testing.T) {
 		}
 	})
 	client, _ := newTestClient(t, handler, 2*time.Second)
-	if _, err := client.Probe(context.Background(), testToken); err == nil {
-		t.Fatal("必须报错")
+	if _, err := client.Probe(context.Background(), testToken); err != nil {
+		t.Fatalf("free 账号的 404 必须能判定，不该报错: %v", err)
 	}
 	line := buf.String()
 	if !strings.Contains(line, `"stage":"subscriptions"`) {
 		t.Fatalf("缺少 subscriptions 诊断: %q", line)
 	}
 	if !strings.Contains(line, `"top_keys":"detail,hint"`) {
-		t.Fatalf("4xx 时应记录响应顶层键名: %q", line)
+		t.Fatalf("404 时应记录响应顶层键名: %q", line)
+	}
+	// ok=true（这是业务结论不是故障）+ http_status=404 + absent=true 三者必须同时在，
+	// 运维据此一眼区分"没有订阅记录"与"读不到订阅"。
+	for _, want := range []string{`"ok":true`, `"http_status":404`, `"absent":true`} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("缺少字段 %q: %q", want, line)
+		}
 	}
 	if strings.Contains(line, "Not Found") {
 		t.Fatalf("诊断泄漏响应原文: %q", line)

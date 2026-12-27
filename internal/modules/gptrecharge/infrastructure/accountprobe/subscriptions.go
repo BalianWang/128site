@@ -29,14 +29,15 @@ const maxContainerDepth = 2
 //
 // 关键取舍：**只认"看得懂的容器"**。响应里没有任何已知容器键时判 decode 失败（→ 不可用），
 // 绝不把"形状不认识"当成"没有订阅"，否则上游一改结构就会静默放行全量买家。
-// 容器存在但为空（`[]` / `null` / `{}`）才算"没有订阅"，沿用 accounts/check 的套餐、到期时间缺失。
-func parseSubscriptions(body []byte, fallbackPlan string) (string, time.Time, bool, error) {
-	entries, recognized, err := collectSubscriptionEntries(bytes.TrimSpace(body), maxContainerDepth)
-	if err != nil || !recognized {
-		return "", time.Time{}, false, newProbeFailure(catDecode, 0)
+// 容器存在但为空（`[]` / `null` / `{}`）算"没有订阅记录"，此时返回
+// SubscriptionLookupAbsent，到期时间缺失属正常，不再用"零时间"隐式表达这件事。
+func parseSubscriptions(body []byte, fallbackPlan string) (plan string, activeUntil time.Time, canceled bool, lookup gptcontract.SubscriptionLookup, err error) {
+	entries, recognized, cerr := collectSubscriptionEntries(bytes.TrimSpace(body), maxContainerDepth)
+	if cerr != nil || !recognized {
+		return "", time.Time{}, false, gptcontract.SubscriptionLookupUnset, newProbeFailure(catDecode, 0)
 	}
 	if len(entries) == 0 {
-		return fallbackPlan, time.Time{}, false, nil
+		return fallbackPlan, time.Time{}, false, gptcontract.SubscriptionLookupAbsent, nil
 	}
 	// 多条订阅时取到期最晚的一条：判定只关心"还有没有效"，取最新既不会把已到期误判成
 	// 有效，也不会把仍有有效订阅的账号放过去。
@@ -46,11 +47,11 @@ func parseSubscriptions(body []byte, fallbackPlan string) (string, time.Time, bo
 			chosen = entry
 		}
 	}
-	plan := chosen.planType()
+	plan = chosen.planType()
 	if strings.TrimSpace(plan) == "" {
 		plan = fallbackPlan
 	}
-	return plan, chosen.activeUntil(), chosen.canceled(), nil
+	return plan, chosen.activeUntil(), chosen.canceled(), gptcontract.SubscriptionLookupRecords, nil
 }
 
 // collectSubscriptionEntries 在给定层数内找出订阅条目；recognized 表示"响应形状看得懂"，

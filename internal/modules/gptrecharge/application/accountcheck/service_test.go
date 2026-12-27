@@ -33,12 +33,26 @@ func (f *fakeProbe) Probe(_ context.Context, accessToken string) (gptcontract.Ac
 
 func TestDecideMatrix(t *testing.T) {
 	now := time.Date(2026, 12, 27, 13, 0, 0, 0, time.UTC)
+	absent := gptcontract.SubscriptionLookupAbsent
+	records := gptcontract.SubscriptionLookupRecords
 	cases := []struct {
 		name       string
 		profile    gptcontract.AccountProfile
 		wantStatus string
 		wantErr    error
 	}{
+		// ---- 订阅段给出明确结论（生产路径）----
+		{"free + 无订阅记录 → 可充值", gptcontract.AccountProfile{PlanType: "free", SubscriptionLookup: absent}, gptcontract.SubscriptionNone, nil},
+		{"空套餐 + 无订阅记录 → 可充值", gptcontract.AccountProfile{PlanType: "", SubscriptionLookup: absent}, gptcontract.SubscriptionNone, nil},
+		{"非 free + 无订阅记录 → 不可用（上游自相矛盾）", gptcontract.AccountProfile{PlanType: "plus", SubscriptionLookup: absent}, gptcontract.SubscriptionUnknown, gptcontract.ErrAccountCheckUnavailable},
+		{"记录未到期 → 拒", gptcontract.AccountProfile{PlanType: "plus", SubscriptionLookup: records, ActiveUntil: now.Add(time.Hour)}, gptcontract.SubscriptionActive, gptcontract.ErrAccountActiveSubscription},
+		{"记录已过期 → 可充值", gptcontract.AccountProfile{PlanType: "plus", SubscriptionLookup: records, ActiveUntil: now.Add(-time.Hour)}, gptcontract.SubscriptionExpired, nil},
+		{"记录缺到期时间 → unknown 拒", gptcontract.AccountProfile{PlanType: "plus", SubscriptionLookup: records}, gptcontract.SubscriptionUnknown, gptcontract.ErrAccountStatusUnknown},
+		// 套餐字段说 free、订阅记录却仍在有效期内：按更安全的一侧拒（防重复扣款）。
+		{"free 但有未到期记录 → 仍拒", gptcontract.AccountProfile{PlanType: "free", SubscriptionLookup: records, ActiveUntil: now.Add(time.Hour)}, gptcontract.SubscriptionActive, gptcontract.ErrAccountActiveSubscription},
+		{"free 且有已过期记录 → 可充值", gptcontract.AccountProfile{PlanType: "free", SubscriptionLookup: records, ActiveUntil: now.Add(-time.Hour)}, gptcontract.SubscriptionExpired, nil},
+
+		// ---- 订阅段未接线（零值）：沿用历史口径，绝不比历史更宽松 ----
 		{"free 套餐", gptcontract.AccountProfile{PlanType: "free"}, gptcontract.SubscriptionNone, nil},
 		{"空套餐视为 free", gptcontract.AccountProfile{PlanType: ""}, gptcontract.SubscriptionNone, nil},
 		{"空白套餐归一", gptcontract.AccountProfile{PlanType: "   "}, gptcontract.SubscriptionNone, nil},
@@ -217,5 +231,83 @@ func TestSnapshotOmitsActiveUntilWhenZero(t *testing.T) {
 	}
 	if snap.PlanLabel != "Free" {
 		t.Fatalf("PlanLabel = %q", snap.PlanLabel)
+	}
+}
+
+// 非 free 却说没有订阅记录：卡片必须显示"读不到"，不能显示一个看起来正常、实际已被拒的账号。
+func TestSnapshotUnavailableWhenPaidPlanWithoutRecords(t *testing.T) {
+	now := time.Date(2026, 12, 27, 13, 0, 0, 0, time.UTC)
+	probe := &fakeProbe{script: []probeResult{
+		{profile: gptcontract.AccountProfile{
+			Email:              "a@b.com",
+			PlanType:           "plus",
+			SubscriptionLookup: gptcontract.SubscriptionLookupAbsent,
+			CheckedAt:          now,
+		}},
+	}}
+	svc := newTestService(probe, now, defaultTTL)
+
+	snap := svc.Snapshot(context.Background(), "tenant-1", "ref-A", "tok-A")
+	if snap.CheckStatus != gptcontract.AccountCheckUnavailable {
+		t.Fatalf("CheckStatus = %q, want unavailable", snap.CheckStatus)
+	}
+	if snap.SubscriptionStatus != gptcontract.SubscriptionUnknown {
+		t.Fatalf("SubscriptionStatus = %q, want unknown", snap.SubscriptionStatus)
+	}
+	if err := svc.EnsureRechargeable(context.Background(), "tenant-1", "ref-A", "tok-A"); !errors.Is(err, gptcontract.ErrAccountCheckUnavailable) {
+		t.Fatalf("下单闸门 err = %v, want ErrAccountCheckUnavailable", err)
+	}
+}
+
+// Free 账号拿到"没有订阅记录"的明确结论：卡片必须是"可充值"，下单闸门必须放行。
+func TestSnapshotFreeWithNoRecordsIsRechargeable(t *testing.T) {
+	now := time.Date(2026, 12, 27, 13, 0, 0, 0, time.UTC)
+	probe := &fakeProbe{script: []probeResult{
+		{profile: gptcontract.AccountProfile{
+			Email:              "a@b.com",
+			Name:               "Balian",
+			PlanType:           "free",
+			SubscriptionLookup: gptcontract.SubscriptionLookupAbsent,
+			CheckedAt:          now,
+		}},
+	}}
+	svc := newTestService(probe, now, defaultTTL)
+
+	snap := svc.Snapshot(context.Background(), "tenant-1", "ref-A", "tok-A")
+	if snap.CheckStatus != gptcontract.AccountCheckOK {
+		t.Fatalf("CheckStatus = %q, want ok", snap.CheckStatus)
+	}
+	if snap.SubscriptionStatus != gptcontract.SubscriptionNone {
+		t.Fatalf("SubscriptionStatus = %q, want none", snap.SubscriptionStatus)
+	}
+	if snap.PlanLabel != "Free" {
+		t.Fatalf("PlanLabel = %q, want Free", snap.PlanLabel)
+	}
+	if snap.ActiveUntil != nil {
+		t.Fatalf("免费账号不该有到期时间: %v", *snap.ActiveUntil)
+	}
+	if err := svc.EnsureRechargeable(context.Background(), "tenant-1", "ref-A", "tok-A"); err != nil {
+		t.Fatalf("下单闸门应放行, err = %v", err)
+	}
+}
+
+// 核验不可用且套餐未读到：plan_type / plan_label 必须都为空白，绝不能借 planLabel 兜底成 "Free"
+// （否则前端会显示"Free = 免费账号"，与"下单会被拒绝"自相矛盾）。
+func TestSnapshotUnavailableKeepsPlanEmptyWhenUnknown(t *testing.T) {
+	now := time.Date(2026, 12, 27, 13, 0, 0, 0, time.UTC)
+	probe := &fakeProbe{script: []probeResult{
+		{profile: gptcontract.AccountProfile{Email: "a@b.com"}, err: gptcontract.ErrAccountCheckUnavailable},
+	}}
+	svc := newTestService(probe, now, defaultTTL)
+
+	snap := svc.Snapshot(context.Background(), "tenant-1", "ref-A", "tok-A")
+	if snap.CheckStatus != gptcontract.AccountCheckUnavailable {
+		t.Fatalf("CheckStatus = %q", snap.CheckStatus)
+	}
+	if snap.PlanType != "" || snap.PlanLabel != "" {
+		t.Fatalf("套餐未读到时必须留空, got plan_type=%q plan_label=%q", snap.PlanType, snap.PlanLabel)
+	}
+	if snap.Email != "a@b.com" {
+		t.Fatalf("已读到的邮箱仍应回传: %+v", snap)
 	}
 }

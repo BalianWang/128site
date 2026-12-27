@@ -5,6 +5,7 @@ package accountcheck
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -75,13 +76,41 @@ func NewService(opts Options) *Service {
 	}
 }
 
-// Decide 按规格 §0 顺序判定：free/空 → none；非 free 且未到期 → active；
-// 非 free 且缺/不可解析到期时间 → unknown；非 free 且已过期 → expired。
-// active_until == now 视为已过期（边界不宽容）。返回错误为三个核验哨兵之一。
+// Decide 是充值的唯一放行/拒绝裁决，按 SPEC §0 判定表执行。
+//
+// 为什么分两步而不是只看 plan_type：accounts/check 给出"这个账号是什么套餐"，
+// subscriptions 给出"有没有订阅记录 / 到期到哪天"，这是两件不同的事实。
+// 早先把"订阅段读不到"与"账号没有订阅"混成同一个不可用，导致 free 账号（订阅段返回
+// 404 表示没有记录）永远被判成核验失败而拒售；现在把订阅段结论显式带在
+// SubscriptionLookup 上，按"套餐 × 结论"分别判定。
+//
+//	套餐 \ 订阅段   absent（明确无记录）        records（有记录）        unset（未接线）
+//	free/空          none（可充值）              看到期时间¹               none（历史口径）
+//	非 free         unavailable（上游自相矛盾）   看到期时间¹             看到期时间¹
+//
+// ¹ 到期时间在未来 → active（拒）；已到期 → expired（可充值）；缺失 → unknown（拒）。
+// 订阅段"读不到"根本不进本函数：探测层已按 unavailable 报错，调用方 503 拒售。
+// 未接线（零值）只出现在测试夹具与尚未赋值的实现，沿用历史口径，绝不比历史更宽松：
+// 非 free 仍必须拿到到期时间。
 func Decide(profile gptcontract.AccountProfile, now time.Time) (string, error) {
 	plan := strings.ToLower(strings.TrimSpace(profile.PlanType))
-	if plan == "" || plan == "free" {
-		return gptcontract.SubscriptionNone, nil
+	isFree := plan == "" || plan == "free"
+
+	switch profile.SubscriptionLookup {
+	case gptcontract.SubscriptionLookupAbsent:
+		// 上游明确"没有订阅记录"：free 账号的正常形态，可充值。
+		if isFree {
+			return gptcontract.SubscriptionNone, nil
+		}
+		// 套餐说非 free、订阅段却说没有记录：上游自相矛盾，无法确认，拒。
+		return gptcontract.SubscriptionUnknown, gptcontract.ErrAccountCheckUnavailable
+	case gptcontract.SubscriptionLookupRecords:
+		// 有记录就一律看到期时间——free 也不例外：套餐字段说 free、订阅却仍在有效期内，
+		// 按更安全的一侧（拒）处理，防止上游套餐字段滞后导致重复扣款。
+	default:
+		if isFree {
+			return gptcontract.SubscriptionNone, nil
+		}
 	}
 	if profile.ActiveUntil.IsZero() {
 		return gptcontract.SubscriptionUnknown, gptcontract.ErrAccountStatusUnknown
@@ -92,21 +121,40 @@ func Decide(profile gptcontract.AccountProfile, now time.Time) (string, error) {
 	return gptcontract.SubscriptionExpired, nil
 }
 
-// Snapshot 产出受控账号视图；探测失败不报错，CheckStatus=unavailable、
-// SubscriptionStatus=unknown，已拿到的 email/name 尽力回传。
+// Snapshot 产出受控账号视图；探测失败或判定为"无法确认"时不报错，
+// CheckStatus=unavailable、SubscriptionStatus=unknown，已拿到的 email/name 尽力回传。
 func (s *Service) Snapshot(ctx context.Context, tenantID, sessionRef, accessToken string) gptcontract.AccountSnapshot {
 	profile, err := s.lookup(ctx, tenantID, sessionRef, accessToken)
 	if err != nil {
-		return gptcontract.AccountSnapshot{
-			Email:              profile.Email,
-			Name:               profile.Name,
-			CheckStatus:        gptcontract.AccountCheckUnavailable,
-			SubscriptionStatus: gptcontract.SubscriptionUnknown,
-			CheckedAt:          s.now(),
-		}
+		return unavailableSnapshot(profile, s.now())
 	}
-	status, _ := Decide(profile, s.now())
+	status, decideErr := Decide(profile, s.now())
+	if errors.Is(decideErr, gptcontract.ErrAccountCheckUnavailable) {
+		// 判定为不可用（如"非 free 却无订阅记录"）与探测失败同义：卡片必须显示读不到，
+		// 不能显示一个看起来正常、实际已被拒的账号。
+		return unavailableSnapshot(profile, s.now())
+	}
 	return snapshotFromProfile(profile, status)
+}
+
+// unavailableSnapshot 是核验不可用的受控视图。
+//
+// 已认出的套餐要照实回传：卡片状态带说"读不到"，但把 Plus 账号说成 Free（前端在
+// plan_type/plan_label 为空时按 Free 兜底）会误导买家以为"免费账号却不让充"。
+// 套餐真没读到时两个字段都留空——注意不能借 planLabel 兜底，它把空串归一到 "Free"。
+func unavailableSnapshot(profile gptcontract.AccountProfile, now time.Time) gptcontract.AccountSnapshot {
+	snap := gptcontract.AccountSnapshot{
+		Email:              profile.Email,
+		Name:               profile.Name,
+		CheckStatus:        gptcontract.AccountCheckUnavailable,
+		SubscriptionStatus: gptcontract.SubscriptionUnknown,
+		CheckedAt:          now,
+	}
+	if plan := strings.TrimSpace(profile.PlanType); plan != "" {
+		snap.PlanType = profile.PlanType
+		snap.PlanLabel = planLabel(plan)
+	}
+	return snap
 }
 
 // EnsureRechargeable fail-closed 闸门：核验不可用或账号不可充值一律返回哨兵错误。
@@ -121,7 +169,11 @@ func (s *Service) EnsureRechargeable(ctx context.Context, tenantID, sessionRef, 
 }
 
 // lookup 先查缓存（命中不重呼），未命中走探测；只有成功结果入缓存——
-// unavailable 不缓存，避免 60s 内持续拒单，也不放大上游故障面。
+// 探测失败（unavailable）不缓存，避免 60s 内持续拒单，也不放大上游故障面。
+//
+// 缓存的是**探测事实**（套餐 + 订阅段结论），不是判定结论：像"非 free 却说没有订阅记录"
+// 这种由 Decide 判成不可用的 profile 仍会入缓存，因为再探测一次拿到的还是同一条自相矛盾
+// 的事实，重呼只会放大外呼；它每次判定都照样拒（不会因为缓存变放行）。
 //
 // 注意：这是单进程内存缓存，多副本 / 多进程之间不共享，缓存只用于压低同一次点击
 // 重试与短时重复探测的外呼次数，不承担强一致口径。

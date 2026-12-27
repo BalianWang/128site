@@ -94,7 +94,10 @@
                   {{ accountInfo.email }}
                 </div>
                 <div class="mt-2 flex flex-wrap items-center gap-2">
-                  <span class="inline-flex items-center rounded-full border border-border px-2 py-0.5 text-[11px] font-medium">
+                  <span
+                    v-if="accountPlanLabel"
+                    class="inline-flex items-center rounded-full border border-border px-2 py-0.5 text-[11px] font-medium"
+                  >
                     {{ accountPlanLabel }}
                   </span>
                   <span v-if="accountExpiryText" class="text-[11px] tabular-nums text-muted-foreground">{{ accountExpiryText }}</span>
@@ -242,7 +245,12 @@ const accountPlanLabel = computed(() => {
   const label = (snapshot.plan_label || '').trim()
   if (label) return label
   const type = (snapshot.plan_type || '').trim()
-  if (!type) return PLAN_TYPE_FALLBACK.free
+  if (!type) {
+    // 套餐真没读到：核验失败 / 状态未知时不许凭空说 "Free"（"读不到"≠"免费账号"），
+    // 只有核验成功且上游没给套餐才按 Free 兜底。
+    if (snapshot.check_status === 'unavailable' || snapshot.subscription_status === 'unknown') return ''
+    return PLAN_TYPE_FALLBACK.free
+  }
   return PLAN_TYPE_FALLBACK[type] || type.charAt(0).toUpperCase() + type.slice(1)
 })
 

@@ -118,16 +118,16 @@ func (c *Client) Probe(ctx context.Context, accessToken string) (gptcontract.Acc
 	// 1) /me 与 accounts/check 并发：两段都只读、互不依赖。
 	// /me 放到 goroutine 里跑，主协程只等 accounts/check —— subscriptions 依赖的是
 	// accounts/check 的 account_id，不必等同批的 /me 结束，总耗时按 max 路径收敛。
-	meCh := make(chan stageOutcome, 1)
+	meCh := make(chan fetchResult, 1)
 	go func() {
-		body, err := c.fetch(ctx, stageMe, "/backend-api/me", accessToken, "")
-		meCh <- stageOutcome{body: body, err: err}
+		meCh <- c.fetch(ctx, stageMe, "/backend-api/me", accessToken, "")
 	}()
 
-	accBody, accErr := c.fetch(ctx, stageAccounts, "/backend-api/accounts/check/v4-2023-04-27", accessToken, "")
+	acc := c.fetch(ctx, stageAccounts, "/backend-api/accounts/check/v4-2023-04-27", accessToken, "")
+	accErr := acc.err
 	accountID, planType := "", ""
 	if accErr == nil {
-		accountID, planType, accErr = parseAccountsCheck(accBody)
+		accountID, planType, accErr = parseAccountsCheck(acc.body)
 	}
 	// 已读到的账号与套餐先落进 profile：即使后面 subscriptions 失败，回执也能展示
 	// "认得这个账号、但确认不了订阅状态"，而不是一张空白卡片。
@@ -135,10 +135,9 @@ func (c *Client) Probe(ctx context.Context, accessToken string) (gptcontract.Acc
 	profile.PlanType = normalizePlanType(planType)
 
 	// 2) subscriptions：拿到 account_id 立刻发。
-	var subBody []byte
-	var subErr error
+	var sub fetchResult
 	if accErr == nil {
-		subBody, subErr = c.fetch(ctx, stageSubscriptions, "/backend-api/subscriptions", accessToken, accountID)
+		sub = c.fetchAbsentOn404(ctx, stageSubscriptions, "/backend-api/subscriptions", accessToken, accountID)
 	}
 
 	// 3) 收 /me：身份都确认不了时优先按它报错，日志里最便于定位（多为 token 失效）。
@@ -161,35 +160,62 @@ func (c *Client) Probe(ctx context.Context, accessToken string) (gptcontract.Acc
 	if accErr != nil {
 		return profile, accErr
 	}
-	if subErr != nil {
-		return profile, subErr
+	if sub.err != nil {
+		return profile, sub.err
 	}
-	planType, activeUntil, canceled, err := parseSubscriptions(subBody, planType)
-	if err != nil {
-		return profile, err
+	if sub.absent {
+		// upstream 用 404 表达"该账号没有订阅记录"（free 账号的现网形态）。
+		// 这是业务结论而不是故障：套餐与到期时间以 accounts/check 为准，这里只交代结论类别。
+		// 判定层据此对 free 判可充值、对非 free 判不可用（SPEC §0 判定表），不再走到这里就整体失败。
+		profile.SubscriptionLookup = gptcontract.SubscriptionLookupAbsent
+		return profile, nil
+	}
+	planType, activeUntil, canceled, lookup, subParseErr := parseSubscriptions(sub.body, planType)
+	if subParseErr != nil {
+		return profile, subParseErr
 	}
 	profile.PlanType = normalizePlanType(planType)
 	profile.ActiveUntil = activeUntil
 	profile.Canceled = canceled
+	profile.SubscriptionLookup = lookup
 	return profile, nil
 }
 
-// stageOutcome 汇总一次并发端点调用的结果。
-type stageOutcome struct {
-	body []byte
-	err  error
+// fetchResult 汇总一次端点调用的结果。absent 专指上游明确"没有该资源"（404），
+// 此时 err 为 nil —— 语义结论与传输故障必须分开，否则"没有订阅记录"会被当成本链路失败。
+type fetchResult struct {
+	body   []byte
+	absent bool
+	err    error
 }
 
-// fetch 执行单次端点调用并落一条形状诊断；返回值与错误原样透传。
-func (c *Client) fetch(ctx context.Context, stage, path, accessToken, accountID string) ([]byte, error) {
+// fetch 执行单次端点调用并落一条形状诊断；4xx / 5xx / 网络错误一律作为失败返回。
+func (c *Client) fetch(ctx context.Context, stage, path, accessToken, accountID string) fetchResult {
+	return c.exchange(ctx, stage, path, accessToken, accountID, false)
+}
+
+// fetchAbsentOn404 供 subscriptions 使用：把 404 判成"没有记录"而不是失败。
+// /me 与 accounts/check 不走这条——它们 404 仍然是硬失败，不在此放宽。
+func (c *Client) fetchAbsentOn404(ctx context.Context, stage, path, accessToken, accountID string) fetchResult {
+	return c.exchange(ctx, stage, path, accessToken, accountID, true)
+}
+
+// exchange 发起请求、分类结果并落一条形状诊断。
+func (c *Client) exchange(ctx context.Context, stage, path, accessToken, accountID string, absentOn404 bool) fetchResult {
 	started := time.Now()
 	body, err := c.doGet(ctx, path, accessToken, accountID)
-	diag := stageDiag{stage: stage, err: err, elapsed: time.Since(started), body: body}
+	result := fetchResult{body: body, err: err}
+	diag := stageDiag{stage: stage, elapsed: time.Since(started), body: body}
 	if failure := asProbeFailure(err); failure != nil {
 		diag.status = failure.status
+		if absentOn404 && failure.category == catHTTP4xx && failure.status == http.StatusNotFound {
+			result.absent, result.err = true, nil
+			diag.absent = true
+		}
 	}
+	diag.err = result.err
 	logStage(diag)
-	return body, err
+	return result
 }
 
 // doGet 发起一次 GET；网络类错误（含超时）最多重试 1 次，HTTP 4xx/5xx 与解析错误不重试。

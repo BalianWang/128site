@@ -693,6 +693,66 @@ describe('充值页：账号确认卡', () => {
     wrapper.unmount()
   })
 
+  it('Free 账号读不到订阅但核验成功（none）：绿点「可以充值」，套餐胶囊为 Free', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillAndSubmit(wrapper, {
+      email: 'balian.wang1997@gmail.com',
+      name: 'balian wang',
+      plan_type: 'free',
+      plan_label: 'Free',
+      active_until: '',
+      subscription_status: 'none',
+      check_status: 'ok',
+    })
+    const card = wrapper.find('div[aria-label]')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('balian wang')
+    expect(card.text()).toContain('Free')
+    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.canRecharge)
+    expect(statusDot(card).classes()).toContain('bg-success')
+    expect(card.text()).not.toContain(zhCN.gptRecharge.accountCard.unavailableHint)
+    wrapper.unmount()
+  })
+
+  it('核验不可用且套餐未读到：不凭空显示 Free 胶囊', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillAndSubmit(wrapper, {
+      email: 'ghost@example.com',
+      name: 'Ghost',
+      plan_type: '',
+      plan_label: '',
+      active_until: '',
+      subscription_status: 'unknown',
+      check_status: 'unavailable',
+    })
+    const card = wrapper.find('div[aria-label]')
+    expect(card.exists()).toBe(true)
+    // "读不到"≠"免费账号"：胶囊整块不渲染，结论带仍是读不到
+    expect(card.text()).not.toContain('Free')
+    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.unavailableHint)
+    expect(statusDot(card).classes()).toContain('bg-muted')
+    wrapper.unmount()
+  })
+
+  it('核验不可用但已认出套餐：胶囊照实显示 Plus，不显示 Free', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillAndSubmit(wrapper, {
+      email: 'ghost@example.com',
+      name: 'Ghost',
+      plan_type: 'plus',
+      plan_label: 'Plus',
+      active_until: '',
+      subscription_status: 'unknown',
+      check_status: 'unavailable',
+    })
+    const card = wrapper.find('div[aria-label]')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('Plus')
+    expect(card.text()).not.toContain('Free')
+    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.unavailableHint)
+    wrapper.unmount()
+  })
+
   it('状态未知（check_status=ok + subscription_status=unknown）：与 unavailable 共用灰点同一句结论，卡片内只出现一次', async () => {
     const { wrapper } = await mountPage('/recharge?plan=plus')
     await fillAndSubmit(wrapper, {

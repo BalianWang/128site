@@ -9,7 +9,8 @@ import (
 // 账号订阅核验的受控状态枚举。check_status 只描述"这次核验是否拿到了可读响应"，
 // subscription_status 描述"账号当前处于什么订阅态"；二者不可混用。
 const (
-	// AccountCheckOK 核验成功：上游三端点均返回可解析响应。
+	// AccountCheckOK 核验成功：拿到了足以判定的账号事实（accounts/check 可解析，
+	// 且 subscriptions 段给出 absent / records 之一；订阅段"没有记录"不算失败）。
 	AccountCheckOK = "ok"
 	// AccountCheckUnavailable 核验不可用：超时 / 4xx / 5xx / 传输错误 / 响应无法解析，
 	// 一律 fail-closed，绝不当成 free 放行。
@@ -36,6 +37,26 @@ var (
 	ErrAccountStatusUnknown = errors.New("recharge account status unknown")
 )
 
+// SubscriptionLookup 是 subscriptions 端点这次给出的**结论类别**，与 PlanType 一起决定
+// SubscriptionStatus（判定表见 SPEC §0）。
+//
+// 为什么要把它单独建模：upstream 对"没有订阅记录的账号"（典型就是 free）返回 404，
+// 对"订阅接口本身出问题"返回 5xx/超时/看不懂的形状。二者此前被混成同一个探测失败，
+// 结果 free 账号永远被判成"核验不可用"而拒售。分成三类后，"没有记录"可以据实判成
+// 可充值，"读不到"仍然 fail-closed，两者互不掩盖。
+type SubscriptionLookup string
+
+const (
+	// SubscriptionLookupUnset 订阅段没有给出结论（探测未走到该段 / 未接线的实现）。
+	// 判定层对零值沿用历史口径，仅作兼容，生产探测客户端永远显式赋值。
+	SubscriptionLookupUnset SubscriptionLookup = ""
+	// SubscriptionLookupAbsent 上游明确表示"没有订阅记录"：HTTP 404，或 2xx 的空容器
+	// （`[]` / `{}` / `null` / `{"subscriptions":[]}`）。free 账号的正常形态。
+	SubscriptionLookupAbsent SubscriptionLookup = "absent"
+	// SubscriptionLookupRecords 上游给出至少一条订阅条目（到期时间可能仍缺失）。
+	SubscriptionLookupRecords SubscriptionLookup = "records"
+)
+
 // AccountProfile 是探测上游后得到的账号事实。明文凭据不进入本结构；
 // 本结构可在应用层流转，但对外只通过 AccountSnapshot 受控视图。
 type AccountProfile struct {
@@ -43,8 +64,10 @@ type AccountProfile struct {
 	Name  string
 	// AccountID 是上游当前账号标识，仅用于串联 accounts/check 与 subscriptions 两端点。
 	AccountID string
-	// PlanType 已做大小写 / 空白归一化（空串视为 free）。
+	// PlanType 已做大小写 / 空白归一化（空串视为 free）。判定的事实源是 accounts/check。
 	PlanType string
+	// SubscriptionLookup 是 subscriptions 段的结论类别（见上方常量与 SPEC §0 判定表）。
+	SubscriptionLookup SubscriptionLookup
 	// ActiveUntil 到期时刻；零值表示上游未给到期时间。
 	ActiveUntil time.Time
 	// Canceled 已取消自动续订；仅展示 / 日志用，不改变判定（取消但未到期仍算 active）。

@@ -96,6 +96,7 @@
   - 显式 `false` / `0` / `off` → 装配**拒售闸门**（`accountcheck.DisabledGate`），所有充值单一律被拒，等价位「核验不可用」。
 - 值班判读：启动日志出现 `gpt_recharge_account_probe_disabled`（**error 级**）即表示充值单会全部被拒，且是**配置造成的**，不是故障。恢复方式：把该键改回 `true`（或删掉）后重启服务；不要用"关掉核验"来临时开通销售。
 - 买家侧表现：下单返回 **HTTP 503** + body `status_code=503` + 文案「暂时无法核验账号订阅状态，请稍后重试。」；充值页账号卡显示「暂时无法读取账号信息」，顶部中性警示条提示「下单会被拒绝」。
+- **诊断行判读（`gpt_recharge_account_probe`）**：`stage=subscriptions` 出现 `"ok":true` + `"http_status":404` + `"absent":true` 是**正常结论**（该账号没有订阅记录，典型就是 Free 账号），不是故障；只有 `"ok":false` 且带 `error`（`account_probe_http_4xx/5xx/decode/timeout/network`）才是真的读不到。判定表见 `backups/SPEC-account-check.md` §0.1。
 - 与熔断的关系：熔断是数据驱动（上游连续失败自动点亮），核验关闭是配置驱动（人工动作）。两者都只拦**新售**，已发生交易的验款、在途查询、对账、退款、售后一律照常。
 
 ## 3. 停售后的旧链接收款与对账（必须照常处理）

@@ -34,6 +34,9 @@ type stageDiag struct {
 	status  int
 	elapsed time.Duration
 	body    []byte
+	// absent 表示上游明确"没有该资源"（subscriptions 的 404）：这是一条正常业务结论，
+	// 不是失败。日志里显式标出来，才能把"没有订阅记录"与"读不到订阅"分开取证。
+	absent bool
 }
 
 // logStage 把一次端点调用的结果落成一条 info 日志。
@@ -51,6 +54,10 @@ func logStage(d stageDiag) {
 	}
 	if d.status != 0 {
 		fields = append(fields, "http_status", d.status)
+	}
+	if d.absent {
+		// ok=true 且 absent=true：上游回了 404，语义是"这个账号没有订阅记录"。
+		fields = append(fields, "absent", true)
 	}
 	if keys != nil {
 		fields = append(fields, "top_keys", strings.Join(keys, ","))
