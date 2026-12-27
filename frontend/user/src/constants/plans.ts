@@ -40,6 +40,43 @@ export const PLAN_PRICES_CENTS: Record<PlanKey, number> = {
 export const POPULAR_PLAN: PlanKey = 'plus'
 
 /**
+ * 档位 → 后台 SKU 编码。首页「订阅」把档位带进 /recharge?plan=，充值页用它匹配
+ * `/plans` 返回的 `sku_code` 完成预选；这是前后端唯一的一处档位映射，
+ * 与后端 `contract.MatchSKUPlan` 的 CDK 前缀表一一对应（PLUS-/PRO5-/PRO20-/PRO50-）。
+ */
+export const PLAN_SKU_CODES: Record<PlanKey, string> = {
+  plus: 'PLUS',
+  pro100: 'PRO5',
+  pro200: 'PRO20',
+  pro500: 'PRO50',
+}
+
+/**
+ * 解析 /recharge?plan=... 的档位参数：大小写不敏感、数组取首项，
+ * 无法识别一律返回 null（页面按「未指定档位」处理，不猜也不静默落到别的档）。
+ */
+export const parsePlanQuery = (raw: unknown): PlanKey | null => {
+  const value = Array.isArray(raw) ? raw[0] : raw
+  if (typeof value !== 'string') return null
+  const key = value.trim().toLowerCase()
+  return (PLAN_KEYS as readonly string[]).includes(key) ? (key as PlanKey) : null
+}
+
+/**
+ * 从可售目录里挑出 query 指定的档：SKU 编码大小写不敏感；缺货或没有该档返回 null，
+ * 调用方据此提示「所选套餐暂不可售」，而不是退而选别的档。
+ */
+export const pickPlanForSkuCode = <T extends { sku_code: string; saleable: boolean }>(
+  plans: readonly T[],
+  skuCode: string,
+): T | null => {
+  const wanted = skuCode.trim().toUpperCase()
+  if (!wanted) return null
+  const target = plans.find((plan) => plan.sku_code.trim().toUpperCase() === wanted)
+  return target && target.saleable ? target : null
+}
+
+/**
  * 逐条权益的图标，下标与 i18n 的 benefits 数组一一对应。
  * 条数对不上时多出来的条目退化成勾（见 PlanCard），不会渲染空图标。
  */

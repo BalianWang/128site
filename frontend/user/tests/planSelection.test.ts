@@ -5,8 +5,11 @@ import {
   PLAN_BENEFIT_ICONS,
   PLAN_KEYS,
   PLAN_PRICES_CENTS,
+  PLAN_SKU_CODES,
   POPULAR_PLAN,
   formatPlanPrice,
+  parsePlanQuery,
+  pickPlanForSkuCode,
 } from '../src/constants/plans.ts'
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8')
@@ -142,4 +145,60 @@ test('plan copy stays verbatim to the official plan cards', () => {
     assert.equal(plans[key].tagline, expected.tagline, `${key} tagline drifted from the official copy`)
     assert.deepEqual(plans[key].benefits, expected.benefits, `${key} benefits drifted from the official copy`)
   }
+})
+/**
+ * 回归守卫：首页「订阅」曾经指向 /products?plan=...（商品中心），
+ * 而 gpt_recharge 商品在商品中心加购会被后端拒绝，点进去永远买不到。
+ * 订阅入口必须是 /recharge，且档位随 query 带过去。
+ */
+test('plan card subscribes into the recharge entry, never the product mall', () => {
+  const card = read('../src/components/PlanCard.vue')
+  assert.match(card, /path:\s*'\/recharge'/, 'plan CTA must target the recharge entry')
+  assert.match(card, /query:\s*\{\s*plan:\s*planKey\s*\}/, 'plan CTA must carry the tier into the query')
+  assert.ok(!card.includes("path: '/products'"), 'plan CTA must not fall back to the product mall')
+  const recharge = read('../src/views/Recharge.vue')
+  assert.match(recharge, /parsePlanQuery\(route\.query\.plan\)/, 'recharge page must honour ?plan=')
+  assert.match(recharge, /PLAN_SKU_CODES/, 'recharge page must map the tier onto a SKU code')
+})
+
+test('every plan key maps onto exactly one backend SKU code', () => {
+  assert.deepEqual({ ...PLAN_SKU_CODES }, { plus: 'PLUS', pro100: 'PRO5', pro200: 'PRO20', pro500: 'PRO50' })
+  const codes = PLAN_KEYS.map((key) => PLAN_SKU_CODES[key])
+  assert.equal(new Set(codes).size, codes.length, 'two tiers share one SKU code')
+  for (const code of codes) assert.match(code, /^[A-Z0-9]+$/)
+})
+
+test('?plan= parses leniently but never guesses a tier', () => {
+  assert.equal(parsePlanQuery('plus'), 'plus')
+  // query 收的是档位 key（pro200），不是 SKU 编码（PRO20）：后者不认识就该拒
+  assert.equal(parsePlanQuery(' PRO200 '), 'pro200')
+  assert.equal(parsePlanQuery('PRO20'), null)
+  assert.equal(parsePlanQuery(['pro500', 'plus']), 'pro500')
+  for (const junk of [undefined, null, '', 'pro', 'pro20', 'plus10', 'PRO5', 42, {}, ['']]) {
+    assert.equal(parsePlanQuery(junk), null, `should reject ${JSON.stringify(junk)}`)
+  }
+})
+
+test('the unavailable-tier notice exists in every locale', () => {
+  for (const loc of LOCALES) {
+    const block = readJson(`../src/i18n/locales/${loc}.json`).gptRecharge
+    assert.ok(typeof block.planUnavailable === 'string' && block.planUnavailable.length > 0, `${loc} gptRecharge.planUnavailable missing`)
+  }
+})
+
+/**
+ * 预选行为：点「Pro 100」进充值页时必须落在 Pro 100；该档缺货（/plans 不返回它）
+ * 就提示不可售，绝不悄悄预选成 Plus。
+ */
+test('the tier carried in the URL is preselected only when that exact tier is on sale', () => {
+  const catalog = [
+    { sku_id: '3', sku_code: 'PLUS', saleable: true },
+    { sku_id: '9', sku_code: 'pro5', saleable: false },
+  ]
+  assert.equal(pickPlanForSkuCode(catalog, 'PLUS')?.sku_id, '3')
+  assert.equal(pickPlanForSkuCode(catalog, 'plus')?.sku_id, '3', 'SKU codes compare case-insensitively')
+  assert.equal(pickPlanForSkuCode(catalog, ' PRO5 '), null, 'a sold-out tier must never be preselected')
+  assert.equal(pickPlanForSkuCode(catalog, 'PRO20'), null, 'an absent tier must not fall back to another')
+  assert.equal(pickPlanForSkuCode(catalog, ''), null, 'no tier in the URL means no preselection')
+  assert.equal(pickPlanForSkuCode([], 'PLUS'), null)
 })

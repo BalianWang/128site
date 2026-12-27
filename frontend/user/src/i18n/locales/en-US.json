@@ -1858,6 +1858,7 @@
     "consentRequired": "Please read and check the authorization terms first",
     "sessionSavedTip": "Credentials are encrypted and stored, valid for 30 minutes",
     "saleClosed": "Sales are paused right now; ordering is unavailable",
+    "planUnavailable": "The selected plan is currently unavailable or sold out. Please choose another plan.",
     "payButton": "Pay now",
     "paying": "Starting payment…",
     "payProcessingTip": "Payment is still processing. Please recheck in a moment; no need to create another order.",

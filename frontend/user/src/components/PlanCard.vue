@@ -24,9 +24,13 @@
     <!-- 版式照官方套餐卡：按钮紧跟方案描述，价位在其下，权益列表收尾 -->
     <div class="mt-5">
       <Button v-if="selected" variant="default" size="2xl" as-child class="w-full">
-        <!-- 档位带进 query：订阅商品按 plan 挂上去后，列表可以直接按它定位 -->
+        <!--
+          订阅入口是充值页，不是商品中心：商品中心只卖 manual/auto 履约的普通商品，
+          gpt_recharge 商品在那里加购会被 ErrFulfillmentInvalid 拒绝，点进去必然走不通。
+          档位带进 query，充值页据此预选对应套餐（见 Recharge.vue 的 plan 解析）。
+        -->
         <RouterLink
-          :to="{ path: '/products', query: { plan: planKey } }"
+          :to="{ path: '/recharge', query: { plan: planKey } }"
           :aria-label="`${t('home.plans.cta')} · ${name}`"
           @click.stop
         >

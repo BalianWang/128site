@@ -1858,6 +1858,7 @@
     "consentRequired": "請先閱讀並勾選授權說明",
     "sessionSavedTip": "憑據已加密保存，30 分鐘內有效",
     "saleClosed": "當前暫停售賣，暫不可下單",
+    "planUnavailable": "所選套餐暫時不可售或已售罄，請選擇其他套餐。",
     "payButton": "去支付",
     "paying": "正在發起支付…",
     "payProcessingTip": "支付處理中，請稍候重新查詢；無需重複建立訂單",

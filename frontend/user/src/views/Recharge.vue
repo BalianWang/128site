@@ -90,13 +90,14 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
+import { PLAN_SKU_CODES, parsePlanQuery, pickPlanForSkuCode } from '../constants/plans'
 import { usePageSeo } from '../composables/usePageSeo'
 import { gptRechargeAPI, parsePlanCatalog, type RechargePlanItem } from '../api'
 import {
@@ -107,6 +108,12 @@ import {
 
 const { t } = useI18n()
 const router = useRouter()
+const route = useRoute()
+
+// 首页「订阅」带进来的档位（/recharge?plan=plus）。识别不了就当未指定：
+// 宁可让买家自己选，也不能静默落到另一个档位去买。
+const requestedPlan = parsePlanQuery(route.query.plan)
+const requestedSkuCode = requestedPlan ? PLAN_SKU_CODES[requestedPlan] : ''
 
 usePageSeo({
   title: () => t('gptRecharge.title'),
@@ -193,7 +200,14 @@ const loadPlans = async () => {
     const response = await gptRechargeAPI.plans()
     plans.value = parsePlanCatalog(response.data?.data)
     const [firstPlan] = plans.value
-    if (plans.value.length === 1 && firstPlan) selectedId.value = firstPlan.sku_id
+    if (requestedSkuCode) {
+      // 目录只返回可售套餐：点进来的档缺货时不给默认选中，避免买成别的档。
+      const target = pickPlanForSkuCode(plans.value, requestedSkuCode)
+      if (target) selectedId.value = target.sku_id
+      else notice.value = t('gptRecharge.planUnavailable')
+    } else if (plans.value.length === 1 && firstPlan) {
+      selectedId.value = firstPlan.sku_id
+    }
   } catch (err: any) {
     error.value = resolveErrorMessage(err)
   } finally {
