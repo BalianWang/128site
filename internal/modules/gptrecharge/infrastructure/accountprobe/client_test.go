@@ -347,3 +347,22 @@ func TestProbeSubscriptionsPicksLatestExpiry(t *testing.T) {
 		t.Fatalf("ActiveUntil = %s, want %s", profile.ActiveUntil, want)
 	}
 }
+
+// TestDefaultClockIsNotFrozen 守住探测客户端的默认时钟必须每次取当前时间。
+//
+// 回归背景：曾写成 `now: time.Now().UTC`（漏括号），那是绑定构造瞬间的方法值，
+// 回执 checked_at 会永远停在进程启动时刻；在长进程里买家看到的是"很久以前核验过"。
+func TestDefaultClockIsNotFrozen(t *testing.T) {
+	client, err := NewClient(Config{})
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+
+	first := client.now()
+	time.Sleep(10 * time.Millisecond)
+	second := client.now()
+
+	if !second.After(first) {
+		t.Fatalf("默认时钟被冻结：first=%s second=%s", first, second)
+	}
+}

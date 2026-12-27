@@ -82,7 +82,9 @@ func NewClient(cfg Config) (*Client, error) {
 	return &Client{
 		base: strings.TrimRight(parsed.String(), "/"),
 		http: httpClient,
-		now:  time.Now().UTC,
+		// 必须是函数字面量：写 `time.Now().UTC` 会绑定构造那一刻的 Time 值，
+		// 回执的 checked_at 会永远停在进程启动瞬间。
+		now: func() time.Time { return time.Now().UTC() },
 	}, nil
 }
 

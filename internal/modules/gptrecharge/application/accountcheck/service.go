@@ -54,7 +54,9 @@ func NewService(opts Options) *Service {
 	}
 	now := opts.Now
 	if now == nil {
-		now = time.Now().UTC
+		// 必须是函数字面量：写 `time.Now().UTC` 会绑定构造那一刻的 Time 值，
+		// 得到恒返回启动瞬间的时钟，缓存条目就永不到期（成功的 free 判定会被永久固化）。
+		now = func() time.Time { return time.Now().UTC() }
 	}
 	ttl := opts.TTL
 	if ttl <= 0 {

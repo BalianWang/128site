@@ -100,7 +100,9 @@ func NewService(opts Options) *Service {
 	}
 	now := opts.Now
 	if now == nil {
-		now = time.Now().UTC
+		// 必须是函数字面量：写 `time.Now().UTC` 会绑定调用那一刻的 Time 值，
+		// 得到一个恒返回启动瞬间的时钟，使会话 TTL 在启动 30 分钟后全部立即过期。
+		now = func() time.Time { return time.Now().UTC() }
 	}
 	return &Service{
 		store:  opts.Store,

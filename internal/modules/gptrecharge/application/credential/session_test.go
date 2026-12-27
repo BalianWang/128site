@@ -735,3 +735,31 @@ func TestAttachToOrderRejectsFrozenTargetTask(t *testing.T) {
 		}
 	}
 }
+
+// TestSubmitDefaultClockUsesCurrentTime 默认时钟下 Submit 的 ExpiresAt 必须落在
+// "提交时刻 + TTL" 邻域，且紧随其后的 PeekByRef 仍能读到未过期会话。
+// 回归背景：默认时钟曾写成 `time.Now().UTC`（漏括号），被冻结在服务构造瞬间；
+// 进程存活超过 TTL 后每个新会话一落库就已过期，下单链路全量不可走。
+func TestSubmitDefaultClockUsesCurrentTime(t *testing.T) {
+	store := &fakeSessionStore{}
+	svc := credential.NewService(credential.Options{Store: store, AESSecret: "test-clock-secret"})
+	// 拉开构造与提交的时间差：冻结时钟下 ExpiresAt 会正好等于构造时刻 + TTL。
+	time.Sleep(60 * time.Millisecond)
+
+	before := time.Now().UTC()
+	res, err := svc.Submit(context.Background(), "1", "b1", leakingSessionRaw(t, before))
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	after := time.Now().UTC()
+
+	lo := before.Add(gptdomain.SessionTTL - 2*time.Second)
+	hi := after.Add(gptdomain.SessionTTL + 2*time.Second)
+	if res.ExpiresAt.Before(lo) || res.ExpiresAt.After(hi) {
+		t.Fatalf("ExpiresAt = %s, want 落在 [%s, %s]（默认时钟不得停在构造瞬间）",
+			res.ExpiresAt, lo, hi)
+	}
+	if _, err := svc.PeekByRef(context.Background(), "1", "b1", res.SessionRef); err != nil {
+		t.Fatalf("刚提交的会话应可读：%v", err)
+	}
+}
