@@ -5,7 +5,7 @@
 
 ## 1. 熔断在什么位置、由什么持久化
 
-- 状态行持久在 `settings` 表，键：`gpt_recharge_submit_breaker`。
+- 状态行持久在 `settings` 表，键：`gpt_recharge_submit_breaker`。行由部署迁移一次性种下（`ON CONFLICT DO NOTHING`，冲突不覆盖既有打开态）；运行时 Open 只读，缺行 / 损坏 / 非法计数一律按不可用停售，不会在首次使用时回写默认关闭态。
 - 状态 JSON（只记类别与计数，**不含** token/session 原文、完整邮箱、卡密、上游自由文本）：
 
 ```json

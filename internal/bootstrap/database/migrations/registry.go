@@ -111,6 +111,9 @@ func AutoMigrate() error {
 	if err := ensureRechargeSessionMaskedColumns(db); err != nil {
 		return err
 	}
+	if err := ensureGptRechargeBreakerSeed(); err != nil {
+		return err
+	}
 	if err := ensureUserOAuthIdentityUserProviderUniqueIndex(); err != nil {
 		return err
 	}

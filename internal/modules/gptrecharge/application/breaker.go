@@ -63,22 +63,14 @@ func NewBreaker(store gptcontract.BreakerSettingsStore, alerts gptcontract.Alert
 	return &Breaker{store: store, alerts: alerts, now: now}
 }
 
-// Open 实现 gptcontract.BreakerGate：熔断打开返回 ErrSaleBreakerOpen；状态缺失时
-// 首次初始化默认关闭态并持久化；读取 / 解析失败返回 ErrSaleBreakerUnavailable（
-// fail-closed，绝不把损坏态当未熔断放行）。
+// Open 实现 gptcontract.BreakerGate：熔断打开返回 ErrSaleBreakerOpen；缺行、读取 /
+// 解析失败返回 ErrSaleBreakerUnavailable（fail-closed，绝不把损坏态当未熔断放行）。
+// Open 只读：熔断行由部署迁移一次性种下，运行时不得在缺行时回写默认态。
 func (b *Breaker) Open(_ context.Context) error {
-	state, found, err := b.readState()
+	state, _, err := b.readState()
 	if err != nil {
 		b.alert(alertBreakerUnavailable, "breaker state unavailable")
 		return ErrSaleBreakerUnavailable
-	}
-	if !found {
-		if _, err := b.store.Mutate(breakerSettingsKey, func(_ jsonmap.JSON, _ bool) (jsonmap.JSON, error) {
-			return defaultBreakerState().toJSON(), nil
-		}); err != nil {
-			b.alert(alertBreakerUnavailable, "breaker state initialize failed")
-			return ErrSaleBreakerUnavailable
-		}
 	}
 	if state.Open {
 		return ErrSaleBreakerOpen
@@ -95,7 +87,10 @@ func (b *Breaker) Trip(signal string) {
 	var tripped bool
 	var streak int
 	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
-		state := breakerStateFromCurrent(current, found)
+		state, err := breakerStateFromCurrent(current, found)
+		if err != nil {
+			return nil, err
+		}
 		state.Streak[signal]++
 		streak = state.Streak[signal]
 		threshold := breakerStreakThreshold
@@ -129,7 +124,10 @@ func (b *Breaker) ClearStreak(signal string) {
 		return
 	}
 	_, _ = b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
-		state := breakerStateFromCurrent(current, found)
+		state, err := breakerStateFromCurrent(current, found)
+		if err != nil {
+			return nil, err
+		}
 		state.Streak[signal] = 0
 		return state.toJSON(), nil
 	})
@@ -142,7 +140,10 @@ func (b *Breaker) ClearAllStreaks() {
 		return
 	}
 	_, _ = b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
-		state := breakerStateFromCurrent(current, found)
+		state, err := breakerStateFromCurrent(current, found)
+		if err != nil {
+			return nil, err
+		}
 		for _, signal := range breakerSignals {
 			state.Streak[signal] = 0
 		}
@@ -158,7 +159,10 @@ func (b *Breaker) Recover(adminID uint, reason string) (gptcontract.BreakerView,
 	}
 	var view gptcontract.BreakerView
 	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
-		state := breakerStateFromCurrent(current, found)
+		state, err := breakerStateFromCurrent(current, found)
+		if err != nil {
+			return nil, err
+		}
 		state.Open = false
 		for _, signal := range breakerSignals {
 			state.Streak[signal] = 0
@@ -213,7 +217,8 @@ func (b *Breaker) readState() (breakerState, bool, error) {
 		return breakerState{}, false, err
 	}
 	if value == nil {
-		return defaultBreakerState(), false, nil
+		// 缺行不可用：迁移未种下 / 行被删都按 fail-closed 停售，运行时不补默认态。
+		return breakerState{}, false, ErrSaleBreakerUnavailable
 	}
 	state, err := breakerStateFromJSON(value)
 	if err != nil {
@@ -237,22 +242,24 @@ func defaultBreakerState() breakerState {
 	return breakerState{Open: false, Streak: streak}
 }
 
-func breakerStateFromCurrent(current jsonmap.JSON, found bool) breakerState {
+func breakerStateFromCurrent(current jsonmap.JSON, found bool) (breakerState, error) {
 	if !found || current == nil {
-		return defaultBreakerState()
+		return breakerState{}, errors.New("breaker state row missing")
 	}
-	parsed, err := breakerStateFromJSON(current)
-	if err != nil {
-		return defaultBreakerState()
-	}
-	return parsed
+	return breakerStateFromJSON(current)
 }
 
 func breakerStateFromJSON(value jsonmap.JSON) (breakerState, error) {
 	state := defaultBreakerState()
-	if open, ok := value["open"].(bool); ok {
-		state.Open = open
+	openRaw, present := value["open"]
+	if !present {
+		return breakerState{}, errors.New("breaker open field missing")
 	}
+	open, ok := openRaw.(bool)
+	if !ok {
+		return breakerState{}, errors.New("breaker open field malformed")
+	}
+	state.Open = open
 	streakRaw, ok := asAnyMap(value["streak"])
 	if !ok {
 		return breakerState{}, errors.New("breaker streak malformed")
@@ -303,8 +310,14 @@ func asCount(raw any) (int, error) {
 		}
 		return int(n), nil
 	case int:
+		if n < 0 {
+			return 0, errors.New("breaker streak count malformed")
+		}
 		return n, nil
 	case int64:
+		if n < 0 {
+			return 0, errors.New("breaker streak count malformed")
+		}
 		return int(n), nil
 	default:
 		return 0, errors.New("breaker streak count malformed")

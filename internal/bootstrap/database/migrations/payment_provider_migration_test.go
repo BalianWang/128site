@@ -498,3 +498,44 @@ func TestRechargeMoneyIndexesRefuseDirtyHistory(t *testing.T) {
 }
 
 func ptrUint(v uint) *uint { return &v }
+
+func TestEnsureGptRechargeBreakerSeedIsIdempotentAndDoesNotOverwrite(t *testing.T) {
+	db := setupPaymentProviderRenameTestDB(t)
+
+	if err := ensureGptRechargeBreakerSeed(); err != nil {
+		t.Fatalf("first seed: %v", err)
+	}
+	var first settingsstore.SettingRecord
+	if err := db.Where("key = ?", constants.SettingKeyGptRechargeSubmitBreaker).First(&first).Error; err != nil {
+		t.Fatalf("seed row missing: %v", err)
+	}
+	if open, _ := first.ValueJSON["open"].(bool); open {
+		t.Fatalf("seed default must be closed: %#v", first.ValueJSON)
+	}
+	streak, ok := first.ValueJSON["streak"].(map[string]any)
+	if !ok || len(streak) != 4 {
+		t.Fatalf("seed streak must cover all four signals: %#v", first.ValueJSON)
+	}
+
+	// 已存在的打开态行（含计数与留痕）不得被二次初始化覆盖。
+	preserved := settingsstore.SettingRecord{
+		Key:       constants.SettingKeyGptRechargeSubmitBreaker,
+		ValueJSON: jsonmap.JSON{"open": true, "streak": jsonmap.JSON{"40022": 5}},
+	}
+	if err := db.Save(&preserved).Error; err != nil {
+		t.Fatalf("preserve open row: %v", err)
+	}
+	if err := ensureGptRechargeBreakerSeed(); err != nil {
+		t.Fatalf("second seed: %v", err)
+	}
+	var after settingsstore.SettingRecord
+	if err := db.Where("key = ?", constants.SettingKeyGptRechargeSubmitBreaker).First(&after).Error; err != nil {
+		t.Fatalf("row still missing: %v", err)
+	}
+	if open, _ := after.ValueJSON["open"].(bool); !open {
+		t.Fatalf("seed must not overwrite existing open breaker row: %#v", after.ValueJSON)
+	}
+	if streak, _ := after.ValueJSON["streak"].(map[string]any); streak["40022"].(float64) != 5 {
+		t.Fatalf("seed must not reset existing streak: %#v", after.ValueJSON)
+	}
+}

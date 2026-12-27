@@ -9,6 +9,7 @@ import (
 	"github.com/dujiao-next/internal/constants"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	cartdomain "github.com/dujiao-next/internal/modules/cart/domain"
+	gptrechargecontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptrechargedomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	externalidentitydomain "github.com/dujiao-next/internal/modules/identity/externalidentity/domain"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/dujiao-next/internal/shared/money"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -1049,6 +1051,28 @@ func ensureCategoryParentMigration() error {
 		},
 	}
 	return gormdb.DB.Save(&doneMarker).Error
+}
+
+// ensureGptRechargeBreakerSeed 一次性种下熔断默认关闭态行。熔断行由迁移负责初始化，
+// 运行时 Open 只读、缺行不补默认态；ON CONFLICT DO NOTHING 保证已存在的行（含已
+// 点亮的熔断与恢复留痕）不被重复初始化覆盖。
+func ensureGptRechargeBreakerSeed() error {
+	if gormdb.DB == nil {
+		return errors.New("database is not initialized")
+	}
+	seed := settingsstore.SettingRecord{
+		Key: constants.SettingKeyGptRechargeSubmitBreaker,
+		ValueJSON: jsonmap.JSON{
+			"open": false,
+			"streak": jsonmap.JSON{
+				gptrechargecontract.Signal40022:         0,
+				gptrechargecontract.Signal40012:         0,
+				gptrechargecontract.SignalUpstream5xx:   0,
+				gptrechargecontract.SignalThrottle42902: 0,
+			},
+		},
+	}
+	return gormdb.DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&seed).Error
 }
 
 // ensureRechargeSessionMaskedColumns 为 gpt_recharge_sessions 补齐不可逆展示列
