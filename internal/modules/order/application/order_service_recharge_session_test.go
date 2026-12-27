@@ -213,8 +213,8 @@ func (f wbRechargeFixture) sessionByRef(t *testing.T, ref string) *gptdomain.Ses
 	return &session
 }
 
-// TestCreateRechargeOrderBindsSessionOnce 首单成功后，会话在同一事务内绑定到子订单，
-// 订单与占卡各一；库里只出现摘要，明文 ref 不落库。
+// TestCreateRechargeOrderBindsSessionOnce 首单成功后，会话在同一事务内绑定到父单（买家可见
+// 订单），订单与占卡各一；库里只出现摘要，明文 ref 不落库。
 func TestCreateRechargeOrderBindsSessionOnce(t *testing.T) {
 	f := setupWBRechargeFixture(t, "bind-once")
 	f.addCard(t, "PLUS", "fp-wb-once")
@@ -228,7 +228,6 @@ func TestCreateRechargeOrderBindsSessionOnce(t *testing.T) {
 	if len(order.Children) != 1 {
 		t.Fatalf("expected one child, got %d", len(order.Children))
 	}
-	childID := order.Children[0].ID
 
 	if n := f.countOrders(t); n != 2 {
 		t.Fatalf("expected parent+child, orders=%d", n)
@@ -238,8 +237,8 @@ func TestCreateRechargeOrderBindsSessionOnce(t *testing.T) {
 	}
 
 	session := f.sessionByRef(t, sessionRef)
-	if session.OrderID == nil || *session.OrderID != childID {
-		t.Fatalf("session OrderID = %v, want child %d", session.OrderID, childID)
+	if session.OrderID == nil || *session.OrderID != order.ID {
+		t.Fatalf("session OrderID = %v, want parent %d", session.OrderID, order.ID)
 	}
 	if session.State != gptdomain.SessionAttached {
 		t.Fatalf("session state = %s, want attached", session.State)
@@ -263,7 +262,7 @@ func TestCreateRechargeOrderRejectsReusedSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first checkout failed: %v", err)
 	}
-	firstChild := first.Children[0].ID
+	firstParent := first.ID
 
 	if _, err := f.svc.CreateRechargeOrder(f.checkout("PRO20", "req-wb-reuse-2", "buyer@example.com", "browser-wb-1", sessionRef)); !errors.Is(err, ErrRechargeSessionUnusable) {
 		t.Fatalf("reused session must be ErrRechargeSessionUnusable, got %v", err)
@@ -275,8 +274,8 @@ func TestCreateRechargeOrderRejectsReusedSession(t *testing.T) {
 		t.Fatalf("rejected reuse must not reserve another card, got %d", len(cards))
 	}
 	session := f.sessionByRef(t, sessionRef)
-	if session.OrderID == nil || *session.OrderID != firstChild {
-		t.Fatalf("session binding must stay on first child %d, got %v", firstChild, session.OrderID)
+	if session.OrderID == nil || *session.OrderID != firstParent {
+		t.Fatalf("session binding must stay on first parent %d, got %v", firstParent, session.OrderID)
 	}
 }
 

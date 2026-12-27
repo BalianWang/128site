@@ -342,7 +342,7 @@ func TestRechargeRefundErasesBoundSession(t *testing.T) {
 		PayloadCiphertext: "seed-ciphertext",
 		EmailIndex:        "seed-index",
 		State:             gptdomain.SessionAttached,
-		OrderID:           &task.ChildOrderID,
+		OrderID:           task.ParentOrderID,
 		ExpiresAt:         time.Now().Add(10 * time.Minute),
 		CreatedAt:         time.Now(),
 		UpdatedAt:         time.Now(),

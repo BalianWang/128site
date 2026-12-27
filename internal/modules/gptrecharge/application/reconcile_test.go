@@ -413,7 +413,7 @@ func TestExpiredPendingOrderErasesSession(t *testing.T) {
 	expired, task := seedExpiredRechargeOrder(t, db, "ORD-ERASE", now.Add(-5*time.Minute), constants.OrderStatusPendingPayment)
 	bound := seedRechargeSession(t, db, seedRechargeSessionSpec{
 		tenant: "tenant-erase", refDigest: "digest-erase-bound", state: gptdomain.SessionAttached,
-		expiresAt: now.Add(10 * time.Minute), orderID: &task.ChildOrderID, keepCipher: true,
+		expiresAt: now.Add(10 * time.Minute), orderID: task.ParentOrderID, keepCipher: true,
 	})
 
 	canceller := &fakeExpiredCanceller{}
@@ -459,7 +459,7 @@ func TestExpiredPendingOrderErasesSession(t *testing.T) {
 	}
 
 	// 兜底二次擦除（正常情况下 order 侧已擦，此处命中终态 no-op）：不得告警、不得覆盖原擦除原因。
-	svc.eraseBoundSession(task.ChildOrderID, gptdomain.EraseReasonRefunded)
+	svc.eraseBoundSession(*task.ParentOrderID, gptdomain.EraseReasonRefunded)
 	if alerts.has("session_erase_failed") {
 		t.Fatalf("second erase no-op must not alert, alerts=%v", alerts.kinds)
 	}

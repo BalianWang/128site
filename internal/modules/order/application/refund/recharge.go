@@ -203,9 +203,9 @@ func (s *RechargeRefundService) BeginRefund(receiptID, adminID uint) (string, er
 		return "", err
 	}
 	// 退款认领已随事务提交：此后再尽力而为擦除绑定会话。擦除失败不回滚退款事务、
-	// 不影响已落账的认领结果（密文清理是善后，不是账务事实）。
-	if s.sessions != nil && task != nil && task.ChildOrderID != 0 {
-		s.eraseRefundedSession(task.ChildOrderID)
+	// 不影响已落账的认领结果（密文清理是善后，不是账务事实）。会话按父单 ID 绑定。
+	if s.sessions != nil && task != nil && task.ParentOrderID != nil {
+		s.eraseRefundedSession(*task.ParentOrderID)
 	}
 	return requestNo, nil
 }
@@ -245,7 +245,7 @@ func validDecision(decision *gptcontract.RefundDecision, task *gptdomain.Task, r
 	return decision.FrozenReason == strings.TrimSpace(task.FrozenReason)
 }
 
-// eraseRefundedSession 按子单 ID 尽力而为擦除会话，原因记 refunded；未绑定 / 已终态幂等跳过。
+// eraseRefundedSession 按父单 ID 尽力而为擦除会话，原因记 refunded；未绑定 / 已终态幂等跳过。
 func (s *RechargeRefundService) eraseRefundedSession(orderID uint) {
 	if orderID == 0 {
 		return

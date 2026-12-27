@@ -615,10 +615,11 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			return ErrCardSecretInsufficient
 		}
 
-		// 会话与订单 1:1 绑定：CAS 仅命中 attached 且未绑单的会话行；绑定竞争失败整体回滚，
-		// 已建父子单与已占卡一并撤销。CAS 未命中（并发竞争 / 已被他单抢先绑定）归对外不可用
-		// 哨兵；其余持久化错误仍是服务端故障，原样上抛走 5xx。
-		bound, err := rechargeStore.BindSessionToOrder(session.ID, childOrder.ID, now)
+		// 会话与订单 1:1 绑定到父单（买家可见订单）：CAS 仅命中 attached 且未绑单的会话行；
+		// 绑定竞争失败整体回滚，已建父子单与已占卡一并撤销。CAS 未命中（并发竞争 / 已被
+		// 他单抢先绑定）归对外不可用哨兵；其余持久化错误仍是服务端故障，原样上抛走 5xx。
+		// 口径与读路径（submit/poll/receipt 按 ParentOrderID 取会话）保持一致。
+		bound, err := rechargeStore.BindSessionToOrder(session.ID, parentOrder.ID, now)
 		if err != nil {
 			if errors.Is(err, gptcontract.ErrSessionOrderConflict) {
 				return ErrRechargeSessionUnusable
