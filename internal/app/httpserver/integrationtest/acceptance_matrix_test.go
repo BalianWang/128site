@@ -11,8 +11,11 @@ package integrationtest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
@@ -26,6 +29,8 @@ import (
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
 	queueadapter "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/queueadapter"
+	gpthttp "github.com/dujiao-next/internal/modules/gptrecharge/transport/http"
+	orderapp "github.com/dujiao-next/internal/modules/order/application"
 	orderrefund "github.com/dujiao-next/internal/modules/order/application/refund"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	ordergormstore "github.com/dujiao-next/internal/modules/order/infrastructure/gormstore"
@@ -39,6 +44,7 @@ import (
 	"github.com/dujiao-next/internal/shared/jsonmap"
 	"github.com/dujiao-next/internal/shared/money"
 
+	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
@@ -198,6 +204,164 @@ func acceptanceSuccessPayment(t *testing.T, db *gorm.DB, orderID, channelID uint
 	}
 	require.NoError(t, db.Create(&payment).Error)
 	return payment
+}
+
+// ---- #09 熔断：测试夹具与可控故障注入适配器 ----
+
+// acceptanceBreakerStreak 构造一行合法熔断计数快照。
+func acceptanceBreakerStreak() jsonmap.JSON {
+	return jsonmap.JSON{
+		gptcontract.Signal40022:         0,
+		gptcontract.Signal40012:         0,
+		gptcontract.SignalUpstream5xx:   0,
+		gptcontract.SignalThrottle42902: 0,
+	}
+}
+
+// acceptanceSeedBreakerRow 直接在 settings 表播种熔断行，等价部署迁移完成后的存量行。
+// open=true 对应迁移默认停售（deploy_seed）；open=false 对应已人工核实放行后的关闭态。
+func acceptanceSeedBreakerRow(t *testing.T, db *gorm.DB, open bool, openedAt string) {
+	t.Helper()
+	value := jsonmap.JSON{"open": open, "streak": acceptanceBreakerStreak()}
+	if openedAt != "" {
+		value["opened_at"] = openedAt
+	}
+	require.NoError(t, db.Save(&settingsstore.SettingRecord{
+		Key:       constants.SettingKeyGptRechargeSubmitBreaker,
+		ValueJSON: value,
+	}).Error)
+}
+
+// acceptanceBreakerRowPresent 熔断行是否存在（只读核对，不回写默认态）。
+func acceptanceBreakerRowPresent(t *testing.T, db *gorm.DB) bool {
+	t.Helper()
+	var count int64
+	require.NoError(t, db.Model(&settingsstore.SettingRecord{}).
+		Where("key = ?", constants.SettingKeyGptRechargeSubmitBreaker).Count(&count).Error)
+	return count > 0
+}
+
+// faultBreakerStore 包装真实 settings 仓储，仅在标注的下一次 Mutate 注入写故障；
+// 读路径始终走真实仓储（满足"读仍成功"），除可控写故障外不改纯 mock。
+type faultBreakerStore struct {
+	real        gptcontract.BreakerSettingsStore
+	mutateErr   error
+	failNext    bool
+	mutateCalls int
+}
+
+func (f *faultBreakerStore) GetByKey(key string) (jsonmap.JSON, error) {
+	return f.real.GetByKey(key)
+}
+
+func (f *faultBreakerStore) Mutate(key string, fn func(current jsonmap.JSON, found bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	f.mutateCalls++
+	if f.failNext && f.mutateErr != nil {
+		f.failNext = false
+		return nil, f.mutateErr
+	}
+	return f.real.Mutate(key, fn)
+}
+
+// barrierBreakerStore 在首次 GetByKey 后挂起读路径，用于屏障交错（不允许 sleep）：
+// A 的读被暂停期间 B 完成并发 Trip；A 恢复后必须读到 B 提交的最新状态。
+type barrierBreakerStore struct {
+	real         gptcontract.BreakerSettingsStore
+	readEntered  chan struct{}
+	resumeRead   chan struct{}
+	readAttempts int
+}
+
+func (b *barrierBreakerStore) GetByKey(key string) (jsonmap.JSON, error) {
+	b.readAttempts++
+	if b.readEntered != nil {
+		close(b.readEntered)
+		b.readEntered = nil
+		<-b.resumeRead
+	}
+	return b.real.GetByKey(key)
+}
+
+func (b *barrierBreakerStore) Mutate(key string, fn func(current jsonmap.JSON, found bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	return b.real.Mutate(key, fn)
+}
+
+// ---- #12 运行时依赖：真实 gin 路由下游计数替身（闸门为真实 ReconcileService）----
+
+// matrixCheckoutStub 记录下单下游调用次数；闸门关闭时不得被触达。
+type matrixCheckoutStub struct{ createN int }
+
+func (s *matrixCheckoutStub) CreateRechargeOrder(_ gptcontract.CheckoutInput) (*orderdomain.Order, error) {
+	s.createN++
+	return nil, nil
+}
+
+// matrixPaymentStub 记录发起支付 / 主动查单下游调用次数；闸门关闭时不得被触达。
+type matrixPaymentStub struct {
+	startN   int
+	recheckN int
+}
+
+func (s *matrixPaymentStub) StartRechargePayment(_ context.Context, _ uint, _ []byte) (paymentcontract.PaymentStart, error) {
+	s.startN++
+	return paymentcontract.PaymentStart{}, nil
+}
+
+func (s *matrixPaymentStub) RecheckRechargePayment(_ context.Context, _ uint) error {
+	s.recheckN++
+	return nil
+}
+
+func (s *matrixPaymentStub) RecheckRechargePaymentByOrder(_ context.Context, _ uint, _ []byte) error {
+	s.recheckN++
+	return nil
+}
+
+// matrixPlansStub 记录目录下游调用次数；闸门关闭时不得被触达。
+type matrixPlansStub struct{ plansN int }
+
+func (s *matrixPlansStub) Plans(_ context.Context) ([]gpthttp.PlanItem, error) {
+	s.plansN++
+	return nil, nil
+}
+
+// matrixResolverStub 记录订单解析下游调用次数；闸门关闭时不得被触达。
+type matrixResolverStub struct{ resolveN int }
+
+func (s *matrixResolverStub) GetAnyByOrderNo(string) (*orderdomain.Order, error) {
+	s.resolveN++
+	return nil, nil
+}
+
+func (s *matrixResolverStub) GetAnyByID(uint) (*orderdomain.Order, error) {
+	s.resolveN++
+	return nil, nil
+}
+
+// matrixCountOrders 统计充值父单数（增量核对用）。
+func matrixCountOrders(t *testing.T, db *gorm.DB) int64 {
+	t.Helper()
+	var n int64
+	require.NoError(t, db.Model(&orderdomain.Order{}).
+		Where("biz_type = ?", constants.FulfillmentTypeGPTRecharge).Count(&n).Error)
+	return n
+}
+
+// matrixCountPayments 统计支付尝试数（增量核对用）。
+func matrixCountPayments(t *testing.T, db *gorm.DB) int64 {
+	t.Helper()
+	var n int64
+	require.NoError(t, db.Model(&paymentdomain.Payment{}).Count(&n).Error)
+	return n
+}
+
+// matrixCountReservedCards 统计仍处于预占态且绑定子单的卡密数（增量核对用）。
+func matrixCountReservedCards(t *testing.T, db *gorm.DB) int64 {
+	t.Helper()
+	var n int64
+	require.NoError(t, db.Model(&cardsecretdomain.Secret{}).
+		Where("status = ? AND order_id IS NOT NULL", cardsecretdomain.StatusReserved).Count(&n).Error)
+	return n
 }
 
 // TestAcceptanceMatrix 是 Task 21 生产验收矩阵父测试；其直属子测试必须逐字为下列 12 项。
@@ -650,16 +814,17 @@ func TestAcceptanceMatrix(t *testing.T) {
 		ctx := context.Background()
 
 		// 每个信号组使用独立 PG schema，避免上一组留下的 open 标志影响阈值判定。
+		// 行由部署迁移一次性播种（等价存量行）；运行时 Open 只读、缺行不补默认态。
 		newBreaker := func() (*gptapplication.Breaker, *gorm.DB, *acceptanceAlerts, *settingsapp.Service) {
 			db, _ := flowTestDB(t)
 			require.NoError(t, db.AutoMigrate(&settingsstore.SettingRecord{}))
+			acceptanceSeedBreakerRow(t, db, false, "")
 			alerts := &acceptanceAlerts{}
 			store := settingsapp.NewService(settingsstore.New(db))
 			return gptapplication.NewBreaker(store, alerts, nil), db, alerts, store
 		}
 
-		// 并发 5 次 40022：计数不丢并点亮熔断。无预热——行此前不存在，首个 Mutate 经原子
-		// upsert 占位 + 行锁完成首写；此用例钉住首写竞态（I-1 根因），不允许再用 Open 预热掩盖。
+		// 并发 5 次 40022：计数不丢并点亮熔断。Mutate 经事务行锁串行化，并发首写不撞主键。
 		breaker, _, alerts, breakerStore := newBreaker()
 		const trips = 5
 		var wg sync.WaitGroup
@@ -669,7 +834,7 @@ func TestAcceptanceMatrix(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-barrier
-				breaker.Trip(gptcontract.Signal40022)
+				_ = breaker.Trip(gptcontract.Signal40022)
 			}()
 		}
 		close(barrier)
@@ -685,7 +850,7 @@ func TestAcceptanceMatrix(t *testing.T) {
 		freshView, err := freshBreaker.Status()
 		require.NoError(t, err)
 		require.True(t, freshView.Open, "breaker stays open after restart")
-		freshBreaker.ClearAllStreaks()
+		require.NoError(t, freshBreaker.ClearAllStreaks())
 		reopened, err := freshBreaker.Status()
 		require.NoError(t, err)
 		require.True(t, reopened.Open, "clearing streaks must not close an open breaker")
@@ -693,42 +858,164 @@ func TestAcceptanceMatrix(t *testing.T) {
 		// 40012 阈值为 5：4 次不点，第 5 次点亮。
 		breaker40012, _, _, _ := newBreaker()
 		for i := 0; i < 4; i++ {
-			breaker40012.Trip(gptcontract.Signal40012)
+			require.NoError(t, breaker40012.Trip(gptcontract.Signal40012))
 		}
 		v40012, _ := breaker40012.Status()
 		require.False(t, v40012.Open, "4 of 5 40012 must not trip")
-		breaker40012.Trip(gptcontract.Signal40012)
+		require.NoError(t, breaker40012.Trip(gptcontract.Signal40012))
 		v40012, _ = breaker40012.Status()
 		require.True(t, v40012.Open, "5th 40012 trips")
 
 		// upstream_5xx 阈值同样为 5。
 		breaker5xx, _, _, _ := newBreaker()
 		for i := 0; i < 5; i++ {
-			breaker5xx.Trip(gptcontract.SignalUpstream5xx)
+			require.NoError(t, breaker5xx.Trip(gptcontract.SignalUpstream5xx))
 		}
 		v5xx, _ := breaker5xx.Status()
 		require.True(t, v5xx.Open, "5 upstream_5xx trips")
 
 		// 42902 单次只告警，不点熔断。
 		breaker429, _, alerts429, _ := newBreaker()
-		breaker429.Trip(gptcontract.SignalThrottle42902)
+		require.NoError(t, breaker429.Trip(gptcontract.SignalThrottle42902))
 		v429, _ := breaker429.Status()
 		require.False(t, v429.Open, "single 42902 must only alert, not trip")
 		require.True(t, alerts429.hasKind("submit_throttle_42902"), "single 42902 alerts")
 
-		// 损坏 JSON：先落初始化行，再把行写成损坏 JSON，读 / 解析失败 fail-closed，三入口拒绝。
-		corruptBreaker, corruptDB, _, _ := newBreaker()
-		require.NoError(t, corruptBreaker.Open(ctx))
-		require.NoError(t, corruptDB.Model(&settingsstore.SettingRecord{}).Where("key = ?", constants.SettingKeyGptRechargeSubmitBreaker).
-			Update("value_json", jsonmap.JSON{"open": "not-a-bool"}).Error)
-		_, corruptErr := corruptBreaker.Status()
-		require.ErrorIs(t, corruptErr, gptapplication.ErrSaleBreakerUnavailable)
-		require.ErrorIs(t, corruptBreaker.Open(ctx), gptapplication.ErrSaleBreakerUnavailable)
+		// 新库迁移播种默认停售：open=true（deploy_seed）必须先拒绝新售，授权人工恢复后才放行。
+		t.Run("seed_open_stops_sale_until_recover", func(t *testing.T) {
+			db, _ := flowTestDB(t)
+			require.NoError(t, db.AutoMigrate(&settingsstore.SettingRecord{}))
+			acceptanceSeedBreakerRow(t, db, true, "deploy_seed")
+			store := settingsapp.NewService(settingsstore.New(db))
+			b := gptapplication.NewBreaker(store, &acceptanceAlerts{}, nil)
 
-		// 授权人工恢复才解闸。
+			require.ErrorIs(t, b.Open(ctx), gptapplication.ErrSaleBreakerOpen, "seeded open breaker must stop sale")
+			seedView, err := b.Status()
+			require.NoError(t, err)
+			require.True(t, seedView.Open)
+
+			recovered, err := b.Recover(7, "acceptance seed verification")
+			require.NoError(t, err)
+			require.False(t, recovered.Open, "authorized Recover closes the breaker")
+			require.NoError(t, b.Open(ctx), "closed breaker admits new submissions after Recover")
+		})
+
+		// 缺行（无种子）：Open 只读返回不可用，不回写默认关闭态；行保持不存在。
+		t.Run("missing_row_unavailable_read_only", func(t *testing.T) {
+			db, _ := flowTestDB(t)
+			require.NoError(t, db.AutoMigrate(&settingsstore.SettingRecord{}))
+			require.False(t, acceptanceBreakerRowPresent(t, db), "fixture must start without a breaker row")
+			alerts := &acceptanceAlerts{}
+			b := gptapplication.NewBreaker(settingsapp.NewService(settingsstore.New(db)), alerts, nil)
+
+			err := b.Open(ctx)
+			require.ErrorIs(t, err, gptapplication.ErrSaleBreakerUnavailable)
+			require.True(t, alerts.hasKind("breaker_unavailable"), "missing row must alert breaker_unavailable")
+			_, statusErr := b.Status()
+			require.ErrorIs(t, statusErr, gptapplication.ErrSaleBreakerUnavailable)
+			require.False(t, acceptanceBreakerRowPresent(t, db), "Open must not write back a default row")
+		})
+
+		// 坏 open（字符串 / 字段缺失）与坏 streak（字符串计数 / 负值）：一律不可用并告警。
+		malformed := []struct {
+			name string
+			row  jsonmap.JSON
+		}{
+			{"open_is_string_false", jsonmap.JSON{"open": "false", "streak": acceptanceBreakerStreak()}},
+			{"open_field_missing", jsonmap.JSON{"streak": acceptanceBreakerStreak()}},
+			{"streak_count_is_string", jsonmap.JSON{"open": false, "streak": jsonmap.JSON{gptcontract.Signal40022: "bad"}}},
+			{"streak_count_negative", jsonmap.JSON{"open": false, "streak": jsonmap.JSON{gptcontract.Signal40022: -1}}},
+		}
+		for _, mc := range malformed {
+			t.Run(mc.name, func(t *testing.T) {
+				db, _ := flowTestDB(t)
+				require.NoError(t, db.AutoMigrate(&settingsstore.SettingRecord{}))
+				require.NoError(t, db.Save(&settingsstore.SettingRecord{
+					Key:       constants.SettingKeyGptRechargeSubmitBreaker,
+					ValueJSON: mc.row,
+				}).Error)
+				alerts := &acceptanceAlerts{}
+				b := gptapplication.NewBreaker(settingsapp.NewService(settingsstore.New(db)), alerts, nil)
+
+				require.ErrorIs(t, b.Open(ctx), gptapplication.ErrSaleBreakerUnavailable)
+				require.True(t, alerts.hasKind("breaker_unavailable"), "malformed row must alert breaker_unavailable")
+				_, statusErr := b.Status()
+				require.ErrorIs(t, statusErr, gptapplication.ErrSaleBreakerUnavailable)
+			})
+		}
+
+		// 第五次 Trip 写故障（读仍成功）：写不确定错误必须传播，计数保持旧值、不点亮熔断；
+		// 故障解除后持久化状态不会自动翻转为打开，需人工 Recover 清零计数。
+		t.Run("fifth_trip_write_failure", func(t *testing.T) {
+			db, _ := flowTestDB(t)
+			require.NoError(t, db.AutoMigrate(&settingsstore.SettingRecord{}))
+			acceptanceSeedBreakerRow(t, db, false, "")
+			realStore := settingsapp.NewService(settingsstore.New(db))
+			fault := &faultBreakerStore{real: realStore}
+			alerts := &acceptanceAlerts{}
+			b := gptapplication.NewBreaker(fault, alerts, nil)
+
+			for i := 0; i < 4; i++ {
+				require.NoError(t, b.Trip(gptcontract.Signal40022))
+			}
+			fault.mutateErr = errors.New("injected breaker write failure")
+			fault.failNext = true
+			fifthErr := b.Trip(gptcontract.Signal40022)
+			require.ErrorIs(t, fifthErr, gptapplication.ErrSaleBreakerUnavailable, "write uncertainty must propagate, not be swallowed as success")
+			require.True(t, alerts.hasKind("breaker_unavailable"))
+
+			view, err := b.Status()
+			require.NoError(t, err)
+			require.Equal(t, 4, view.Streak[gptcontract.Signal40022], "failed fifth trip keeps prior streak")
+			require.False(t, view.Open, "write uncertainty must not trip the breaker")
+
+			// 代码事实记录（评审 B07 差异观察，不在本轮改生产语义）：写不确定后 Open 闸门
+			// 仍按持久化旧行判定；此处只读记录返回值，不把旧行可读当成自动恢复依据。
+			preRecoverOpenErr := b.Open(ctx)
+			t.Logf("post-write-failure Open() = %v (persisted row stays closed)", preRecoverOpenErr)
+
+			// 故障解除：未被点亮的熔断不会自动翻态；人工 Recover 才清零计数并解闸。
+			fault.mutateErr = nil
+			recovered, err := b.Recover(1, "manual acceptance recovery")
+			require.NoError(t, err)
+			require.False(t, recovered.Open)
+			require.NoError(t, b.Open(ctx))
+		})
+
+		// 初始化竞争（屏障交错，无 sleep）：A 的读被暂停期间 B 完成五次 Trip 点亮熔断；
+		// A 恢复后不得把 open 重置为 false，最终 open 必须保持 true。
+		t.Run("init_race_open_not_reset", func(t *testing.T) {
+			db, _ := flowTestDB(t)
+			require.NoError(t, db.AutoMigrate(&settingsstore.SettingRecord{}))
+			acceptanceSeedBreakerRow(t, db, false, "")
+			realStore := settingsapp.NewService(settingsstore.New(db))
+			barrierStore := &barrierBreakerStore{
+				real:        realStore,
+				readEntered: make(chan struct{}),
+				resumeRead:  make(chan struct{}),
+			}
+			aBreaker := gptapplication.NewBreaker(barrierStore, &acceptanceAlerts{}, nil)
+
+			aDone := make(chan error, 1)
+			go func() { aDone <- aBreaker.Open(ctx) }()
+			<-barrierStore.readEntered
+
+			bBreaker := gptapplication.NewBreaker(realStore, &acceptanceAlerts{}, nil)
+			for i := 0; i < 5; i++ {
+				require.NoError(t, bBreaker.Trip(gptcontract.Signal40022))
+			}
+			close(barrierStore.resumeRead)
+
+			aErr := <-aDone
+			require.ErrorIs(t, aErr, gptapplication.ErrSaleBreakerOpen, "A resumes onto B's opened breaker, not a reset closed state")
+			finalView, err := bBreaker.Status()
+			require.NoError(t, err)
+			require.True(t, finalView.Open, "concurrent trip-opened breaker must survive A's read")
+		})
+
+		// 授权人工恢复才解闸：种子行存在时 Recover 关闭熔断并放行。
 		recoverBreaker, recoverDB, _, _ := newBreaker()
-		require.NoError(t, recoverDB.Where("key = ?", constants.SettingKeyGptRechargeSubmitBreaker).
-			Delete(&settingsstore.SettingRecord{}).Error)
+		acceptanceSeedBreakerRow(t, recoverDB, true, "")
 		recovered, err := recoverBreaker.Recover(1, "manual acceptance recovery")
 		require.NoError(t, err)
 		require.False(t, recovered.Open, "authorized Recover closes the breaker")
@@ -904,12 +1191,162 @@ func TestAcceptanceMatrix(t *testing.T) {
 		})
 		require.ErrorIs(t, stale.ReadyForSale(context.Background()), gptapplication.ErrSaleStale)
 
+		// 真实 gin 路由零副作用：闸门关闭 / 依赖不可用期间，目录、下单、支付三处入口必须
+		// 全部被真实 ReconcileService 闸门拦下；订单、预占卡、支付尝试与下游调用增量全 0。
+		// 闸门是真实运行条件判定（非恒拒桩）；订单 / 支付 / 目录 / 解析下游仅为计数替身，
+		// 上游网关在这些路径上根本不应被触达。
+		buildMatrixRouter := func(gate gpthttp.SaleGate) (*gin.Engine, *matrixCheckoutStub, *matrixPaymentStub, *matrixPlansStub, *matrixResolverStub) {
+			checkout := &matrixCheckoutStub{}
+			pay := &matrixPaymentStub{}
+			plans := &matrixPlansStub{}
+			resolver := &matrixResolverStub{}
+			handler := gpthttp.NewStorefrontHandler(nil, checkout, pay, gate, plans, resolver, flowRechargeSecret)
+			gin.SetMode(gin.TestMode)
+			router := gin.New()
+			recharge := router.Group("/gpt-recharge")
+			recharge.GET("/plans", handler.Plans)
+			recharge.POST("/orders", handler.CreateOrder)
+			recharge.POST("/orders/:order_id/pay", handler.Pay)
+			return router, checkout, pay, plans, resolver
+		}
+
+		zeroSideEffects := func(t *testing.T, gate gpthttp.SaleGate, label string) {
+			t.Helper()
+			router, checkout, pay, plans, resolver := buildMatrixRouter(gate)
+
+			baseOrders := matrixCountOrders(t, db)
+			baseCards := matrixCountReservedCards(t, db)
+			basePayments := matrixCountPayments(t, db)
+
+			// 目录：停售回空目录，不触达目录下游。
+			plansRec := httptest.NewRecorder()
+			router.ServeHTTP(plansRec, httptest.NewRequest(http.MethodGet, "/gpt-recharge/plans", nil))
+			require.Equal(t, http.StatusOK, plansRec.Code, "%s: plans must return empty catalog", label)
+			var plansBody struct {
+				StatusCode int `json:"status_code"`
+				Data       struct {
+					Plans []gpthttp.PlanItem `json:"plans"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(plansRec.Body.Bytes(), &plansBody))
+			require.Equal(t, 0, plansBody.StatusCode, "%s: catalog read itself must succeed", label)
+			require.Empty(t, plansBody.Data.Plans, "%s: closed gate must expose no plans", label)
+
+			// 下单：闸门先于订单装配 / 归属校验，拒绝新收款（业务错误码非成功，HTTP 仍为统一 200 包络）。
+			orderReq := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders",
+				strings.NewReader(`{"sku":"PLUS","contact":"buyer@example.com","request_key":"acc12-zero"}`))
+			orderReq.Header.Set("Content-Type", "application/json")
+			orderRec := httptest.NewRecorder()
+			router.ServeHTTP(orderRec, orderReq)
+			var orderBody struct {
+				StatusCode int `json:"status_code"`
+			}
+			require.NoError(t, json.Unmarshal(orderRec.Body.Bytes(), &orderBody))
+			require.NotZero(t, orderBody.StatusCode, "%s: checkout must be blocked with non-success business code", label)
+
+			// 发起支付：闸门先于订单解析，拒绝为既有未付单发起新支付。
+			payReq := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/DJRGP-FLOW-ZERO/pay", nil)
+			payRec := httptest.NewRecorder()
+			router.ServeHTTP(payRec, payReq)
+			var payBody struct {
+				StatusCode int `json:"status_code"`
+			}
+			require.NoError(t, json.Unmarshal(payRec.Body.Bytes(), &payBody))
+			require.NotZero(t, payBody.StatusCode, "%s: pay must be blocked with non-success business code", label)
+
+			require.Equal(t, baseOrders, matrixCountOrders(t, db), "%s: no order created", label)
+			require.Equal(t, baseCards, matrixCountReservedCards(t, db), "%s: no card reserved", label)
+			require.Equal(t, basePayments, matrixCountPayments(t, db), "%s: no payment attempt created", label)
+			require.Zero(t, checkout.createN, "%s: checkout downstream not reached", label)
+			require.Zero(t, pay.startN+pay.recheckN, "%s: payment downstream not reached", label)
+			require.Zero(t, plans.plansN, "%s: catalog downstream not reached", label)
+			require.Zero(t, resolver.resolveN, "%s: order resolver not reached", label)
+		}
+
+		t.Run("zero_side_effect_when_gate_closed", func(t *testing.T) { zeroSideEffects(t, gateOffSvc, "gate-closed") })
+		t.Run("zero_side_effect_when_auth_unavailable", func(t *testing.T) { zeroSideEffects(t, noAuth, "auth-unavailable") })
+		t.Run("zero_side_effect_when_redis_unavailable", func(t *testing.T) { zeroSideEffects(t, faulty, "redis-unavailable") })
+
 		// 既有归属实收在上述依赖故障期间仍可查询 / 处理，不受停售闸门影响。
 		task := seedFlowOrder(t, db, 2115, constants.OrderStatusPaid, gptdomain.StatusAwaitingAuth, true, false)
 		receipts, err := store.ListReceiptsByOrderID(*task.ParentOrderID)
 		require.NoError(t, err)
 		require.Len(t, receipts, 1)
 		require.Equal(t, gptdomain.ReceiptDispositionAttributed, receipts[0].Disposition)
+
+		// 旧链接到账：链接指向已取消（已关闭）单时，迟到成功款必须按现有口径验款登记为
+		// 异常款，不静默丢单、不重开订单、不重占卡、不履约；断言收款行处置与账本事实。
+		t.Run("legacy_link_closed_order_late_payment", func(t *testing.T) {
+			closedDB, _ := flowTestDB(t)
+			channel := seedAcceptanceChannel(t, closedDB)
+			closedTask := seedFlowOrder(t, closedDB, 2116, constants.OrderStatusPendingPayment, gptdomain.StatusPendingPayment, false, true)
+			closedParent := *closedTask.ParentOrderID
+			closedChild := closedTask.ChildOrderID
+
+			attempt := &paymentdomain.Payment{
+				OrderID:           closedParent,
+				ChannelID:         channel.ID,
+				ProviderType:      constants.PaymentProviderEpay,
+				ChannelType:       constants.PaymentChannelTypeAlipay,
+				InteractionMode:   constants.PaymentInteractionRedirect,
+				Amount:            money.FromDecimal(decimal.NewFromInt(100)),
+				Currency:          "CNY",
+				Status:            constants.PaymentStatusInitiated,
+				GatewayOrderNo:    "RGP-ACC-12-CLOSED",
+				PaymentAttemptKey: ptrString("RGP-ACC-12-CLOSED"),
+				ProviderPayload: jsonmap.JSON{
+					"merchant_id":  "M1001",
+					"epay_version": "v1",
+					"biz_type":     constants.FulfillmentTypeGPTRecharge,
+				},
+				CreatedAt: time.Now().UTC(),
+				UpdatedAt: time.Now().UTC(),
+			}
+			require.NoError(t, closedDB.Create(attempt).Error)
+
+			// 先走真实取消路径关闭订单并释放预占卡。
+			orderSvc := orderapp.NewOrderService(orderapp.OrderServiceOptions{
+				OrderStore:        ordergormstore.New(closedDB, flowRechargeSecret),
+				RechargeProductID: 1,
+			})
+			closed, err := orderSvc.CancelOrder(closedParent, 0)
+			require.NoError(t, err)
+			require.Equal(t, constants.OrderStatusCanceled, closed.Status)
+
+			receiptSvc := acceptanceReceiptService(closedDB, channel)
+			evidence := acceptanceEvidence("RGP-ACC-12-CLOSED", "T-ACC-12-CLOSED")
+			latePayment, err := receiptSvc.ApplyRechargeReceipt(context.Background(), evidence)
+			require.NoError(t, err, "late payment on closed order must record an exception, not be swallowed")
+			require.NotNil(t, latePayment)
+
+			reloadedTask := flowLoadTask(t, closedDB, closedTask.ID)
+			require.Equal(t, gptdomain.StatusClosed, reloadedTask.Status, "closed order task stays closed")
+
+			closedReceipts := flowListReceipts(t, closedDB, closedParent)
+			require.NotEmpty(t, closedReceipts, "injected late payment must land a receipt row")
+			var attributed, exception int
+			for _, r := range closedReceipts {
+				switch r.Disposition {
+				case gptdomain.ReceiptDispositionAttributed:
+					attributed++
+				case gptdomain.ReceiptDispositionException:
+					exception++
+				}
+			}
+			require.Equal(t, 0, attributed, "closed order must not carry an attributed receipt")
+			require.Equal(t, 1, exception, "late payment must be recorded as an exception receipt")
+			require.Equal(t, constants.PaymentExceptionClosedOrderSucceeded, latePayment.ExceptionCode)
+
+			// 账本事实：不重开父单、不新增交付；预占卡已随关单释放回池。
+			reloadedParent, err := ordergormstore.New(closedDB, flowRechargeSecret).GetByID(closedParent)
+			require.NoError(t, err)
+			require.Equal(t, constants.OrderStatusCanceled, reloadedParent.Status)
+			require.Equal(t, int64(0), flowDeliveryCount(closedDB, closedChild), "closed order must not deliver")
+			released := flowReservedCards(t, closedDB, closedChild)
+			require.Len(t, released, 1)
+			require.Equal(t, cardsecretdomain.StatusAvailable, released[0].Status)
+			require.Nil(t, released[0].OrderID)
+		})
 
 		// 迁移幂等校验（用户点名项）：完整 AutoMigrate 跑两次，掩码列存在、不丢数据。
 		acceptanceMigrationCheck(t, db)
