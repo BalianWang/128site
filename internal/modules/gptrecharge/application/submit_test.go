@@ -1966,6 +1966,108 @@ func TestSubmitUnknownFailureKeepsUnknownFreeze(t *testing.T) {
 	assertNoRefundPending(db, t)
 }
 
+// TestSubmitIdempotencyConflictFreezesUnknown B03：40904 同幂等键不同请求，原请求是否受理
+// 无法证明，归未决冻结人工，不得归入协议明确拒绝类取得退款资格。
+func TestSubmitIdempotencyConflictFreezesUnknown(t *testing.T) {
+	ctx := context.Background()
+	db := setupSubmitDB(t)
+	merchant := &fakeSubmitMerchant{err: &gptcontract.MerchantFailure{
+		Kind: gptcontract.ErrMerchantRejected, Reason: gptcontract.MerchantReasonRejected,
+		HTTPStatus: 409, Code: 40904, Correlation: "corr-idem-1",
+	}}
+	cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 14, SKUID: 21, CardKey: "PLUS-cdk-14"}}
+	svc := newSubmitService(db, merchant, &fakeSubmitGate{enabled: true, slot: true}, cards, nil)
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1014, childID: 2014, grant: true, target: true})
+
+	if err := svc.Submit(ctx, task.ID, 0); err == nil {
+		t.Fatalf("unknown failure must surface upstream error")
+	}
+	reloaded := reloadSubmitTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", reloaded.Status)
+	}
+	if reloaded.Reason != gptapplication.UnknownOutcomeReason {
+		t.Fatalf("reason=%q, want %q", reloaded.Reason, gptapplication.UnknownOutcomeReason)
+	}
+	if reloaded.FrozenReason != gptapplication.UnknownOutcomeReason {
+		t.Fatalf("frozen_reason=%q, want %q", reloaded.FrozenReason, gptapplication.UnknownOutcomeReason)
+	}
+	assertNoRefundPending(db, t)
+}
+
+// TestSubmit5xxBusinessCodeGoesUnknown B03：5xx 优先级高于正文业务码，503 携带业务拒绝码
+// 仍按未决冻结，不得成为明确业务拒绝。
+func TestSubmit5xxBusinessCodeGoesUnknown(t *testing.T) {
+	ctx := context.Background()
+	db := setupSubmitDB(t)
+	merchant := &fakeSubmitMerchant{err: &gptcontract.MerchantFailure{
+		Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonNon2xx,
+		HTTPStatus: 503, Code: 40020, Correlation: "corr-5xx-1",
+	}}
+	cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 15, SKUID: 21, CardKey: "PLUS-cdk-15"}}
+	svc := newSubmitService(db, merchant, &fakeSubmitGate{enabled: true, slot: true}, cards, nil)
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1015, childID: 2015, grant: true, target: true})
+
+	if err := svc.Submit(ctx, task.ID, 0); err == nil {
+		t.Fatalf("unknown failure must surface upstream error")
+	}
+	reloaded := reloadSubmitTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", reloaded.Status)
+	}
+	if reloaded.FrozenReason != gptapplication.UnknownOutcomeReason {
+		t.Fatalf("frozen_reason=%q, want %q", reloaded.FrozenReason, gptapplication.UnknownOutcomeReason)
+	}
+	assertNoRefundPending(db, t)
+}
+
+// TestSubmitParameterRejectionStaysProtocol B03：42200 参数不合法是明确参数拒绝，保持协议类，
+// 对照幂等冲突仍需财务裁决与独立库存证明。
+func TestSubmitParameterRejectionStaysProtocol(t *testing.T) {
+	ctx := context.Background()
+	db := setupSubmitDB(t)
+	merchant := &fakeSubmitMerchant{err: &gptcontract.MerchantFailure{
+		Kind: gptcontract.ErrMerchantRejected, Reason: gptcontract.MerchantReasonRejected,
+		HTTPStatus: 422, Code: 42200, Correlation: "corr-param-1",
+	}}
+	cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 16, SKUID: 21, CardKey: "PLUS-cdk-16"}}
+	svc := newSubmitService(db, merchant, &fakeSubmitGate{enabled: true, slot: true}, cards, nil)
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1016, childID: 2016, grant: true, target: true})
+
+	if err := svc.Submit(ctx, task.ID, 0); !errors.Is(err, gptcontract.ErrMerchantRejected) {
+		t.Fatalf("err=%v, want ErrMerchantRejected", err)
+	}
+	reloaded := reloadSubmitTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", reloaded.Status)
+	}
+	if reloaded.Reason != "failure_protocol" {
+		t.Fatalf("reason=%q, want failure_protocol", reloaded.Reason)
+	}
+	assertNoRefundPending(db, t)
+}
+
 // ---- Task 13：结局不明 → 冻结转人工（不重发、不退款、不回池） ----
 
 // storeErasingSessionSource 在记录擦除调用的同时把密文写回真实仓储，便于测试断言 DB 终态。
