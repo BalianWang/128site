@@ -1,7 +1,5 @@
 package domain
 
-import "strings"
-
 // FailureClass 是上游建单 / 查询失败的受控分类。取值只允许本文件定义的常量，
 // 应用层与仓储层不得另造类别串；上游自由文本一律不进入类别判定。
 type FailureClass string
@@ -113,14 +111,6 @@ func (c FailureClass) CardRule() CardRule {
 	return CardHold
 }
 
-// refundDecisionEligibleReasons 保留给历史调用方的白名单快照；资格判定唯一口径见
-// RefundDecisionEligibility（原因 + 同尝试受控证据两元判定）。
-var refundDecisionEligibleReasons = map[string]struct{}{
-	"failure_" + string(FailureBusinessRejected): {},
-	"failure_" + string(FailureCardUnusable):     {},
-	"failure_" + string(FailureProtocol):         {},
-}
-
 // FrozenReasonSessionExpired 会话过期类失败的冻结原因字面量（提交侧落库、补交侧复校逐字共用）。
 const FrozenReasonSessionExpired = "failure_" + string(FailureSessionExpired)
 
@@ -131,8 +121,8 @@ func IsSessionExpiredReason(reason string) bool {
 }
 
 // RefundDecisionEligibleReason 判断冻结原因是否属于可裁决退款的明确失败类别（不带证据的
-// 快照口径）。完整两元判定（原因 + 同尝试受控证据）统一走 RefundDecisionEligibility。
+// 快照口径）。它只是 RefundDecisionEligibility 在无证据入参下的投影，不另存白名单，
+// 避免出现两份会各自漂移的资格事实源。
 func RefundDecisionEligibleReason(frozenReason string) bool {
-	_, ok := refundDecisionEligibleReasons[strings.TrimSpace(frozenReason)]
-	return ok
+	return RefundDecisionEligibility(frozenReason, 0, FailureEvidence{}).Eligible
 }
