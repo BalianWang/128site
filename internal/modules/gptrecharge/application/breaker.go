@@ -63,22 +63,14 @@ func NewBreaker(store gptcontract.BreakerSettingsStore, alerts gptcontract.Alert
 	return &Breaker{store: store, alerts: alerts, now: now}
 }
 
-// Open 实现 gptcontract.BreakerGate：熔断打开返回 ErrSaleBreakerOpen；状态缺失时
-// 首次初始化默认关闭态并持久化；读取 / 解析失败返回 ErrSaleBreakerUnavailable（
-// fail-closed，绝不把损坏态当未熔断放行）。
+// Open 实现 gptcontract.BreakerGate：熔断打开返回 ErrSaleBreakerOpen；缺行、读取 /
+// 解析失败返回 ErrSaleBreakerUnavailable（fail-closed，绝不把损坏态当未熔断放行）。
+// Open 只读：熔断行由部署迁移一次性种下，运行时不得在缺行时回写默认态。
 func (b *Breaker) Open(_ context.Context) error {
-	state, found, err := b.readState()
+	state, _, err := b.readState()
 	if err != nil {
 		b.alert(alertBreakerUnavailable, "breaker state unavailable")
 		return ErrSaleBreakerUnavailable
-	}
-	if !found {
-		if _, err := b.store.Mutate(breakerSettingsKey, func(_ jsonmap.JSON, _ bool) (jsonmap.JSON, error) {
-			return defaultBreakerState().toJSON(), nil
-		}); err != nil {
-			b.alert(alertBreakerUnavailable, "breaker state initialize failed")
-			return ErrSaleBreakerUnavailable
-		}
 	}
 	if state.Open {
 		return ErrSaleBreakerOpen
@@ -87,15 +79,19 @@ func (b *Breaker) Open(_ context.Context) error {
 }
 
 // Trip 记录一次建单失败信号并按阈值点亮熔断。同一 Mutate 内读改写，计数并发不丢。
-// 损坏的既有行在写入前丢弃，按默认态重新累计。
-func (b *Breaker) Trip(signal string) {
+// 写失败（含坏行导致 fn 报错）返回 ErrSaleBreakerUnavailable 并告警：写结果不确定
+// 必须向调用方传播，不得把旧行可读当作未熔断放行。
+func (b *Breaker) Trip(signal string) error {
 	if b.store == nil || !isKnownSignal(signal) {
-		return
+		return nil
 	}
 	var tripped bool
 	var streak int
 	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
-		state := breakerStateFromCurrent(current, found)
+		state, err := breakerStateFromCurrent(current, found)
+		if err != nil {
+			return nil, err
+		}
 		state.Streak[signal]++
 		streak = state.Streak[signal]
 		threshold := breakerStreakThreshold
@@ -111,7 +107,7 @@ func (b *Breaker) Trip(signal string) {
 	})
 	if err != nil {
 		b.alert(alertBreakerUnavailable, "breaker trip state write failed")
-		return
+		return ErrSaleBreakerUnavailable
 	}
 	if signal == gptcontract.SignalThrottle42902 {
 		// 单次 42902 只告警，不计三类阈值；第三次连续 42902 才点亮熔断。
@@ -121,33 +117,50 @@ func (b *Breaker) Trip(signal string) {
 		logger.Warnw(eventBreakerTripped, "signal", signal, "streak", streak)
 		b.alert(alertBreakerTripped, fmt.Sprintf("signal=%s streak=%d", signal, streak))
 	}
+	return nil
 }
 
-// ClearStreak 清零单个信号的连续计数；不触碰 open 与恢复留痕。
-func (b *Breaker) ClearStreak(signal string) {
+// ClearStreak 清零单个信号的连续计数；不触碰 open 与恢复留痕。写失败返回错误并告警。
+func (b *Breaker) ClearStreak(signal string) error {
 	if b.store == nil || !isKnownSignal(signal) {
-		return
+		return nil
 	}
-	_, _ = b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
-		state := breakerStateFromCurrent(current, found)
+	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
+		state, err := breakerStateFromCurrent(current, found)
+		if err != nil {
+			return nil, err
+		}
 		state.Streak[signal] = 0
 		return state.toJSON(), nil
 	})
+	if err != nil {
+		b.alert(alertBreakerUnavailable, "breaker clear streak write failed")
+		return ErrSaleBreakerUnavailable
+	}
+	return nil
 }
 
 // ClearAllStreaks 一次受理成功后清零全部信号计数；不解闸、不改恢复留痕。
-// 历史成功 / 迟到成功都不会关闭已点亮的熔断。
-func (b *Breaker) ClearAllStreaks() {
+// 历史成功 / 迟到成功都不会关闭已点亮的熔断。写失败返回错误并告警。
+func (b *Breaker) ClearAllStreaks() error {
 	if b.store == nil {
-		return
+		return nil
 	}
-	_, _ = b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
-		state := breakerStateFromCurrent(current, found)
+	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
+		state, err := breakerStateFromCurrent(current, found)
+		if err != nil {
+			return nil, err
+		}
 		for _, signal := range breakerSignals {
 			state.Streak[signal] = 0
 		}
 		return state.toJSON(), nil
 	})
+	if err != nil {
+		b.alert(alertBreakerUnavailable, "breaker clear all streaks write failed")
+		return ErrSaleBreakerUnavailable
+	}
+	return nil
 }
 
 // Recover 受权人工恢复：同一 Mutate 内关闭熔断、清零全部计数并写恢复留痕，返回恢复后
@@ -158,7 +171,10 @@ func (b *Breaker) Recover(adminID uint, reason string) (gptcontract.BreakerView,
 	}
 	var view gptcontract.BreakerView
 	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
-		state := breakerStateFromCurrent(current, found)
+		state, err := breakerStateFromCurrent(current, found)
+		if err != nil {
+			return nil, err
+		}
 		state.Open = false
 		for _, signal := range breakerSignals {
 			state.Streak[signal] = 0
@@ -175,7 +191,7 @@ func (b *Breaker) Recover(adminID uint, reason string) (gptcontract.BreakerView,
 	return view, nil
 }
 
-// Status 读取只读状态快照；缺失行返回默认关闭态，损坏 / 读取失败返回不可用错误。
+// Status 读取只读状态快照；缺行 / 损坏 / 读取失败一律返回不可用错误（fail-closed）。
 func (b *Breaker) Status() (gptcontract.BreakerView, error) {
 	state, _, err := b.readState()
 	if err != nil {
@@ -185,10 +201,14 @@ func (b *Breaker) Status() (gptcontract.BreakerView, error) {
 }
 
 // BreakerSignalFromFailure 把建单失败映射为熔断信号类别；不归属三类 / 限流的失败
-// 返回空串，不写熔断状态。
+// 返回空串，不写熔断状态。5xx 信号优先于正文业务码：网关 5xx 携带的业务码不能把
+// 故障降级为单笔拒绝；每笔失败只在此处归一类，由调用方计一次。
 func BreakerSignalFromFailure(failure *gptcontract.MerchantFailure) string {
 	if failure == nil {
 		return ""
+	}
+	if failure.HTTPStatus >= 500 && failure.HTTPStatus < 600 {
+		return gptcontract.SignalUpstream5xx
 	}
 	switch failure.Code {
 	case 40022:
@@ -197,9 +217,6 @@ func BreakerSignalFromFailure(failure *gptcontract.MerchantFailure) string {
 		return gptcontract.Signal40012
 	case 42902:
 		return gptcontract.SignalThrottle42902
-	}
-	if failure.HTTPStatus >= 500 && failure.HTTPStatus < 600 {
-		return gptcontract.SignalUpstream5xx
 	}
 	return ""
 }
@@ -213,7 +230,8 @@ func (b *Breaker) readState() (breakerState, bool, error) {
 		return breakerState{}, false, err
 	}
 	if value == nil {
-		return defaultBreakerState(), false, nil
+		// 缺行不可用：迁移未种下 / 行被删都按 fail-closed 停售，运行时不补默认态。
+		return breakerState{}, false, ErrSaleBreakerUnavailable
 	}
 	state, err := breakerStateFromJSON(value)
 	if err != nil {
@@ -237,22 +255,24 @@ func defaultBreakerState() breakerState {
 	return breakerState{Open: false, Streak: streak}
 }
 
-func breakerStateFromCurrent(current jsonmap.JSON, found bool) breakerState {
+func breakerStateFromCurrent(current jsonmap.JSON, found bool) (breakerState, error) {
 	if !found || current == nil {
-		return defaultBreakerState()
+		return breakerState{}, errors.New("breaker state row missing")
 	}
-	parsed, err := breakerStateFromJSON(current)
-	if err != nil {
-		return defaultBreakerState()
-	}
-	return parsed
+	return breakerStateFromJSON(current)
 }
 
 func breakerStateFromJSON(value jsonmap.JSON) (breakerState, error) {
 	state := defaultBreakerState()
-	if open, ok := value["open"].(bool); ok {
-		state.Open = open
+	openRaw, present := value["open"]
+	if !present {
+		return breakerState{}, errors.New("breaker open field missing")
 	}
+	open, ok := openRaw.(bool)
+	if !ok {
+		return breakerState{}, errors.New("breaker open field malformed")
+	}
+	state.Open = open
 	streakRaw, ok := asAnyMap(value["streak"])
 	if !ok {
 		return breakerState{}, errors.New("breaker streak malformed")
@@ -303,8 +323,14 @@ func asCount(raw any) (int, error) {
 		}
 		return int(n), nil
 	case int:
+		if n < 0 {
+			return 0, errors.New("breaker streak count malformed")
+		}
 		return n, nil
 	case int64:
+		if n < 0 {
+			return 0, errors.New("breaker streak count malformed")
+		}
 		return int(n), nil
 	default:
 		return 0, errors.New("breaker streak count malformed")

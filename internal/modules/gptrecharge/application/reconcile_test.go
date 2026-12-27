@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -1340,10 +1341,14 @@ func TestOverdueDoesNotChangeTaskState(t *testing.T) {
 // fakeBreakerStore 熔断状态的内存替身：与生产 Mutate 同一端口形状，串行化读改写，
 // 用于单元层验证计数语义；真实数据库原子性由 gormstore 事务行锁保证。
 type fakeBreakerStore struct {
-	mu        sync.Mutex
-	row       jsonmap.JSON
-	getErr    error
-	mutateErr error
+	mu            sync.Mutex
+	row           jsonmap.JSON
+	getErr        error
+	mutateErr     error
+	mutateGate    chan struct{} // 非 nil：Mutate 调用 fn 前阻塞，用于并发交错
+	mutateEntered chan struct{} // 非 nil：进入 Mutate 临界区时关闭
+	gateConsumed  bool
+	mutateCalls   int
 }
 
 func (f *fakeBreakerStore) GetByKey(_ string) (jsonmap.JSON, error) {
@@ -1359,6 +1364,14 @@ func (f *fakeBreakerStore) GetByKey(_ string) (jsonmap.JSON, error) {
 }
 
 func (f *fakeBreakerStore) Mutate(_ string, fn func(current jsonmap.JSON, found bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	f.mutateCalls++
+	if f.mutateGate != nil && !f.gateConsumed {
+		f.gateConsumed = true
+		if f.mutateEntered != nil {
+			close(f.mutateEntered)
+		}
+		<-f.mutateGate
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.mutateErr != nil {
@@ -1373,6 +1386,20 @@ func (f *fakeBreakerStore) Mutate(_ string, fn func(current jsonmap.JSON, found 
 	return next, nil
 }
 
+// seededBreakerStore 返回带合法默认行的内存替身；生产行由部署迁移一次性种下。
+func seededBreakerStore() *fakeBreakerStore {
+	return &fakeBreakerStore{row: defaultBreakerState().toJSON()}
+}
+
+func validBreakerStreak() jsonmap.JSON {
+	return jsonmap.JSON{
+		gptcontract.Signal40022:         0,
+		gptcontract.Signal40012:         0,
+		gptcontract.SignalUpstream5xx:   0,
+		gptcontract.SignalThrottle42902: 0,
+	}
+}
+
 func breakerTestAlerts() *fakeExpiredAlerts {
 	return &fakeExpiredAlerts{}
 }
@@ -1380,7 +1407,7 @@ func breakerTestAlerts() *fakeExpiredAlerts {
 // TestBreakerCountsAreAtomicUnderConcurrency：并发 5 次 40022 必须全部计入，
 // 不能因为并发丢计数而点不亮熔断。
 func TestBreakerCountsAreAtomicUnderConcurrency(t *testing.T) {
-	store := &fakeBreakerStore{}
+	store := seededBreakerStore()
 	b := NewBreaker(store, nil, nil)
 
 	var wg sync.WaitGroup
@@ -1388,7 +1415,7 @@ func TestBreakerCountsAreAtomicUnderConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			b.Trip(gptcontract.Signal40022)
+			_ = b.Trip(gptcontract.Signal40022)
 		}()
 	}
 	wg.Wait()
@@ -1411,10 +1438,10 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("fourth_trip_does_not_open", func(t *testing.T) {
-		store := &fakeBreakerStore{}
+		store := seededBreakerStore()
 		b := NewBreaker(store, nil, nil)
 		for i := 0; i < breakerStreakThreshold-1; i++ {
-			b.Trip(gptcontract.Signal40022)
+			_ = b.Trip(gptcontract.Signal40022)
 		}
 		view, _ := b.Status()
 		if view.Open {
@@ -1423,7 +1450,7 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 		if view.Streak[gptcontract.Signal40022] != 4 {
 			t.Fatalf("streak=%d, want 4", view.Streak[gptcontract.Signal40022])
 		}
-		b.Trip(gptcontract.Signal40022)
+		_ = b.Trip(gptcontract.Signal40022)
 		view, _ = b.Status()
 		if !view.Open || view.Streak[gptcontract.Signal40022] != 5 {
 			t.Fatalf("5th trip must open: %#v", view)
@@ -1434,15 +1461,15 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 	})
 
 	t.Run("other_signal_does_not_clear_streak", func(t *testing.T) {
-		store := &fakeBreakerStore{}
+		store := seededBreakerStore()
 		b := NewBreaker(store, nil, nil)
-		b.Trip(gptcontract.Signal40022)
-		b.Trip(gptcontract.Signal40022)
-		b.Trip(gptcontract.Signal40022)
-		b.Trip(gptcontract.Signal40012)
-		b.Trip(gptcontract.Signal40012)
-		b.Trip(gptcontract.SignalUpstream5xx)
-		b.Trip(gptcontract.SignalUpstream5xx)
+		_ = b.Trip(gptcontract.Signal40022)
+		_ = b.Trip(gptcontract.Signal40022)
+		_ = b.Trip(gptcontract.Signal40022)
+		_ = b.Trip(gptcontract.Signal40012)
+		_ = b.Trip(gptcontract.Signal40012)
+		_ = b.Trip(gptcontract.SignalUpstream5xx)
+		_ = b.Trip(gptcontract.SignalUpstream5xx)
 		view, _ := b.Status()
 		if view.Streak[gptcontract.Signal40022] != 3 {
 			t.Fatalf("40022 streak=%d, other signals must not clear it", view.Streak[gptcontract.Signal40022])
@@ -1456,10 +1483,10 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 	})
 
 	t.Run("single_42902_only_alerts_third_trips", func(t *testing.T) {
-		store := &fakeBreakerStore{}
+		store := seededBreakerStore()
 		alerts := breakerTestAlerts()
 		b := NewBreaker(store, alerts, nil)
-		b.Trip(gptcontract.SignalThrottle42902)
+		_ = b.Trip(gptcontract.SignalThrottle42902)
 		view, _ := b.Status()
 		if view.Open {
 			t.Fatal("single 42902 must not open breaker")
@@ -1470,8 +1497,8 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 		if !alerts.has(alertThrottle42902) {
 			t.Fatal("single 42902 must raise a dedicated alert")
 		}
-		b.Trip(gptcontract.SignalThrottle42902)
-		b.Trip(gptcontract.SignalThrottle42902)
+		_ = b.Trip(gptcontract.SignalThrottle42902)
+		_ = b.Trip(gptcontract.SignalThrottle42902)
 		view, _ = b.Status()
 		if !view.Open || view.Streak[gptcontract.SignalThrottle42902] != 3 {
 			t.Fatalf("3rd consecutive 42902 must trip immediately: %#v", view)
@@ -1482,13 +1509,13 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 	})
 
 	t.Run("accepted_success_clears_all_streaks", func(t *testing.T) {
-		store := &fakeBreakerStore{}
+		store := seededBreakerStore()
 		b := NewBreaker(store, nil, nil)
 		for i := 0; i < breakerStreakThreshold-1; i++ {
-			b.Trip(gptcontract.Signal40022)
+			_ = b.Trip(gptcontract.Signal40022)
 		}
-		b.ClearAllStreaks()
-		b.Trip(gptcontract.Signal40022)
+		_ = b.ClearAllStreaks()
+		_ = b.Trip(gptcontract.Signal40022)
 		view, _ := b.Status()
 		if view.Streak[gptcontract.Signal40022] != 1 || view.Open {
 			t.Fatalf("accepted success must reset streak: %#v", view)
@@ -1496,12 +1523,12 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 	})
 
 	t.Run("late_success_does_not_close_open", func(t *testing.T) {
-		store := &fakeBreakerStore{}
+		store := seededBreakerStore()
 		b := NewBreaker(store, nil, nil)
 		for i := 0; i < breakerStreakThreshold; i++ {
-			b.Trip(gptcontract.Signal40022)
+			_ = b.Trip(gptcontract.Signal40022)
 		}
-		b.ClearAllStreaks()
+		_ = b.ClearAllStreaks()
 		view, _ := b.Status()
 		if !view.Open {
 			t.Fatal("clearing streaks after open must not close the breaker")
@@ -1512,10 +1539,10 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 	})
 
 	t.Run("recover_clears_state_and_records_operator", func(t *testing.T) {
-		store := &fakeBreakerStore{}
+		store := seededBreakerStore()
 		b := NewBreaker(store, nil, nil)
 		for i := 0; i < breakerStreakThreshold; i++ {
-			b.Trip(gptcontract.Signal40012)
+			_ = b.Trip(gptcontract.Signal40012)
 		}
 		recovered, err := b.Recover(7, "上游已恢复，复核通过")
 		if err != nil {
@@ -1546,8 +1573,56 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 	})
 }
 
-// TestBreakerFailClosedOnReadError：读取错误 / 损坏状态一律 fail-closed，
-// 不得把损坏态当未熔断放行；缺行首次使用初始化为默认关闭态并持久化。
+// TestBreakerFiveGateway5xxFailuresOpenBreaker：评审 B08 回归——经失败分类与
+// 真实 Breaker，HTML 502、空体 503、截断 502、正常 JSON 503、矛盾码 503 五类网关
+// 故障都归 upstream_5xx，第五次后持久停售；未收到 HTTP 响应的传输故障不计熔断。
+func TestBreakerFiveGateway5xxFailuresOpenBreaker(t *testing.T) {
+	ctx := context.Background()
+	gatewayFailures := []*gptcontract.MerchantFailure{
+		{Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonInvalidJSON, HTTPStatus: 502},
+		{Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonInvalidJSON, HTTPStatus: 503},
+		{Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonInvalidJSON, HTTPStatus: 502},
+		{Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonNon2xx, HTTPStatus: 503},
+		{Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonNon2xx, HTTPStatus: 503, Code: 40022},
+	}
+
+	store := seededBreakerStore()
+	b := NewBreaker(store, nil, nil)
+	for i, failure := range gatewayFailures {
+		signal := BreakerSignalFromFailure(failure)
+		if signal != gptcontract.SignalUpstream5xx {
+			t.Fatalf("failure %d signal=%q, want upstream_5xx", i+1, signal)
+		}
+		if err := b.Trip(signal); err != nil {
+			t.Fatalf("trip %d: %v", i+1, err)
+		}
+		view, err := b.Status()
+		if err != nil {
+			t.Fatalf("status %d: %v", i+1, err)
+		}
+		if i < breakerStreakThreshold-1 {
+			if view.Open {
+				t.Fatalf("failure %d must not open breaker yet", i+1)
+			}
+		} else if !view.Open {
+			t.Fatal("fifth gateway 5xx must open breaker")
+		}
+	}
+	if err := b.Open(ctx); !errors.Is(err, ErrSaleBreakerOpen) {
+		t.Fatalf("Open()=%v, want ErrSaleBreakerOpen", err)
+	}
+
+	// 传输故障（无 HTTP 响应，HTTPStatus=0）不计任何熔断信号。
+	transport := &gptcontract.MerchantFailure{
+		Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonTransport, HTTPStatus: 0,
+	}
+	if signal := BreakerSignalFromFailure(transport); signal != "" {
+		t.Fatalf("transport failure signal=%q, want empty", signal)
+	}
+}
+
+// TestBreakerFailClosedOnReadError：读取错误 / 损坏状态 / 缺行一律 fail-closed，
+// 不得把损坏态或缺行当未熔断放行；Open 只读，缺行不得被初始化写覆盖。
 func TestBreakerFailClosedOnReadError(t *testing.T) {
 	ctx := context.Background()
 
@@ -1576,18 +1651,14 @@ func TestBreakerFailClosedOnReadError(t *testing.T) {
 		}
 	})
 
-	t.Run("missing_row_initializes_closed", func(t *testing.T) {
+	t.Run("missing_row_is_unavailable_without_write", func(t *testing.T) {
 		store := &fakeBreakerStore{}
 		b := NewBreaker(store, nil, nil)
-		if err := b.Open(ctx); err != nil {
-			t.Fatalf("missing row must initialize closed: %v", err)
+		if err := b.Open(ctx); !errors.Is(err, ErrSaleBreakerUnavailable) {
+			t.Fatalf("missing row Open()=%v, want ErrSaleBreakerUnavailable", err)
 		}
-		if store.row == nil {
-			t.Fatal("missing row must be persisted on first use")
-		}
-		view, err := b.Status()
-		if err != nil || view.Open {
-			t.Fatalf("fresh status=%#v err=%v", view, err)
+		if store.row != nil {
+			t.Fatal("missing row must not be initialized by Open")
 		}
 	})
 }
@@ -1596,10 +1667,10 @@ func TestBreakerFailClosedOnReadError(t *testing.T) {
 // 必须仍读到 open。
 func TestBreakerSurvivesRestart(t *testing.T) {
 	ctx := context.Background()
-	store := &fakeBreakerStore{}
+	store := seededBreakerStore()
 	b := NewBreaker(store, nil, nil)
 	for i := 0; i < breakerStreakThreshold; i++ {
-		b.Trip(gptcontract.Signal40022)
+		_ = b.Trip(gptcontract.Signal40022)
 	}
 
 	fresh := NewBreaker(store, nil, nil)
@@ -1609,6 +1680,57 @@ func TestBreakerSurvivesRestart(t *testing.T) {
 	view, err := fresh.Status()
 	if err != nil || !view.Open {
 		t.Fatalf("restarted status=%#v err=%v", view, err)
+	}
+}
+
+// TestBreakerSeedOpenStopsSaleUntilAuthorizedRecover：新库迁移播种为默认停售
+// （open=true），未受权恢复前 Open 拒绝；Recover(adminID, reason) 后才可售，并写恢复留痕。
+func TestBreakerSeedOpenStopsSaleUntilAuthorizedRecover(t *testing.T) {
+	ctx := context.Background()
+	seedRow := jsonmap.JSON{
+		"open":      true,
+		"opened_at": "deploy_seed",
+		"streak": jsonmap.JSON{
+			gptcontract.Signal40022:         0,
+			gptcontract.Signal40012:         0,
+			gptcontract.SignalUpstream5xx:   0,
+			gptcontract.SignalThrottle42902: 0,
+		},
+	}
+	store := &fakeBreakerStore{row: seedRow}
+	b := NewBreaker(store, nil, nil)
+
+	if err := b.Open(ctx); !errors.Is(err, ErrSaleBreakerOpen) {
+		t.Fatalf("seeded breaker Open()=%v, want ErrSaleBreakerOpen", err)
+	}
+
+	recovered, err := b.Recover(7, "上线人工核实通过")
+	if err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if recovered.Open {
+		t.Fatal("recovered breaker must be closed")
+	}
+	if recovered.RecoveredBy != "admin:7" {
+		t.Fatalf("recovered_by=%q", recovered.RecoveredBy)
+	}
+	if recovered.RecoverReason != "上线人工核实通过" {
+		t.Fatalf("recover_reason=%q", recovered.RecoverReason)
+	}
+	if recovered.RecoveredAt == "" {
+		t.Fatal("recovered_at must persist")
+	}
+	for signal, n := range recovered.Streak {
+		if n != 0 {
+			t.Fatalf("streak[%s]=%d, must be cleared", signal, n)
+		}
+	}
+	if err := b.Open(ctx); err != nil {
+		t.Fatalf("Open after recover=%v, want nil", err)
+	}
+	fresh := NewBreaker(store, nil, nil)
+	if err := fresh.Open(ctx); err != nil {
+		t.Fatalf("fresh instance after recover Open()=%v, want nil", err)
 	}
 }
 
@@ -1634,17 +1756,17 @@ func TestReadyForSaleReflectsRuntimeConditions(t *testing.T) {
 	}
 
 	t.Run("breaker_closed_allows_sale", func(t *testing.T) {
-		store := &fakeBreakerStore{}
+		store := seededBreakerStore()
 		if err := build(NewBreaker(store, nil, nil)).ReadyForSale(ctx); err != nil {
 			t.Fatalf("closed breaker must allow sale: %v", err)
 		}
 	})
 
 	t.Run("breaker_open_blocks_sale", func(t *testing.T) {
-		store := &fakeBreakerStore{}
+		store := seededBreakerStore()
 		b := NewBreaker(store, nil, nil)
 		for i := 0; i < breakerStreakThreshold; i++ {
-			b.Trip(gptcontract.Signal40022)
+			_ = b.Trip(gptcontract.Signal40022)
 		}
 		err := build(b).ReadyForSale(ctx)
 		if !errors.Is(err, ErrSaleBreakerOpen) {
@@ -1659,4 +1781,203 @@ func TestReadyForSaleReflectsRuntimeConditions(t *testing.T) {
 			t.Fatalf("ReadyForSale()=%v, want ErrSaleBreakerUnavailable", err)
 		}
 	})
+}
+
+// ---------- B06 回归：缺行 / 损坏 / 初始化竞争不得默认放行 ----------
+
+// TestBreakerMissingRowIsUnavailableReadOnly：缺行是不可用态（fail-closed），
+// Open 只读不得回写默认关闭态；行不存在就保持不存在，等待迁移或人工核查。
+func TestBreakerMissingRowIsUnavailableReadOnly(t *testing.T) {
+	ctx := context.Background()
+	store := &fakeBreakerStore{}
+	alerts := breakerTestAlerts()
+	b := NewBreaker(store, alerts, nil)
+
+	err := b.Open(ctx)
+	if !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("Open()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+	if store.row != nil {
+		t.Fatalf("Open 不得在缺行时回写默认态: %#v", store.row)
+	}
+	if !alerts.has(alertBreakerUnavailable) {
+		t.Fatal("缺行必须告警 breaker_unavailable")
+	}
+	if _, err := b.Status(); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("Status()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+}
+
+// TestBreakerMalformedOpenRejected：open 字段类型非法不得被当 false 接受。
+func TestBreakerMalformedOpenRejected(t *testing.T) {
+	ctx := context.Background()
+	store := &fakeBreakerStore{row: jsonmap.JSON{"open": "yes", "streak": validBreakerStreak()}}
+	b := NewBreaker(store, nil, nil)
+
+	if err := b.Open(ctx); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("malformed open Open()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+	if _, err := b.Status(); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("malformed open Status()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+}
+
+// TestBreakerMalformedStreakRejected：streak 非对象、计数字段类型非法或为负，
+// 一律不可用，不得回退默认计数。
+func TestBreakerMalformedStreakRejected(t *testing.T) {
+	ctx := context.Background()
+	cases := map[string]jsonmap.JSON{
+		"streak_not_object": {"open": false, "streak": "not-an-object"},
+		"count_not_number":  {"open": false, "streak": jsonmap.JSON{gptcontract.Signal40022: "bad"}},
+		"count_negative":    {"open": false, "streak": jsonmap.JSON{gptcontract.Signal40022: -1}},
+		"count_fractional":  {"open": false, "streak": jsonmap.JSON{gptcontract.Signal40022: 1.5}},
+		"streak_missing":    {"open": false},
+	}
+	for name, row := range cases {
+		t.Run(name, func(t *testing.T) {
+			store := &fakeBreakerStore{row: row}
+			b := NewBreaker(store, nil, nil)
+			if err := b.Open(ctx); !errors.Is(err, ErrSaleBreakerUnavailable) {
+				t.Fatalf("Open()=%v, want ErrSaleBreakerUnavailable", err)
+			}
+		})
+	}
+}
+
+// TestBreakerMutationCorruptRowDoesNotReset：变更路径遇坏数据必须返回错误并保留
+// 原行，不得把坏行覆盖成默认态。
+func TestBreakerMutationCorruptRowDoesNotReset(t *testing.T) {
+	corrupt := jsonmap.JSON{"open": "yes", "streak": "not-an-object"}
+	store := &fakeBreakerStore{row: corrupt}
+	b := NewBreaker(store, nil, nil)
+
+	_ = b.Trip(gptcontract.Signal40022)
+	if !reflect.DeepEqual(store.row, corrupt) {
+		t.Fatalf("坏行不得被覆盖成默认态: %#v", store.row)
+	}
+}
+
+// readBarrierBreakerStore 在首次 GetByKey 后挂起读路径，用于屏障交错：
+// A 的读被暂停期间，B 完成并发 Trip；A 恢复后必须读到 B 提交的最新状态。
+type readBarrierBreakerStore struct {
+	fakeBreakerStore
+	readEntered chan struct{}
+	resumeRead  chan struct{}
+}
+
+func (f *readBarrierBreakerStore) GetByKey(key string) (jsonmap.JSON, error) {
+	if f.readEntered != nil {
+		close(f.readEntered)
+		f.readEntered = nil
+		<-f.resumeRead
+	}
+	return f.fakeBreakerStore.GetByKey(key)
+}
+
+// TestBreakerMissingRowOpenDoesNotOverwriteConcurrentTrip：屏障交错——
+// A 的读被暂停后，B 完成五次 Trip 点亮熔断；A 恢复后不得把 B 写入的打开状态
+// 重置为默认关闭态，缺行 Open 也不得产生任何写。
+func TestBreakerMissingRowOpenDoesNotOverwriteConcurrentTrip(t *testing.T) {
+	ctx := context.Background()
+
+	// 同一行上的读-写交错：A 读被屏障挂起，B 五次 Trip 后 A 恢复读到打开态。
+	barrier := &readBarrierBreakerStore{
+		fakeBreakerStore: fakeBreakerStore{row: defaultBreakerState().toJSON()},
+		readEntered:      make(chan struct{}),
+		resumeRead:       make(chan struct{}),
+	}
+	aDone := make(chan error, 1)
+	go func() { aDone <- NewBreaker(barrier, nil, nil).Open(ctx) }()
+
+	<-barrier.readEntered
+	for i := 0; i < breakerStreakThreshold; i++ {
+		_ = NewBreaker(&barrier.fakeBreakerStore, nil, nil).Trip(gptcontract.Signal40022)
+	}
+	close(barrier.resumeRead)
+
+	if err := <-aDone; !errors.Is(err, ErrSaleBreakerOpen) {
+		t.Fatalf("A 恢复后 Open()=%v, want ErrSaleBreakerOpen", err)
+	}
+	view, err := NewBreaker(&barrier.fakeBreakerStore, nil, nil).Status()
+	if err != nil {
+		t.Fatalf("Status()=%v", err)
+	}
+	if !view.Open {
+		t.Fatalf("并发 Trip 点亮的熔断不得被 A 的读路径重置: %#v", view)
+	}
+
+	// 缺行实例：Open 只读，不产生初始化写。
+	missing := &fakeBreakerStore{}
+	if err := NewBreaker(missing, nil, nil).Open(ctx); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("缺行 Open()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+	if missing.mutateCalls != 0 {
+		t.Fatalf("缺行 Open 不得写熔断行, Mutate 调用 %d 次", missing.mutateCalls)
+	}
+}
+
+// ---------- B07 回归：熔断写错误必须传播，不得静默放行 ----------
+
+// TestBreakerTripWriteFailurePropagates：Trip 写失败返回 Unavailable 并告警，
+// 调用方不能把"旧行可读"当成未熔断放行。
+func TestBreakerTripWriteFailurePropagates(t *testing.T) {
+	store := &fakeBreakerStore{mutateErr: errors.New("db down")}
+	alerts := breakerTestAlerts()
+	b := NewBreaker(store, alerts, nil)
+
+	err := b.Trip(gptcontract.Signal40022)
+	if !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("Trip()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+	if !alerts.has(alertBreakerUnavailable) {
+		t.Fatal("写失败必须告警 breaker_unavailable")
+	}
+}
+
+// TestBreakerFifthTripWriteFailureKeepsStreakAndErrors：前四次成功计数，
+// 第五次写失败：错误传播，计数保持旧值，不得点亮熔断，也不得丢证据。
+func TestBreakerFifthTripWriteFailureKeepsStreakAndErrors(t *testing.T) {
+	store := seededBreakerStore()
+	b := NewBreaker(store, nil, nil)
+	for i := 0; i < breakerStreakThreshold-1; i++ {
+		if err := b.Trip(gptcontract.Signal40022); err != nil {
+			t.Fatalf("trip %d: %v", i+1, err)
+		}
+	}
+	store.mutateErr = errors.New("db down")
+	if err := b.Trip(gptcontract.Signal40022); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("fifth Trip()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+	view, err := b.Status()
+	if err != nil {
+		t.Fatalf("Status()=%v", err)
+	}
+	if view.Streak[gptcontract.Signal40022] != breakerStreakThreshold-1 {
+		t.Fatalf("写失败计数=%d, want %d", view.Streak[gptcontract.Signal40022], breakerStreakThreshold-1)
+	}
+	if view.Open {
+		t.Fatal("写不确定不得点亮熔断")
+	}
+}
+
+// TestBreakerClearStreakWriteFailurePropagates：单信号计数清理写失败必须传播。
+func TestBreakerClearStreakWriteFailurePropagates(t *testing.T) {
+	store := &fakeBreakerStore{mutateErr: errors.New("db down")}
+	b := NewBreaker(store, nil, nil)
+	if err := b.ClearStreak(gptcontract.Signal40022); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("ClearStreak()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+}
+
+// TestBreakerClearAllStreaksWriteFailurePropagates：全量计数清理写失败必须传播。
+func TestBreakerClearAllStreaksWriteFailurePropagates(t *testing.T) {
+	store := &fakeBreakerStore{mutateErr: errors.New("db down")}
+	alerts := breakerTestAlerts()
+	b := NewBreaker(store, alerts, nil)
+	if err := b.ClearAllStreaks(); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("ClearAllStreaks()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+	if !alerts.has(alertBreakerUnavailable) {
+		t.Fatal("清理写失败必须告警 breaker_unavailable")
+	}
 }

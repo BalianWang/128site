@@ -59,6 +59,9 @@ const (
 	MerchantReasonNon2xx = "non_2xx"
 	// MerchantReasonRejected 上游返回非成功业务码。
 	MerchantReasonRejected = "rejected"
+	// MerchantReasonTransport 未收到 HTTP 响应（连接失败 / 超时 / 拨号错误）；
+	// 此标签下 HTTPStatus 保持 0，不伪造状态码。
+	MerchantReasonTransport = "transport"
 )
 
 // MerchantFailure 是上游失败的可安全外发描述：只含类别、白名单标签、数值业务码与

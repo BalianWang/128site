@@ -231,13 +231,23 @@ func (c *Client) post(ctx context.Context, path string, payload any, headers map
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", gptcontract.ErrMerchantProtocol, err)
+		// 未收到 HTTP 响应：记传输故障，HTTPStatus 保持 0，不伪造状态码。
+		return nil, &gptcontract.MerchantFailure{
+			Kind:   gptcontract.ErrMerchantProtocol,
+			Reason: gptcontract.MerchantReasonTransport,
+		}
 	}
 	defer resp.Body.Close()
+	// 先保留数字状态码：读体 / 解码失败也要把状态码带出去，供 5xx 熔断判定。
+	statusCode := resp.StatusCode
+	correlation := merchantCorrelation(resp.Header)
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", gptcontract.ErrMerchantProtocol, err)
+		return nil, &gptcontract.MerchantFailure{
+			Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonInvalidJSON,
+			HTTPStatus: statusCode, Correlation: correlation,
+		}
 	}
 
 	// code 用指针：缺字段与 null 都不能解码成"成功"。message 故意不解析——上游原文
@@ -249,11 +259,10 @@ func (c *Client) post(ctx context.Context, path string, payload any, headers map
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil, &gptcontract.MerchantFailure{
 			Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonInvalidJSON,
-			Correlation: merchantCorrelation(resp.Header),
+			HTTPStatus: statusCode, Correlation: correlation,
 		}
 	}
 	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-	correlation := merchantCorrelation(resp.Header)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		code := 0
 		if envelope.Code != nil {
