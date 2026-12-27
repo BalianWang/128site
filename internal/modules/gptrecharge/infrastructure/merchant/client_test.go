@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptmerchant "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/merchant"
 )
@@ -479,5 +480,92 @@ func TestCreateSendsAccessAndSessionToken(t *testing.T) {
 	account, _ := token["account"].(map[string]any)
 	if account["id"] != "acct-9" {
 		t.Fatalf("token.account.id = %v, want acct-9", account["id"])
+	}
+}
+
+// TestMerchant5xxFailureCarriesHTTPStatusForBreaker：非 JSON 的 502/503
+// （HTML、空体、截断 JSON）与带矛盾业务码的 5xx 都必须保留数字状态码并映射 5xx 信号；
+// 未收到 HTTP 响应的传输故障不伪造状态码。
+func TestMerchant5xxFailureCarriesHTTPStatusForBreaker(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name    string
+		status  int
+		body    string
+		reason  string
+		wantSig string
+	}{
+		{"html_502", http.StatusBadGateway, "<html><body>Bad Gateway</body></html>", gptcontract.MerchantReasonInvalidJSON, gptcontract.SignalUpstream5xx},
+		{"empty_503", http.StatusServiceUnavailable, "", gptcontract.MerchantReasonInvalidJSON, gptcontract.SignalUpstream5xx},
+		{"truncated_502", http.StatusBadGateway, `{"code":50001,"data"`, gptcontract.MerchantReasonInvalidJSON, gptcontract.SignalUpstream5xx},
+		{"json_503_with_rejected_code", http.StatusServiceUnavailable, `{"code":40022,"message":"x"}`, gptcontract.MerchantReasonNon2xx, gptcontract.SignalUpstream5xx},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			client := newTestMerchantClient(t, srv.URL)
+			_, err := client.Create(ctx, gptcontract.CreateInput{CardKey: "PLUS-X", Email: "buyer@example.com"})
+			if err == nil {
+				t.Fatal("expected upstream failure")
+			}
+			var failure *gptcontract.MerchantFailure
+			if !errors.As(err, &failure) {
+				t.Fatalf("not MerchantFailure: %v", err)
+			}
+			if failure.HTTPStatus != tc.status {
+				t.Fatalf("HTTPStatus=%d, want %d (reason=%s)", failure.HTTPStatus, tc.status, failure.Reason)
+			}
+			if failure.Reason != tc.reason {
+				t.Fatalf("Reason=%q, want %q", failure.Reason, tc.reason)
+			}
+			if sig := gptapplication.BreakerSignalFromFailure(failure); sig != tc.wantSig {
+				t.Fatalf("signal=%q, want %q", sig, tc.wantSig)
+			}
+		})
+	}
+
+	// 2xx 带 40022 仍归 40022，不得被误判 5xx。
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"code":40022,"message":"x"}`))
+	}))
+	defer srv.Close()
+	client := newTestMerchantClient(t, srv.URL)
+	_, err := client.Create(ctx, gptcontract.CreateInput{CardKey: "PLUS-X", Email: "buyer@example.com"})
+	var rejected *gptcontract.MerchantFailure
+	if !errors.As(err, &rejected) {
+		t.Fatalf("not MerchantFailure: %v", err)
+	}
+	if sig := gptapplication.BreakerSignalFromFailure(rejected); sig != gptcontract.Signal40022 {
+		t.Fatalf("signal=%q, want %q", sig, gptcontract.Signal40022)
+	}
+}
+
+// TestMerchantTransportErrorHasNoHTTPStatus：未收到 HTTP 响应（连接失败/超时）
+// 记传输故障，HTTPStatus 保持 0，不伪造状态码，也不计 5xx。
+func TestMerchantTransportErrorHasNoHTTPStatus(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv.Close()
+
+	client := newTestMerchantClient(t, srv.URL)
+	_, err := client.Create(ctx, gptcontract.CreateInput{CardKey: "PLUS-X", Email: "buyer@example.com"})
+	if err == nil {
+		t.Fatal("expected transport failure")
+	}
+	var failure *gptcontract.MerchantFailure
+	if !errors.As(err, &failure) {
+		t.Fatalf("not MerchantFailure: %v", err)
+	}
+	if failure.HTTPStatus != 0 {
+		t.Fatalf("transport error HTTPStatus=%d, want 0 (no fabricated status)", failure.HTTPStatus)
+	}
+	if sig := gptapplication.BreakerSignalFromFailure(failure); sig != "" {
+		t.Fatalf("transport error signal=%q, want empty", sig)
 	}
 }

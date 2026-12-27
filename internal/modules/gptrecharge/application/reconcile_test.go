@@ -1573,8 +1573,56 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 	})
 }
 
-// TestBreakerFailClosedOnReadError：读取错误 / 损坏状态一律 fail-closed，
-// 不得把损坏态当未熔断放行；缺行首次使用初始化为默认关闭态并持久化。
+// TestBreakerFiveGateway5xxFailuresOpenBreaker：评审 B08 回归——经失败分类与
+// 真实 Breaker，HTML 502、空体 503、截断 502、正常 JSON 503、矛盾码 503 五类网关
+// 故障都归 upstream_5xx，第五次后持久停售；未收到 HTTP 响应的传输故障不计熔断。
+func TestBreakerFiveGateway5xxFailuresOpenBreaker(t *testing.T) {
+	ctx := context.Background()
+	gatewayFailures := []*gptcontract.MerchantFailure{
+		{Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonInvalidJSON, HTTPStatus: 502},
+		{Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonInvalidJSON, HTTPStatus: 503},
+		{Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonInvalidJSON, HTTPStatus: 502},
+		{Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonNon2xx, HTTPStatus: 503},
+		{Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonNon2xx, HTTPStatus: 503, Code: 40022},
+	}
+
+	store := seededBreakerStore()
+	b := NewBreaker(store, nil, nil)
+	for i, failure := range gatewayFailures {
+		signal := BreakerSignalFromFailure(failure)
+		if signal != gptcontract.SignalUpstream5xx {
+			t.Fatalf("failure %d signal=%q, want upstream_5xx", i+1, signal)
+		}
+		if err := b.Trip(signal); err != nil {
+			t.Fatalf("trip %d: %v", i+1, err)
+		}
+		view, err := b.Status()
+		if err != nil {
+			t.Fatalf("status %d: %v", i+1, err)
+		}
+		if i < breakerStreakThreshold-1 {
+			if view.Open {
+				t.Fatalf("failure %d must not open breaker yet", i+1)
+			}
+		} else if !view.Open {
+			t.Fatal("fifth gateway 5xx must open breaker")
+		}
+	}
+	if err := b.Open(ctx); !errors.Is(err, ErrSaleBreakerOpen) {
+		t.Fatalf("Open()=%v, want ErrSaleBreakerOpen", err)
+	}
+
+	// 传输故障（无 HTTP 响应，HTTPStatus=0）不计任何熔断信号。
+	transport := &gptcontract.MerchantFailure{
+		Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonTransport, HTTPStatus: 0,
+	}
+	if signal := BreakerSignalFromFailure(transport); signal != "" {
+		t.Fatalf("transport failure signal=%q, want empty", signal)
+	}
+}
+
+// TestBreakerFailClosedOnReadError：读取错误 / 损坏状态 / 缺行一律 fail-closed，
+// 不得把损坏态或缺行当未熔断放行；Open 只读，缺行不得被初始化写覆盖。
 func TestBreakerFailClosedOnReadError(t *testing.T) {
 	ctx := context.Background()
 

@@ -191,7 +191,7 @@ func (b *Breaker) Recover(adminID uint, reason string) (gptcontract.BreakerView,
 	return view, nil
 }
 
-// Status 读取只读状态快照；缺失行返回默认关闭态，损坏 / 读取失败返回不可用错误。
+// Status 读取只读状态快照；缺行 / 损坏 / 读取失败一律返回不可用错误（fail-closed）。
 func (b *Breaker) Status() (gptcontract.BreakerView, error) {
 	state, _, err := b.readState()
 	if err != nil {
@@ -201,10 +201,14 @@ func (b *Breaker) Status() (gptcontract.BreakerView, error) {
 }
 
 // BreakerSignalFromFailure 把建单失败映射为熔断信号类别；不归属三类 / 限流的失败
-// 返回空串，不写熔断状态。
+// 返回空串，不写熔断状态。5xx 信号优先于正文业务码：网关 5xx 携带的业务码不能把
+// 故障降级为单笔拒绝；每笔失败只在此处归一类，由调用方计一次。
 func BreakerSignalFromFailure(failure *gptcontract.MerchantFailure) string {
 	if failure == nil {
 		return ""
+	}
+	if failure.HTTPStatus >= 500 && failure.HTTPStatus < 600 {
+		return gptcontract.SignalUpstream5xx
 	}
 	switch failure.Code {
 	case 40022:
@@ -213,9 +217,6 @@ func BreakerSignalFromFailure(failure *gptcontract.MerchantFailure) string {
 		return gptcontract.Signal40012
 	case 42902:
 		return gptcontract.SignalThrottle42902
-	}
-	if failure.HTTPStatus >= 500 && failure.HTTPStatus < 600 {
-		return gptcontract.SignalUpstream5xx
 	}
 	return ""
 }
