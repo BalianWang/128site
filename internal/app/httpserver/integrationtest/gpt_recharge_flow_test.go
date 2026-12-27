@@ -2,10 +2,12 @@ package integrationtest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,8 +17,12 @@ import (
 	"github.com/dujiao-next/internal/constants"
 	gptcrypto "github.com/dujiao-next/internal/crypto"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
+	categorydomain "github.com/dujiao-next/internal/modules/catalog/category/domain"
+	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
+	productgormstore "github.com/dujiao-next/internal/modules/catalog/product/store/gormstore"
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
+	gptcredential "github.com/dujiao-next/internal/modules/gptrecharge/application/credential"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
@@ -28,6 +34,8 @@ import (
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 	paymentgormstore "github.com/dujiao-next/internal/modules/payment/infrastructure/gormstore"
+	promotioncontract "github.com/dujiao-next/internal/modules/promotion/contract"
+	promotiondomain "github.com/dujiao-next/internal/modules/promotion/domain"
 	"github.com/dujiao-next/internal/shared/jsonmap"
 	"github.com/dujiao-next/internal/shared/money"
 
@@ -140,6 +148,10 @@ func flowTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
 		&orderdomain.Order{},
 		&orderdomain.OrderItem{},
 		&orderdomain.OrderRefundRecord{},
+		&categorydomain.Category{},
+		&productdomain.Product{},
+		&productdomain.ProductSKU{},
+		&cardsecretdomain.Batch{},
 		&cardsecretdomain.Secret{},
 		&paymentdomain.PaymentChannel{},
 		&paymentdomain.Payment{},
@@ -157,16 +169,24 @@ func flowTestDB(t *testing.T) (*gorm.DB, *gorm.DB) {
 type flowMerchant struct {
 	mu           sync.Mutex
 	createN      int
+	lastInput    gptcontract.CreateInput
 	accepted     gptcontract.Accepted
 	queryResults []gptcontract.Result
 	err          error
 }
 
-func (f *flowMerchant) Create(_ context.Context, _ gptcontract.CreateInput) (gptcontract.Accepted, error) {
+func (f *flowMerchant) Create(_ context.Context, in gptcontract.CreateInput) (gptcontract.Accepted, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.createN++
+	f.lastInput = in
 	return f.accepted, f.err
+}
+
+func (f *flowMerchant) lastCreate() gptcontract.CreateInput {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastInput
 }
 
 func (f *flowMerchant) Query(_ context.Context, _ []string) ([]gptcontract.Result, error) {
@@ -463,6 +483,268 @@ func flowSubmissionService(db *gorm.DB, merchant *flowMerchant, gate *flowGate, 
 		Reader:   reader,
 		Secret:   flowRechargeSecret,
 	})
+}
+
+// flowOrderQueue 是订单超时取消 / 状态邮件入队的 noop 端口：贯通用例只验证下单主链路，
+// 不依赖后台任务投递。
+type flowOrderQueue struct{}
+
+func (flowOrderQueue) Enabled() bool                                  { return true }
+func (flowOrderQueue) EnqueueTimeoutCancel(uint, time.Duration) error { return nil }
+func (flowOrderQueue) EnqueueStatusEmail(uint, string) error          { return nil }
+
+// flowNoopPromotion 是促销活动仓储的 noop 实现：贯通用例不涉及活动价。
+type flowNoopPromotion struct{}
+
+func (flowNoopPromotion) GetByID(uint) (*promotiondomain.Promotion, error) { return nil, nil }
+func (flowNoopPromotion) GetActiveByProduct(uint, time.Time) (*promotiondomain.Promotion, error) {
+	return nil, nil
+}
+func (flowNoopPromotion) GetAllActiveByProduct(uint, time.Time) ([]promotiondomain.Promotion, error) {
+	return nil, nil
+}
+func (flowNoopPromotion) Create(*promotiondomain.Promotion) error { return nil }
+func (flowNoopPromotion) Update(*promotiondomain.Promotion) error { return nil }
+func (flowNoopPromotion) Delete(uint) error                       { return nil }
+func (flowNoopPromotion) List(promotioncontract.ListFilter) ([]promotiondomain.Promotion, int64, error) {
+	return nil, 0, nil
+}
+
+// flowPassThroughCollectability 放行收款限额判定：贯通用例金额固定在渠道限额内。
+type flowPassThroughCollectability struct{}
+
+func (flowPassThroughCollectability) RechargeAmountLimits() (decimal.Decimal, decimal.Decimal, error) {
+	return decimal.NewFromInt(1), decimal.NewFromInt(10000), nil
+}
+
+// TestRechargeSessionBoundHappyPath 跨模块贯通：真实仓储建会话 → 真实订单服务下单（绑定父单）
+// → 真实收款归属（queued，不是 awaiting_auth）→ 真实提交编排（按父单取到会话、携带凭据外呼、
+// 受理成功后会话擦除 consumed、密文清空）。每一段都走生产代码路径，不用替身绕过被测环节。
+func TestRechargeSessionBoundHappyPath(t *testing.T) {
+	ctx := context.Background()
+	db, _ := flowTestDB(t)
+	now := time.Now().UTC()
+
+	// 1) 商品分类 + SKU + 一张可用内部卡（真实下单占卡所需）。
+	category := categorydomain.Category{
+		ID:        1,
+		Slug:      "gpt-recharge-happy",
+		NameJSON:  jsonmap.JSON{"zh-CN": "充值套餐分类"},
+		IsActive:  true,
+		CreatedAt: now,
+	}
+	require.NoError(t, db.Create(&category).Error)
+
+	product := productdomain.Product{
+		CategoryID:      1,
+		Slug:            "gpt-recharge-happy",
+		TitleJSON:       jsonmap.JSON{"zh-CN": "充值套餐"},
+		PriceAmount:     money.FromDecimal(decimal.NewFromInt(100)),
+		PurchaseType:    constants.ProductPurchaseGuest,
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		IsActive:        true,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	require.NoError(t, db.Create(&product).Error)
+	sku := productdomain.ProductSKU{
+		ProductID:        product.ID,
+		SKUCode:          "PLUS",
+		PriceAmount:      money.FromDecimal(decimal.NewFromInt(100)),
+		CostPriceAmount:  money.FromDecimal(decimal.NewFromInt(50)),
+		IsActive:         true,
+		ManualStockTotal: constants.ManualStockUnlimited,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	require.NoError(t, db.Create(&sku).Error)
+	cardFP := "happy-card-fp"
+	keyVer := "v1"
+	card := cardsecretdomain.Secret{
+		ProductID:   product.ID,
+		SKUID:       sku.ID,
+		Secret:      "happy-card-secret",
+		Status:      cardsecretdomain.StatusAvailable,
+		Purpose:     cardsecretdomain.PurposeRecharge,
+		Fingerprint: &cardFP,
+		KeyVersion:  &keyVer,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	require.NoError(t, db.Create(&card).Error)
+
+	// 2) 真实仓储建一条有效会话：attached、未绑单、未过期，密文 + 邮箱 / 账号掩码齐备。
+	store := gptgormstore.New(db, flowRechargeSecret)
+	const (
+		siteID        = "main.example.test"
+		browserDigest = "browser-happy-path"
+		ref           = "ref-happy-path"
+		email         = "happy@example.com"
+		accountID     = "acct-happy"
+		accessToken   = "tok-happy-access"
+		sessionTok    = "sess-happy-session"
+	)
+	refDigest, err := store.SessionRefDigest(ref)
+	require.NoError(t, err)
+	emailIndex, err := store.SessionEmailIndex(email)
+	require.NoError(t, err)
+	payload, err := json.Marshal(map[string]string{
+		"email":         email,
+		"account_id":    accountID,
+		"access_token":  accessToken,
+		"session_token": sessionTok,
+	})
+	require.NoError(t, err)
+	ciphertext, err := gptcrypto.Encrypt(gptcrypto.DeriveKey(flowRechargeSecret), string(payload))
+	require.NoError(t, err)
+	session := gptdomain.Session{
+		TenantID:          siteID,
+		RefDigest:         refDigest,
+		BrowserDigest:     browserDigest,
+		PayloadCiphertext: ciphertext,
+		EmailIndex:        emailIndex,
+		EmailMasked:       gptcredential.MaskEmail(email),
+		AccountMasked:     gptcredential.MaskAccountID(accountID),
+		State:             gptdomain.SessionAttached,
+		ExpiresAt:         now.Add(gptdomain.SessionTTL),
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	require.NoError(t, store.CreateSession(&session))
+
+	// 3) 真实订单服务下单：触发生产 BindSessionToOrder，绑定到父单（买家可见订单）。
+	orderSvc := orderapp.NewOrderService(orderapp.OrderServiceOptions{
+		OrderStore:        ordergormstore.New(db, flowRechargeSecret),
+		ProductStore:      productgormstore.NewProductStore(db),
+		ProductSKUStore:   productgormstore.NewSKUStore(db),
+		PromotionRepo:     flowNoopPromotion{},
+		Queue:             flowOrderQueue{},
+		RechargeProductID: product.ID,
+		ExpireMinutes:     15,
+	})
+	orderSvc.SetRechargeCollectability(flowPassThroughCollectability{})
+
+	order, err := orderSvc.CreateRechargeOrder(gptcontract.CheckoutInput{
+		SiteID:        siteID,
+		SKU:           "PLUS",
+		Contact:       "buyer@example.com",
+		BrowserDigest: browserDigest,
+		RequestKey:    "RK-HAPPY-1",
+		SessionRef:    ref,
+		ClientIP:      "203.0.113.10",
+	})
+	require.NoError(t, err)
+	require.Len(t, order.Children, 1)
+	childID := order.Children[0].ID
+
+	var bound gptdomain.Session
+	require.NoError(t, db.First(&bound, session.ID).Error)
+	require.NotNil(t, bound.OrderID, "会话必须绑定到父单")
+	require.Equal(t, order.ID, *bound.OrderID, "会话 order_id 必须等于父单 ID")
+	require.NotEqual(t, childID, *bound.OrderID, "会话不得绑定到子单")
+
+	// 4) 真实收款归属：任务必须 queued（会话有效），只产生 1 条有效收款、金额一致。
+	channel := &paymentdomain.PaymentChannel{
+		Name:            "易支付支付宝",
+		ProviderType:    constants.PaymentProviderEpay,
+		ChannelType:     constants.PaymentChannelTypeAlipay,
+		InteractionMode: constants.PaymentInteractionRedirect,
+		ConfigJSON:      jsonmap.JSON{"merchant_id": "M1001", "epay_version": "v1", "gateway_url": "https://epay.example.com"},
+		IsActive:        true,
+	}
+	require.NoError(t, db.Create(channel).Error)
+
+	attempt := &paymentdomain.Payment{
+		OrderID:           order.ID,
+		ChannelID:         channel.ID,
+		ProviderType:      constants.PaymentProviderEpay,
+		ChannelType:       constants.PaymentChannelTypeAlipay,
+		InteractionMode:   constants.PaymentInteractionRedirect,
+		Amount:            money.FromDecimal(decimal.NewFromInt(100)),
+		Currency:          "CNY",
+		Status:            constants.PaymentStatusInitiated,
+		GatewayOrderNo:    "RGP-HAPPY-PAY",
+		PaymentAttemptKey: ptrString("RGP-HAPPY-PAY"),
+		ProviderPayload: jsonmap.JSON{
+			"merchant_id":  "M1001",
+			"epay_version": "v1",
+			"biz_type":     constants.FulfillmentTypeGPTRecharge,
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	require.NoError(t, db.Create(attempt).Error)
+
+	paymentStore := paymentgormstore.New(db, flowRechargeSecret)
+	receiptSvc := paymentapp.NewService(paymentapp.Options{
+		Config: paymentapp.Config{
+			Enabled:         true,
+			ProductID:       strconv.FormatUint(uint64(product.ID), 10),
+			EpayChannelID:   channel.ID,
+			EpayVersion:     "v1",
+			MerchantBaseURL: "https://epay.example.com",
+		},
+		PaymentStore: paymentStore,
+		ChannelStore: paymentgormstore.NewChannelStore(db),
+		Creator:      nil,
+		Verifier:     nil,
+	})
+	_, err = receiptSvc.ApplyRechargeReceipt(ctx, paymentcontract.EpayEvidence{
+		MerchantID:     "M1001",
+		GatewayOrderNo: "RGP-HAPPY-PAY",
+		TradeNo:        "T-HAPPY-PAY",
+		PaymentType:    constants.PaymentChannelTypeAlipay,
+		AmountRaw:      "100.00",
+		Currency:       "CNY",
+		Source:         paymentcontract.EpayEvidenceSourceCallback,
+		ProofKind:      paymentcontract.EpayProofCallbackMD5Signed,
+		Status:         constants.EpayTradeStatusSuccess,
+	})
+	require.NoError(t, err)
+
+	receipts := flowListReceipts(t, db, order.ID)
+	require.Len(t, receipts, 1, "只产生一条有效收款")
+	require.NotNil(t, receipts[0].OrderID)
+	require.Equal(t, order.ID, *receipts[0].OrderID)
+	require.Equal(t, money.FromDecimal(decimal.NewFromInt(100)), receipts[0].Amount)
+
+	var task gptdomain.Task
+	require.NoError(t, db.Where("parent_order_id = ?", order.ID).First(&task).Error)
+	require.Equal(t, gptdomain.StatusQueued, task.Status, "会话有效时收款归属后任务必须 queued，不得落 awaiting_auth")
+
+	// 5) 真实提交编排：按父单取到会话，凭据随 CreateInput 外呼；受理成功后会话擦除 consumed、密文清空。
+	merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-HAPPY-1", CardKey: "PLUS-cdk-happy", OrderType: "card_key", PlanType: "plus"}}
+	credSvc := gptcredential.NewService(gptcredential.Options{
+		Store:     gptgormstore.New(db, flowRechargeSecret),
+		AESSecret: flowRechargeSecret,
+	})
+	submitSvc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+		Store:    gptgormstore.New(db, flowRechargeSecret),
+		Merchant: merchant,
+		Gate:     &flowGate{enabled: true, slot: true},
+		Cards:    &flowCards{card: gptcontract.ReservedCard{CardID: card.ID, SKUID: sku.ID, CardKey: "PLUS-cdk-happy"}},
+		Alerts:   &flowAlerts{},
+		Reader:   &flowReader{},
+		Sessions: credSvc,
+		Secret:   flowRechargeSecret,
+	})
+	require.NoError(t, submitSvc.Submit(ctx, task.ID, 0))
+
+	last := merchant.lastCreate()
+	require.Equal(t, email, last.Email)
+	require.Equal(t, accountID, last.AccountID)
+	require.Equal(t, accessToken, last.AccessToken)
+	require.Equal(t, sessionTok, last.SessionToken)
+	require.Equal(t, 1, merchant.createCount())
+
+	reloadedTask := flowLoadTask(t, db, task.ID)
+	require.Equal(t, gptdomain.StatusProcessing, reloadedTask.Status)
+
+	var erased gptdomain.Session
+	require.NoError(t, db.First(&erased, session.ID).Error)
+	require.Equal(t, gptdomain.SessionErased, erased.State)
+	require.Equal(t, gptdomain.EraseReasonConsumed, erased.EraseReason)
+	require.Empty(t, erased.PayloadCiphertext, "受理成功后会话密文必须清空")
 }
 
 func ptrString(v string) *string { return &v }
