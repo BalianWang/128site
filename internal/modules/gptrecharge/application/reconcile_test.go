@@ -1415,7 +1415,7 @@ func TestBreakerCountsAreAtomicUnderConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			b.Trip(gptcontract.Signal40022)
+			_ = b.Trip(gptcontract.Signal40022)
 		}()
 	}
 	wg.Wait()
@@ -1441,7 +1441,7 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 		store := seededBreakerStore()
 		b := NewBreaker(store, nil, nil)
 		for i := 0; i < breakerStreakThreshold-1; i++ {
-			b.Trip(gptcontract.Signal40022)
+			_ = b.Trip(gptcontract.Signal40022)
 		}
 		view, _ := b.Status()
 		if view.Open {
@@ -1450,7 +1450,7 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 		if view.Streak[gptcontract.Signal40022] != 4 {
 			t.Fatalf("streak=%d, want 4", view.Streak[gptcontract.Signal40022])
 		}
-		b.Trip(gptcontract.Signal40022)
+		_ = b.Trip(gptcontract.Signal40022)
 		view, _ = b.Status()
 		if !view.Open || view.Streak[gptcontract.Signal40022] != 5 {
 			t.Fatalf("5th trip must open: %#v", view)
@@ -1463,13 +1463,13 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 	t.Run("other_signal_does_not_clear_streak", func(t *testing.T) {
 		store := seededBreakerStore()
 		b := NewBreaker(store, nil, nil)
-		b.Trip(gptcontract.Signal40022)
-		b.Trip(gptcontract.Signal40022)
-		b.Trip(gptcontract.Signal40022)
-		b.Trip(gptcontract.Signal40012)
-		b.Trip(gptcontract.Signal40012)
-		b.Trip(gptcontract.SignalUpstream5xx)
-		b.Trip(gptcontract.SignalUpstream5xx)
+		_ = b.Trip(gptcontract.Signal40022)
+		_ = b.Trip(gptcontract.Signal40022)
+		_ = b.Trip(gptcontract.Signal40022)
+		_ = b.Trip(gptcontract.Signal40012)
+		_ = b.Trip(gptcontract.Signal40012)
+		_ = b.Trip(gptcontract.SignalUpstream5xx)
+		_ = b.Trip(gptcontract.SignalUpstream5xx)
 		view, _ := b.Status()
 		if view.Streak[gptcontract.Signal40022] != 3 {
 			t.Fatalf("40022 streak=%d, other signals must not clear it", view.Streak[gptcontract.Signal40022])
@@ -1486,7 +1486,7 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 		store := seededBreakerStore()
 		alerts := breakerTestAlerts()
 		b := NewBreaker(store, alerts, nil)
-		b.Trip(gptcontract.SignalThrottle42902)
+		_ = b.Trip(gptcontract.SignalThrottle42902)
 		view, _ := b.Status()
 		if view.Open {
 			t.Fatal("single 42902 must not open breaker")
@@ -1497,8 +1497,8 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 		if !alerts.has(alertThrottle42902) {
 			t.Fatal("single 42902 must raise a dedicated alert")
 		}
-		b.Trip(gptcontract.SignalThrottle42902)
-		b.Trip(gptcontract.SignalThrottle42902)
+		_ = b.Trip(gptcontract.SignalThrottle42902)
+		_ = b.Trip(gptcontract.SignalThrottle42902)
 		view, _ = b.Status()
 		if !view.Open || view.Streak[gptcontract.SignalThrottle42902] != 3 {
 			t.Fatalf("3rd consecutive 42902 must trip immediately: %#v", view)
@@ -1512,10 +1512,10 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 		store := seededBreakerStore()
 		b := NewBreaker(store, nil, nil)
 		for i := 0; i < breakerStreakThreshold-1; i++ {
-			b.Trip(gptcontract.Signal40022)
+			_ = b.Trip(gptcontract.Signal40022)
 		}
-		b.ClearAllStreaks()
-		b.Trip(gptcontract.Signal40022)
+		_ = b.ClearAllStreaks()
+		_ = b.Trip(gptcontract.Signal40022)
 		view, _ := b.Status()
 		if view.Streak[gptcontract.Signal40022] != 1 || view.Open {
 			t.Fatalf("accepted success must reset streak: %#v", view)
@@ -1526,9 +1526,9 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 		store := seededBreakerStore()
 		b := NewBreaker(store, nil, nil)
 		for i := 0; i < breakerStreakThreshold; i++ {
-			b.Trip(gptcontract.Signal40022)
+			_ = b.Trip(gptcontract.Signal40022)
 		}
-		b.ClearAllStreaks()
+		_ = b.ClearAllStreaks()
 		view, _ := b.Status()
 		if !view.Open {
 			t.Fatal("clearing streaks after open must not close the breaker")
@@ -1542,7 +1542,7 @@ func TestBreakerStaysOpenUntilAdminRecovery(t *testing.T) {
 		store := seededBreakerStore()
 		b := NewBreaker(store, nil, nil)
 		for i := 0; i < breakerStreakThreshold; i++ {
-			b.Trip(gptcontract.Signal40012)
+			_ = b.Trip(gptcontract.Signal40012)
 		}
 		recovered, err := b.Recover(7, "上游已恢复，复核通过")
 		if err != nil {
@@ -1622,7 +1622,7 @@ func TestBreakerSurvivesRestart(t *testing.T) {
 	store := seededBreakerStore()
 	b := NewBreaker(store, nil, nil)
 	for i := 0; i < breakerStreakThreshold; i++ {
-		b.Trip(gptcontract.Signal40022)
+		_ = b.Trip(gptcontract.Signal40022)
 	}
 
 	fresh := NewBreaker(store, nil, nil)
@@ -1667,7 +1667,7 @@ func TestReadyForSaleReflectsRuntimeConditions(t *testing.T) {
 		store := seededBreakerStore()
 		b := NewBreaker(store, nil, nil)
 		for i := 0; i < breakerStreakThreshold; i++ {
-			b.Trip(gptcontract.Signal40022)
+			_ = b.Trip(gptcontract.Signal40022)
 		}
 		err := build(b).ReadyForSale(ctx)
 		if !errors.Is(err, ErrSaleBreakerOpen) {
@@ -1752,7 +1752,7 @@ func TestBreakerMutationCorruptRowDoesNotReset(t *testing.T) {
 	store := &fakeBreakerStore{row: corrupt}
 	b := NewBreaker(store, nil, nil)
 
-	b.Trip(gptcontract.Signal40022)
+	_ = b.Trip(gptcontract.Signal40022)
 	if !reflect.DeepEqual(store.row, corrupt) {
 		t.Fatalf("坏行不得被覆盖成默认态: %#v", store.row)
 	}
@@ -1792,7 +1792,7 @@ func TestBreakerMissingRowOpenDoesNotOverwriteConcurrentTrip(t *testing.T) {
 
 	<-barrier.readEntered
 	for i := 0; i < breakerStreakThreshold; i++ {
-		NewBreaker(&barrier.fakeBreakerStore, nil, nil).Trip(gptcontract.Signal40022)
+		_ = NewBreaker(&barrier.fakeBreakerStore, nil, nil).Trip(gptcontract.Signal40022)
 	}
 	close(barrier.resumeRead)
 
@@ -1814,5 +1814,71 @@ func TestBreakerMissingRowOpenDoesNotOverwriteConcurrentTrip(t *testing.T) {
 	}
 	if missing.mutateCalls != 0 {
 		t.Fatalf("缺行 Open 不得写熔断行, Mutate 调用 %d 次", missing.mutateCalls)
+	}
+}
+
+// ---------- B07 回归：熔断写错误必须传播，不得静默放行 ----------
+
+// TestBreakerTripWriteFailurePropagates：Trip 写失败返回 Unavailable 并告警，
+// 调用方不能把"旧行可读"当成未熔断放行。
+func TestBreakerTripWriteFailurePropagates(t *testing.T) {
+	store := &fakeBreakerStore{mutateErr: errors.New("db down")}
+	alerts := breakerTestAlerts()
+	b := NewBreaker(store, alerts, nil)
+
+	err := b.Trip(gptcontract.Signal40022)
+	if !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("Trip()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+	if !alerts.has(alertBreakerUnavailable) {
+		t.Fatal("写失败必须告警 breaker_unavailable")
+	}
+}
+
+// TestBreakerFifthTripWriteFailureKeepsStreakAndErrors：前四次成功计数，
+// 第五次写失败：错误传播，计数保持旧值，不得点亮熔断，也不得丢证据。
+func TestBreakerFifthTripWriteFailureKeepsStreakAndErrors(t *testing.T) {
+	store := seededBreakerStore()
+	b := NewBreaker(store, nil, nil)
+	for i := 0; i < breakerStreakThreshold-1; i++ {
+		if err := b.Trip(gptcontract.Signal40022); err != nil {
+			t.Fatalf("trip %d: %v", i+1, err)
+		}
+	}
+	store.mutateErr = errors.New("db down")
+	if err := b.Trip(gptcontract.Signal40022); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("fifth Trip()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+	view, err := b.Status()
+	if err != nil {
+		t.Fatalf("Status()=%v", err)
+	}
+	if view.Streak[gptcontract.Signal40022] != breakerStreakThreshold-1 {
+		t.Fatalf("写失败计数=%d, want %d", view.Streak[gptcontract.Signal40022], breakerStreakThreshold-1)
+	}
+	if view.Open {
+		t.Fatal("写不确定不得点亮熔断")
+	}
+}
+
+// TestBreakerClearStreakWriteFailurePropagates：单信号计数清理写失败必须传播。
+func TestBreakerClearStreakWriteFailurePropagates(t *testing.T) {
+	store := &fakeBreakerStore{mutateErr: errors.New("db down")}
+	b := NewBreaker(store, nil, nil)
+	if err := b.ClearStreak(gptcontract.Signal40022); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("ClearStreak()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+}
+
+// TestBreakerClearAllStreaksWriteFailurePropagates：全量计数清理写失败必须传播。
+func TestBreakerClearAllStreaksWriteFailurePropagates(t *testing.T) {
+	store := &fakeBreakerStore{mutateErr: errors.New("db down")}
+	alerts := breakerTestAlerts()
+	b := NewBreaker(store, alerts, nil)
+	if err := b.ClearAllStreaks(); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("ClearAllStreaks()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+	if !alerts.has(alertBreakerUnavailable) {
+		t.Fatal("清理写失败必须告警 breaker_unavailable")
 	}
 }

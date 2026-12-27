@@ -79,10 +79,11 @@ func (b *Breaker) Open(_ context.Context) error {
 }
 
 // Trip 记录一次建单失败信号并按阈值点亮熔断。同一 Mutate 内读改写，计数并发不丢。
-// 损坏的既有行在写入前丢弃，按默认态重新累计。
-func (b *Breaker) Trip(signal string) {
+// 写失败（含坏行导致 fn 报错）返回 ErrSaleBreakerUnavailable 并告警：写结果不确定
+// 必须向调用方传播，不得把旧行可读当作未熔断放行。
+func (b *Breaker) Trip(signal string) error {
 	if b.store == nil || !isKnownSignal(signal) {
-		return
+		return nil
 	}
 	var tripped bool
 	var streak int
@@ -106,7 +107,7 @@ func (b *Breaker) Trip(signal string) {
 	})
 	if err != nil {
 		b.alert(alertBreakerUnavailable, "breaker trip state write failed")
-		return
+		return ErrSaleBreakerUnavailable
 	}
 	if signal == gptcontract.SignalThrottle42902 {
 		// 单次 42902 只告警，不计三类阈值；第三次连续 42902 才点亮熔断。
@@ -116,14 +117,15 @@ func (b *Breaker) Trip(signal string) {
 		logger.Warnw(eventBreakerTripped, "signal", signal, "streak", streak)
 		b.alert(alertBreakerTripped, fmt.Sprintf("signal=%s streak=%d", signal, streak))
 	}
+	return nil
 }
 
-// ClearStreak 清零单个信号的连续计数；不触碰 open 与恢复留痕。
-func (b *Breaker) ClearStreak(signal string) {
+// ClearStreak 清零单个信号的连续计数；不触碰 open 与恢复留痕。写失败返回错误并告警。
+func (b *Breaker) ClearStreak(signal string) error {
 	if b.store == nil || !isKnownSignal(signal) {
-		return
+		return nil
 	}
-	_, _ = b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
+	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
 		state, err := breakerStateFromCurrent(current, found)
 		if err != nil {
 			return nil, err
@@ -131,15 +133,20 @@ func (b *Breaker) ClearStreak(signal string) {
 		state.Streak[signal] = 0
 		return state.toJSON(), nil
 	})
+	if err != nil {
+		b.alert(alertBreakerUnavailable, "breaker clear streak write failed")
+		return ErrSaleBreakerUnavailable
+	}
+	return nil
 }
 
 // ClearAllStreaks 一次受理成功后清零全部信号计数；不解闸、不改恢复留痕。
-// 历史成功 / 迟到成功都不会关闭已点亮的熔断。
-func (b *Breaker) ClearAllStreaks() {
+// 历史成功 / 迟到成功都不会关闭已点亮的熔断。写失败返回错误并告警。
+func (b *Breaker) ClearAllStreaks() error {
 	if b.store == nil {
-		return
+		return nil
 	}
-	_, _ = b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
+	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
 		state, err := breakerStateFromCurrent(current, found)
 		if err != nil {
 			return nil, err
@@ -149,6 +156,11 @@ func (b *Breaker) ClearAllStreaks() {
 		}
 		return state.toJSON(), nil
 	})
+	if err != nil {
+		b.alert(alertBreakerUnavailable, "breaker clear all streaks write failed")
+		return ErrSaleBreakerUnavailable
+	}
+	return nil
 }
 
 // Recover 受权人工恢复：同一 Mutate 内关闭熔断、清零全部计数并写恢复留痕，返回恢复后

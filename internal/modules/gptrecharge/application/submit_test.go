@@ -17,6 +17,7 @@ import (
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
+	"github.com/dujiao-next/internal/shared/jsonmap"
 
 	"github.com/glebarez/sqlite"
 	"github.com/shopspring/decimal"
@@ -1962,6 +1963,78 @@ func TestSubmitUnknownFailureKeepsUnknownFreeze(t *testing.T) {
 	}
 	if reloaded.FrozenReason != gptapplication.UnknownOutcomeReason {
 		t.Fatalf("frozen_reason=%q, want %q", reloaded.FrozenReason, gptapplication.UnknownOutcomeReason)
+	}
+	assertNoRefundPending(db, t)
+}
+
+// fakeBreakerSettingsStore 熔断状态内存替身：可注入写失败，用于验证熔断写不确定时
+// 失败证据与人工待办仍照常落地。
+type fakeBreakerSettingsStore struct {
+	row       jsonmap.JSON
+	mutateErr error
+}
+
+func (f *fakeBreakerSettingsStore) GetByKey(string) (jsonmap.JSON, error) {
+	return f.row, nil
+}
+
+func (f *fakeBreakerSettingsStore) Mutate(_ string, _ func(jsonmap.JSON, bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	if f.mutateErr != nil {
+		return nil, f.mutateErr
+	}
+	return f.row, nil
+}
+
+// TestSubmitBreakerTripWriteFailureStillLandsEvidence：熔断计数写失败时，
+// 上游失败证据与人工待办照常落地（不丢证据、不重发），熔断不确定错误向上传播。
+func TestSubmitBreakerTripWriteFailureStillLandsEvidence(t *testing.T) {
+	ctx := context.Background()
+	db := setupSubmitDB(t)
+	merchant := &fakeSubmitMerchant{err: &gptcontract.MerchantFailure{
+		Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonNon2xx,
+		HTTPStatus: 500, Code: 50001, Correlation: "corr-br",
+	}}
+	cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 14, SKUID: 21, CardKey: "PLUS-cdk-br"}}
+	breakerStore := &fakeBreakerSettingsStore{
+		row: jsonmap.JSON{
+			"open": false,
+			"streak": jsonmap.JSON{
+				gptcontract.Signal40022:         0,
+				gptcontract.Signal40012:         0,
+				gptcontract.SignalUpstream5xx:   0,
+				gptcontract.SignalThrottle42902: 0,
+			},
+		},
+		mutateErr: errors.New("db down"),
+	}
+	svc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+		Store:    gptgormstore.New(db, testSubmitSecret),
+		Merchant: merchant,
+		Gate:     &fakeSubmitGate{enabled: true, slot: true},
+		Cards:    cards,
+		Reader:   &fakeSubmitSnapshotReader{},
+		Breaker:  gptapplication.NewBreaker(breakerStore, nil, nil),
+		Secret:   testSubmitSecret,
+		Now:      time.Now().UTC,
+	})
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: 1004, childID: 2004, grant: true, target: true})
+
+	if err := svc.Submit(ctx, task.ID, 0); err == nil {
+		t.Fatal("熔断写不确定必须向上传播错误")
+	}
+	reloaded := reloadSubmitTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review（失败证据不得因熔断写失败丢失）", reloaded.Status)
+	}
+	if reloaded.Reason != gptapplication.UnknownOutcomeReason {
+		t.Fatalf("reason=%q, want %q", reloaded.Reason, gptapplication.UnknownOutcomeReason)
 	}
 	assertNoRefundPending(db, t)
 }

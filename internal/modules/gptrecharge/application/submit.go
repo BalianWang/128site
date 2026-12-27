@@ -390,7 +390,10 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 
 	accepted, err := s.merchant.Create(ctx, input)
 	if err != nil {
-		s.handleCreateFailure(ctx, task, card, err, now)
+		breakerErr := s.handleCreateFailure(ctx, task, card, err, now)
+		if breakerErr != nil {
+			return breakerErr
+		}
 		return err
 	}
 	if accepted.UpstreamUUID == "" {
@@ -424,7 +427,10 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	// 受理成功（submit_accepted 口径）是唯一清零连续计数的事实：一次受理成功同时清零
 	// 三类信号与限流计数；查询 / 对账 / 复审 / 退款成功都不写熔断状态。
 	if s.breaker != nil {
-		s.breaker.ClearAllStreaks()
+		if err := s.breaker.ClearAllStreaks(); err != nil {
+			// 受理事实已落库：计数清理写失败不回滚受理，仅按不可用告警，等待人工核查。
+			s.alert("breaker_unavailable", task.ID, task.AttemptNo, "clear streaks write failed")
+		}
 	}
 	logger.Infow(eventSubmitAccepted,
 		"task_id", task.ID,
@@ -458,7 +464,7 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 //   - 结果不明（超时 / 无响应 / 5xx / 未识别码）：冻结转人工，保持占用并擦除凭据。
 //
 // 履约侧不产生 refund_pending、不自动换卡；卡的释放只能由订单结束事务按未耗证据独立判断。
-func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain.Task, card gptcontract.ReservedCard, err error, now time.Time) {
+func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain.Task, card gptcontract.ReservedCard, err error, now time.Time) error {
 	var failure *gptcontract.MerchantFailure
 	class := gptdomain.FailureUnknown
 	if errors.As(err, &failure) {
@@ -466,8 +472,13 @@ func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain
 	}
 	// 熔断信号只在提交链路记录：40022 / 40012 / 5xx 各计连续次数，42902 走独立限流计数。
 	// 查询、对账、复审、退款等路径一律不写熔断状态。
+	var breakerErr error
 	if signal := BreakerSignalFromFailure(failure); signal != "" && s.breaker != nil {
-		s.breaker.Trip(signal)
+		if tripErr := s.breaker.Trip(signal); tripErr != nil {
+			// 熔断写结果不确定：下方失败证据与人工待办照常落地，错误向上传播按不可用处置，
+			// 不得把旧行可读当作未熔断放行。
+			breakerErr = tripErr
+		}
 	}
 	safeDetail := truncate(gptcontract.SafeErrorDetail(err), 250)
 	alertDetail := truncate(gptcontract.SafeErrorDetail(err), 200)
@@ -479,13 +490,13 @@ func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain
 		marked, err := s.freezeUnknownOutcome(ctx, task, task.Version+1, subReason, unknownEvidence(subReason, safeDetail), alertSubmitUnknown, alertDetail, now)
 		if err != nil || !marked {
 			s.alert("manual_review_failed", task.ID, task.AttemptNo, UnknownOutcomeReason)
-			return
+			return breakerErr
 		}
 		logger.Infow(eventSubmitUnknown,
 			"task_id", task.ID,
 			"attempt_no", task.AttemptNo,
 			"reason", UnknownOutcomeReason)
-		return
+		return breakerErr
 	}
 	reason := "failure_" + string(class)
 	s.markManualReview(task.ID, task.Version+1, task.AttemptNo, reason, safeDetail, now)
@@ -502,6 +513,7 @@ func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain
 	// 擦除是尽力而为：失败只告警，不回滚已落的失败事实；无绑定会话（legacy 授权路径）为 no-op。
 	s.eraseDefiniteFailureSession(ctx, task)
 	s.alert("failure_"+string(class), task.ID, task.AttemptNo, alertDetail)
+	return breakerErr
 }
 
 // failureCode 取上游受控业务码；失败未携带 MerchantFailure 时落 0，不推断、不拼原文。
