@@ -13,6 +13,7 @@ import (
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
 	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
+	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	fulfillmentcontract "github.com/dujiao-next/internal/modules/fulfillment/contract"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
@@ -224,22 +225,31 @@ func (s *RechargeRefundService) advanceRefundAfterEligibility(rs gptcontract.Sto
 	if err != nil {
 		return false, err
 	}
-	if !validDecision(decision, task, receiptID) {
+	if !validDecision(rs, decision, task, receiptID) {
 		return false, nil
 	}
 	return rs.ClaimRefundAfterDecision(task, receiptID, operator, now)
 }
 
-// validDecision 核对裁决仍覆盖本次申请：收款行、版本、代次、冻结原因全部一致；
-// 裁决后若发生冲正 / 新证据冲突 / 版本或代次推进，旧裁决即判失效。
-func validDecision(decision *gptcontract.RefundDecision, task *gptdomain.Task, receiptID uint) bool {
+// validDecision 核对裁决仍覆盖本次申请：收款行、版本、代次、冻结原因全部一致，且原因
+// 仍通过原因 + 同尝试受控证据的资格判定；裁决后若发生冲正 / 新证据冲突 / 版本或代次推进，
+// 旧裁决即判失效。
+func validDecision(rs gptcontract.Store, decision *gptcontract.RefundDecision, task *gptdomain.Task, receiptID uint) bool {
 	if decision == nil {
 		return false
 	}
 	if decision.ReceiptID != receiptID || decision.Version != task.Version || decision.AttemptNo != task.AttemptNo {
 		return false
 	}
-	if !gptdomain.RefundDecisionEligibleReason(decision.FrozenReason) {
+	evidence, err := rs.LatestDefiniteFailureEvidence(task.ID, task.AttemptNo)
+	if err != nil {
+		return false
+	}
+	evidenceSnapshot := gptdomain.FailureEvidence{AttemptNo: task.AttemptNo}
+	if evidence != nil {
+		evidenceSnapshot = *evidence
+	}
+	if verdict := gptdomain.RefundDecisionEligibility(decision.FrozenReason, task.AttemptNo, evidenceSnapshot); !verdict.Eligible {
 		return false
 	}
 	return decision.FrozenReason == strings.TrimSpace(task.FrozenReason)
@@ -368,8 +378,9 @@ func (s *RechargeRefundService) ConfirmRefund(receiptID, adminID uint, proof gpt
 				return gptcontract.ErrRefundNotEligible
 			}
 			// 设计 §4：退款完成且确认未耗卡才允许回池。不释放会在库存里永久滞留
-			// reserved 卡（可售数量虚减），故在同一事务内按 CAS 释放。
-			if err := s.releaseUnusedHoldAfterRefund(tx, task, now); err != nil {
+			// reserved 卡（可售数量虚减），故在同一事务内按 CAS 释放；缺证 / 风险卡
+			// 保持预占并隔离，登记受控原因供对账 / 人工跟进。
+			if err := s.releaseUnusedHoldAfterRefund(tx, rs, task, now); err != nil {
 				return err
 			}
 		}
@@ -389,11 +400,19 @@ func (s *RechargeRefundService) ConfirmRefund(receiptID, adminID uint, proof gpt
 
 // releaseUnusedHoldAfterRefund 退款确认后释放该子单未耗的预留内部卡。
 //
-// 只释放同时满足以下条件的卡：仍持有本子单、状态 reserved、用途为充值内部卡、
-// SKU 与订单项一致——即"确认未耗"；已核销（used）、已被其他路径释放、或形态异常
-// （子单非单商品/单卡）一律保持原样，绝不误放已耗卡。形态异常不会阻断账本落账
-// （渠道退款已发生，账本必须写下），但会留下告警供对账跟进。
-func (s *RechargeRefundService) releaseUnusedHoldAfterRefund(tx ordercontract.Transaction, task *gptdomain.Task, now time.Time) error {
+// 放卡按三情形显式判定（B01）：
+//
+//	(a) 从未外发且记录完整：无上游单号、无外发意图（幂等键 / 代次外发证据为空）、
+//	    无失败证据、记录自洽（单商品 / 单卡 / SKU 一致）→ 可回池；
+//	(b) 有独立未耗证明：当前代次的受控失败证据证明上游未受理（4xx + 明确拒绝码），
+//	    且本单没有任何代次留下过受理引用 → 可回池；
+//	(c) 未知或风险：其余一切（已外发但无证、证据属于其它代次、其它代次受理过、
+//	    记录不自洽、既有隔离卡）→ 不释放，保持预占并隔离，登记受控原因 token 供
+//	    对账 / 人工跟进。
+//
+// 已核销（used）、已被其他路径释放的卡不在此列；形态异常不阻断账本落账（渠道退款已
+// 发生，账本必须写下），但留告警与风险事件跟进。
+func (s *RechargeRefundService) releaseUnusedHoldAfterRefund(tx ordercontract.Transaction, rs gptcontract.Store, task *gptdomain.Task, now time.Time) error {
 	if task == nil || task.ChildOrderID == 0 {
 		return nil
 	}
@@ -421,11 +440,6 @@ func (s *RechargeRefundService) releaseUnusedHoldAfterRefund(tx ordercontract.Tr
 	if err != nil {
 		return err
 	}
-	if len(items) != 1 || items[0].SKUID == 0 {
-		logger.Warnw("gpt_recharge_refund_release_skipped_shape",
-			"task_id", task.ID, "child_order_id", childID, "item_count", len(items))
-		return nil
-	}
 	rechargeSecrets := secretsPort.RechargeSecrets()
 	// 完整预留关系（含隔离卡）：把"有占卡但被隔离"当成无占卡会让隔离卡永久挂在
 	// 子单上，也会把"隔离 + 正常"两张误判成唯一一张（缺陷 N14）。释放后隔离标记保留，
@@ -438,24 +452,54 @@ func (s *RechargeRefundService) releaseUnusedHoldAfterRefund(tx ordercontract.Tr
 		// 未占用（如已核销、或此前已释放）：无可回池，退款账本照常落。
 		return nil
 	}
-	if len(reserved) != 1 {
-		logger.Warnw("gpt_recharge_refund_release_skipped_multiple",
-			"task_id", task.ID, "child_order_id", childID, "reserved_count", len(reserved))
-		return nil
-	}
 	card := reserved[0]
-	if card.ProductID != items[0].ProductID || card.SKUID != items[0].SKUID {
-		logger.Warnw("gpt_recharge_refund_release_skipped_sku_mismatch",
-			"task_id", task.ID, "child_order_id", childID, "card_id", card.ID)
-		return nil
+
+	selfConsistent := len(items) == 1 && items[0].SKUID != 0 &&
+		len(reserved) == 1 &&
+		card.ProductID == items[0].ProductID && card.SKUID == items[0].SKUID
+	if !selfConsistent {
+		return s.keepHoldAsRisk(rechargeSecrets, rs, task, card, childID, "release_shape_inconsistent", now)
 	}
 	if card.QuarantinedAt != nil {
-		// 隔离卡不可回池：保持原预占与隔离标记，留告警跟进；缺证 / 风险卡一律不释放、
-		// 不核销、不自动换卡（§8.3）。
+		// 既有隔离卡不可回池：保持原预占与隔离标记，留告警跟进；缺证 / 风险卡一律不
+		// 释放、不核销、不自动换卡（§8.3）。
 		logger.Warnw("gpt_recharge_refund_hold_kept_quarantined",
 			"task_id", task.ID, "child_order_id", childID, "card_id", card.ID)
 		return nil
 	}
+
+	// 收集未耗证明事实：受理引用（各代次上游单号）、当前代次受控失败证据、外发意图。
+	outboundEvents, err := rs.ListTaskOutboundEvidence(task.ID)
+	if err != nil {
+		return err
+	}
+	hasOutboundReference := false
+	for _, ev := range outboundEvents {
+		if ev.UpstreamUUID != "" {
+			hasOutboundReference = true
+			break
+		}
+	}
+	outboundIntent := task.UpstreamUUID != nil ||
+		(task.IdempotencyKey != nil && strings.TrimSpace(*task.IdempotencyKey) != "")
+	failureEvidence, err := rs.LatestDefiniteFailureEvidence(task.ID, task.AttemptNo)
+	if err != nil {
+		return err
+	}
+	otherAttemptFailure, err := rs.HasOtherAttemptFailureEvidence(task.ID, task.AttemptNo)
+	if err != nil {
+		return err
+	}
+
+	caseNeverOutbound := !outboundIntent && failureEvidence == nil && !hasOutboundReference && !otherAttemptFailure
+	caseBoundProof := failureEvidence != nil &&
+		failureEvidence.AttemptNo == task.AttemptNo &&
+		failureEvidence.ProvesUpstreamDidNotAccept() &&
+		!hasOutboundReference && !otherAttemptFailure
+	if !caseNeverOutbound && !caseBoundProof {
+		return s.keepHoldAsRisk(rechargeSecrets, rs, task, card, childID, "release_missing_unconsumed_proof", now)
+	}
+
 	if err := rechargeSecrets.FinishRecharge(card.ID, items[0].SKUID, childID, false, now); err != nil {
 		if errors.Is(err, cardsecretcontract.ErrRechargeHoldNotFound) {
 			logger.Warnw("gpt_recharge_refund_release_lost_race",
@@ -467,6 +511,27 @@ func (s *RechargeRefundService) releaseUnusedHoldAfterRefund(tx ordercontract.Tr
 	}
 	logger.Infow("gpt_recharge_hold_released_after_refund",
 		"task_id", task.ID, "child_order_id", childID, "card_id", card.ID)
+	return nil
+}
+
+// keepHoldAsRisk 把缺证 / 风险卡保留在预占状态：未隔离则隔离（隔离卡不参与后续 FIFO
+// 分配），并落一条受控原因事件供对账 / 人工跟进；不核销、不自动换卡。
+func (s *RechargeRefundService) keepHoldAsRisk(secrets cardsecretcontract.RechargeRepository, rs gptcontract.Store, task *gptdomain.Task, card cardsecretdomain.Secret, childID uint, reasonToken string, now time.Time) error {
+	if card.QuarantinedAt == nil {
+		if err := secrets.QuarantineReserved(card.ID, childID, now); err != nil {
+			if errors.Is(err, cardsecretcontract.ErrRechargeHoldNotFound) {
+				logger.Warnw("gpt_recharge_refund_risk_hold_lost_race",
+					"task_id", task.ID, "child_order_id", childID, "card_id", card.ID)
+				return nil
+			}
+			return err
+		}
+	}
+	if _, err := rs.RecordHoldRisk(task.ID, task.AttemptNo, reasonToken, fmt.Sprintf("card:%d", card.ID), now); err != nil {
+		return err
+	}
+	logger.Warnw("gpt_recharge_refund_hold_kept_risk",
+		"task_id", task.ID, "child_order_id", childID, "card_id", card.ID, "reason", reasonToken)
 	return nil
 }
 
