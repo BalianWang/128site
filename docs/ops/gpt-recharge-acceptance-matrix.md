@@ -6,7 +6,7 @@
 ## BASE / HEAD
 
 - BASE：`184b2e62`（fix(gptrecharge): 熔断键禁止通用设置接口直写，T20-I1）
-- HEAD（Round 2 代码提交点）：`7f542af9`（本记录提交紧随其后）
+- HEAD（Round 2 代码提交点）：`7f542af9`；本记录文档紧随其后提交
 - 分支：`feat/gpt-recharge-session`
 - 执行时间：2026-12-27（Asia/Shanghai），本机 darwin/arm64，Go 1.26.5
 - Round 2 复审：`Request Changes`（0 Critical / 2 Important / 9 Minor），本轮闭环 I-1、I-2。
@@ -96,18 +96,18 @@ bash scripts/tests/verify-acceptance-matrix_test.sh
 
 | # | 场景 | 断言要点 | 实际断言 | 耗时(s) | 证据位置 | 覆盖用户点名项 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 01 | `callback_concurrency` | 20 并发同笔回调，归属只落一条、成功支付只记一笔、任务推进到 awaiting_auth、不交付、卡仍预留 | 归属收款行=1，成功支付=1，状态 awaiting_auth，交付=0，预留卡 1 张 reserved | 1.67 | `acceptance_matrix_test.go` `01_callback_concurrency`；`/tmp/acc_fix.json` | — |
-| 02 | `crash_recovery` | 进程重启后任务状态、归属收款行、预留卡可从持久层恢复；二次句柄不重算、不交付 | 两个全新仓储句柄读到同一 queued 任务与归属收款行，交付=0，预留卡 reserved | 6.88 | `02_crash_recovery`；`/tmp/acc_fix.json` | 迁移幂等校验见下 |
-| 03 | `response_lost` | 外呼结果不确定 → 冻结 manual_review，外呼只一次，不交付、不退款、卡仍预留 | manual_review，交付=0，`createCount=1`，无退款请求号，预留卡 reserved | 12.65 | `03_response_lost`；`/tmp/acc_fix.json` | — |
-| 04 | `settlement_recovery` | 首次核销落账一条；重复回包被 CAS / 终态拒收，不二次核销、不二次交付 | 交付=1，卡 consumed once；重放被拒（CAS 冲突或终态），交付仍=1 | 1.60 | `04_settlement_recovery`；`/tmp/acc_fix.json` | — |
-| 05 | `decision_exclusivity` | 可裁决失败冻结登记裁决；并发认领同一收款行只成功一次；非白名单原因不可裁决 | 认领 1 胜 1 拒；白名单：`upstream_unknown`、`session_expired` 拒绝，`business_rejected`/`card_unusable`/`protocol` 放行 | 1.68 | `05_decision_exclusivity`；`/tmp/acc_fix.json` | T12 退款认领 CAS + 白名单 |
-| 06 | `refund_idempotency` | 认领后重复认领被拒；重复确认幂等；退款账本只写一条；任务关闭 | 二次认领 `ErrRefundAlreadyPending`；两次确认均幂等返回；退款账本=1，任务 closed | 1.72 | `06_refund_idempotency`；`/tmp/acc_fix.json` | T12 退款认领 CAS |
-| 07 | `inventory_evidence` | 未耗预留卡退款后释放回池一次；隔离卡不回池、保留隔离标记 | 场景 A 卡 released 为 available 且解绑；场景 B 卡仍 reserved 且保留 quarantine 标记 | 1.51 | `07_inventory_evidence`；`/tmp/acc_fix.json` | — |
-| 08 | `auto_verification` | 并发两 goroutine 满足六条件只核销一次、交付一条、库存消费一次；未确认 / 待核验 / 关注态不交付 | 1 胜 1 冲突，交付=1，卡 used；3 个变体交付均=0 | 6.88 | `08_auto_verification`；`/tmp/acc_fix.json` | T14 六条件并发核销 |
-| 09 | `breaker_recovery` | 无预热并发 5 次 40022 点亮；新实例仍 open；清计数不解闸；40012/5xx 阈值 5；42902 单次只告警；损坏 JSON fail-closed；人工恢复才解闸 | 无预热并发 Trip，`streak[40022]==5` 且 `open==true`；新实例仍 open；其余分组断言见下条明细；各组独立 schema 隔离 | 8.68 | `09_breaker_recovery`；`/tmp/acc_fix.json` | T20 熔断阈值 / fail-closed / 人工恢复；I-1 首写竞态 |
-| 10 | `legacy_link_payment` | 总开关关闭下，旧链接收款回调仍归属并推进，不产生新外呼 | 归属=1，任务 awaiting_auth，交付=0 | 1.95 | `10_legacy_link_payment`；`/tmp/acc_fix.json` | — |
-| 11 | `overdue_todo` | 付款满 3h 且时间列很新 → 进待办与告警；未满 3h 即便 `updated_at` 很旧也不触发；不迁移 / 冻结任务 | A 列入待办并告警，B 不列入；A 仍 awaiting_auth | 3.12 | `11_overdue_todo`；`/tmp/acc_fix.json` | T15-M4 `paid_at` SQL 窗口 |
-| 12 | `runtime_dependencies` | 授权缺失、协调器未注入、闸门关闭、Redis 故障、心跳过期分别拒绝；真实 Redis 心跳新鲜放行；既有归属收款仍可查 | 未注入 panic（启动期 fail-closed，信息不含凭据）；闸门替身 `ErrSaleDisabled`；4 类故障命中对应停售错误；真实 Redis 心跳新鲜放行；既有归属收款行可查 | 17.36 | `12_runtime_dependencies`；`/tmp/acc_fix.json` | I-2 协调器未注入 |
+| 01 | `callback_concurrency` | 20 并发同笔回调，归属只落一条、成功支付只记一笔、任务推进到 awaiting_auth、不交付、卡仍预留 | 归属收款行=1，成功支付=1，状态 awaiting_auth，交付=0，预留卡 1 张 reserved | 3.53 | `acceptance_matrix_test.go` `01_callback_concurrency`；`/tmp/acc_fix.json` | — |
+| 02 | `crash_recovery` | 进程重启后任务状态、归属收款行、预留卡可从持久层恢复；二次句柄不重算、不交付 | 两个全新仓储句柄读到同一 queued 任务与归属收款行，交付=0，预留卡 reserved | 12.39 | `02_crash_recovery`；`/tmp/acc_fix.json` | 迁移幂等校验见下 |
+| 03 | `response_lost` | 外呼结果不确定 → 冻结 manual_review，外呼只一次，不交付、不退款、卡仍预留 | manual_review，交付=0，`createCount=1`，无退款请求号，预留卡 reserved | 6.22 | `03_response_lost`；`/tmp/acc_fix.json` | — |
+| 04 | `settlement_recovery` | 首次核销落账一条；重复回包被 CAS / 终态拒收，不二次核销、不二次交付 | 交付=1，卡 consumed once；重放被拒（CAS 冲突或终态），交付仍=1 | 4.78 | `04_settlement_recovery`；`/tmp/acc_fix.json` | — |
+| 05 | `decision_exclusivity` | 可裁决失败冻结登记裁决；并发认领同一收款行只成功一次；非白名单原因不可裁决 | 认领 1 胜 1 拒；白名单：`upstream_unknown`、`session_expired` 拒绝，`business_rejected`/`card_unusable`/`protocol` 放行 | 1.26 | `05_decision_exclusivity`；`/tmp/acc_fix.json` | T12 退款认领 CAS + 白名单 |
+| 06 | `refund_idempotency` | 认领后重复认领被拒；重复确认幂等；退款账本只写一条；任务关闭 | 二次认领 `ErrRefundAlreadyPending`；两次确认均幂等返回；退款账本=1，任务 closed | 1.45 | `06_refund_idempotency`；`/tmp/acc_fix.json` | T12 退款认领 CAS |
+| 07 | `inventory_evidence` | 未耗预留卡退款后释放回池一次；隔离卡不回池、保留隔离标记 | 场景 A 卡 released 为 available 且解绑；场景 B 卡仍 reserved 且保留 quarantine 标记 | 1.13 | `07_inventory_evidence`；`/tmp/acc_fix.json` | — |
+| 08 | `auto_verification` | 并发两 goroutine 满足六条件只核销一次、交付一条、库存消费一次；未确认 / 待核验 / 关注态不交付 | 1 胜 1 冲突，交付=1，卡 used；3 个变体交付均=0 | 8.02 | `08_auto_verification`；`/tmp/acc_fix.json` | T14 六条件并发核销 |
+| 09 | `breaker_recovery` | 无预热并发 5 次 40022 点亮；新实例仍 open；清计数不解闸；40012/5xx 阈值 5；42902 单次只告警；损坏 JSON fail-closed；人工恢复才解闸 | 无预热并发 Trip，`streak[40022]==5` 且 `open==true`；新实例仍 open；其余分组断言见下条明细；各组独立 schema 隔离 | 13.93 | `09_breaker_recovery`；`/tmp/acc_fix.json` | T20 熔断阈值 / fail-closed / 人工恢复；I-1 首写竞态 |
+| 10 | `legacy_link_payment` | 总开关关闭下，旧链接收款回调仍归属并推进，不产生新外呼 | 归属=1，任务 awaiting_auth，交付=0 | 3.78 | `10_legacy_link_payment`；`/tmp/acc_fix.json` | — |
+| 11 | `overdue_todo` | 付款满 3h 且时间列很新 → 进待办与告警；未满 3h 即便 `updated_at` 很旧也不触发；不迁移 / 冻结任务 | A 列入待办并告警，B 不列入；A 仍 awaiting_auth | 1.92 | `11_overdue_todo`；`/tmp/acc_fix.json` | T15-M4 `paid_at` SQL 窗口 |
+| 12 | `runtime_dependencies` | 授权缺失、协调器未注入、闸门关闭、Redis 故障、心跳过期分别拒绝；真实 Redis 心跳新鲜放行；既有归属收款仍可查 | 未注入 panic（启动期 fail-closed，信息不含凭据）；闸门替身 `ErrSaleDisabled`；4 类故障命中对应停售错误；真实 Redis 心跳新鲜放行；既有归属收款行可查 | 5.90 | `12_runtime_dependencies`；`/tmp/acc_fix.json` | I-2 协调器未注入 |
 
 ### 用户点名项明细
 
