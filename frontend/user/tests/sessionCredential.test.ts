@@ -11,6 +11,10 @@ const LOCALES = ['zh-CN', 'zh-TW', 'en-US']
 const SESSION_KEYS = ['sessionHint', 'sessionPlaceholder', 'openSessionButton']
 /** 授权说明固定两条（consentPoint1/consentPoint2），多的键一律视为残留。 */
 const CONSENT_KEYS = ['consentCheck', 'consentPoint1', 'consentPoint2']
+/** QQ 弹层一行式链接块（LinkCopyRow）的键：三语都要有，缺一条会让复制按钮变成无名按钮。 */
+const CONTACT_LINK_KEYS = ['qqLinkLabel', 'copyLink', 'qqCopied']
+/** 旧的大胶囊按钮文案键，下线后三语都不许残留。 */
+const REMOVED_CONTACT_KEYS = ['qqCopy']
 /** 已下线的「从剪贴板粘贴」按钮相关键，三语都不许再出现。 */
 const REMOVED_KEYS = ['pasteButton', 'pasteSuccess', 'pasteEmpty', 'pasteDenied', 'pasteInvalid', 'consentPoint3', 'consentPoint4']
 
@@ -103,5 +107,24 @@ test('已下线的剪贴板按钮文案三语都不残留', () => {
     for (const key of REMOVED_KEYS) {
       assert.equal(block[key], undefined, `${loc} 残留 gptRecharge.${key}`)
     }
+  }
+})
+
+test('QQ 弹层链接块：三语标签/复制按钮名/已复制反馈齐备，旧大胶囊文案不残留', () => {
+  for (const loc of LOCALES) {
+    const block = readJson(`../src/i18n/locales/${loc}.json`).contactQr
+    for (const key of CONTACT_LINK_KEYS) {
+      assert.equal(typeof block[key], 'string', `${loc} 缺 contactQr.${key}`)
+      assert.ok(block[key].trim().length > 0, `${loc} 的 contactQr.${key} 是空的`)
+    }
+    for (const key of REMOVED_CONTACT_KEYS) {
+      assert.equal(block[key], undefined, `${loc} 残留 contactQr.${key}`)
+    }
+    // 提示语只讲「扫码 / 点链接」两件事，不再教用户「复制再手动添加」
+    assert.ok(/扫|掃|scan/i.test(block.qqHint), `${loc} 的 qqHint 没讲扫码`)
+    assert.ok(/链接|連結|link/i.test(block.qqHint), `${loc} 的 qqHint 没讲点链接`)
+    assert.ok(!/复制|複製|copy/i.test(block.qqHint), `${loc} 的 qqHint 还在讲复制`)
+    // 复制按钮的无障碍名必须短且是动作短语，不能是"复制加好友链接"这种旧长文案
+    assert.ok(!/加好友链接|加好友連結|add-friend link/i.test(block.copyLink), `${loc} 的 copyLink 仍是旧长文案`)
   }
 })

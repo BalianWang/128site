@@ -53,20 +53,14 @@
 
         <p class="mt-4 text-sm leading-relaxed text-muted-foreground">{{ hintText }}</p>
 
-        <template v-if="channel === 'qq'">
-          <div class="mt-4 flex justify-center">
-            <button
-              type="button"
-              class="inline-flex h-10 items-center gap-2 rounded-full border border-hairline bg-surface-soft px-5 text-sm font-medium text-foreground transition-colors hover:text-foreground"
-              @click="copyLink"
-            >
-              {{ copied ? t('contactQr.qqCopied') : t('contactQr.qqCopy') }}
-            </button>
-          </div>
-          <p class="mt-3 select-all break-all font-mono text-[11px] leading-relaxed text-muted-foreground">
-            {{ qqLink }}
-          </p>
-        </template>
+        <LinkCopyRow
+          v-if="channel === 'qq'"
+          class="mt-4"
+          :label="t('contactQr.qqLinkLabel')"
+          :href="qqLink"
+          :copy-label="t('contactQr.copyLink')"
+          :copied-label="t('contactQr.qqCopied')"
+        />
       </div>
     </div>
   </Teleport>
@@ -77,6 +71,7 @@ import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { X } from 'lucide-vue-next'
 import { QqGlyph, XhsGlyph, XhsGlyphDark } from './BrandIcons'
+import LinkCopyRow from './LinkCopyRow.vue'
 import qqQr from '@/assets/contact/qq-service.webp'
 import xhsQr from '@/assets/contact/xiaohongshu.jpg'
 
@@ -96,11 +91,9 @@ const titleId = 'contact-qr-dialog-title'
 
 const panelRef = ref<HTMLElement | null>(null)
 const closeBtnRef = ref<HTMLButtonElement | null>(null)
-const copied = ref(false)
 
 let triggerEl: HTMLElement | null = null
 let prevOverflow = ''
-let copyTimer: number | undefined
 
 const qrSrc = computed(() => (props.channel === 'qq' ? qqQr : xhsQr))
 const titleText = computed(() => t(props.channel === 'qq' ? 'contactQr.qqTitle' : 'contactQr.xhsTitle'))
@@ -154,46 +147,6 @@ const releaseScroll = () => {
   prevOverflow = ''
 }
 
-const legacyCopy = (text: string): boolean => {
-  const ta = document.createElement('textarea')
-  ta.value = text
-  ta.style.position = 'fixed'
-  ta.style.opacity = '0'
-  document.body.appendChild(ta)
-  ta.focus()
-  ta.select()
-  let ok = false
-  try {
-    ok = document.execCommand('copy')
-  } catch {
-    ok = false
-  }
-  document.body.removeChild(ta)
-  return ok
-}
-
-const copyLink = async () => {
-  let ok = false
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(qqLink)
-      ok = true
-    }
-  } catch {
-    ok = false
-  }
-  if (!ok) {
-    ok = legacyCopy(qqLink)
-  }
-  if (ok) {
-    copied.value = true
-    window.clearTimeout(copyTimer)
-    copyTimer = window.setTimeout(() => {
-      copied.value = false
-    }, 1600)
-  }
-}
-
 watch(
   () => props.modelValue,
   async (open) => {
@@ -214,7 +167,6 @@ watch(
 )
 
 onUnmounted(() => {
-  window.clearTimeout(copyTimer)
   document.removeEventListener('keydown', onKeydown)
   releaseScroll()
 })

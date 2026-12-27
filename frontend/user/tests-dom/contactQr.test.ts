@@ -139,33 +139,109 @@ describe('ContactQrDialog 联系渠道二维码弹层', () => {
     await wrapper.unmount()
   })
 
-  it('QQ 弹层：复制按钮把加好友链接写入剪贴板并显示「已复制」', async () => {
+it('QQ 弹层底部：一行式「加好友：可点链接 + 复制图标」，旧大胶囊与裸 URL 已消失', async () => {
     const wrapper = buildWrapper('qq')
     await wrapper.get('button').trigger('click')
     await flushPromises()
 
     const panel = dialog() as HTMLElement
-    const copyBtn = [...panel.querySelectorAll('button')].find((b) =>
-      b.textContent?.includes('复制加好友链接'),
-    ) as HTMLButtonElement
+    const link = panel.querySelector('a[href]') as HTMLAnchorElement
+
+    // 1) 链接本身就是入口：href / target / rel 三件套齐备
+    expect(link).not.toBeNull()
+    expect(link.getAttribute('href')).toBe(QQ_LINK)
+    expect(link.getAttribute('target')).toBe('_blank')
+    expect(link.getAttribute('rel')).toBe('noopener noreferrer')
+    expect(link.textContent?.trim()).toBe(QQ_LINK)
+    // 悬停看全文；窄屏只截断不换行（min-w-0 + truncate），不撑破 375px
+    expect(link.getAttribute('title')).toBe(QQ_LINK)
+    expect(link.className).toContain('min-w-0')
+    expect(link.className).toContain('truncate')
+    expect(link.className).toContain('font-mono')
+    // 「加好友：」标签在链接左侧；整行是发丝边圆角容器且 hover 有反馈
+    const row = link.parentElement as HTMLElement
+    expect(row.firstElementChild?.textContent?.trim()).toBe(zhCN.contactQr.qqLinkLabel)
+    expect(row.className).toContain('rounded-lg')
+    expect(row.className).toContain('border-hairline')
+    expect(row.className).toContain('hover:bg-muted/40')
+
+    // 2) 旧结构消失：没有「复制加好友链接」大胶囊，也没有单独一行的裸 URL
+    expect(panel.textContent).not.toContain('复制加好友链接')
+    const rawUrlParagraphs = [...panel.querySelectorAll('p')].filter((el) => el.textContent?.includes(QQ_LINK))
+    expect(rawUrlParagraphs).toHaveLength(0)
+
+    // 3) 复制按钮：32px 热区、16px 线性图标、有 aria-label、按钮本身没有文案
+    const copyBtn = panel.querySelector(`button[aria-label="${zhCN.contactQr.copyLink}"]`) as HTMLButtonElement
     expect(copyBtn).not.toBeNull()
-
-    await copyBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }))
-    await flushPromises()
-
-    expect(writeText).toHaveBeenCalledWith(QQ_LINK)
-    expect(panel.textContent).toContain('已复制')
-    expect(panel.textContent).toContain(QQ_LINK)
+    expect(copyBtn.className).toContain('h-8')
+    expect(copyBtn.className).toContain('w-8')
+    expect(copyBtn.className).toContain('focus-visible:ring-2')
+    const icon = copyBtn.querySelector('svg') as SVGElement
+    expect(icon.classList.contains('h-4')).toBe(true)
+    expect(icon.classList.contains('lucide-copy')).toBe(true)
+    expect(copyBtn.textContent?.trim()).toBe('')
     await wrapper.unmount()
   })
 
-  it('小红书弹层不渲染复制按钮，只展示扫码提示', async () => {
+  it('点链接不关闭弹层（链接在面板内，不冒泡到遮罩）', async () => {
+    const wrapper = buildWrapper('qq')
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+
+    const link = dialog()!.querySelector('a[href]') as HTMLAnchorElement
+    // jsdom 不支持真实导航：捕获阶段拦下默认行为，只为验证事件链不会触发关闭
+    const guard = (e: Event) => e.preventDefault()
+    document.addEventListener('click', guard, true)
+    link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+    document.removeEventListener('click', guard, true)
+    await flushPromises()
+
+    expect(dialog()).not.toBeNull()
+    expect(wrapper.emitted('update:modelValue')).toBeFalsy()
+    await wrapper.unmount()
+  })
+
+  it('复制后图标切成 ✓，1.6s 后复位成 copy，并播报「已复制」（不弹 toast）', async () => {
+    vi.useFakeTimers()
+    const wrapper = buildWrapper('qq')
+    await wrapper.get('button').trigger('click')
+    await vi.advanceTimersByTimeAsync(0)
+
+    const panel = dialog() as HTMLElement
+    const copyBtn = panel.querySelector(`button[aria-label="${zhCN.contactQr.copyLink}"]`) as HTMLButtonElement
+    const live = panel.querySelector('[aria-live="polite"]') as HTMLElement
+    expect(live).not.toBeNull()
+    expect(live.getAttribute('role')).toBe('status')
+    expect(live.textContent?.trim()).toBe('')
+
+    copyBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(writeText).toHaveBeenCalledWith(QQ_LINK)
+    expect(copyBtn.querySelector('svg')?.classList.contains('lucide-check')).toBe(true)
+    expect(live.textContent?.trim()).toBe(zhCN.contactQr.qqCopied)
+    // 不再弹整块提示
+    expect(document.querySelector('[role="alert"]')).toBeNull()
+
+    await vi.advanceTimersByTimeAsync(1599)
+    expect(copyBtn.querySelector('svg')?.classList.contains('lucide-check')).toBe(true)
+    await vi.advanceTimersByTimeAsync(2)
+    expect(copyBtn.querySelector('svg')?.classList.contains('lucide-copy')).toBe(true)
+    expect(live.textContent?.trim()).toBe('')
+
+    vi.useRealTimers()
+    await wrapper.unmount()
+  })
+
+  it('小红书弹层没有可点链接：不渲染复制按钮，也不硬加一行链接块', async () => {
     const wrapper = buildWrapper('xhs')
     await wrapper.get('button').trigger('click')
     await flushPromises()
 
     const panel = dialog() as HTMLElement
-    expect([...panel.querySelectorAll('button')].some((b) => b.textContent?.includes('复制加好友链接'))).toBe(false)
+    expect(panel.querySelector('a[href]')).toBeNull()
+    expect(panel.querySelector(`button[aria-label="${zhCN.contactQr.copyLink}"]`)).toBeNull()
+    expect(panel.textContent).not.toContain(zhCN.contactQr.qqLinkLabel)
     await wrapper.unmount()
   })
 })
