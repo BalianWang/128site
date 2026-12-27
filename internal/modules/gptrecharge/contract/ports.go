@@ -550,3 +550,17 @@ type BreakerSettingsStore interface {
 type BreakerGate interface {
 	Open(ctx context.Context) error
 }
+
+// SaleSwitchView 开售开关只读快照；不含凭据、邮箱、卡密或上游自由文本。
+type SaleSwitchView struct {
+	Enabled   bool   `json:"enabled"`
+	Operator  string `json:"operator,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+// SaleSwitchGate 显式开售开关判定闸门。开关默认关闭；缺行 / 坏数据 / 读取失败一律
+// 返回不可用，销售闸门据此停售——不得把"读不到"当成"已开启"放行。
+type SaleSwitchGate interface {
+	SaleEnabled() (bool, error)
+}

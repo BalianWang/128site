@@ -63,6 +63,14 @@ func RegisterAdminInventoryRoutes(admin gin.IRoutes, handler *InventoryHandler) 
 	admin.GET("/gpt-recharge/inventory", handler.RechargeInventory)
 }
 
+// RegisterAdminSaleSwitchRoutes 注册开售开关后台路由：GET 只读状态（support /
+// integration / finance），POST 受权变更（仅 integration）。开关默认关闭；
+// 关闭在下一次开售判定立即生效。
+func RegisterAdminSaleSwitchRoutes(admin gin.IRoutes, handler *AdminHandler) {
+	admin.GET("/gpt-recharge/sale-switch", handler.GetSaleSwitch)
+	admin.POST("/gpt-recharge/sale-switch", handler.SetSaleSwitch)
+}
+
 // RegisterAdminBreakerRoutes 注册熔断后台路由：GET 只读状态，POST 受权人工恢复。
 // RBAC 由策略集区分：GET 为 support/integration/finance，POST recover 仅 integration。
 func RegisterAdminBreakerRoutes(admin gin.IRoutes, handler *AdminHandler) {

@@ -20,18 +20,22 @@ const defaultMerchantTimeout = 15 * time.Second
 
 // Config 是上游商户 HTTP 客户端构造参数。
 type Config struct {
-	BaseURL    string
-	APIKey     string
-	Timeout    time.Duration
-	HTTPClient *http.Client
+	BaseURL string
+	APIKey  string
+	// ContractVersion 上游受托授权契约版本；空值表示供应商尚未给出可核验契约，
+	// 授权能力判定为未就绪（开售闸门据此停售）。
+	ContractVersion string
+	Timeout         time.Duration
+	HTTPClient      *http.Client
 }
 
 // Client 是 merchant-api.md 契约的 HTTP 适配器。固定 HTTPS、超时、禁重定向，
 // 请求体非空且不可重放（GetBody 为空），关闭传输层对建单的隐式重试。
 type Client struct {
-	baseURL string
-	apiKey  string
-	http    *http.Client
+	baseURL         string
+	apiKey          string
+	contractVersion string
+	http            *http.Client
 }
 
 // maxQueryBatch 是商户契约允许的批量查询 UUID 上限。
@@ -67,16 +71,20 @@ func NewClient(cfg Config) (*Client, error) {
 		httpClient = &cloned
 	}
 	return &Client{
-		baseURL: strings.TrimRight(parsed.String(), "/"),
-		apiKey:  strings.TrimSpace(cfg.APIKey),
-		http:    httpClient,
+		baseURL:         strings.TrimRight(parsed.String(), "/"),
+		apiKey:          strings.TrimSpace(cfg.APIKey),
+		contractVersion: strings.TrimSpace(cfg.ContractVersion),
+		http:            httpClient,
 	}, nil
 }
 
-// AuthorizationContractReady 上游尚未提供受托授权契约，此时开售必然出现"已收款但无法充值"，
-// 因此恒返回 false（缺陷 02）。供应商给出契约后，按契约版本判定并在此切换，
-// 不得用收集登录会话的方式绕过。
-func (c *Client) AuthorizationContractReady() bool { return false }
+// AuthorizationContractReady 上游是否已提供可核验的受托授权契约（缺陷 02）。
+// 判定只认显式配置的契约版本：未声明（空值）即视为"契约未提供"，开售必然出现
+// "已收款但无法充值"，因此一律停售；不得用收集登录会话的方式绕过。
+// 该能力与开售开关相互独立：契约版本是供应商侧事实，开关是运营侧决策，两者都需成立。
+func (c *Client) AuthorizationContractReady() bool {
+	return c != nil && c.contractVersion != ""
+}
 
 // Create 以 card_key 模式创建上游充值订单；仅 HTTP 2xx 且业务 code=0 视为受理。
 func (c *Client) Create(ctx context.Context, input gptcontract.CreateInput) (gptcontract.Accepted, error) {

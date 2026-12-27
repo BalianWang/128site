@@ -105,29 +105,38 @@ type BreakerAdminService interface {
 	Recover(adminID uint, reason string) (gptcontract.BreakerView, error)
 }
 
+// SaleSwitchAdminService 开售开关后台只读与受权变更窄端口。返回视图不含凭据 /
+// 邮箱 / 卡密 / 上游自由文本。
+type SaleSwitchAdminService interface {
+	State() (gptcontract.SaleSwitchView, error)
+	Set(adminID uint, enabled bool, reason string) (gptcontract.SaleSwitchView, error)
+}
+
 // followUpThreshold 付款后超过该时长仍等待授权即标为待跟进；按 paid_at 实时计算。
 const followUpThreshold = 3 * time.Hour
 
 // AdminHandler 订阅充值后台入口（订单 / 收款行 / 退款）。
 type AdminHandler struct {
-	store     AdminReadStore
-	orders    OrderSummaryReader
-	revealer  ContactRevealer
-	auditor   AuditRecorder
-	refunds   RechargeRefundService
-	query     RechargeQueryService
-	reviews   ReviewService
-	decisions RefundDecisionService
-	sessions  SessionAdminSource
-	breaker   BreakerAdminService
+	store      AdminReadStore
+	orders     OrderSummaryReader
+	revealer   ContactRevealer
+	auditor    AuditRecorder
+	refunds    RechargeRefundService
+	query      RechargeQueryService
+	reviews    ReviewService
+	decisions  RefundDecisionService
+	sessions   SessionAdminSource
+	breaker    BreakerAdminService
+	saleSwitch SaleSwitchAdminService
 }
 
 // NewAdminHandler 构造后台处理器；缺服务时对应入口按停卖拒绝。
 func NewAdminHandler(store AdminReadStore, orders OrderSummaryReader, revealer ContactRevealer, auditor AuditRecorder,
 	refunds RechargeRefundService, query RechargeQueryService, reviews ReviewService, decisions RefundDecisionService,
-	sessions SessionAdminSource, breaker BreakerAdminService) *AdminHandler {
+	sessions SessionAdminSource, breaker BreakerAdminService, saleSwitch SaleSwitchAdminService) *AdminHandler {
 	return &AdminHandler{store: store, orders: orders, revealer: revealer, auditor: auditor,
-		refunds: refunds, query: query, reviews: reviews, decisions: decisions, sessions: sessions, breaker: breaker}
+		refunds: refunds, query: query, reviews: reviews, decisions: decisions, sessions: sessions, breaker: breaker,
+		saleSwitch: saleSwitch}
 }
 
 // overdueBeforeFilter 解析 `overdue=1`：返回按父单不可变 paid_at 计算的 3 小时截止时点；
@@ -759,6 +768,77 @@ func (h *AdminHandler) GetBreaker(c *gin.Context) {
 		return
 	}
 	response.Success(c, gin.H{"breaker": view})
+}
+
+// GetSaleSwitch 只读开售开关（support / integration / finance）。视图只含开关、
+// 操作者、原因与时间，不含任何凭据或上游自由文本。
+func (h *AdminHandler) GetSaleSwitch(c *gin.Context) {
+	if h.saleSwitch == nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
+		return
+	}
+	view, err := h.saleSwitch.State()
+	if err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_review_failed", err)
+		return
+	}
+	response.Success(c, gin.H{"sale_switch": view})
+}
+
+// SetSaleSwitch 受权变更开售开关（integration）：body {"enabled": true|false, "reason": "..."}。
+// 审计先于写入落库（审计失败不得放行），原因 trim 后非空且 ≤200 字；写入成功后由
+// 应用层落结构化日志（事件名 / 操作者 / 时间 / 原因）。关闭与开启走同一入口，
+// 关闭在下一次开售判定立即生效（判定每次读库，不缓存）。
+func (h *AdminHandler) SetSaleSwitch(c *gin.Context) {
+	if h.saleSwitch == nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
+		return
+	}
+	var req struct {
+		Enabled *bool  `json:"enabled"`
+		Reason  string `json:"reason"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+		return
+	}
+	if req.Enabled == nil {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" || len([]rune(reason)) > 200 {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+		return
+	}
+	adminID := c.GetUint("admin_id")
+	if adminID == 0 {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_reveal_failed", nil)
+		return
+	}
+	if h.auditor == nil {
+		// 无审计出口时 fail-closed：不允许产生无留痕的开售 / 停售。
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_sale_switch_failed", nil)
+		return
+	}
+	entry := AuditRecord{
+		OperatorAdminID: adminID,
+		Action:          "gpt_recharge.sale_switch",
+		Object:          "gpt_recharge/sale_switch",
+		Method:          c.Request.Method,
+		SourceIP:        c.ClientIP(),
+		Detail:          jsonmap.JSON{"enabled": *req.Enabled, "reason": reason},
+	}
+	if err := h.auditor.RecordContactReveal(entry); err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_sale_switch_failed", err)
+		return
+	}
+	view, err := h.saleSwitch.Set(adminID, *req.Enabled, reason)
+	if err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_sale_switch_failed", err)
+		return
+	}
+	response.Success(c, gin.H{"sale_switch": view})
 }
 
 // RecoverBreaker 受权人工恢复熔断（integration）：body {"reason": "..."}。审计先于

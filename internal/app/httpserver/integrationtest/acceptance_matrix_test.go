@@ -1217,6 +1217,7 @@ func TestAcceptanceMatrix(t *testing.T) {
 			coord := &flowCoordinator{queueEnabled: true, submissionOn: true}
 			require.NoError(t, coord.MarkAlive(context.Background()))
 			reconcile := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+				SaleSwitch:     saleSwitchOpen{},
 				Store:          gptgormstore.New(db, flowRechargeSecret),
 				Coordinator:    coord,
 				Alerts:         alerts,
@@ -1371,6 +1372,7 @@ func TestAcceptanceMatrix(t *testing.T) {
 		coord := &flowCoordinator{queueEnabled: true, submissionOn: true}
 		require.NoError(t, coord.MarkAlive(context.Background()))
 		reconcile := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+			SaleSwitch:     saleSwitchOpen{},
 			Store:          gptgormstore.New(db, flowRechargeSecret),
 			Coordinator:    coord,
 			Alerts:         alerts,
@@ -1406,7 +1408,8 @@ func TestAcceptanceMatrix(t *testing.T) {
 
 		// 授权契约缺失 → 停售。
 		noAuth := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
-			Store: store, Coordinator: readyCoord, Alerts: &acceptanceAlerts{}, AuthCapability: nil,
+			SaleSwitch: saleSwitchOpen{},
+			Store:      store, Coordinator: readyCoord, Alerts: &acceptanceAlerts{}, AuthCapability: nil,
 		})
 		require.ErrorIs(t, noAuth.ReadyForSale(context.Background()), gptapplication.ErrSaleAuthorizationUnavailable)
 
@@ -1417,7 +1420,8 @@ func TestAcceptanceMatrix(t *testing.T) {
 		func() {
 			defer func() { panicValue = recover() }()
 			gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
-				Store: store, Coordinator: nil, Alerts: &acceptanceAlerts{}, AuthCapability: readyAuthContract{},
+				SaleSwitch: saleSwitchOpen{},
+				Store:      store, Coordinator: nil, Alerts: &acceptanceAlerts{}, AuthCapability: readyAuthContract{},
 			})
 		}()
 		require.NotNil(t, panicValue, "missing coordinator must fail fast at construction (startup fail-closed)")
@@ -1431,7 +1435,8 @@ func TestAcceptanceMatrix(t *testing.T) {
 		gateOff := &flowCoordinator{queueEnabled: false, submissionOn: false}
 		require.NoError(t, gateOff.MarkAlive(context.Background()))
 		gateOffSvc := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
-			Store: store, Coordinator: gateOff, Alerts: &acceptanceAlerts{}, AuthCapability: readyAuthContract{},
+			SaleSwitch: saleSwitchOpen{},
+			Store:      store, Coordinator: gateOff, Alerts: &acceptanceAlerts{}, AuthCapability: readyAuthContract{},
 		})
 		require.ErrorIs(t, gateOffSvc.ReadyForSale(context.Background()), gptapplication.ErrSaleDisabled)
 
@@ -1445,20 +1450,23 @@ func TestAcceptanceMatrix(t *testing.T) {
 		})
 		require.NoError(t, redisCoord.MarkAlive(context.Background()))
 		live := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
-			Store: store, Coordinator: redisCoord, Alerts: &acceptanceAlerts{}, AuthCapability: readyAuthContract{},
+			SaleSwitch: saleSwitchOpen{},
+			Store:      store, Coordinator: redisCoord, Alerts: &acceptanceAlerts{}, AuthCapability: readyAuthContract{},
 		})
 		require.NoError(t, live.ReadyForSale(context.Background()), "real Redis heartbeat fresh → sale allowed")
 
 		faultCoord := &flowCoordinator{queueEnabled: true, submissionOn: true, aliveErr: errors.New("redis unavailable")}
 		faulty := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
-			Store: store, Coordinator: faultCoord, Alerts: &acceptanceAlerts{}, AuthCapability: readyAuthContract{},
+			SaleSwitch: saleSwitchOpen{},
+			Store:      store, Coordinator: faultCoord, Alerts: &acceptanceAlerts{}, AuthCapability: readyAuthContract{},
 		})
 		require.ErrorIs(t, faulty.ReadyForSale(context.Background()), gptapplication.ErrSaleNotReady)
 
 		// 心跳过期 → 停售。
 		staleCoord := &flowCoordinator{queueEnabled: true, submissionOn: true, aliveAt: time.Now().UTC().Add(-10 * time.Minute)}
 		stale := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
-			Store: store, Coordinator: staleCoord, Alerts: &acceptanceAlerts{}, AuthCapability: readyAuthContract{},
+			SaleSwitch: saleSwitchOpen{},
+			Store:      store, Coordinator: staleCoord, Alerts: &acceptanceAlerts{}, AuthCapability: readyAuthContract{},
 		})
 		require.ErrorIs(t, stale.ReadyForSale(context.Background()), gptapplication.ErrSaleStale)
 

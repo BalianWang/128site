@@ -9,9 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
+	"github.com/dujiao-next/internal/shared/jsonmap"
 )
 
 var (
@@ -29,6 +31,9 @@ var (
 	// ErrSaleBreakerUnavailable 熔断状态读取 / 解析失败：fail-closed 拒绝新收款，
 	// 不得把损坏态当作未熔断放行。
 	ErrSaleBreakerUnavailable = errors.New("recharge breaker unavailable")
+	// ErrSaleSwitchOff 显式开售开关未开启（或未装配 / 缺行 / 坏数据 / 读取失败）：
+	// 默认停售，只有受权开启开关后才允许走后续闸门。
+	ErrSaleSwitchOff = errors.New("recharge sale switch off")
 )
 
 // 补偿扫描与查询退避参数。
@@ -100,7 +105,10 @@ type ReconcileOptions struct {
 	AuthCapability gptcontract.AuthCapability
 	// Breaker 熔断判定闸门；nil 表示未装配（装配处必须显式传入）。
 	Breaker gptcontract.BreakerGate
-	Now     func() time.Time
+	// SaleSwitch 显式开售开关；nil 表示未装配，一律停售（允许销售需要显式授权，
+	// 因此这里是 fail-closed，而不是"缺省即放行"）。
+	SaleSwitch gptcontract.SaleSwitchGate
+	Now        func() time.Time
 }
 
 // ReconcileService 周期补偿编排：过期租约回收、卡死转人工、到期任务入队与合并查询。
@@ -118,6 +126,7 @@ type ReconcileService struct {
 	saleOff     bool
 	authCap     gptcontract.AuthCapability
 	breaker     gptcontract.BreakerGate
+	saleSwitch  gptcontract.SaleSwitchGate
 	now         func() time.Time
 	rng         *rand.Rand
 }
@@ -143,6 +152,7 @@ func NewReconcileService(opts ReconcileOptions) *ReconcileService {
 		saleOff:     opts.SaleDisabled,
 		authCap:     opts.AuthCapability,
 		breaker:     opts.Breaker,
+		saleSwitch:  opts.SaleSwitch,
 		now:         now,
 		rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
@@ -432,12 +442,36 @@ func (s *ReconcileService) ReadyForSale(ctx context.Context) error {
 		// 总开关关闭：停止一切新收款，但回调验款 / 原单核查 / 售后不走本闸（缺陷 14）。
 		return ErrSaleDisabled
 	}
-	// 授权契约与提交开关：收款能力不等于履约能力。上游只有拒绝桩时开售会把
+	// 判定顺序固定为：配置开关 → 授权/能力 → 熔断 → 运行条件。
+	// 任一层不满足即停售，后层不放宽前层；顺序本身是运维口径的一部分：
+	// 开关未开时不消耗下游 Redis / 数据库判定，也不让"心跳新鲜"掩盖未授权。
+	//
+	// 1) 显式开售开关：默认关闭。缺行 / 坏数据 / 读取失败同样停售（fail-closed），
+	//    不得把"读不到"当成"已开启"。关闭在下一次判定立即生效（每次读库，不缓存）。
+	if s.saleSwitch == nil {
+		return ErrSaleSwitchOff
+	}
+	if enabled, err := s.saleSwitch.SaleEnabled(); err != nil || !enabled {
+		return ErrSaleSwitchOff
+	}
+	// 2) 授权契约与提交开关：收款能力不等于履约能力。上游只有拒绝桩时开售会把
 	// "收款后无法充值"的风险留给买家；计划性暂停（提交开关关闭）同样默认停止新售。
-	// 这两条与总开关独立，先于队列 / 心跳判定，避免"心跳新鲜即开售"。
 	if s.authCap == nil || !s.authCap.AuthorizationContractReady() {
 		return ErrSaleAuthorizationUnavailable
 	}
+	// 3) 熔断：熔断开 / 状态不可用都拒绝新售。放在运行条件之前，避免 Worker 失活
+	// 与熔断同时存在时把资金风险掩盖成"未就绪"。
+	if s.breaker != nil {
+		switch err := s.breaker.Open(ctx); {
+		case errors.Is(err, ErrSaleBreakerOpen):
+			return ErrSaleBreakerOpen
+		case errors.Is(err, ErrSaleBreakerUnavailable):
+			return ErrSaleBreakerUnavailable
+		case err != nil:
+			return ErrSaleNotReady
+		}
+	}
+	// 4) 运行条件：提交开关、队列、共享限流、共享心跳。任一不满足即停售。
 	if !s.coordinator.SubmissionAllowed() {
 		return ErrSaleDisabled
 	}
@@ -457,18 +491,6 @@ func (s *ReconcileService) ReadyForSale(ctx context.Context) error {
 	}
 	if s.now().UTC().Sub(last) > heartbeatMaxAge {
 		return ErrSaleStale
-	}
-	// 熔断判定插在既有全部运行条件之后：既有判定一条不放宽。熔断开 / 状态不可用
-	// 都拒绝新售；回调验款、在途查询、对账与售后不走本闸。
-	if s.breaker != nil {
-		switch err := s.breaker.Open(ctx); {
-		case errors.Is(err, ErrSaleBreakerOpen):
-			return ErrSaleBreakerOpen
-		case errors.Is(err, ErrSaleBreakerUnavailable):
-			return ErrSaleBreakerUnavailable
-		case err != nil:
-			return ErrSaleNotReady
-		}
 	}
 	return nil
 }
@@ -663,4 +685,141 @@ func retryAfterDelay(err error) time.Duration {
 		return ra.RetryAfter()
 	}
 	return 0
+}
+
+// ===== 显式开售开关（段二）=====
+// 开售开关状态持久在 settings 的一条原子行内；键不进通用设置注册表，不能被通用后台
+// 设置 API 直写放行，只能经受权开售端点改写。行内只记开关、操作者、原因与时间，
+// 不含任何凭据、邮箱、卡密或上游自由文本。
+const (
+	saleSwitchSettingsKey = constants.SettingKeyGptRechargeSaleSwitch
+
+	// eventSaleSwitchChanged 开售开关变更的结构化日志事件名。
+	eventSaleSwitchChanged     = "gpt_recharge_sale_switch_changed"
+	alertSaleSwitchUnavailable = "sale_switch_unavailable"
+)
+
+// SaleSwitch 显式开售开关：默认关闭，缺行 / 坏数据 / 读取失败一律按关闭处理
+// （fail-closed），不得把"读不到"当成"已开启"。关闭立即生效：每次开售判定都读库，
+// 不做进程内缓存，避免多实例 / 重启后的状态漂移。
+type SaleSwitch struct {
+	store  gptcontract.BreakerSettingsStore
+	alerts gptcontract.AlertSink
+	now    func() time.Time
+}
+
+// NewSaleSwitch 构造开售开关；store 为空时一律按关闭处理（装配处必须显式传入）。
+func NewSaleSwitch(store gptcontract.BreakerSettingsStore, alerts gptcontract.AlertSink, now func() time.Time) *SaleSwitch {
+	if now == nil {
+		now = utcNow
+	}
+	return &SaleSwitch{store: store, alerts: alerts, now: now}
+}
+
+// SaleEnabled 判定开关是否开启。开关关闭、行缺失、行损坏、读取失败都返回 false；
+// 只有明确读到 enabled=true 才允许继续走后续闸门。
+func (s *SaleSwitch) SaleEnabled() (bool, error) {
+	view, err := s.State()
+	if err != nil {
+		return false, err
+	}
+	return view.Enabled, nil
+}
+
+// State 读取开关只读快照。缺行按"关闭"返回，不报错（等价于默认关闭）；
+// 读取失败与坏数据返回错误并告警，调用方据此停售。
+func (s *SaleSwitch) State() (gptcontract.SaleSwitchView, error) {
+	if s.store == nil {
+		return gptcontract.SaleSwitchView{}, errors.New("sale switch store missing")
+	}
+	current, err := s.store.GetByKey(saleSwitchSettingsKey)
+	if err != nil {
+		s.alert(alertSaleSwitchUnavailable, "sale switch read failed")
+		logger.Warnw("gpt_recharge_sale_switch_unavailable", "reason", "read_failed")
+		return gptcontract.SaleSwitchView{}, err
+	}
+	view, err := saleSwitchFromJSON(current)
+	if err != nil {
+		s.alert(alertSaleSwitchUnavailable, "sale switch state malformed")
+		logger.Warnw("gpt_recharge_sale_switch_unavailable", "reason", "malformed")
+		return gptcontract.SaleSwitchView{}, err
+	}
+	return view, nil
+}
+
+// Set 受权改写开关：写操作者、原因与时间留痕，成功变更后落结构化日志。
+// 写失败直接返回错误（操作者立即看到失败，不存在"以为开了其实没开"的静默态）。
+func (s *SaleSwitch) Set(adminID uint, enabled bool, reason string) (gptcontract.SaleSwitchView, error) {
+	if s.store == nil {
+		return gptcontract.SaleSwitchView{}, errors.New("sale switch store missing")
+	}
+	reason = strings.TrimSpace(reason)
+	if adminID == 0 || reason == "" {
+		return gptcontract.SaleSwitchView{}, errors.New("sale switch write requires operator and reason")
+	}
+	operator := fmt.Sprintf("admin:%d", adminID)
+	updatedAt := s.now().UTC().Format(time.RFC3339)
+	view := gptcontract.SaleSwitchView{
+		Enabled:   enabled,
+		Operator:  operator,
+		Reason:    reason,
+		UpdatedAt: updatedAt,
+	}
+	if _, err := s.store.Mutate(saleSwitchSettingsKey, func(_ jsonmap.JSON, _ bool) (jsonmap.JSON, error) {
+		return jsonmap.JSON{
+			"enabled":    view.Enabled,
+			"operator":   view.Operator,
+			"reason":     view.Reason,
+			"updated_at": view.UpdatedAt,
+		}, nil
+	}); err != nil {
+		s.alert(alertSaleSwitchUnavailable, "sale switch write failed")
+		logger.Warnw("gpt_recharge_sale_switch_write_failed", "enabled", enabled, "operator", operator)
+		return gptcontract.SaleSwitchView{}, err
+	}
+	// 结构化留痕：事件名 + 开关 + 操作者 + 时间 + 原因。原因由经办人填写，
+	// 属人工结论而非上游自由文本，长度由端点限制在 200 字内。
+	logger.Infow(eventSaleSwitchChanged,
+		"enabled", view.Enabled,
+		"operator", view.Operator,
+		"reason", view.Reason,
+		"at", view.UpdatedAt,
+	)
+	return view, nil
+}
+
+// saleSwitchFromJSON 解析开关行。缺行 / 空行为关闭；enabled 缺失或类型错、非对象
+// 都判为坏数据（由调用方停售），不得回退成默认开启或默认关闭的"猜"。
+func saleSwitchFromJSON(value jsonmap.JSON) (gptcontract.SaleSwitchView, error) {
+	if value == nil || len(value) == 0 {
+		return gptcontract.SaleSwitchView{Enabled: false}, nil
+	}
+	raw, present := value["enabled"]
+	if !present {
+		return gptcontract.SaleSwitchView{}, errors.New("sale switch enabled field missing")
+	}
+	enabled, ok := raw.(bool)
+	if !ok {
+		return gptcontract.SaleSwitchView{}, errors.New("sale switch enabled field malformed")
+	}
+	view := gptcontract.SaleSwitchView{Enabled: enabled}
+	if v, ok := value["operator"].(string); ok {
+		view.Operator = v
+	}
+	if v, ok := value["reason"].(string); ok {
+		view.Reason = v
+	}
+	if v, ok := value["updated_at"].(string); ok {
+		view.UpdatedAt = v
+	}
+	return view, nil
+}
+
+// alert 只在配置了告警出口时上报告警；告警失败不影响 fail-closed 判定。
+func (s *SaleSwitch) alert(kind, detail string) {
+	if s.alerts == nil {
+		return
+	}
+	// 开关不归属任何任务：task_id / attempt 用 0 表示全局告警。
+	s.alerts.AlertRecharge(kind, 0, 0, detail)
 }

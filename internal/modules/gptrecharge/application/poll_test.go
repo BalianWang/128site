@@ -773,6 +773,7 @@ func TestReviewReconcileReleasesExpiredQueued(t *testing.T) {
 	submitter := &fakeReconcileSubmitter{}
 	poller := &fakeReconcilePoller{}
 	svc := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+		SaleSwitch:  saleSwitchOpen{},
 		Store:       gptgormstore.New(db, testSubmitSecret),
 		Submitter:   submitter,
 		Poller:      poller,
@@ -1730,3 +1731,8 @@ func TestLingeringCiphertextErasedOnQuery(t *testing.T) {
 		}
 	})
 }
+
+// saleSwitchOpen 是开售开关替身：外部测试包里的开售授权同样必须显式声明。
+type saleSwitchOpen struct{}
+
+func (saleSwitchOpen) SaleEnabled() (bool, error) { return true, nil }

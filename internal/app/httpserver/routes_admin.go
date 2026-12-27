@@ -175,6 +175,7 @@ func registerAdminRoutes(
 	if gptRecharge.Admin != nil {
 		gpthttp.RegisterAdminRoutes(authorized, gptRecharge.Admin)
 		gpthttp.RegisterAdminBreakerRoutes(authorized, gptRecharge.Admin)
+		gpthttp.RegisterAdminSaleSwitchRoutes(authorized, gptRecharge.Admin)
 		gpthttp.RegisterAdminFinanceWriteRoutes(paymentProtected, gptRecharge.Admin)
 	}
 	if gptRecharge.Inventory != nil {

@@ -132,6 +132,7 @@ func wireSetup(t *testing.T) *wireFixture {
 	c.OrderService.SetRechargeCollectability(c.GptRechargeService)
 	coord := &freshSaleCoordinator{alive: time.Now().UTC()}
 	c.GptRechargeReconcile = gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          c.GptRechargeStore,
 		Coordinator:    coord,
 		Alerts:         noopAlert{},

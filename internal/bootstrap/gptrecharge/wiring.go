@@ -89,6 +89,8 @@ func Assemble(c *container.Container) error {
 	merchantClient, err := gptmerchant.NewClient(gptmerchant.Config{
 		BaseURL: cfg.MerchantBaseURL,
 		APIKey:  cfg.MerchantAPIKey,
+		// 契约版本为空时 AuthorizationContractReady() 为 false，开售闸门据此停售。
+		ContractVersion: cfg.MerchantContractVersion,
 	})
 	if err != nil {
 		return fmt.Errorf("%w: %v", errWiringMerchant, err)
@@ -104,6 +106,9 @@ func Assemble(c *container.Container) error {
 
 	// 熔断：状态持久在 settings 原子行，缺行首次初始化；统计 / 告警复用同一告警出口。
 	breaker := gptapplication.NewBreaker(c.SettingService, alerts, nil)
+	// 显式开售开关：状态持久在 settings 原子行，默认关闭；只能经受权端点改写，
+	// 缺行 / 坏数据 / 读失败一律停售（判定每次读库，关闭立即生效）。
+	saleSwitch := gptapplication.NewSaleSwitch(c.SettingService, alerts, nil)
 
 	access := gptapplication.NewService(gptapplication.Options{
 		Store:          store,
@@ -168,6 +173,7 @@ func Assemble(c *container.Container) error {
 		// 与提交开关（coordinator.SubmissionAllowed）独立，任一不满足都停新售（缺陷 02）。
 		AuthCapability: merchantClient,
 		Breaker:        breaker,
+		SaleSwitch:     saleSwitch,
 	})
 
 	refund := orderrefund.NewRechargeRefundService(orderrefund.RechargeRefundOptions{
@@ -206,6 +212,7 @@ func Assemble(c *container.Container) error {
 	c.GptRechargeReconcile = reconcile
 	c.GptRechargeRefund = refund
 	c.GptRechargeBreaker = breaker
+	c.GptRechargeSaleSwitch = saleSwitch
 
 	return nil
 }
@@ -344,6 +351,7 @@ func New(c *container.Container) Handlers {
 			c.GptRechargePoll,
 			c.GptRechargeSession,
 			c.GptRechargeBreaker,
+			c.GptRechargeSaleSwitch,
 		)
 	}
 	inventory := newRechargeInventory(c.ProductRepo, c.ProductSKURepo, c.CardSecretRepo)

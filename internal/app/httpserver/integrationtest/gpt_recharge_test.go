@@ -733,6 +733,7 @@ func TestRechargeCheckoutThroughRealContainer(t *testing.T) {
 	// 开售闸门用真实补偿服务 + 新鲜心跳协调器替身。
 	coord := &freshSaleCoordinator{alive: time.Now().UTC()}
 	c.GptRechargeReconcile = gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          c.GptRechargeStore,
 		Coordinator:    coord,
 		Alerts:         noopAlert{},
@@ -899,6 +900,7 @@ func TestRechargeExpiredOrderSweptByReconcile(t *testing.T) {
 	// Assemble 装配的真实订单关单端口（不在测试里另造适配器，避免绕过接线）。
 	alerts := &recordingAlert{}
 	c.GptRechargeReconcile = gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          c.GptRechargeStore,
 		Coordinator:    coord,
 		Alerts:         alerts,
@@ -1092,6 +1094,12 @@ func TestRechargeRealAssemblyBlocksSaleWithoutAuthorizationContract(t *testing.T
 	require.NoError(t, gptrechargebootstrap.Assemble(c))
 	require.NotNil(t, c.GptRechargeReconcile)
 
+	// 先受权打开开售开关：本用例验证的是"开关已开、契约未交付仍必须停售"，
+	// 不能靠开关关闭把契约闸门的断言掩盖掉。
+	require.NotNil(t, c.GptRechargeSaleSwitch)
+	_, err = c.GptRechargeSaleSwitch.Set(1, true, "authorization-contract gate test")
+	require.NoError(t, err)
+
 	// 真实装配的闸门：不依赖心跳 / 队列就绪，直接以"授权契约缺失"停售。
 	err = c.GptRechargeReconcile.ReadyForSale(context.Background())
 	require.ErrorIs(t, err, gptapplication.ErrSaleAuthorizationUnavailable,
@@ -1235,6 +1243,7 @@ func TestRechargePayThroughRealContainerUsesSingleAttempt(t *testing.T) {
 	c.OrderService.SetRechargeCollectability(c.GptRechargeService)
 	coord := &freshSaleCoordinator{alive: time.Now().UTC()}
 	c.GptRechargeReconcile = gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          c.GptRechargeStore,
 		Coordinator:    coord,
 		Alerts:         noopAlert{},
@@ -1465,6 +1474,7 @@ func TestRechargeRecheckUsesChannelGatewayConfig(t *testing.T) {
 	})
 	c.OrderService.SetRechargeCollectability(c.GptRechargeService)
 	c.GptRechargeReconcile = gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          c.GptRechargeStore,
 		Coordinator:    &freshSaleCoordinator{alive: time.Now().UTC()},
 		Alerts:         noopAlert{},

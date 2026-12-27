@@ -330,6 +330,7 @@ func newReconcileService(db *gorm.DB, coord *fakeRechargeCoordinator, merchant *
 		resolver = versions[0]
 	}
 	return gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          store,
 		Submitter:      submitter,
 		Poller:         poller,
@@ -787,6 +788,7 @@ func TestRechargeRecoveryJobs(t *testing.T) {
 		coord := &fakeRechargeCoordinator{queueEnabled: true, limiterAvailable: true, aliveAt: now}
 		store := &failingStore{Store: gptgormstore.New(db, testRechargeSecret), err: errors.New("db down")}
 		svc := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+			SaleSwitch:  saleSwitchOpen{},
 			Store:       store,
 			Submitter:   &fakeRechargeSubmitter{},
 			Poller:      &fakeRechargePoller{},

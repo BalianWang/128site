@@ -495,10 +495,13 @@ const (
 	// SettingKeyGptRechargeSubmitBreaker 熔断状态键：只能经受权恢复端点写入，
 	// 通用设置接口不得直写。
 	SettingKeyGptRechargeSubmitBreaker = "gpt_recharge_submit_breaker"
-	SettingFieldSiteCurrency           = "currency"
-	SettingFieldStorefrontTemplate     = "storefront_template"
-	SettingFieldPaymentExpireMinutes   = "payment_expire_minutes"
-	SettingFieldSiteDefaultTheme       = "default_theme"
+	// SettingKeyGptRechargeSaleSwitch 显式开售开关键：默认关闭，只能经受权开售端点
+	// 写入（带操作者 / 原因 / 时间留痕），通用设置接口不得直写。
+	SettingKeyGptRechargeSaleSwitch  = "gpt_recharge_sale_switch"
+	SettingFieldSiteCurrency         = "currency"
+	SettingFieldStorefrontTemplate   = "storefront_template"
+	SettingFieldPaymentExpireMinutes = "payment_expire_minutes"
+	SettingFieldSiteDefaultTheme     = "default_theme"
 
 	SettingKeyNavConfig = "nav_config"
 

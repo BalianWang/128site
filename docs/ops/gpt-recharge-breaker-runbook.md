@@ -58,7 +58,7 @@
 - `ErrSaleBreakerOpen`（熔断已点亮）：上游/限流连续失败已达阈值，等待人工核实恢复。
 - `ErrSaleBreakerUnavailable`（状态不可用）：settings 读取错误、JSON 损坏、字段类型非法，**或最近一次熔断写入结果不确定**（写是否落地未证实）。**损坏态 / 不确定态一律按已熔断拒绝**，不得当作「未熔断」放行，也不得把「旧行还能读」当成恢复依据。
 
-排查时先看后台只读状态（见 §5）与告警 kind，再核对最近 `submit_definite_failure` / `submit_unknown` 事件的 `code` / `signal` 字段。
+排查时先看后台只读状态（见 §5.1）与告警 kind，再核对最近 `submit_definite_failure` / `submit_unknown` 事件的 `code` / `signal` 字段。
 
 - 受理成功路径的计数清零（`ClearAllStreaks`）若写失败，只记 `breaker_unavailable` 告警，不回滚已落库的受理事实；该路径的 durable 停售判定仍由 Open 闸与健康门承担，不靠单次清零写成功与否放行。
 
@@ -105,11 +105,70 @@
 - `submit_definite_failure`：明确失败，按既有三证据规则（明确失败 + 未消耗证明 + 订单结束）才释放卡。
 - 熔断期间这些在途单保持原状态与原卡预占，不因熔断而变更库存或退款。
 
-## 4. 受权恢复（唯一解闸入口）
+## 4. 受权开售（显式开售开关）
+
+开售开关是**唯一**的运营侧开售授权：默认关闭，关闭态下目录为空、下单与发起支付均被拒绝。它与上游能力（授权契约）、熔断、运行条件相互独立，**全部满足才放行**——开关不是「一键绕过」，也无法替代其余闸门。
+
+### 4.1 在判定顺序中的位置
+
+`ReadyForSale`（目录 / 下单 / 发起支付三入口共用）按固定顺序判定，任一不满足即停售，后层不放宽前层：
+
+| 序号 | 闸门 | 不满足时 | 说明 |
+|---|---|---|---|
+| 1 | `gpt_recharge.enabled` 总开关 | `recharge sale disabled` | 部署配置，关闭时装配仍保留存量售后能力 |
+| 2 | **显式开售开关**（settings 行） | `recharge sale switch off` | 默认关闭；缺行 / 坏数据 / 读取失败同样停售 |
+| 3 | 授权契约能力（`merchant_contract_version` 非空） | `recharge sale blocked: authorization contract unavailable` | 供应商侧事实：契约未声明即视为未提供 |
+| 4 | 熔断（`open` / 状态不可用 / 写入不确定） | `recharge breaker open` / `recharge breaker unavailable` | 见 §2 |
+| 5 | 运行条件：提交开关、队列、共享限流、共享心跳 | `recharge sale disabled` / `recharge worker not ready` / `recharge worker heartbeat stale` | 队列与 Redis 就绪 |
+
+开关关闭时不触达下游目录 / 订单 / 支付服务，也不消耗 Redis 判定；停售不影响回调验款、原单核查、退款与售后。
+
+### 4.2 端点与权限
+
+| 方法 | 路径 | 允许角色 | 说明 |
+|---|---|---|---|
+| GET | `/admin/gpt-recharge/sale-switch` | `support` / `integration` / `finance` | 只读：`enabled` / `operator` / `reason` / `updated_at` |
+| POST | `/admin/gpt-recharge/sale-switch` | `integration`（仅此角色） | 开启或关闭；`enabled` 必填，`reason` trim 后非空且 ≤ 200 字 |
+
+- 审计先于写入：写审计 `Action = gpt_recharge.sale_switch`、`Object = gpt_recharge/sale_switch`，Detail 记 `enabled` 与 `reason`；**审计失败或无审计出口一律 fail-closed，开关不变更**。
+- 写入成功由应用层落结构化日志 `gpt_recharge_sale_switch_changed`，字段固定为 `enabled` / `operator`（`admin:<id>`）/ `reason` / `at`（RFC3339）；开启与关闭各留一条。
+- settings 键 `gpt_recharge_sale_switch` 属专用键：通用 `PUT /admin/settings` 直写会被拒绝并提示走本端点。
+
+### 4.3 开启前置条件（复核清单）
+
+开启前必须逐项确认，缺一不可：
+
+1. `gpt_recharge.enabled=true`、`gpt_recharge.submit_allowed=true`；
+2. `gpt_recharge.merchant_contract_version` 已填且与供应商给出的契约版本一致；上游 base URL / API key 就位；
+3. 熔断状态可读且未点亮（`GET /admin/gpt-recharge/breaker` 返回 `open=false`）；若因新库播种为 `open=true`，先按 §5 受权恢复一次；
+4. Worker 在跑：队列启用、限流可达、心跳新鲜（3 个周期内）；
+5. 目录四档套餐与卡密库存已就绪（无库存时目录仍可读但下单会被库存规则拒绝）；
+6. 退款路径可用：易支付无退款 API，退款只能由网关后台人工原路退，需确认当班可执行。
+
+### 4.4 关闭（立即生效）
+
+- 同一端点 `{"enabled": false, "reason": "..."}`；判定每次读库、不做进程内缓存，**下一次判定即停售**，无需重启或等待。
+- 关闭只拦新收款：已付款订单的验款、建单、查询、补交、退款与售后继续按原规则推进。
+
+### 4.5 fail-closed 口径（不得放宽）
+
+- 行缺失 = 关闭；
+- `enabled` 字段缺失或类型非法、行不是对象 = 坏数据 → 停售并告警 `sale_switch_unavailable`；
+- 读取错误 = 停售并告警；
+- **不得**用「新实例读到某行」「重启后状态看起来正常」作为放行依据；开关与熔断写入不确定态的核对口径一致（见 §2.4）。
+
+### 4.6 明确禁止的开售方式
+
+- 不允许直接改数据库 settings 行绕过端点（无审计、无原因，视为事故）；
+- 不允许把开售开关当作熔断恢复、授权缺失或运行条件未就绪的替代；
+- 不允许在契约版本未声明的情况下开售（等同于「收款后无法充值」）；
+- 不允许用通用设置接口写开关键。
+
+## 5. 受权恢复（唯一解闸入口）
 
 - **新环境上线前置**：新库播种即为停售态，上线前必须由 `integration` 角色执行一次 `POST /admin/gpt-recharge/breaker/recover` 并填写留档原因；未恢复前，即使授权、队列、限流、心跳等其余开售条件全部就绪，熔断闸仍拒绝新售。存量库的停售 / 放行状态由迁移保留，不随部署自动改变。
 
-### 4.1 端点与权限
+### 5.1 端点与权限
 
 | 方法 | 路径 | 允许角色 | 说明 |
 |---|---|---|---|
@@ -120,16 +179,16 @@
 - 审计先于恢复落库：写审计 `Action = gpt_recharge.breaker_recover`、`Object = gpt_recharge/breaker`，Detail 记 `reason`，记录经办 adminID 与时间；**审计失败则 fail-closed，恢复不执行**。
 - 恢复在同一 `Mutate` 内原子完成：`open=false`、全部计数清零、追加 `recovered_at` / `recovered_by` / `recover_reason`，返回恢复后只读视图。
 
-### 4.2 恢复前置条件（复核清单）
+### 5.2 恢复前置条件（复核清单）
 
 解除熔断前必须逐项确认，缺一不可：
 
 1. 上游故障确实消除：近期新建单上游返回正常，无连续 40022 / 40012 / 5xx / 42902；
 2. 受托授权能力就绪：上游提供限于本次交易的受托授权，授权契约判定为 ready；
 3. 实际履约链路可走通：队列、限流、心跳、库存就绪，在途单有明确处置去向；
-4. 既有销售条件仍独立满足：`gpt_recharge.enabled`、授权、队列、限流、心跳任一不满足，即使恢复熔断也不会开售。
+4. 既有销售条件仍独立满足：`gpt_recharge.enabled`、**开售开关（见 §4）**、授权、队列、限流、心跳任一不满足，即使恢复熔断也不会开售。
 
-### 4.3 三入口复核清单
+### 5.3 三入口复核清单
 
 恢复操作完成后，逐项确认三个新售入口的真实行为（由 T21 验收矩阵在真实 PG + Redis 环境留证）：
 
@@ -137,13 +196,13 @@
 - **下单**：熔断未解除 / 状态不可用时拒绝创建订单，不预占卡、不创建支付记录、不签发链接；
 - **支付**：熔断未解除时支付入口 409 拒绝，不触达支付服务。
 
-## 5. 明文红线
+## 6. 明文红线
 
 - 熔断状态、日志、结构化事件、后台响应、告警 detail 里**不得**出现 token / session 原文、完整邮箱、卡密、上游自由文本。
 - `upstream_5xx` 只记类别与计数，不记录响应体。
 - `recover_reason` 为人工填写，也不得粘贴凭据原文。
 
-## 6. 明确禁止的放行方式（无自动自愈）
+## 7. 明确禁止的放行方式（无自动自愈）
 
 以下任何一种都**不构成**解除熔断的依据，也不允许被系统自动执行：
 
@@ -155,7 +214,7 @@
 - 不允许绕过受权恢复直接改 settings 配置放行；
 - 不允许在授权能力、队列、限流、心跳未确认就绪时，仅凭解除熔断即开售。
 
-## 7. T21 证据位置（占位）
+## 8. T21 证据位置（占位）
 
 > Task 21 生产验收矩阵（真实 PostgreSQL + Redis，12 项）落地后回填本节证据位置。
 

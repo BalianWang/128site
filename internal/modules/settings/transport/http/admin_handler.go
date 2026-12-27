@@ -74,6 +74,7 @@ var dedicatedSettingEndpoints = map[string]string{
 	constants.SettingKeyTelegramBotConfig:        "/admin/settings/telegram-bot",
 	constants.SettingKeyNotificationCenterConfig: "/admin/settings/notification-center",
 	constants.SettingKeyGptRechargeSubmitBreaker: "/admin/gpt-recharge/breaker/recover",
+	constants.SettingKeyGptRechargeSaleSwitch:    "/admin/gpt-recharge/sale-switch",
 }
 
 // Update 更新设置。

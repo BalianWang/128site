@@ -14,6 +14,7 @@ import (
 
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/crypto"
+	"github.com/dujiao-next/internal/logger"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
@@ -23,6 +24,8 @@ import (
 
 	"github.com/glebarez/sqlite"
 	"github.com/shopspring/decimal"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"gorm.io/gorm"
 )
 
@@ -76,6 +79,7 @@ func (f fakeAuthCapability) AuthorizationContractReady() bool { return f.ready }
 // 授权契约按已就绪处理，契约缺失本身由 TestSaleGateRequiresAuthorizationContract 单独覆盖。
 func newGateService(coord gptcontract.RechargeCoordinator) *ReconcileService {
 	return NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          gptgormstore.New(nil, "test-reconcile-secret"),
 		Coordinator:    coord,
 		AuthCapability: fakeAuthCapability{ready: true},
@@ -95,6 +99,7 @@ func TestSaleGateRequiresAuthorizationContract(t *testing.T) {
 	}
 	build := func(coord gptcontract.RechargeCoordinator, cap gptcontract.AuthCapability) *ReconcileService {
 		return NewReconcileService(ReconcileOptions{
+			SaleSwitch:     saleSwitchOpen{},
 			Store:          gptgormstore.New(nil, "test-reconcile-secret"),
 			Coordinator:    coord,
 			AuthCapability: cap,
@@ -365,6 +370,7 @@ func TestReconcileCancelsExpiredPendingParents(t *testing.T) {
 	alerts := &fakeExpiredAlerts{}
 	coord := &fakeExpiredCoordinator{}
 	svc := NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          store,
 		Coordinator:    coord,
 		Alerts:         alerts,
@@ -421,6 +427,7 @@ func TestExpiredPendingOrderErasesSession(t *testing.T) {
 	alerts := &fakeExpiredAlerts{}
 	coord := &fakeExpiredCoordinator{}
 	svc := NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          store,
 		Coordinator:    coord,
 		Alerts:         alerts,
@@ -488,6 +495,7 @@ func TestReconcileExpiredCancelFailureDoesNotAbortRound(t *testing.T) {
 	alerts := &fakeExpiredAlerts{}
 	coord := &fakeExpiredCoordinator{}
 	svc := NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          store,
 		Coordinator:    coord,
 		Alerts:         alerts,
@@ -521,6 +529,7 @@ func TestReconcileSkipsExpiredStepWhenPortMissing(t *testing.T) {
 
 	coord := &fakeExpiredCoordinator{}
 	svc := NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          store,
 		Coordinator:    coord,
 		AuthCapability: fakeExpiredAuthCapability{ready: true},
@@ -552,6 +561,7 @@ func TestReconcileExpiredSweepSurvivesFullPageOfNotYetDue(t *testing.T) {
 	alerts := &fakeExpiredAlerts{}
 	coord := &fakeExpiredCoordinator{}
 	svc := NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          store,
 		Coordinator:    coord,
 		Alerts:         alerts,
@@ -693,6 +703,7 @@ func TestReconcileErasesExpiredSessions(t *testing.T) {
 	alerts := &fakeExpiredAlerts{}
 	coord := &fakeExpiredCoordinator{}
 	svc := NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          wrapped,
 		Coordinator:    coord,
 		Alerts:         alerts,
@@ -792,6 +803,7 @@ func TestReconcileSkipsErasedSessions(t *testing.T) {
 	wrapped := &sessionSweepStore{Store: store}
 	coord := &fakeExpiredCoordinator{}
 	svc := NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          wrapped,
 		Coordinator:    coord,
 		AuthCapability: fakeExpiredAuthCapability{ready: true},
@@ -880,6 +892,7 @@ func TestReconcileResendsSessionBoundQueuedTask(t *testing.T) {
 
 	coord := &recordingSubmitCoordinator{}
 	svc := NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          store,
 		Coordinator:    coord,
 		Alerts:         &fakeExpiredAlerts{},
@@ -981,6 +994,7 @@ func TestExpiredSubmittingNeverReplays(t *testing.T) {
 		Secret:   "expired-scope-secret",
 	})
 	svc := NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          store,
 		Submitter:      submit,
 		Coordinator:    coord,
@@ -1127,6 +1141,7 @@ func TestExpiredSubmittingErasesViaSessionPort(t *testing.T) {
 		Secret:   "expired-scope-secret",
 	})
 	svc := NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          store,
 		Submitter:      submit,
 		Coordinator:    coord,
@@ -1234,6 +1249,7 @@ func TestOverdueAwaitingAuthUsesPaidAtNotUpdatedAt(t *testing.T) {
 	alerts := &fakeExpiredAlerts{}
 	coord := &fakeExpiredCoordinator{}
 	svc := NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          store,
 		Coordinator:    coord,
 		Alerts:         alerts,
@@ -1281,6 +1297,7 @@ func TestFreshAwaitingAuthNotOverdue(t *testing.T) {
 
 	alerts := &fakeExpiredAlerts{}
 	svc := NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          store,
 		Coordinator:    &fakeExpiredCoordinator{},
 		Alerts:         alerts,
@@ -1309,6 +1326,7 @@ func TestOverdueDoesNotChangeTaskState(t *testing.T) {
 
 	alerts := &fakeExpiredAlerts{}
 	svc := NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          store,
 		Coordinator:    &fakeExpiredCoordinator{},
 		Alerts:         alerts,
@@ -1748,6 +1766,7 @@ func TestReadyForSaleReflectsRuntimeConditions(t *testing.T) {
 
 	build := func(breaker gptcontract.BreakerGate) *ReconcileService {
 		return NewReconcileService(ReconcileOptions{
+			SaleSwitch:     saleSwitchOpen{},
 			Store:          gptgormstore.New(nil, "test-reconcile-secret"),
 			Coordinator:    freshCoord(),
 			AuthCapability: fakeAuthCapability{ready: true},
@@ -2026,6 +2045,7 @@ func TestBreakerWriteUncertainStopsSale(t *testing.T) {
 
 	// 健康门同步降级：ReadyForSale 复用同一 Open 闸，不确定期间不可放行。
 	svc := NewReconcileService(ReconcileOptions{
+		SaleSwitch:     saleSwitchOpen{},
 		Store:          gptgormstore.New(nil, "test-reconcile-secret"),
 		Coordinator:    &fakeGateCoordinator{queueEnabled: true, limiterAvailable: true, heartbeat: &sharedGateHeartbeat{at: time.Now().UTC()}},
 		AuthCapability: fakeAuthCapability{ready: true},
@@ -2139,5 +2159,315 @@ func TestBreakerUncertainRestartReadsPersistedRow(t *testing.T) {
 	row := store.row
 	if row["open"].(bool) {
 		t.Fatal("持久行未被不确定写失败改动，open 仍为 false")
+	}
+}
+
+// ===== 显式开售开关（段二）=====
+// 开售开关的判定、留痕与 fail-closed 口径；替身在此与闸门测试同包。
+
+// saleSwitchOpen / saleSwitchOff / saleSwitchFail 是开售开关替身：
+// 开售授权必须由测试显式声明，缺省不放行。
+type saleSwitchOpen struct{}
+
+func (saleSwitchOpen) SaleEnabled() (bool, error) { return true, nil }
+
+type saleSwitchOff struct{}
+
+func (saleSwitchOff) SaleEnabled() (bool, error) { return false, nil }
+
+type saleSwitchFail struct{ err error }
+
+func (f saleSwitchFail) SaleEnabled() (bool, error) { return false, f.err }
+
+// breakerGateStub 熔断闸门替身：返回固定错误（nil 表示未熔断）。
+type breakerGateStub struct{ err error }
+
+func (b breakerGateStub) Open(context.Context) error { return b.err }
+
+// saleSwitchStore 开售开关行内存替身：可注入读 / 写失败。
+type saleSwitchStore struct {
+	mu        sync.Mutex
+	row       jsonmap.JSON
+	found     bool
+	readErr   error
+	mutateErr error
+}
+
+func (s *saleSwitchStore) GetByKey(string) (jsonmap.JSON, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readErr != nil {
+		return nil, s.readErr
+	}
+	if !s.found {
+		return nil, nil
+	}
+	return s.row, nil
+}
+
+func (s *saleSwitchStore) Mutate(_ string, fn func(jsonmap.JSON, bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mutateErr != nil {
+		return nil, s.mutateErr
+	}
+	next, err := fn(s.row, s.found)
+	if err != nil {
+		return nil, err
+	}
+	s.row, s.found = next, true
+	return next, nil
+}
+
+// TestSaleSwitchDefaultsOffWhenRowMissing 缺行＝默认关闭：不报错也不放行。
+func TestSaleSwitchDefaultsOffWhenRowMissing(t *testing.T) {
+	gate := NewSaleSwitch(&saleSwitchStore{}, nil, nil)
+	view, err := gate.State()
+	if err != nil {
+		t.Fatalf("missing row must not error: %v", err)
+	}
+	if view.Enabled {
+		t.Fatal("missing row must read as disabled")
+	}
+	enabled, err := gate.SaleEnabled()
+	if err != nil || enabled {
+		t.Fatalf("SaleEnabled()=%v, err=%v; want false, nil", enabled, err)
+	}
+}
+
+// TestSaleSwitchFailClosedOnBadDataAndReadError 坏数据 / 读取失败都必须报错停售。
+func TestSaleSwitchFailClosedOnBadDataAndReadError(t *testing.T) {
+	t.Run("malformed_enabled", func(t *testing.T) {
+		gate := NewSaleSwitch(&saleSwitchStore{row: jsonmap.JSON{"enabled": "true"}, found: true}, nil, nil)
+		if enabled, err := gate.SaleEnabled(); err == nil || enabled {
+			t.Fatalf("malformed row must fail closed, got enabled=%v err=%v", enabled, err)
+		}
+	})
+	t.Run("enabled_missing", func(t *testing.T) {
+		gate := NewSaleSwitch(&saleSwitchStore{row: jsonmap.JSON{"operator": "admin:1"}, found: true}, nil, nil)
+		if enabled, err := gate.SaleEnabled(); err == nil || enabled {
+			t.Fatalf("row without enabled must fail closed, got enabled=%v err=%v", enabled, err)
+		}
+	})
+	t.Run("read_error", func(t *testing.T) {
+		gate := NewSaleSwitch(&saleSwitchStore{readErr: errors.New("db down")}, nil, nil)
+		if enabled, err := gate.SaleEnabled(); err == nil || enabled {
+			t.Fatalf("read error must fail closed, got enabled=%v err=%v", enabled, err)
+		}
+	})
+	t.Run("missing_store", func(t *testing.T) {
+		if enabled, err := NewSaleSwitch(nil, nil, nil).SaleEnabled(); err == nil || enabled {
+			t.Fatalf("nil store must fail closed, got enabled=%v err=%v", enabled, err)
+		}
+	})
+}
+
+// TestSaleSwitchSetRecordsOperatorReasonAndToggles 开关写入带操作者 / 原因 / 时间留痕，
+// 且开启与关闭都立即反映在读取上。
+func TestSaleSwitchSetRecordsOperatorReasonAndToggles(t *testing.T) {
+	// 结构化留痕：事件名 + 开关 + 操作者 + 时间 + 原因，一条变更一条日志。
+	core, logs := observer.New(zap.DebugLevel)
+	originalLogger := logger.L
+	logger.L = zap.New(core)
+	t.Cleanup(func() { logger.L = originalLogger })
+
+	store := &saleSwitchStore{}
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	gate := NewSaleSwitch(store, nil, func() time.Time { return now })
+
+	view, err := gate.Set(42, true, "  真付联调  ")
+	if err != nil {
+		t.Fatalf("set sale switch: %v", err)
+	}
+	if !view.Enabled || view.Operator != "admin:42" || view.Reason != "真付联调" ||
+		view.UpdatedAt != "2026-12-27T10:00:00Z" {
+		t.Fatalf("unexpected view: %+v", view)
+	}
+	row := store.row
+	if row["enabled"] != true || row["operator"] != "admin:42" || row["reason"] != "真付联调" {
+		t.Fatalf("row must persist audit fields: %#v", row)
+	}
+	if enabled, err := gate.SaleEnabled(); err != nil || !enabled {
+		t.Fatalf("SaleEnabled()=%v err=%v; want true", enabled, err)
+	}
+
+	entries := logs.FilterMessage(eventSaleSwitchChanged).All()
+	if len(entries) != 1 {
+		t.Fatalf("open must emit exactly one audit log, got %d", len(entries))
+	}
+	fields := entries[0].ContextMap()
+	if fields["enabled"] != true || fields["operator"] != "admin:42" ||
+		fields["reason"] != "真付联调" || fields["at"] != "2026-12-27T10:00:00Z" {
+		t.Fatalf("audit log fields incomplete: %#v", fields)
+	}
+
+	// 关闭立即生效：下一次读取即为关闭。
+	if _, err := gate.Set(42, false, "联调结束停售"); err != nil {
+		t.Fatalf("disable sale switch: %v", err)
+	}
+	if enabled, err := gate.SaleEnabled(); err != nil || enabled {
+		t.Fatalf("SaleEnabled()=%v err=%v; want false", enabled, err)
+	}
+	if got := logs.FilterMessage(eventSaleSwitchChanged).Len(); got != 2 {
+		t.Fatalf("disable must also emit an audit log, total=%d", got)
+	}
+}
+
+// TestSaleSwitchSetRequiresOperatorAndReason 无操作者 / 无原因的写入一律拒绝，且不落库。
+func TestSaleSwitchSetRequiresOperatorAndReason(t *testing.T) {
+	store := &saleSwitchStore{}
+	gate := NewSaleSwitch(store, nil, nil)
+	if _, err := gate.Set(0, true, "开售"); err == nil {
+		t.Fatal("missing operator must be rejected")
+	}
+	if _, err := gate.Set(7, true, "   "); err == nil {
+		t.Fatal("missing reason must be rejected")
+	}
+	if store.found {
+		t.Fatal("rejected writes must not persist")
+	}
+}
+
+// TestSaleSwitchWriteFailureIsReported 写失败必须上报，不产生"以为开了"的静默态。
+func TestSaleSwitchWriteFailureIsReported(t *testing.T) {
+	store := &saleSwitchStore{mutateErr: errors.New("db down")}
+	gate := NewSaleSwitch(store, nil, nil)
+	if _, err := gate.Set(7, true, "开售"); err == nil {
+		t.Fatal("write failure must be reported")
+	}
+	if enabled, err := gate.SaleEnabled(); err != nil || enabled {
+		t.Fatalf("SaleEnabled()=%v err=%v; want false after failed write", enabled, err)
+	}
+}
+
+// saleGateService 构造只关心开售判定的闸门服务。
+func saleGateService(coord gptcontract.RechargeCoordinator, switchGate gptcontract.SaleSwitchGate,
+	cap gptcontract.AuthCapability, breaker gptcontract.BreakerGate) *ReconcileService {
+	return NewReconcileService(ReconcileOptions{
+		Store:          gptgormstore.New(nil, "test-reconcile-secret"),
+		Coordinator:    coord,
+		AuthCapability: cap,
+		Breaker:        breaker,
+		SaleSwitch:     switchGate,
+	})
+}
+
+// freshSaleCoordinator 返回队列启用、限流可达、心跳新鲜的协调器替身。
+func freshSaleCoordinator() *fakeGateCoordinator {
+	return &fakeGateCoordinator{
+		queueEnabled:     true,
+		limiterAvailable: true,
+		heartbeat:        &sharedGateHeartbeat{at: time.Now().UTC()},
+	}
+}
+
+// TestSaleGateRequiresExplicitSaleSwitch 三入口共用的开售闸门：开关未开启（关闭 / 缺失 /
+// 未装配 / 读取失败）时一律停售，即使授权、熔断与运行条件全部满足。
+func TestSaleGateRequiresExplicitSaleSwitch(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name   string
+		gate   gptcontract.SaleSwitchGate
+		expect string
+	}{
+		{name: "switch_off", gate: saleSwitchOff{}, expect: "switch off"},
+		{name: "switch_missing", gate: nil, expect: "switch not wired"},
+		{name: "switch_unreadable", gate: saleSwitchFail{err: errors.New("db down")}, expect: "switch read failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := saleGateService(freshSaleCoordinator(), tc.gate,
+				fakeAuthCapability{ready: true}, breakerGateStub{}).ReadyForSale(ctx)
+			if !errors.Is(err, ErrSaleSwitchOff) {
+				t.Fatalf("%s: err=%v, want ErrSaleSwitchOff", tc.expect, err)
+			}
+		})
+	}
+}
+
+// TestSaleGateOrderIsSwitchCapabilityBreakerRuntime 判定顺序固定：
+// 开关未开时即使授权缺失、运行条件不满足也只报开关错误；开关开启后授权先于熔断与运行条件。
+func TestSaleGateOrderIsSwitchCapabilityBreakerRuntime(t *testing.T) {
+	ctx := context.Background()
+
+	// 开关关闭 + 授权缺失 + 队列停用：只报开关。
+	coord := freshSaleCoordinator()
+	coord.queueEnabled = false
+	if err := saleGateService(coord, saleSwitchOff{}, nil, breakerGateStub{}).ReadyForSale(ctx); !errors.Is(err, ErrSaleSwitchOff) {
+		t.Fatalf("err=%v, want ErrSaleSwitchOff (switch first)", err)
+	}
+
+	// 开关开启 + 授权缺失 + 熔断打开 + 队列停用：授权缺失优先于熔断与运行条件。
+	if err := saleGateService(coord, saleSwitchOpen{}, nil, breakerGateStub{err: ErrSaleBreakerOpen}).ReadyForSale(ctx); !errors.Is(err, ErrSaleAuthorizationUnavailable) {
+		t.Fatalf("err=%v, want ErrSaleAuthorizationUnavailable (capability before breaker)", err)
+	}
+
+	// 开关开启 + 授权就绪 + 熔断打开 + 队列停用：熔断优先于运行条件。
+	if err := saleGateService(coord, saleSwitchOpen{}, fakeAuthCapability{ready: true}, breakerGateStub{err: ErrSaleBreakerOpen}).ReadyForSale(ctx); !errors.Is(err, ErrSaleBreakerOpen) {
+		t.Fatalf("err=%v, want ErrSaleBreakerOpen (breaker before runtime)", err)
+	}
+
+	// 开关开启 + 授权就绪 + 熔断未开 + 队列停用：落到运行条件。
+	if err := saleGateService(coord, saleSwitchOpen{}, fakeAuthCapability{ready: true}, breakerGateStub{}).ReadyForSale(ctx); !errors.Is(err, ErrSaleDisabled) {
+		t.Fatalf("err=%v, want ErrSaleDisabled (runtime)", err)
+	}
+}
+
+// TestSaleGateAllowsSaleOnlyWhenEveryGatePasses 全部条件满足才放行。
+func TestSaleGateAllowsSaleOnlyWhenEveryGatePasses(t *testing.T) {
+	err := saleGateService(freshSaleCoordinator(), saleSwitchOpen{},
+		fakeAuthCapability{ready: true}, breakerGateStub{}).ReadyForSale(context.Background())
+	if err != nil {
+		t.Fatalf("must allow sale when every gate passes: %v", err)
+	}
+}
+
+// TestSaleGateSwitchOnStillBlocksOnBreakerHeartbeatAndRedis 开关开启后，熔断打开 /
+// 心跳过期 / Redis（共享限流）不可用各自仍必须停售。
+func TestSaleGateSwitchOnStillBlocksOnBreakerHeartbeatAndRedis(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("breaker_open", func(t *testing.T) {
+		err := saleGateService(freshSaleCoordinator(), saleSwitchOpen{},
+			fakeAuthCapability{ready: true}, breakerGateStub{err: ErrSaleBreakerOpen}).ReadyForSale(ctx)
+		if !errors.Is(err, ErrSaleBreakerOpen) {
+			t.Fatalf("err=%v, want ErrSaleBreakerOpen", err)
+		}
+	})
+
+	t.Run("breaker_unavailable", func(t *testing.T) {
+		err := saleGateService(freshSaleCoordinator(), saleSwitchOpen{},
+			fakeAuthCapability{ready: true}, breakerGateStub{err: ErrSaleBreakerUnavailable}).ReadyForSale(ctx)
+		if !errors.Is(err, ErrSaleBreakerUnavailable) {
+			t.Fatalf("err=%v, want ErrSaleBreakerUnavailable", err)
+		}
+	})
+
+	t.Run("heartbeat_stale", func(t *testing.T) {
+		coord := freshSaleCoordinator()
+		coord.heartbeat = &sharedGateHeartbeat{at: time.Now().UTC().Add(-4 * time.Minute)}
+		err := saleGateService(coord, saleSwitchOpen{}, fakeAuthCapability{ready: true}, breakerGateStub{}).ReadyForSale(ctx)
+		if !errors.Is(err, ErrSaleStale) {
+			t.Fatalf("err=%v, want ErrSaleStale", err)
+		}
+	})
+
+	t.Run("redis_unavailable", func(t *testing.T) {
+		coord := freshSaleCoordinator()
+		coord.limiterAvailable = false
+		err := saleGateService(coord, saleSwitchOpen{}, fakeAuthCapability{ready: true}, breakerGateStub{}).ReadyForSale(ctx)
+		if !errors.Is(err, ErrSaleNotReady) {
+			t.Fatalf("err=%v, want ErrSaleNotReady", err)
+		}
+	})
+}
+
+// TestSaleSwitchSettingsKeyIsDedicated 开关键必须是专用键，且与常量一致。
+func TestSaleSwitchSettingsKeyIsDedicated(t *testing.T) {
+	if saleSwitchSettingsKey != constants.SettingKeyGptRechargeSaleSwitch {
+		t.Fatalf("sale switch key drifted: %q", saleSwitchSettingsKey)
+	}
+	if saleSwitchSettingsKey == constants.SettingKeyGptRechargeSubmitBreaker {
+		t.Fatal("sale switch must not share the breaker key")
 	}
 }

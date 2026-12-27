@@ -46,15 +46,19 @@ type Config struct {
 // 三把密钥相互独立、可分别轮换：AES 主密钥加密联系方式密文，联系索引 HMAC 派生
 // 检索索引，找回码 HMAC 派生找回码摘要；三者同源或缺失时启动期拒绝开启充值。
 type GptRechargeConfig struct {
-	Enabled            bool   `mapstructure:"enabled"`
-	ProductID          string `mapstructure:"product_id"`
-	EpayChannelID      uint   `mapstructure:"epay_channel_id"`
-	EpayVersion        string `mapstructure:"epay_version"`
-	MerchantBaseURL    string `mapstructure:"merchant_base_url"`
-	MerchantAPIKey     string `mapstructure:"merchant_api_key"`
-	AESSecret          string `mapstructure:"aes_secret"`
-	ContactIndexSecret string `mapstructure:"contact_index_secret"`
-	RecoveryCodeSecret string `mapstructure:"recovery_code_secret"`
+	Enabled         bool   `mapstructure:"enabled"`
+	ProductID       string `mapstructure:"product_id"`
+	EpayChannelID   uint   `mapstructure:"epay_channel_id"`
+	EpayVersion     string `mapstructure:"epay_version"`
+	MerchantBaseURL string `mapstructure:"merchant_base_url"`
+	MerchantAPIKey  string `mapstructure:"merchant_api_key"`
+	// MerchantContractVersion 上游受托授权契约版本（供应商给出的契约标识）。
+	// 只有显式声明了契约版本，授权能力才判定为就绪；空值一律视为"契约未提供"，
+	// 销售闸门据此停售。默认空（fail-closed）。
+	MerchantContractVersion string `mapstructure:"merchant_contract_version"`
+	AESSecret               string `mapstructure:"aes_secret"`
+	ContactIndexSecret      string `mapstructure:"contact_index_secret"`
+	RecoveryCodeSecret      string `mapstructure:"recovery_code_secret"`
 	// CardSecretKey / CardSecretFingerprintKey 是内部卡密专用的加密密钥与指纹密钥，
 	// 与联系方式、找回码密钥以及卡密库分离：加密密钥随密文版本落库，指纹密钥独立轮换
 	// 不破坏既有去重（设计 §卡密）。缺失时充值装配拒绝开售，导入内部卡一律拒绝。
@@ -593,6 +597,7 @@ func Load(path string) (*Config, error) {
 	viper.SetDefault("gpt_recharge.epay_version", "v1")
 	viper.SetDefault("gpt_recharge.merchant_base_url", "")
 	viper.SetDefault("gpt_recharge.merchant_api_key", "")
+	viper.SetDefault("gpt_recharge.merchant_contract_version", "")
 	viper.SetDefault("gpt_recharge.card_secret_key", "")
 	viper.SetDefault("gpt_recharge.card_secret_fingerprint_key", "")
 	viper.SetDefault("gpt_recharge.card_secret_key_version", "v1")
