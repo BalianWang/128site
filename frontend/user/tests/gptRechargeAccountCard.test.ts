@@ -18,7 +18,8 @@ const CARD_KEYS = [
   'expiredAt',
   'noSubscription',
   'planUnknown',
-  'activeHint',
+  'probing',
+  'activeBlocked',
   'unavailableWarning',
   'unavailableHint',
 ]
@@ -36,6 +37,8 @@ test('账号确认卡文案三语齐备且非空，无 TODO / 占位符', () => 
     // 到期 / 已过期两条必须带 {date} 插值，日期不在前端拼成中文语序
     assert.ok(block.expiresAt.includes('{date}'), `${loc} expiresAt 缺 {date} 插值`)
     assert.ok(block.expiredAt.includes('{date}'), `${loc} expiredAt 缺 {date} 插值`)
+    // 在订拦截文案必须带套餐名插值，套餐名由前端取真实快照填入
+    assert.ok(block.activeBlocked.includes('{plan}'), `${loc} activeBlocked 缺 {plan} 插值`)
   }
 })
 

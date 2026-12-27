@@ -1899,7 +1899,8 @@
       "expiredAt": "Expired on {date}",
       "noSubscription": "No subscription",
       "planUnknown": "Subscription status unavailable",
-      "activeHint": "Please wait until it expires, or contact support",
+      "probing": "Verifying account...",
+      "activeBlocked": "This account already has an active {plan} plan, so it cannot be recharged again",
       "unavailableWarning": "Account info could not be verified; this order will be rejected",
       "unavailableHint": "We could not read this account right now; the order would be rejected. Please retry later or contact support"
     },

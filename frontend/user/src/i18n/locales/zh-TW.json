@@ -1899,7 +1899,8 @@
       "expiredAt": "已於 {date} 到期",
       "noSubscription": "無訂閱",
       "planUnknown": "套餐狀態無法確認",
-      "activeHint": "等到期後再來，或聯繫客服",
+      "probing": "正在核驗帳號…",
+      "activeBlocked": "目前已訂閱{plan}套餐，無法再次訂閱",
       "unavailableWarning": "暫時無法讀取帳號資訊，下單會被拒絕",
       "unavailableHint": "帳號資訊暫時讀取不到，下單會被拒絕，請稍後重試或聯繫客服"
     },

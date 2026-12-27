@@ -6,9 +6,9 @@ import zhCN from '../src/i18n/locales/zh-CN.json'
 
 /**
  * 挂载级用例：这些结论只有把组件真挂起来、真点按钮才能证明——
- * 「缺货档进来不预选、也不静默换成别的档」、「买家改选可售档后不可售提示必须消失」、
- * 「同一路由换 ?plan= 就地重算」、以及会话凭据区块只剩「打开会话页」一个辅助入口、
- * 授权说明只有两条、付款按钮旁不再有找回入口。
+ * 「粘贴后 400ms 防抖自动探测，无需点击」「同一段内容不重复探测」「探测失败保留输入」、
+ * 「已有会话引用不再重复提交、直接下单」「在订账号置灰且不发下单请求」、
+ * 「授权说明默认勾选、取消后仍被拦」，以及档位预选 / 会话凭据区块 / 找回入口回归。
  */
 
 const hoisted = vi.hoisted(() => ({
@@ -85,6 +85,14 @@ const clickButtonByText = async (wrapper: any, text: string) => {
   await flushPromises()
 }
 
+const buyButton = (wrapper: any) =>
+  wrapper.findAll('button').find((b: any) => b.text().includes(zhCN.gptRecharge.buyButton))
+
+/** 会话成功回执：account 为 null 时整块不渲染卡片。 */
+const sessionResponse = (account: Record<string, unknown> | null) => ({
+  data: { data: { session_ref: 'sess-1', expires_at: '', account } },
+})
+
 beforeEach(() => {
   hoisted.establishBrowser.mockResolvedValue({ data: { data: { csrf_token: 'csrf' } } })
   hoisted.plans.mockResolvedValue(PLUS_ONLY)
@@ -156,20 +164,19 @@ describe('充值页：会话凭据区块', () => {
     wrapper.unmount()
   })
 
-  it('提交进行中时，输入框与勾选框整体禁用（凭据不会被改掉）', async () => {
-    // 让第一次提交停在 pending：submitting 一直是 true
+  it('探测进行中：输入框与勾选框保持可用，不冻结整个页面', async () => {
+    // 让第一次探测停在 pending：probing 一直是 true，但输入与勾选框不得被禁用。
     hoisted.submitSession.mockReturnValue(new Promise(() => {}))
     const { wrapper } = await mountPage('/recharge?plan=plus')
     await wrapper.find('input[type="text"]').setValue('buyer@example.com')
     await wrapper.find('textarea').setValue(validSession())
-    const checkbox = wrapper.find('[role="checkbox"]')
-    expect(checkbox.exists()).toBe(true)
-    await checkbox.trigger('click')
     await flushPromises()
+    // 没有会话引用时点付款：直接进入探测，submitSession 挂起。
     await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
 
-    expect(wrapper.find('textarea').attributes('disabled')).toBeDefined()
-    expect(wrapper.find('input[type="text"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('textarea').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('input[type="text"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[role="checkbox"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
 })
@@ -194,23 +201,280 @@ describe('充值页：授权说明与操作行', () => {
     expect(actionRow).toHaveLength(1)
     wrapper.unmount()
   })
+
+  it('授权说明默认勾选；取消勾选后付款按钮置灰，不发任何请求', async () => {
+    vi.useFakeTimers()
+    hoisted.submitSession.mockResolvedValue(sessionResponse({
+      email: 'buyer@example.com',
+      name: 'Buyer',
+      plan_type: 'free',
+      plan_label: 'Free',
+      active_until: '',
+      subscription_status: 'none',
+      check_status: 'ok',
+    }))
+    hoisted.createOrder.mockResolvedValue({ data: { data: {} } })
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    const checkbox = wrapper.find('[role="checkbox"]')
+    // 进入页面即勾选：默认值为 true，不随后端校验绕过。
+    expect(checkbox.attributes('data-state')).toBe('checked')
+
+    await wrapper.find('input[type="text"]').setValue('buyer@example.com')
+    await wrapper.find('textarea').setValue(validSession())
+    await flushPromises()
+    await checkbox.trigger('click')
+    await flushPromises()
+    expect(checkbox.attributes('data-state')).toBe('unchecked')
+
+    // 授权未勾选：付款按钮直接置灰，点不到；会话探测与下单都不得发生。
+    const buy = buyButton(wrapper)
+    expect(buy?.attributes('disabled')).toBeDefined()
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+    expect(hoisted.createOrder).not.toHaveBeenCalled()
+    expect(hoisted.submitSession).not.toHaveBeenCalled()
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+})
+
+describe('充值页：自动探测', () => {
+  it('粘贴后无需点击：400ms 防抖后自动提交会话，卡片渲染姓名/套餐', async () => {
+    vi.useFakeTimers()
+    hoisted.submitSession.mockResolvedValue(sessionResponse({
+      email: 'zhang.san@example.com',
+      name: 'Zhang San',
+      plan_type: 'free',
+      plan_label: 'Free',
+      active_until: '',
+      subscription_status: 'none',
+      check_status: 'ok',
+    }))
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await wrapper.find('input[type="text"]').setValue('buyer@example.com')
+    await wrapper.find('textarea').setValue(validSession())
+    await flushPromises()
+
+    // 粘贴当下不发请求；推进防抖时长后才自动探测一次。
+    expect(hoisted.submitSession).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    expect(hoisted.submitSession).toHaveBeenCalledTimes(1)
+
+    const card = wrapper.find('div[aria-label]')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('Zhang San')
+    expect(card.text()).toContain('zhang.san@example.com')
+    expect(card.text()).toContain('Free')
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('同一段内容不重复探测：成功后再贴同一段，以及 watch 抖动，submitSession 仍只调一次', async () => {
+    vi.useFakeTimers()
+    hoisted.submitSession.mockResolvedValue(sessionResponse({
+      email: 'zhang.san@example.com',
+      name: 'Zhang San',
+      plan_type: 'free',
+      plan_label: 'Free',
+      active_until: '',
+      subscription_status: 'none',
+      check_status: 'ok',
+    }))
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    const sessionA = validSession(3600)
+
+    // watch 抖动：400ms 内连续改两次，防抖只留最后一次。
+    await wrapper.find('textarea').setValue(sessionA)
+    await wrapper.find('textarea').setValue(validSession(7200))
+    await wrapper.find('textarea').setValue(sessionA)
+    await flushPromises()
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    expect(hoisted.submitSession).toHaveBeenCalledTimes(1)
+
+    // 成功后输入框已被清空；再次贴回同一段内容，不重复请求。
+    await wrapper.find('textarea').setValue(sessionA)
+    await flushPromises()
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    expect(hoisted.submitSession).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('探测失败：输入原样保留、错误可见、不发下单请求', async () => {
+    vi.useFakeTimers()
+    hoisted.submitSession.mockRejectedValue(Object.assign(new Error('bad session'), { status: 400, statusCode: 400 }))
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    const session = validSession()
+    await wrapper.find('textarea').setValue(session)
+    await flushPromises()
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+
+    expect(wrapper.find('textarea').element.value).toBe(session)
+    const alerts = wrapper.findAll('[role="alert"]')
+    expect(alerts.some((a: any) => a.text().includes('bad session'))).toBe(true)
+    expect(hoisted.createOrder).not.toHaveBeenCalled()
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('探测成功后再点付款：不重复提交会话，createOrder 只调一次', async () => {
+    vi.useFakeTimers()
+    hoisted.submitSession.mockResolvedValue(sessionResponse({
+      email: 'zhang.san@example.com',
+      name: 'Zhang San',
+      plan_type: 'free',
+      plan_label: 'Free',
+      active_until: '',
+      subscription_status: 'none',
+      check_status: 'ok',
+    }))
+    hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026001' } } })
+    const { wrapper, router } = await mountPage('/recharge?plan=plus')
+    await wrapper.find('input[type="text"]').setValue('buyer@example.com')
+    await wrapper.find('textarea').setValue(validSession())
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    expect(hoisted.submitSession).toHaveBeenCalledTimes(1)
+
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+    expect(hoisted.submitSession).toHaveBeenCalledTimes(1)
+    expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
+    expect(router.currentRoute.value.path).toBe('/recharge/orders/R2026001')
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('探测在途时点付款：复用同一次请求，不重复提交会话', async () => {
+    vi.useFakeTimers()
+    let release!: (value: unknown) => void
+    hoisted.submitSession.mockReturnValue(new Promise((resolve) => { release = resolve }))
+    hoisted.createOrder.mockResolvedValue({ data: { data: {} } })
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await wrapper.find('input[type="text"]').setValue('buyer@example.com')
+    await wrapper.find('textarea').setValue(validSession())
+    await flushPromises()
+
+    // 防抖到点，探测发出但仍未回来。
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    expect(hoisted.submitSession).toHaveBeenCalledTimes(1)
+
+    // 此时点付款：必须复用那次在途请求，不得再发一次提交会话。
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+    expect(hoisted.submitSession).toHaveBeenCalledTimes(1)
+
+    release(sessionResponse({
+      email: 'zhang.san@example.com',
+      name: 'Zhang San',
+      plan_type: 'free',
+      plan_label: 'Free',
+      active_until: '',
+      subscription_status: 'none',
+      check_status: 'ok',
+    }))
+    await flushPromises()
+    expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
+    expect(hoisted.submitSession).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('探测在途时手动清空再贴同一段：重新发起探测，不卡在核验中', async () => {
+    vi.useFakeTimers()
+    let releaseFirst!: (value: unknown) => void
+    hoisted.submitSession
+      .mockReturnValueOnce(new Promise((resolve) => { releaseFirst = resolve }))
+      .mockResolvedValue(sessionResponse({
+        email: 'zhang.san@example.com',
+        name: 'Zhang San',
+        plan_type: 'free',
+        plan_label: 'Free',
+        active_until: '',
+        subscription_status: 'none',
+        check_status: 'ok',
+      }))
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    const session = validSession()
+    await wrapper.find('textarea').setValue(session)
+    await flushPromises()
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    expect(hoisted.submitSession).toHaveBeenCalledTimes(1)
+
+    // 在途时清空再贴回同一段：旧任务已作废，必须重新探测一次。
+    await wrapper.find('textarea').setValue('')
+    await flushPromises()
+    await wrapper.find('textarea').setValue(session)
+    await flushPromises()
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    expect(hoisted.submitSession).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('div[aria-label]').exists()).toBe(true)
+
+    // 旧响应迟到：已被序号作废，不得覆盖卡片状态。
+    releaseFirst(sessionResponse({
+      email: 'old@example.com',
+      name: 'Old Account',
+      plan_type: 'free',
+      plan_label: 'Free',
+      active_until: '',
+      subscription_status: 'none',
+      check_status: 'ok',
+    }))
+    await flushPromises()
+    expect(wrapper.find('div[aria-label]').text()).not.toContain('Old Account')
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('竞态：上一次请求未回来时内容又变，旧响应迟到不得覆盖新卡片', async () => {
+    vi.useFakeTimers()
+    let resolveA!: (value: unknown) => void
+    let resolveB!: (value: unknown) => void
+    const pendingA = new Promise((resolve) => { resolveA = resolve })
+    const pendingB = new Promise((resolve) => { resolveB = resolve })
+    hoisted.submitSession.mockReturnValueOnce(pendingA).mockReturnValueOnce(pendingB)
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+
+    await wrapper.find('textarea').setValue(validSession(3600))
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    await wrapper.find('textarea').setValue(validSession(7200))
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+
+    // 旧回执迟到：A 账号不得覆盖 B 账号卡片。
+    resolveA({ data: { data: { session_ref: 'sess-A', expires_at: '', account: { name: 'Account A', subscription_status: 'none', check_status: 'ok' } } } })
+    await flushPromises()
+    resolveB({ data: { data: { session_ref: 'sess-B', expires_at: '', account: { name: 'Account B', subscription_status: 'none', check_status: 'ok' } } } })
+    await flushPromises()
+
+    const card = wrapper.find('div[aria-label]')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('Account B')
+    expect(card.text()).not.toContain('Account A')
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
 })
 
 describe('充值页：账号确认卡', () => {
-  /** 提交会话后把快照塞进同一次响应；下单接口直接回空单，停留在本页便于断言卡片。 */
+  /** 填联系方式与会话；授权默认勾选。点付款时无会话引用，先探测一次再下单。 */
   const fillAndSubmit = async (wrapper: any, account: Record<string, unknown> | null) => {
-    hoisted.submitSession.mockResolvedValue({ data: { data: { session_ref: 'sess-1', expires_at: '', account } } })
+    hoisted.submitSession.mockResolvedValue(sessionResponse(account))
     hoisted.createOrder.mockResolvedValue({ data: { data: {} } })
     await wrapper.find('input[type="text"]').setValue('buyer@example.com')
     await wrapper.find('textarea').setValue(validSession())
-    await wrapper.find('[role="checkbox"]').trigger('click')
     await flushPromises()
     await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
     await flushPromises()
   }
-
-  const buyButton = (wrapper: any) =>
-    wrapper.findAll('button').find((b: any) => b.text().includes(zhCN.gptRecharge.buyButton))
 
   it('可充值（none）：头像首字母、姓名/邮箱、套餐胶囊、无订阅文案与绿色状态点齐全', async () => {
     const { wrapper } = await mountPage('/recharge?plan=plus')
@@ -234,7 +498,7 @@ describe('充值页：账号确认卡', () => {
     wrapper.unmount()
   })
 
-  it('订阅未到期（active）：按钮禁用，按钮下方给出未到期原因', async () => {
+  it('订阅未到期（active）：按钮置灰、拦截文案带真实套餐名，不发下单请求', async () => {
     const { wrapper } = await mountPage('/recharge?plan=plus')
     await fillAndSubmit(wrapper, {
       email: 'active@example.com',
@@ -250,19 +514,18 @@ describe('充值页：账号确认卡', () => {
     expect(card.text()).toContain('Li Si')
     expect(card.text()).toContain('active@example.com')
     expect(card.text()).toContain('Plus')
-    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.activeSubscription)
+    const blockedText = zhCN.gptRecharge.accountCard.activeBlocked.replace('{plan}', 'Plus')
+    expect(card.text()).toContain(blockedText)
     expect(card.text()).toContain('2026-01-26')
-    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.activeHint)
     expect(card.find('.h-2').classes()).toContain('bg-destructive')
 
     const buy = buyButton(wrapper)
     expect(buy?.attributes('disabled')).toBeDefined()
-    // 按钮下方原因行与卡片状态文案一致
-    expect(wrapper.text()).toContain(zhCN.gptRecharge.accountCard.activeSubscription)
+    // 按钮下方原因行与卡片状态文案一致，都是这条拦截文案。
+    expect(wrapper.text()).toContain(blockedText)
     // 快照已判定未到期：不再发注定被拒的下单请求，也不销毁刚提交的会话。
     expect(hoisted.createOrder).not.toHaveBeenCalled()
     expect(hoisted.destroySession).not.toHaveBeenCalled()
-    expect(wrapper.text()).toContain(zhCN.gptRecharge.accountCard.activeHint)
     // 业务规则不是报错：顶部不得出现 destructive 报错条。
     expect(wrapper.findAll('[role="alert"]').some((a: any) => a.classes().some((c: string) => c.includes('destructive')))).toBe(false)
     wrapper.unmount()
@@ -340,7 +603,6 @@ describe('充值页：账号确认卡', () => {
 
     await wrapper.find('input[type="text"]').setValue('buyer@example.com')
     await wrapper.find('textarea').setValue(validSession())
-    await wrapper.find('[role="checkbox"]').trigger('click')
     await flushPromises()
     await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
     await flushPromises()

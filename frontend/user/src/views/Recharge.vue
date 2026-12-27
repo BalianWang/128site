@@ -68,6 +68,14 @@
             :disabled="submitting"
           />
 
+          <!-- 探测中轻量状态：不做骨架屏，也不禁用整个页面；卡片出来后这块自然消失。 -->
+          <div
+            v-if="probing && !accountInfo"
+            class="theme-float mt-5 rounded-[22px] border border-border bg-card p-4"
+          >
+            <span class="text-xs text-muted-foreground">{{ t('gptRecharge.accountCard.probing') }}</span>
+          </div>
+
           <!-- 账号确认卡：快照来自同一次提交会话的响应，不另发请求；旧后端缺省 account 对象时整块不渲染。 -->
           <div
             v-if="accountInfo"
@@ -112,11 +120,11 @@
               <Button
                 class="font-bold"
                 :disabled="submitDisabled"
-                @click="handleSubmit"
+                @click="handlePay"
               >
                 {{ submitting ? t('gptRecharge.buying') : t('gptRecharge.buyButton') }}
               </Button>
-              <span v-if="accountActive" class="text-sm text-destructive">{{ t('gptRecharge.accountCard.activeSubscription') }}</span>
+              <span v-if="accountActive" class="text-sm text-destructive">{{ t('gptRecharge.accountCard.activeBlocked', { plan: accountPlanLabel }) }}</span>
             </div>
             <span v-if="saleClosed" class="text-sm text-muted-foreground">{{ t('gptRecharge.saleClosed') }}</span>
           </div>
@@ -127,7 +135,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ExternalLink } from 'lucide-vue-next'
@@ -164,7 +172,7 @@ const selectedId = ref<string | null>(null)
 const contact = ref('')
 // 会话凭据只存组件内存：不写 localStorage / sessionStorage / Cookie，不进 URL。
 const sessionText = ref('')
-const consented = ref(false)
+const consented = ref(true)
 const error = ref('')
 const notice = ref('')
 const requestKey = ref<RechargeCheckoutKey | null>(null)
@@ -177,6 +185,23 @@ const saleClosed = computed(
 
 // 账号快照：只取自提交会话的同一响应，不另发核验请求；旧后端缺省时为 null，卡片整块不渲染。
 const accountInfo = ref<RechargeAccountSnapshot | null>(null)
+// 本轮已提交会话的服务端引用：有它在手就直接下单，不再重复提交会话。
+const sessionRef = ref('')
+// 自动探测在途标志：只用于卡片区域的轻量状态，不禁用整个页面。
+const probing = ref(false)
+// 上次成功探测过的内容（trim 后原文）：同一段粘贴/改动后改回也不重复请求。
+const probedText = ref('')
+// 成功后由代码把 sessionText 清空：watch 靠这个标志位识别程序化清空，
+// 不能当成用户手动清空去销毁会话、拆掉卡片。
+const clearingSession = ref(false)
+let probeTimer: ReturnType<typeof setTimeout> | null = null
+// 递增序号：内容换成新一段时旧序号作废，迟到的旧响应一律丢弃，不得覆盖新内容的状态。
+let probeSeq = 0
+// 在途探测：同一段内容正在探测时，点付款复用这次请求，绝不并行提交同一段会话。
+// 记下内容是为了区分"同一段"与"用户又换了一段"——后者必须重新探测。
+let inflightProbe: { text: string; task: Promise<boolean> } | null = null
+/** 会话输入防抖时长：粘贴/停顿后自动探测，不要求买家再点一次按钮。 */
+const PROBE_DEBOUNCE_MS = 400
 
 const accountActive = computed(() => accountInfo.value?.subscription_status === 'active')
 const accountUnavailable = computed(() => accountInfo.value?.check_status === 'unavailable')
@@ -252,7 +277,7 @@ const accountExpiryText = computed(() => {
 const accountStatusText = computed(() => {
   switch (accountState.value) {
     case 'rechargeable': return t('gptRecharge.accountCard.canRecharge')
-    case 'active': return t('gptRecharge.accountCard.activeSubscription')
+    case 'active': return t('gptRecharge.accountCard.activeBlocked', { plan: accountPlanLabel.value })
     case 'unknown':
     case 'unavailable': return t('gptRecharge.accountCard.statusUnknown')
     default: return ''
@@ -269,7 +294,7 @@ const accountDotClass = computed(() => {
 })
 
 const accountHint = computed(() => {
-  if (accountState.value === 'active') return t('gptRecharge.accountCard.activeHint')
+  if (accountState.value === 'active') return t('gptRecharge.accountCard.activeBlocked', { plan: accountPlanLabel.value })
   if (accountState.value === 'unknown' || accountState.value === 'unavailable') {
     return t('gptRecharge.accountCard.unavailableHint')
   }
@@ -281,7 +306,7 @@ const submitDisabled = computed(
     submitting.value ||
     selectedId.value === null ||
     !contact.value.trim() ||
-    !sessionText.value.trim() ||
+    (!sessionRef.value && !sessionText.value.trim()) ||
     !consented.value ||
     accountActive.value ||
     plans.value.every((p) => !p.saleable),
@@ -354,7 +379,132 @@ const newRequestKey = (): string => {
   return `key-${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
 
-const handleSubmit = async () => {
+/** 尽力销毁未绑单的会话引用：失败不阻塞，会话按自身 TTL 到期回收。 */
+const destroyRefBestEffort = async (ref: string) => {
+  if (!ref) return
+  try {
+    await gptRechargeAPI.destroySession(ref)
+  } catch {
+    // 销毁失败不覆盖业务错误；会话按自身 TTL 到期回收。
+  }
+}
+
+/**
+ * 探测一段会话：提交会话、取回 session_ref 与账号快照。
+ * 返回是否成功；失败时输入原样保留，只清空本地引用与卡片，允许直接重试。
+ */
+const probeSession = async (text: string): Promise<boolean> => {
+  if (probeTimer) {
+    clearTimeout(probeTimer)
+    probeTimer = null
+  }
+  const seq = ++probeSeq
+  probing.value = true
+  // 换成新一段：旧引用先尽力销毁，不留可复用凭据。
+  const oldRef = sessionRef.value
+  if (oldRef) {
+    sessionRef.value = ''
+    void destroyRefBestEffort(oldRef)
+  }
+  try {
+    const sessionResponse = await gptRechargeAPI.submitSession(text)
+    // 竞态：这段内容已被换成别的一段（或又被改回），迟到响应一律丢弃，不得覆盖新状态。
+    if (seq !== probeSeq) return false
+    const sessionData = sessionResponse.data?.data ?? {}
+    const ref = typeof sessionData.session_ref === 'string' ? sessionData.session_ref.trim() : ''
+    accountInfo.value = sessionData.account && typeof sessionData.account === 'object'
+      ? sessionData.account as RechargeAccountSnapshot
+      : null
+    if (!ref) {
+      sessionRef.value = ''
+      accountInfo.value = null
+      probedText.value = ''
+      error.value = t('gptRecharge.errors.generic')
+      return false
+    }
+    sessionRef.value = ref
+    probedText.value = text
+    error.value = ''
+    notice.value = t('gptRecharge.sessionSavedTip')
+    // 后端已加密落库：本地立即清除粘贴内容，不再保留凭据副本。
+    // 标志位由 watcher 消费一次：watcher 在下次渲染前才回调，这里不能同步复位。
+    clearingSession.value = true
+    sessionText.value = ''
+    return true
+  } catch (err: any) {
+    if (seq !== probeSeq) return false
+    // 失败：输入原样保留，错误照旧，引用与卡片清空，允许继续编辑重试。
+    sessionRef.value = ''
+    accountInfo.value = null
+    probedText.value = ''
+    error.value = resolveErrorMessage(err)
+    return false
+  } finally {
+    if (seq === probeSeq) {
+      probing.value = false
+      // 只清掉自己登记的那条：内容已被换掉时，这里可能已经是新一轮的登记。
+      if (inflightProbe && inflightProbe.text === text) inflightProbe = null
+    }
+  }
+}
+
+/** 启动一次探测；同一段内容已有在途请求时复用，不重复提交会话。 */
+const startProbe = (text: string): Promise<boolean> => {
+  if (inflightProbe && inflightProbe.text === text) return inflightProbe.task
+  const task = probeSession(text)
+  inflightProbe = { text, task }
+  return task
+}
+
+const scheduleProbe = (text: string) => {
+  if (probeTimer) {
+    clearTimeout(probeTimer)
+    probeTimer = null
+  }
+  if (!text || text === probedText.value) return
+  probeTimer = setTimeout(() => {
+    probeTimer = null
+    // 定时器触发时再复核一次：这段内容已被探测过（或已被别的输入取代），不重复请求。
+    if (text === probedText.value) return
+    void startProbe(text)
+  }, PROBE_DEBOUNCE_MS)
+}
+
+// 输入防抖后自动探测：空内容不探测；与上次成功探测内容完全相同不重复请求；
+// 内容换成新一段时旧在途请求作废（序号递增），迟到响应不得覆盖新卡片。
+watch(sessionText, (newVal) => {
+  const text = newVal.trim()
+  // 成功后程序化清空：标志位由这里消费一次，不当作用户手动清空，不销毁会话、不拆卡片。
+  if (clearingSession.value) {
+    clearingSession.value = false
+    return
+  }
+  if (!text) {
+    // 用户手动清空：作废在途探测与待发定时器，尽力销毁本地会话引用并清空卡片；
+    // 重新粘贴同一段允许再探测。
+    probeSeq += 1
+    if (probeTimer) {
+      clearTimeout(probeTimer)
+      probeTimer = null
+    }
+    // 在途任务已作废，登记也要一起清：否则重贴同一段会复用这条废任务，
+    // 不再发新探测、卡在"正在核验"。
+    inflightProbe = null
+    probing.value = false
+    if (sessionRef.value) {
+      void destroyRefBestEffort(sessionRef.value)
+      sessionRef.value = ''
+      accountInfo.value = null
+    }
+    probedText.value = ''
+    return
+  }
+  if (text === probedText.value) return
+  probeSeq += 1
+  scheduleProbe(text)
+})
+
+const handlePay = async () => {
   error.value = ''
   notice.value = ''
   const planId = selectedId.value
@@ -367,7 +517,8 @@ const handleSubmit = async () => {
     error.value = t('gptRecharge.contactRequired')
     return
   }
-  if (!sessionText.value.trim() || sessionExpired(sessionText.value.trim())) {
+  // 已有本轮会话引用就直接复用；否则校验当前粘贴内容（空 / 本地预校验过期）。
+  if (!sessionRef.value && (!sessionText.value.trim() || sessionExpired(sessionText.value.trim()))) {
     error.value = t('gptRecharge.sessionExpired')
     return
   }
@@ -375,36 +526,28 @@ const handleSubmit = async () => {
     error.value = t('gptRecharge.consentRequired')
     return
   }
-  submitting.value = true
-  // 凭据原文只在本次提交周期内停留于内存；提交成功后立即清空本地输入与变量。
-  const submittedSession = sessionText.value.trim()
-  let sessionRef = ''
+
+  let ref = sessionRef.value
   try {
-    const sessionResponse = await gptRechargeAPI.submitSession(submittedSession)
-    const sessionData = sessionResponse.data?.data ?? {}
-    sessionRef = typeof sessionData.session_ref === 'string' ? sessionData.session_ref.trim() : ''
-    accountInfo.value = sessionData.account && typeof sessionData.account === 'object'
-      ? sessionData.account as RechargeAccountSnapshot
-      : null
-    if (!sessionRef) {
-      error.value = t('gptRecharge.errors.generic')
-      return
-    }
-    notice.value = t('gptRecharge.sessionSavedTip')
-    // 后端已加密落库：本地立即清除粘贴内容，不再保留凭据副本。
-    sessionText.value = ''
-
-    // 快照已判定订阅未到期：不再发下单请求（后端同样会拒）。原因由卡片与按钮下方
-    // 那行中性说明承担，不写进顶部 destructive 报错条——那不是错误，是业务规则。
-    if (accountActive.value) {
-      return
+    if (!ref) {
+      // 点付款时还没有会话引用：先探测一次；若已有在途探测（刚粘贴、防抖已触发），
+      // 复用它而不是再提交一次会话。探测期间不冻结整个页面。
+      const ok = await startProbe(sessionText.value.trim())
+      if (!ok) return
+      ref = sessionRef.value
     }
 
+    // 快照已判定订阅未到期：不再发注定被拒的下单请求（后端同样会拒）。原因由卡片与
+    // 按钮下方那行中性说明承担，不写进顶部 destructive 报错条——那不是错误，是业务规则。
+    if (accountActive.value) return
+
+    // 只有下单段冻结输入与勾选框；探测段不冻结。
+    submitting.value = true
     // 意图（套餐 + 联系方式）未变才复用键：双击 / 网络重试只占一次卡；换了任一项就换新键。
     const intent = rechargeIntentFingerprint(planId, contactTrimmed)
     requestKey.value = resolveCheckoutRequestKey(requestKey.value, intent, newRequestKey)
     const response = await gptRechargeAPI.createOrder(
-      { sku_id: planId, contact: contactTrimmed, session_ref: sessionRef },
+      { sku_id: planId, contact: contactTrimmed, session_ref: ref },
       requestKey.value.requestKey,
     )
     const data = response.data.data || {}
@@ -419,13 +562,12 @@ const handleSubmit = async () => {
   } catch (err: any) {
     // 下单失败：清掉"凭据已保存"的成功提示；未绑单的会话引用主动销毁，不留可复用凭据。
     notice.value = ''
-    if (sessionRef) {
-      try {
-        await gptRechargeAPI.destroySession(sessionRef)
-      } catch {
-        // 销毁失败不覆盖下单错误；会话按自身 TTL 到期回收。
-      }
+    if (ref) {
+      await destroyRefBestEffort(ref)
     }
+    sessionRef.value = ''
+    accountInfo.value = null
+    probedText.value = ''
     error.value = resolveErrorMessage(err)
   } finally {
     submitting.value = false
@@ -433,4 +575,10 @@ const handleSubmit = async () => {
 }
 
 onMounted(loadPlans)
+onUnmounted(() => {
+  if (probeTimer) {
+    clearTimeout(probeTimer)
+    probeTimer = null
+  }
+})
 </script>

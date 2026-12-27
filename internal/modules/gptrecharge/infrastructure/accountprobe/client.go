@@ -45,11 +45,13 @@ type Config struct {
 	HTTPClient *http.Client
 }
 
-// Client 按规格 §1 依次探测 /me、accounts/check、subscriptions 三个端点。
+// Client 探测 /me、accounts/check、subscriptions 三个端点：前两者并发，后者依赖
+// accounts/check 的 account_id 立即发出。
 type Client struct {
-	base string
-	http *http.Client
-	now  func() time.Time
+	base    string
+	http    *http.Client
+	now     func() time.Time
+	timeout time.Duration
 }
 
 // NewClient 校验配置并构造客户端；base URL 缺省回落默认域名。注入的客户端也被强制
@@ -80,8 +82,9 @@ func NewClient(cfg Config) (*Client, error) {
 		httpClient = &cloned
 	}
 	return &Client{
-		base: strings.TrimRight(parsed.String(), "/"),
-		http: httpClient,
+		base:    strings.TrimRight(parsed.String(), "/"),
+		http:    httpClient,
+		timeout: timeout,
 		// 必须是函数字面量：写 `time.Now().UTC` 会绑定构造那一刻的 Time 值，
 		// 回执的 checked_at 会永远停在进程启动瞬间。
 		now: func() time.Time { return time.Now().UTC() },
@@ -95,47 +98,71 @@ func lastResponseOnly(*http.Request, []*http.Request) error {
 
 // Probe 发起三端点核验；任一端点失败即整体返回 ErrAccountCheckUnavailable 包裹的
 // 分类错误。已成功端点拿到的 email/name 随部分 profile 带回，供回执尽力展示。
+//
+// 端点编排按"最快一条路径"设计：/me 与 accounts/check 互不依赖，并发发出；
+// subscriptions 依赖 accounts/check 给出的 account_id，拿到即发。三段不再排队，
+// 总耗时 ≈ max(me, accounts/check) + subscriptions，而不是三者相加。
 func (c *Client) Probe(ctx context.Context, accessToken string) (gptcontract.AccountProfile, error) {
+	// 总耗时上界：/me 与 accounts/check 并发各最多 2 次尝试（≤2×Timeout），
+	// subscriptions 再最多 2 次尝试（≤2×Timeout），故整体不超过 4×Timeout。
+	// 调用方给更短的 ctx 时以更短者为准；超出预算按超时分类，仍然 fail-closed。
+	ctx, cancel := context.WithTimeout(ctx, 4*c.timeout)
+	defer cancel()
+
 	accessToken = strings.TrimSpace(accessToken)
 	profile := gptcontract.AccountProfile{Source: "chatgpt", CheckedAt: c.now()}
 	if accessToken == "" {
 		return profile, newProbeFailure(catDecode, 0)
 	}
 
-	// 1) /me：身份识别。email 缺失视为无法确认账号，归 unavailable。
-	meBody, err := c.doGet(ctx, "/backend-api/me", accessToken, "")
-	if err != nil {
-		return profile, err
-	}
-	var me struct {
-		Email string `json:"email"`
-		Name  string `json:"name"`
-	}
-	if err := json.Unmarshal(meBody, &me); err != nil {
-		return profile, newProbeFailure(catDecode, 0)
-	}
-	profile.Email = strings.TrimSpace(me.Email)
-	profile.Name = strings.TrimSpace(me.Name)
-	if profile.Email == "" {
-		return profile, newProbeFailure(catDecode, 0)
-	}
+	// 1) /me 与 accounts/check 并发：两段都只读、互不依赖。
+	// /me 放到 goroutine 里跑，主协程只等 accounts/check —— subscriptions 依赖的是
+	// accounts/check 的 account_id，不必等同批的 /me 结束，总耗时按 max 路径收敛。
+	meCh := make(chan stageOutcome, 1)
+	go func() {
+		body, err := c.fetch(ctx, stageMe, "/backend-api/me", accessToken, "")
+		meCh <- stageOutcome{body: body, err: err}
+	}()
 
-	// 2) accounts/check：确定当前账号 ID 与套餐。
-	accBody, err := c.doGet(ctx, "/backend-api/accounts/check/v4-2023-04-27", accessToken, "")
-	if err != nil {
-		return profile, err
+	accBody, accErr := c.fetch(ctx, stageAccounts, "/backend-api/accounts/check/v4-2023-04-27", accessToken, "")
+	accountID, planType := "", ""
+	if accErr == nil {
+		accountID, planType, accErr = parseAccountsCheck(accBody)
 	}
-	accountID, planType, err := parseAccountsCheck(accBody)
-	if err != nil {
-		return profile, err
-	}
+	// 已读到的账号与套餐先落进 profile：即使后面 subscriptions 失败，回执也能展示
+	// "认得这个账号、但确认不了订阅状态"，而不是一张空白卡片。
 	profile.AccountID = accountID
 	profile.PlanType = normalizePlanType(planType)
 
-	// 3) subscriptions：到期时刻与续订状态。
-	subBody, err := c.doGet(ctx, "/backend-api/subscriptions", accessToken, accountID)
-	if err != nil {
-		return profile, err
+	// 2) subscriptions：拿到 account_id 立刻发。
+	var subBody []byte
+	var subErr error
+	if accErr == nil {
+		subBody, subErr = c.fetch(ctx, stageSubscriptions, "/backend-api/subscriptions", accessToken, accountID)
+	}
+
+	// 3) 收 /me：身份都确认不了时优先按它报错，日志里最便于定位（多为 token 失效）。
+	me := <-meCh
+	if me.err != nil {
+		return profile, me.err
+	}
+	var mePayload struct {
+		Email string `json:"email"`
+		Name  string `json:"name"`
+	}
+	if err := json.Unmarshal(me.body, &mePayload); err != nil {
+		return profile, newProbeFailure(catDecode, 0)
+	}
+	profile.Email = strings.TrimSpace(mePayload.Email)
+	profile.Name = strings.TrimSpace(mePayload.Name)
+	if profile.Email == "" {
+		return profile, newProbeFailure(catDecode, 0)
+	}
+	if accErr != nil {
+		return profile, accErr
+	}
+	if subErr != nil {
+		return profile, subErr
 	}
 	planType, activeUntil, canceled, err := parseSubscriptions(subBody, planType)
 	if err != nil {
@@ -147,21 +174,41 @@ func (c *Client) Probe(ctx context.Context, accessToken string) (gptcontract.Acc
 	return profile, nil
 }
 
+// stageOutcome 汇总一次并发端点调用的结果。
+type stageOutcome struct {
+	body []byte
+	err  error
+}
+
+// fetch 执行单次端点调用并落一条形状诊断；返回值与错误原样透传。
+func (c *Client) fetch(ctx context.Context, stage, path, accessToken, accountID string) ([]byte, error) {
+	started := time.Now()
+	body, err := c.doGet(ctx, path, accessToken, accountID)
+	diag := stageDiag{stage: stage, err: err, elapsed: time.Since(started), body: body}
+	if failure := asProbeFailure(err); failure != nil {
+		diag.status = failure.status
+	}
+	logStage(diag)
+	return body, err
+}
+
 // doGet 发起一次 GET；网络类错误（含超时）最多重试 1 次，HTTP 4xx/5xx 与解析错误不重试。
+// 失败时仍把最后一次响应体带回（仅供形状诊断读取键名，调用方不得使用其内容）。
 func (c *Client) doGet(ctx context.Context, path, accessToken, accountID string) ([]byte, error) {
 	const maxAttempts = 2
 	var lastErr error
+	var lastBody []byte
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		body, retryable, err := c.doOnce(ctx, path, accessToken, accountID)
 		if err == nil {
 			return body, nil
 		}
-		lastErr = err
+		lastErr, lastBody = err, body
 		if !retryable || attempt == maxAttempts {
 			break
 		}
 	}
-	return nil, lastErr
+	return lastBody, lastErr
 }
 
 // doOnce 执行单次请求并按状态码 / 传输错误分类；retryable 仅对网络 / 超时为 true。
@@ -193,12 +240,12 @@ func (c *Client) doOnce(ctx context.Context, path, accessToken, accountID string
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		return body, false, nil
 	case resp.StatusCode >= 500:
-		return nil, false, newProbeFailure(catHTTP5xx, resp.StatusCode)
+		return body, false, newProbeFailure(catHTTP5xx, resp.StatusCode)
 	case resp.StatusCode >= 400:
-		return nil, false, newProbeFailure(catHTTP4xx, resp.StatusCode)
+		return body, false, newProbeFailure(catHTTP4xx, resp.StatusCode)
 	default:
 		// 3xx：重定向已被禁跟随，出现在这里说明上游要求跳转，按传输异常保守归类。
-		return nil, false, newProbeFailure(catNetwork, resp.StatusCode)
+		return body, false, newProbeFailure(catNetwork, resp.StatusCode)
 	}
 }
 
@@ -358,44 +405,6 @@ func (e subscriptionEntry) canceled() bool {
 	}
 	status := strings.ToLower(strings.TrimSpace(e.Status))
 	return status == "cancelled" || status == "canceled"
-}
-
-// parseSubscriptions 兼容 {"data":[...]} / {"subscriptions":[...]} / 顶层数组三种形状；
-// 列表为空时沿用 accounts/check 给出的套餐，到期时间缺失。
-func parseSubscriptions(body []byte, fallbackPlan string) (string, time.Time, bool, error) {
-	var list []subscriptionEntry
-	var wrapper struct {
-		Data          []subscriptionEntry `json:"data"`
-		Subscriptions []subscriptionEntry `json:"subscriptions"`
-	}
-	if jerr := json.Unmarshal(body, &wrapper); jerr != nil {
-		var arr []subscriptionEntry
-		if jerr2 := json.Unmarshal(body, &arr); jerr2 != nil {
-			return "", time.Time{}, false, newProbeFailure(catDecode, 0)
-		}
-		list = arr
-	} else {
-		list = wrapper.Data
-		if len(list) == 0 {
-			list = wrapper.Subscriptions
-		}
-	}
-	if len(list) == 0 {
-		return fallbackPlan, time.Time{}, false, nil
-	}
-	// 多条订阅时取到期最晚的一条：判定只关心"还有没有效"，取最新既不会把已到期误判成
-	// 有效，也不会把仍有有效订阅的账号放过去。
-	chosen := list[0]
-	for _, entry := range list[1:] {
-		if entry.activeUntil().After(chosen.activeUntil()) {
-			chosen = entry
-		}
-	}
-	plan := chosen.planType()
-	if strings.TrimSpace(plan) == "" {
-		plan = fallbackPlan
-	}
-	return plan, chosen.activeUntil(), chosen.canceled(), nil
 }
 
 // normalizePlanType 套餐名归一化：去空白、转小写；空串由判定层视为 free。

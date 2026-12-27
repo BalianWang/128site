@@ -1899,7 +1899,8 @@
       "expiredAt": "已于 {date} 到期",
       "noSubscription": "无订阅",
       "planUnknown": "套餐状态无法确认",
-      "activeHint": "等到期后再来，或联系客服",
+      "probing": "正在核验账号…",
+      "activeBlocked": "当前已订阅{plan}套餐，无法再次订阅",
       "unavailableWarning": "暂时无法读取账号信息，下单会被拒绝",
       "unavailableHint": "账号信息暂时读取不到，下单会被拒绝，请稍后重试或联系客服"
     },

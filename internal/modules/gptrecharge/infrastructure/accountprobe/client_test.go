@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,24 +17,37 @@ import (
 const testToken = "leak-token-xyz-123"
 
 // recordingHandler 记录请求头，按路径返回预置成功响应。
+// 探测已并发化，多个请求会同时进来，计数与记录字段必须加锁。
 type recordingHandler struct {
+	mu               sync.Mutex
 	seenUA           string
 	seenAuth         string
 	requests         int
 	subscriptionsHit int
 }
 
+// snapshot 返回加锁拷贝，避免测试读与请求写并发。
+func (h *recordingHandler) snapshot() (ua, auth string, requests, subscriptionsHit int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.seenUA, h.seenAuth, h.requests, h.subscriptionsHit
+}
+
 func (h *recordingHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mu.Lock()
 	h.requests++
 	h.seenUA = r.Header.Get("User-Agent")
 	h.seenAuth = r.Header.Get("Authorization")
+	h.mu.Unlock()
 	switch r.URL.Path {
 	case "/backend-api/me":
 		w.Write([]byte(`{"email":"a@b.com","name":"Zhang San"}`))
 	case "/backend-api/accounts/check/v4-2023-04-27":
 		w.Write([]byte(`{"default_account_id":"acc-1","accounts":[{"is_default":true,"account":{"account_id":"acc-1","plan_type":"Plus"}}]}`))
 	case "/backend-api/subscriptions":
+		h.mu.Lock()
 		h.subscriptionsHit++
+		h.mu.Unlock()
 		w.Write([]byte(`{"data":[{"plan_type":"plus","active_until":"2026-01-26T00:00:00Z","cancel_at_period_end":true}]}`))
 	default:
 		w.WriteHeader(http.StatusNotFound)
@@ -73,14 +88,15 @@ func TestProbeSuccessParsesAllEndpoints(t *testing.T) {
 	if !profile.Canceled {
 		t.Fatal("Canceled 未识别")
 	}
-	if h.seenUA != browserUA {
-		t.Fatalf("UA = %q, want fixed browser UA", h.seenUA)
+	ua, auth, requests, _ := h.snapshot()
+	if ua != browserUA {
+		t.Fatalf("UA = %q, want fixed browser UA", ua)
 	}
-	if h.seenAuth != "Bearer "+testToken {
-		t.Fatalf("Authorization = %q", h.seenAuth)
+	if auth != "Bearer "+testToken {
+		t.Fatalf("Authorization = %q", auth)
 	}
-	if h.requests != 3 {
-		t.Fatalf("requests = %d, want 3", h.requests)
+	if requests != 3 {
+		t.Fatalf("requests = %d, want 3", requests)
 	}
 }
 
@@ -186,11 +202,14 @@ func TestNetworkErrorRetriedOnce(t *testing.T) {
 	server := httptest.NewServer(&recordingHandler{})
 	defer server.Close()
 
-	transportCalls := 0
+	// /me 与 accounts/check 并发，计数器改用原子操作；失败注入按路径定点，
+	// 不再依赖"全局第一次调用"这种顺序假设。
+	var transportCalls int32
+	var meFailures int32
 	httpClient := &http.Client{
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			transportCalls++
-			if transportCalls == 1 {
+			atomic.AddInt32(&transportCalls, 1)
+			if req.URL.Path == "/backend-api/me" && atomic.AddInt32(&meFailures, 1) == 1 {
 				return nil, errors.New("connection reset")
 			}
 			return http.DefaultTransport.RoundTrip(req)
@@ -209,16 +228,21 @@ func TestNetworkErrorRetriedOnce(t *testing.T) {
 		t.Fatalf("profile = %+v", profile)
 	}
 	// 首次 /me 失败重试一次，后续两个端点各一次：共 4 次传输。
-	if transportCalls != 4 {
-		t.Fatalf("transport calls = %d, want 4（网络错误恰好重试 1 次）", transportCalls)
+	if got := atomic.LoadInt32(&transportCalls); got != 4 {
+		t.Fatalf("transport calls = %d, want 4（网络错误恰好重试 1 次）", got)
 	}
 }
 
 // HTTP 4xx 不重试：单次请求即返回。
 func TestHTTP4xxNotRetried(t *testing.T) {
-	requests := 0
+	// /me 与 accounts/check 并发发出，因此按路径分别计数：4xx 每条路径最多一次，
+	// 账上/续订段失败后 subscriptions 不再发出。
+	var mu sync.Mutex
+	counts := map[string]int{}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
+		mu.Lock()
+		counts[r.URL.Path]++
+		mu.Unlock()
 		w.WriteHeader(http.StatusForbidden)
 		w.Write([]byte(`{"error":"forbidden"}`))
 	})
@@ -228,8 +252,20 @@ func TestHTTP4xxNotRetried(t *testing.T) {
 	if err == nil {
 		t.Fatal("403 必须失败")
 	}
-	if requests != 1 {
-		t.Fatalf("requests = %d, want 1（4xx 不重试）", requests)
+	mu.Lock()
+	snapshot := counts
+	counts = map[string]int{}
+	mu.Unlock()
+	for path, count := range snapshot {
+		if count != 1 {
+			t.Fatalf("%s 请求 %d 次，want 1（4xx 不重试）", path, count)
+		}
+	}
+	if snapshot["/backend-api/subscriptions"] != 0 {
+		t.Fatalf("accounts/check 失败后不应再请求 subscriptions: %v", snapshot)
+	}
+	if len(snapshot) != 2 {
+		t.Fatalf("期望只请求 /me 与 accounts/check，实际 %v", snapshot)
 	}
 }
 
