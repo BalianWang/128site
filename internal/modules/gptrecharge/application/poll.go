@@ -721,7 +721,17 @@ func (s *PollService) RecordRefundDecision(taskID, receiptID uint, evidenceRef, 
 	if task == nil || gptdomain.IsTerminalReview(task.Status) {
 		return ErrDecisionInvalid
 	}
-	if !gptdomain.RefundDecisionEligibleReason(task.FrozenReason) {
+	// 资格两元判定：冻结原因 + 同尝试受控失败证据。failure_upstream 必须有同尝试 4xx 且
+	// 业务码 ∈ {40022, 40012}；证据缺失 / 属于其它尝试 / 其它原因一律不具资格。
+	evidence, err := s.store.LatestDefiniteFailureEvidence(task.ID, task.AttemptNo)
+	if err != nil {
+		return err
+	}
+	evidenceSnapshot := gptdomain.FailureEvidence{AttemptNo: task.AttemptNo}
+	if evidence != nil {
+		evidenceSnapshot = *evidence
+	}
+	if verdict := gptdomain.RefundDecisionEligibility(task.FrozenReason, task.AttemptNo, evidenceSnapshot); !verdict.Eligible {
 		return ErrDecisionInvalid
 	}
 	parentID := uint(0)

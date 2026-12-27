@@ -85,6 +85,13 @@ type RefundDecision struct {
 	At           time.Time
 }
 
+// OutboundEvidence 某一代次留下的受理引用（上游单号）事实；用于判断是否有其它尝试用过
+// 本单预留卡外发。只含代次与受控关联号，不含请求 / 凭据原文。
+type OutboundEvidence struct {
+	AttemptNo    int
+	UpstreamUUID string
+}
+
 // Store 是充值领域在持久化端口上的窄接口。绑定同一事务的实现由
 // gormstore 提供，应用层不感知具体 ORM 连接。
 type Store interface {
@@ -217,8 +224,21 @@ type Store interface {
 	// 版本 / 状态 / 已绑定 UUID 不匹配返回 (false, nil)。
 	RecordAccepted(id uint, expectedVersion uint64, accepted Accepted, attribution Attribution, now time.Time) (bool, error)
 	// MarkManualReview 事务内把不确定结果冻结到 manual_review，保留脱敏证据；
-	// 不擦除已有授权事实。版本 / 状态不匹配返回 (false, nil)。
-	MarkManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error)
+	// 不擦除已有授权事实。版本 / 状态不匹配返回 (false, nil)。failure 携带本次明确失败的
+	// 原始 HTTP 状态与业务码（未知 / 非提交链路失败传零值），随冻结事件结构化留存。
+	MarkManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, failure domain.FailureEvidence, now time.Time) (bool, error)
+	// LatestDefiniteFailureEvidence 读取指定代次最近一条明确失败冻结事件的受控证据；
+	// 没有事件、代次不符或证据字段缺失时返回 (nil, nil)。
+	LatestDefiniteFailureEvidence(taskID uint, attemptNo int) (*domain.FailureEvidence, error)
+	// ListTaskOutboundEvidence 列出任务全部代次留下的受理引用事件（accepted_evidence /
+	// late_evidence），供未耗证明判断是否有其它尝试用过本单预留卡外发。
+	ListTaskOutboundEvidence(taskID uint) ([]OutboundEvidence, error)
+	// RecordHoldRisk 登记退款后保留预占的风险原因事件（受控 token + 脱敏引用），
+	// 不改状态；供对账 / 人工跟进审计。
+	RecordHoldRisk(taskID uint, attemptNo int, reasonToken, evidenceRef string, now time.Time) (bool, error)
+	// HasOtherAttemptFailureEvidence 是否存在其它代次的明确失败冻结事件：说明本单曾在
+	// 旧代次外发过，不能按"从未外发"回池。
+	HasOtherAttemptFailureEvidence(taskID uint, currentAttempt int) (bool, error)
 	// RequeueForAuthorization 事务内把"授权已失效"的排队任务退回 awaiting_auth 并推进代次，
 	// 作废旧代次的队列投递；供领取阶段发现授权过期 / 被清空时受控兜底，避免任务永远卡在 queued。
 	RequeueForAuthorization(id uint, expectedVersion uint64, attemptNo int, reason string, now time.Time) (bool, error)

@@ -179,7 +179,7 @@ type manualReviewFailStore struct {
 	*gptgormstore.Store
 }
 
-func (f *manualReviewFailStore) MarkManualReview(_ uint, _ uint64, _ int, _, _ string, _ time.Time) (bool, error) {
+func (f *manualReviewFailStore) MarkManualReview(_ uint, _ uint64, _ int, _, _ string, _ gptdomain.FailureEvidence, _ time.Time) (bool, error) {
 	return false, nil
 }
 

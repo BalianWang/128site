@@ -405,8 +405,19 @@ func (s *Store) RecordRefundDecision(task *gptdomain.Task, receiptID uint, evide
 		if current.Version != task.Version || current.AttemptNo != task.AttemptNo {
 			return nil
 		}
-		if gptdomain.IsTerminalReview(current.Status) ||
-			!gptdomain.RefundDecisionEligibleReason(current.FrozenReason) {
+		if gptdomain.IsTerminalReview(current.Status) {
+			return nil
+		}
+		// 资格两元判定（原因 + 同尝试受控证据），与应用层 RecordRefundDecision 同一口径。
+		evidence, err := latestDefiniteFailureEvidenceTx(tx, current.ID, current.AttemptNo)
+		if err != nil {
+			return err
+		}
+		evidenceSnapshot := gptdomain.FailureEvidence{AttemptNo: current.AttemptNo}
+		if evidence != nil {
+			evidenceSnapshot = *evidence
+		}
+		if verdict := gptdomain.RefundDecisionEligibility(current.FrozenReason, current.AttemptNo, evidenceSnapshot); !verdict.Eligible {
 			return nil
 		}
 		// 收款行归属与未解决冲突 / 冲正事实锁内复核：首因白名单通过不代表裁决可受理，
@@ -450,6 +461,29 @@ func (s *Store) RecordRefundDecision(task *gptdomain.Task, receiptID uint, evide
 		return false, err
 	}
 	return recorded, nil
+}
+
+// latestDefiniteFailureEvidenceTx 在给定事务内读取指定代次最近一条明确失败冻结事件的
+// 受控证据；无事件或字段缺失返回 (nil, nil)。供退款裁决资格锁内复核。
+func latestDefiniteFailureEvidenceTx(tx *gorm.DB, taskID uint, attemptNo int) (*gptdomain.FailureEvidence, error) {
+	var event gptdomain.Event
+	err := tx.
+		Where("task_id = ? AND attempt_no = ? AND event = ?", taskID, attemptNo, string(gptdomain.StatusManualReview)).
+		Order("id DESC").First(&event).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if event.FailureHTTPStatus == 0 && event.FailureCode == 0 {
+		return nil, nil
+	}
+	return &gptdomain.FailureEvidence{
+		AttemptNo:  event.AttemptNo,
+		HTTPStatus: event.FailureHTTPStatus,
+		Code:       event.FailureCode,
+	}, nil
 }
 
 // hasChannelFreezeEvent 是否存在渠道事实冻结（收款行冲突 / 外部冲正）事件。FreezeTask

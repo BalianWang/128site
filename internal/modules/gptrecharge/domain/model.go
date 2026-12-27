@@ -130,17 +130,22 @@ func (Receipt) TableName() string {
 // Event 是 gpt_recharge_events 表的任务事件记录。关键转换与业务更新同事务追加，
 // 按任务与代次去重，不记录原始请求响应。
 type Event struct {
-	ID          uint      `gorm:"primarykey" json:"id"`
-	TaskID      uint      `gorm:"not null;index" json:"task_id"`
-	AttemptNo   int       `gorm:"not null;default:0;index" json:"attempt_no"`
-	Event       string    `gorm:"type:varchar(32);not null" json:"event"`
-	FromStatus  Status    `gorm:"type:varchar(32)" json:"from_status,omitempty"`
-	ToStatus    Status    `gorm:"type:varchar(32)" json:"to_status,omitempty"`
-	Operator    string    `gorm:"type:varchar(64)" json:"operator,omitempty"`
-	EvidenceRef string    `gorm:"type:varchar(255)" json:"evidence_ref,omitempty"`
-	DedupKey    *string   `gorm:"type:varchar(128);uniqueIndex" json:"dedup_key,omitempty"`
-	At          time.Time `gorm:"index" json:"at"`
-	CreatedAt   time.Time `gorm:"index" json:"created_at"`
+	ID          uint    `gorm:"primarykey" json:"id"`
+	TaskID      uint    `gorm:"not null;index" json:"task_id"`
+	AttemptNo   int     `gorm:"not null;default:0;index" json:"attempt_no"`
+	Event       string  `gorm:"type:varchar(32);not null" json:"event"`
+	FromStatus  Status  `gorm:"type:varchar(32)" json:"from_status,omitempty"`
+	ToStatus    Status  `gorm:"type:varchar(32)" json:"to_status,omitempty"`
+	Operator    string  `gorm:"type:varchar(64)" json:"operator,omitempty"`
+	EvidenceRef string  `gorm:"type:varchar(255)" json:"evidence_ref,omitempty"`
+	DedupKey    *string `gorm:"type:varchar(128);uniqueIndex" json:"dedup_key,omitempty"`
+	// FailureHTTPStatus / FailureCode 记录本次明确失败冻结事件的原始 HTTP 状态与业务码；
+	// 0 表示缺失（未收到可信响应或非提交链路失败）。结构化留存供退款裁决与未耗证明做
+	// 机器判定，不解析上游自由文本；二者均不记录响应原文。
+	FailureHTTPStatus int       `gorm:"not null;default:0" json:"-"`
+	FailureCode       int       `gorm:"not null;default:0" json:"-"`
+	At                time.Time `gorm:"index" json:"at"`
+	CreatedAt         time.Time `gorm:"index" json:"created_at"`
 }
 
 // TableName 指定表名。

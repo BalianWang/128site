@@ -153,7 +153,7 @@ func (f *fakeRechargeSubmitter) ResolveUnknown(_ context.Context, taskID uint, _
 		}
 		// 模拟 T09 ResolveUnknown 的未知处置：CAS 冻结到 manual_review，不回 queued。
 		_, _ = f.store.MarkManualReview(task.ID, task.Version, task.AttemptNo, reason,
-			gptcontract.EvidenceLocalRecord, time.Now().UTC())
+			gptcontract.EvidenceLocalRecord, gptdomain.FailureEvidence{}, time.Now().UTC())
 	}
 	return nil
 }

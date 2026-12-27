@@ -316,7 +316,7 @@ func (s *Store) RecordAccepted(id uint, expectedVersion uint64, accepted gptcont
 
 // MarkManualReview 事务内把不确定结果冻结到 manual_review，保留脱敏证据；
 // 不擦除已有授权事实。仅允许 submitting→manual_review（状态机显式边）；版本 / 状态不匹配返回 (false, nil)。
-func (s *Store) MarkManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error) {
+func (s *Store) MarkManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, failure gptdomain.FailureEvidence, now time.Time) (bool, error) {
 	if id == 0 || reason == "" {
 		return false, nil
 	}
@@ -353,14 +353,16 @@ func (s *Store) MarkManualReview(id uint, expectedVersion uint64, attemptNo int,
 		}
 
 		event := gptdomain.Event{
-			TaskID:      id,
-			AttemptNo:   attemptNo,
-			Event:       string(gptdomain.StatusManualReview),
-			FromStatus:  task.Status,
-			ToStatus:    gptdomain.StatusManualReview,
-			Operator:    "worker",
-			EvidenceRef: evidenceRef,
-			At:          now,
+			TaskID:            id,
+			AttemptNo:         attemptNo,
+			Event:             string(gptdomain.StatusManualReview),
+			FromStatus:        task.Status,
+			ToStatus:          gptdomain.StatusManualReview,
+			Operator:          "worker",
+			EvidenceRef:       evidenceRef,
+			FailureHTTPStatus: failure.HTTPStatus,
+			FailureCode:       failure.Code,
+			At:                now,
 		}
 		if err := tx.Create(&event).Error; err != nil {
 			return err
@@ -372,6 +374,93 @@ func (s *Store) MarkManualReview(id uint, expectedVersion uint64, attemptNo int,
 		return false, err
 	}
 	return marked, nil
+}
+
+// LatestDefiniteFailureEvidence 读取指定代次最近一条 manual_review 失败冻结事件的受控
+// 证据；事件存在但状态 / 业务码均缺失时按无证据返回 (nil, nil)。
+func (s *Store) LatestDefiniteFailureEvidence(taskID uint, attemptNo int) (*gptdomain.FailureEvidence, error) {
+	if taskID == 0 {
+		return nil, nil
+	}
+	var event gptdomain.Event
+	err := s.db.
+		Where("task_id = ? AND attempt_no = ? AND event = ?", taskID, attemptNo, string(gptdomain.StatusManualReview)).
+		Order("id DESC").First(&event).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if event.FailureHTTPStatus == 0 && event.FailureCode == 0 {
+		return nil, nil
+	}
+	return &gptdomain.FailureEvidence{
+		AttemptNo:  event.AttemptNo,
+		HTTPStatus: event.FailureHTTPStatus,
+		Code:       event.FailureCode,
+	}, nil
+}
+
+// HasOtherAttemptFailureEvidence 是否存在其它代次的 manual_review 失败冻结事件。
+func (s *Store) HasOtherAttemptFailureEvidence(taskID uint, currentAttempt int) (bool, error) {
+	if taskID == 0 {
+		return false, nil
+	}
+	var count int64
+	err := s.db.Model(&gptdomain.Event{}).
+		Where("task_id = ? AND attempt_no <> ? AND event = ?", taskID, currentAttempt, string(gptdomain.StatusManualReview)).
+		Count(&count).Error
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// ListTaskOutboundEvidence 列出任务全部代次的受理引用事件；事件名与 LatestLateAccepted
+// 口径一致（accepted_evidence / late_evidence），只回当代次与上游单号。
+func (s *Store) ListTaskOutboundEvidence(taskID uint) ([]gptcontract.OutboundEvidence, error) {
+	if taskID == 0 {
+		return nil, nil
+	}
+	var events []gptdomain.Event
+	err := s.db.
+		Where("task_id = ? AND event IN ? AND evidence_ref <> ''", taskID,
+			[]string{acceptedEvidenceEvent, "late_evidence"}).
+		Order("id ASC").Find(&events).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make([]gptcontract.OutboundEvidence, 0, len(events))
+	for _, e := range events {
+		out = append(out, gptcontract.OutboundEvidence{
+			AttemptNo:    e.AttemptNo,
+			UpstreamUUID: strings.TrimSpace(e.EvidenceRef),
+		})
+	}
+	return out, nil
+}
+
+// RecordHoldRisk 追加退款保留预占的风险原因事件；只留受控 token 与脱敏引用，不改状态。
+func (s *Store) RecordHoldRisk(taskID uint, attemptNo int, reasonToken, evidenceRef string, now time.Time) (bool, error) {
+	if taskID == 0 || strings.TrimSpace(reasonToken) == "" {
+		return false, nil
+	}
+	event := gptdomain.Event{
+		TaskID:      taskID,
+		AttemptNo:   attemptNo,
+		Event:       "refund_hold_risk",
+		Operator:    "system",
+		EvidenceRef: strings.TrimSpace(reasonToken),
+		At:          now,
+	}
+	if strings.TrimSpace(evidenceRef) != "" {
+		event.EvidenceRef = strings.TrimSpace(reasonToken) + ":" + strings.TrimSpace(evidenceRef)
+	}
+	if err := s.db.Create(&event).Error; err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ResumeExpiredReview 会话过期类人工复核单的受控恢复：复核版本 / 原状态（manual_review）

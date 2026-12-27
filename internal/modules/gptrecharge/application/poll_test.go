@@ -1093,6 +1093,92 @@ func TestRecordRefundDecisionRejectsIneligibleReason(t *testing.T) {
 	}
 }
 
+// B05：failure_upstream 凭同尝试 4xx + 受控业务码 {40022, 40012} 证据可登记裁决；
+// 无证 / 其它码 / 其它代次证据一律拒绝，任务与版本代次不变。
+func TestRecordRefundDecisionUpstreamControlledEvidence(t *testing.T) {
+	seedUpstream := func(reason string, attemptNo, httpStatus, code int, evidence bool) (*gptdomain.Task, *gptdomain.Receipt, *gorm.DB) {
+		db := setupPollDB(t)
+		parentID := uint(8703)
+		task := &gptdomain.Task{
+			TenantID:      "test",
+			ParentOrderID: &parentID,
+			RequestKey:    "RK-DEC-UP",
+			ChildOrderID:  8703,
+			Status:        gptdomain.StatusManualReview,
+			FrozenReason:  reason,
+			AttemptNo:     1,
+			Version:       2,
+			BrowserDigest: "digest-1",
+		}
+		if err := db.Create(task).Error; err != nil {
+			t.Fatalf("seed task failed: %v", err)
+		}
+		receipt := &gptdomain.Receipt{
+			Provider:        "epay",
+			MerchantAccount: "merchant-001",
+			ChannelTradeNo:  "DEC-TRADE-UP",
+			GatewayOrderNo:  "DEC-GW-3",
+			Currency:        "CNY",
+			OrderID:         &parentID,
+			Disposition:     gptdomain.ReceiptDispositionAttributed,
+		}
+		if err := db.Create(receipt).Error; err != nil {
+			t.Fatalf("seed receipt failed: %v", err)
+		}
+		if evidence {
+			event := &gptdomain.Event{
+				TaskID:            task.ID,
+				AttemptNo:         attemptNo,
+				Event:             string(gptdomain.StatusManualReview),
+				EvidenceRef:       "merchant: status=400 code=40022",
+				FailureHTTPStatus: httpStatus,
+				FailureCode:       code,
+			}
+			if err := db.Create(event).Error; err != nil {
+				t.Fatalf("seed evidence event failed: %v", err)
+			}
+		}
+		return task, receipt, db
+	}
+
+	t.Run("40022_and_40012_eligible", func(t *testing.T) {
+		for _, code := range []int{40022, 40012} {
+			task, receipt, db := seedUpstream("failure_upstream", 1, 400, code, true)
+			svc := newPollService(db, &fakePollMerchant{}, &fakePollCards{})
+			if err := svc.RecordRefundDecision(task.ID, receipt.ID, "independent-verification:ticket-7", "admin:7"); err != nil {
+				t.Fatalf("code %d decision register failed: %v", code, err)
+			}
+		}
+	})
+
+	t.Run("no_evidence_rejected", func(t *testing.T) {
+		task, receipt, db := seedUpstream("failure_upstream", 1, 0, 0, false)
+		svc := newPollService(db, &fakePollMerchant{}, &fakePollCards{})
+		err := svc.RecordRefundDecision(task.ID, receipt.ID, "ev", "admin:7")
+		if !errors.Is(err, gptapplication.ErrDecisionInvalid) {
+			t.Fatalf("no-evidence failure_upstream err=%v, want ErrDecisionInvalid", err)
+		}
+	})
+
+	t.Run("other_code_rejected", func(t *testing.T) {
+		task, receipt, db := seedUpstream("failure_upstream", 1, 400, 40099, true)
+		svc := newPollService(db, &fakePollMerchant{}, &fakePollCards{})
+		err := svc.RecordRefundDecision(task.ID, receipt.ID, "ev", "admin:7")
+		if !errors.Is(err, gptapplication.ErrDecisionInvalid) {
+			t.Fatalf("other-code failure_upstream err=%v, want ErrDecisionInvalid", err)
+		}
+	})
+
+	t.Run("other_attempt_evidence_rejected", func(t *testing.T) {
+		task, receipt, db := seedUpstream("failure_upstream", 0, 400, 40022, true)
+		svc := newPollService(db, &fakePollMerchant{}, &fakePollCards{})
+		err := svc.RecordRefundDecision(task.ID, receipt.ID, "ev", "admin:7")
+		if !errors.Is(err, gptapplication.ErrDecisionInvalid) {
+			t.Fatalf("other-attempt evidence err=%v, want ErrDecisionInvalid", err)
+		}
+	})
+}
+
 // TestRecordRefundDecisionAcceptsEligibleReason 白名单内的明确失败冻结可登记裁决；登记只落
 // 事件，不把任务推进到 refund_pending。
 func TestRecordRefundDecisionAcceptsEligibleReason(t *testing.T) {

@@ -361,7 +361,7 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	if session == nil {
 		decrypted, err := s.decryptTargetEmail(task)
 		if err != nil {
-			s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "target_email_decrypt_failed", "", now)
+			s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "target_email_decrypt_failed", "", gptdomain.FailureEvidence{}, now)
 			return ErrSubmitInvalid
 		}
 		email = decrypted
@@ -369,7 +369,7 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	} else {
 		cred, id, err := s.sessions.LoadForSubmit(ctx, *task.ParentOrderID)
 		if err != nil {
-			s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "session_credential_unavailable", "", now)
+			s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "session_credential_unavailable", "", gptdomain.FailureEvidence{}, now)
 			return ErrSubmitInvalid
 		}
 		email = strings.TrimSpace(cred.Email)
@@ -397,7 +397,7 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		return err
 	}
 	if accepted.UpstreamUUID == "" {
-		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "submit_missing_uuid", "", now)
+		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "submit_missing_uuid", "", gptdomain.FailureEvidence{}, now)
 		s.alert("submit_missing_uuid", task.ID, task.AttemptNo, "accepted without upstream uuid")
 		return ErrSubmitInvalid
 	}
@@ -409,7 +409,7 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		// 这个单号落成证据：不落证的话本代次 upstream_uuid 永远为空、后台只读补查会被
 		// 判"无原请求"直接拒绝，运营只能靠人工猜（缺陷 N08 残留）。
 		s.recordAcceptedEvidence(task.ID, task.AttemptNo, reason, accepted.UpstreamUUID, now)
-		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, reason, accepted.UpstreamUUID, now)
+		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, reason, accepted.UpstreamUUID, gptdomain.FailureEvidence{}, now)
 		s.alert("submit_attribution_mismatch", task.ID, task.AttemptNo, reason)
 		return ErrSubmitInvalid
 	}
@@ -499,7 +499,14 @@ func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain
 		return breakerErr
 	}
 	reason := "failure_" + string(class)
-	s.markManualReview(task.ID, task.Version+1, task.AttemptNo, reason, safeDetail, now)
+	// 原始 HTTP 状态与业务码随冻结事件结构化留存：供退款裁决与未耗证明做机器判定，
+	// 不解析自由文本；failure 为 nil 时证据字段保持零值。
+	evidence := gptdomain.FailureEvidence{AttemptNo: task.AttemptNo}
+	if failure != nil {
+		evidence.HTTPStatus = failure.HTTPStatus
+		evidence.Code = failure.Code
+	}
+	s.markManualReview(task.ID, task.Version+1, task.AttemptNo, reason, safeDetail, evidence, now)
 	logger.Infow(eventSubmitDefiniteFailure,
 		"task_id", task.ID,
 		"code", failureCode(failure),
@@ -578,7 +585,7 @@ func (s *SubmitService) ResolveUnknown(ctx context.Context, taskID uint, attempt
 // 返回 CAS 结果：marked=false 表示版本 / 状态已被并发推进，仓储错误经 err 上抛，
 // 由调用方按各自语义处理（ResolveUnknown 上抛 ErrSubmitConflict，失败分流尽力而为吞掉）。
 func (s *SubmitService) freezeUnknownOutcome(ctx context.Context, task *gptdomain.Task, expectedVersion uint64, subReason, evidence, alertKind, alertDetail string, now time.Time) (bool, error) {
-	marked, err := s.store.MarkManualReview(task.ID, expectedVersion, task.AttemptNo, UnknownOutcomeReason, evidence, now)
+	marked, err := s.store.MarkManualReview(task.ID, expectedVersion, task.AttemptNo, UnknownOutcomeReason, evidence, gptdomain.FailureEvidence{}, now)
 	if err != nil {
 		return false, err
 	}
@@ -822,8 +829,8 @@ func (s *SubmitService) decryptContact(task *gptdomain.Task) (string, error) {
 	return ContactNormalize(contact), nil
 }
 
-func (s *SubmitService) markManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) {
-	marked, err := s.store.MarkManualReview(id, expectedVersion, attemptNo, reason, evidenceRef, now)
+func (s *SubmitService) markManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, failure gptdomain.FailureEvidence, now time.Time) {
+	marked, err := s.store.MarkManualReview(id, expectedVersion, attemptNo, reason, evidenceRef, failure, now)
 	if err != nil || !marked {
 		s.alert("manual_review_failed", id, attemptNo, reason)
 		return

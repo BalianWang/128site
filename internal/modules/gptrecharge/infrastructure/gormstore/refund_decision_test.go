@@ -91,6 +91,70 @@ func TestRecordRefundDecisionRejectsBlockedReceipt(t *testing.T) {
 	}
 }
 
+func seedFailureEvidenceEvent(t *testing.T, db *gorm.DB, taskID uint, attemptNo, httpStatus, code int) {
+	t.Helper()
+	event := &gptdomain.Event{
+		TaskID:            taskID,
+		AttemptNo:         attemptNo,
+		Event:             string(gptdomain.StatusManualReview),
+		EvidenceRef:       "merchant: status=400 code=40022",
+		FailureHTTPStatus: httpStatus,
+		FailureCode:       code,
+		At:                time.Now().UTC(),
+	}
+	require.NoError(t, db.Create(event).Error)
+}
+
+// B05：failure_upstream 只有在同尝试受控证据记录 4xx 且业务码 ∈ {40022, 40012} 时
+// 才具备裁决资格；财务登记时另附独立核实证据引用 + 操作人。
+func TestRecordRefundDecisionUpstreamControlledCodesEligible(t *testing.T) {
+	for _, code := range []int{40022, 40012} {
+		db := setupRefundDecisionDB(t)
+		store := gptgormstore.New(db, "")
+		task, receipt := seedDecisionFixture(t, db, 9200+uint(code), "failure_upstream", gptdomain.ReceiptDispositionAttributed)
+		seedFailureEvidenceEvent(t, db, task.ID, task.AttemptNo, 400, code)
+
+		ok, err := store.RecordRefundDecision(task, receipt.ID, "independent-verification:ticket-12", "admin:7", time.Now().UTC())
+		require.NoError(t, err)
+		require.True(t, ok, "code %d with 4xx same-attempt evidence must be eligible", code)
+	}
+}
+
+// B05：其余 failure_upstream 证据形态一律不具资格：无证 / 其它业务码 / 5xx / 传输故障 /
+// 证据属于其它代次，均不得登记裁决。
+func TestRecordRefundDecisionUpstreamRejectedWithoutProof(t *testing.T) {
+	cases := []struct {
+		name       string
+		attemptNo  int
+		httpStatus int
+		code       int
+		evidence   bool
+	}{
+		{"no structured evidence", 1, 0, 0, false},
+		{"other business code", 1, 400, 40099, true},
+		{"5xx status", 1, 500, 40022, true},
+		{"transport status 0", 1, 0, 40022, true},
+		{"evidence on other attempt", 0, 400, 40022, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupRefundDecisionDB(t)
+			store := gptgormstore.New(db, "")
+			task, receipt := seedDecisionFixture(t, db, 9210, "failure_upstream", gptdomain.ReceiptDispositionAttributed)
+			if tc.evidence {
+				seedFailureEvidenceEvent(t, db, task.ID, tc.attemptNo, tc.httpStatus, tc.code)
+			}
+			ok, err := store.RecordRefundDecision(task, receipt.ID, "ev", "admin:7", time.Now().UTC())
+			require.NoError(t, err)
+			require.False(t, ok, "%s must not be decision-eligible", tc.name)
+
+			var verdicts int64
+			db.Model(&gptdomain.Event{}).Where("task_id = ? AND event = ?", task.ID, "refund_decision").Count(&verdicts)
+			require.Zero(t, verdicts)
+		})
+	}
+}
+
 // 干净的白名单失败冻结 + attributed 收款行：登记成功，绑定当前版本与代次。
 func TestRecordRefundDecisionAcceptsCleanEligible(t *testing.T) {
 	db := setupRefundDecisionDB(t)

@@ -113,9 +113,8 @@ func (c FailureClass) CardRule() CardRule {
 	return CardHold
 }
 
-// refundDecisionEligibleReasons 允许裁决授权退款的明确失败冻结原因枚举。仅业务拒绝、
-// 卡不可用、协议错误三类；未知结果、归属待核、证据冲突、冲正、历史代次等其它冻结一律
-// 默认拒绝——新增原因不自动放行。
+// refundDecisionEligibleReasons 保留给历史调用方的白名单快照；资格判定唯一口径见
+// RefundDecisionEligibility（原因 + 同尝试受控证据两元判定）。
 var refundDecisionEligibleReasons = map[string]struct{}{
 	"failure_" + string(FailureBusinessRejected): {},
 	"failure_" + string(FailureCardUnusable):     {},
@@ -131,8 +130,8 @@ func IsSessionExpiredReason(reason string) bool {
 	return reason == FrozenReasonSessionExpired
 }
 
-// RefundDecisionEligibleReason 判断冻结原因是否属于可裁决退款的明确失败类别。
-// 这是裁决资格的唯一白名单事实源，登记、仓储复校与认领三处共用。
+// RefundDecisionEligibleReason 判断冻结原因是否属于可裁决退款的明确失败类别（不带证据的
+// 快照口径）。完整两元判定（原因 + 同尝试受控证据）统一走 RefundDecisionEligibility。
 func RefundDecisionEligibleReason(frozenReason string) bool {
 	_, ok := refundDecisionEligibleReasons[strings.TrimSpace(frozenReason)]
 	return ok
