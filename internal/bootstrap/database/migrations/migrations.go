@@ -1053,9 +1053,14 @@ func ensureCategoryParentMigration() error {
 	return gormdb.DB.Save(&doneMarker).Error
 }
 
-// ensureGptRechargeBreakerSeed 一次性种下熔断默认关闭态行。熔断行由迁移负责初始化，
-// 运行时 Open 只读、缺行不补默认态；ON CONFLICT DO NOTHING 保证已存在的行（含已
-// 点亮的熔断与恢复留痕）不被重复初始化覆盖。
+// breakerSeedOpenedAt 是新库播种熔断行的 opened_at 留痕标记：区别于故障 Trip 点亮
+// 的熔断（opened_at 为 RFC3339 时间戳），便于运维在只读视图判断「默认停售」来源。
+const breakerSeedOpenedAt = "deploy_seed"
+
+// ensureGptRechargeBreakerSeed 一次性种下熔断默认停售行。新库 / 新部署在任何人工核实
+// 之前不得自动可售，故种子为 open=true；运行时 Open 只读、缺行不补默认态。
+// ON CONFLICT DO NOTHING 保证已存在的行（含存量库 open=false、已点亮熔断与恢复留痕）
+// 不被重复初始化覆盖。
 func ensureGptRechargeBreakerSeed() error {
 	if gormdb.DB == nil {
 		return errors.New("database is not initialized")
@@ -1063,7 +1068,8 @@ func ensureGptRechargeBreakerSeed() error {
 	seed := settingsstore.SettingRecord{
 		Key: constants.SettingKeyGptRechargeSubmitBreaker,
 		ValueJSON: jsonmap.JSON{
-			"open": false,
+			"open":      true,
+			"opened_at": breakerSeedOpenedAt,
 			"streak": jsonmap.JSON{
 				gptrechargecontract.Signal40022:         0,
 				gptrechargecontract.Signal40012:         0,

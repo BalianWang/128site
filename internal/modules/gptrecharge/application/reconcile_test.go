@@ -1683,6 +1683,57 @@ func TestBreakerSurvivesRestart(t *testing.T) {
 	}
 }
 
+// TestBreakerSeedOpenStopsSaleUntilAuthorizedRecover：新库迁移播种为默认停售
+// （open=true），未受权恢复前 Open 拒绝；Recover(adminID, reason) 后才可售，并写恢复留痕。
+func TestBreakerSeedOpenStopsSaleUntilAuthorizedRecover(t *testing.T) {
+	ctx := context.Background()
+	seedRow := jsonmap.JSON{
+		"open":      true,
+		"opened_at": "deploy_seed",
+		"streak": jsonmap.JSON{
+			gptcontract.Signal40022:         0,
+			gptcontract.Signal40012:         0,
+			gptcontract.SignalUpstream5xx:   0,
+			gptcontract.SignalThrottle42902: 0,
+		},
+	}
+	store := &fakeBreakerStore{row: seedRow}
+	b := NewBreaker(store, nil, nil)
+
+	if err := b.Open(ctx); !errors.Is(err, ErrSaleBreakerOpen) {
+		t.Fatalf("seeded breaker Open()=%v, want ErrSaleBreakerOpen", err)
+	}
+
+	recovered, err := b.Recover(7, "上线人工核实通过")
+	if err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if recovered.Open {
+		t.Fatal("recovered breaker must be closed")
+	}
+	if recovered.RecoveredBy != "admin:7" {
+		t.Fatalf("recovered_by=%q", recovered.RecoveredBy)
+	}
+	if recovered.RecoverReason != "上线人工核实通过" {
+		t.Fatalf("recover_reason=%q", recovered.RecoverReason)
+	}
+	if recovered.RecoveredAt == "" {
+		t.Fatal("recovered_at must persist")
+	}
+	for signal, n := range recovered.Streak {
+		if n != 0 {
+			t.Fatalf("streak[%s]=%d, must be cleared", signal, n)
+		}
+	}
+	if err := b.Open(ctx); err != nil {
+		t.Fatalf("Open after recover=%v, want nil", err)
+	}
+	fresh := NewBreaker(store, nil, nil)
+	if err := fresh.Open(ctx); err != nil {
+		t.Fatalf("fresh instance after recover Open()=%v, want nil", err)
+	}
+}
+
 // TestReadyForSaleReflectsRuntimeConditions：熔断判定接入 ReadyForSale，
 // 既有判定全部保留；熔断开 / 不可用分别返回新哨兵，熔断关闭且其余条件满足时放行。
 func TestReadyForSaleReflectsRuntimeConditions(t *testing.T) {
