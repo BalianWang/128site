@@ -27,10 +27,10 @@
         <!--
           订阅入口是充值页，不是商品中心：商品中心只卖 manual/auto 履约的普通商品，
           gpt_recharge 商品在那里加购会被 ErrFulfillmentInvalid 拒绝，点进去必然走不通。
-          档位带进 query，充值页据此预选对应套餐（见 Recharge.vue 的 plan 解析）。
+          跳转目标（含把档位带进 query）由 planSubscribeTarget 统一给出。
         -->
         <RouterLink
-          :to="{ path: '/recharge', query: { plan: planKey } }"
+          :to="planSubscribeTarget(planKey)"
           :aria-label="`${t('home.plans.cta')} · ${name}`"
           @click.stop
         >
@@ -67,10 +67,11 @@ import type { Component } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Check } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
+import { planSubscribeTarget, type PlanKey } from '../constants/plans'
 
 defineProps<{
-  /** 档位 key，用于把选择带进购买链路 */
-  planKey: string
+  /** 档位 key，用于把选择带进购买链路（充值页按它预选） */
+  planKey: PlanKey
   /** 套餐名，如 Plus / Pro 100 */
   name: string
   /** 方案一句话定位，如 前沿智能 */

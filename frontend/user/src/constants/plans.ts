@@ -62,18 +62,44 @@ export const parsePlanQuery = (raw: unknown): PlanKey | null => {
   return (PLAN_KEYS as readonly string[]).includes(key) ? (key as PlanKey) : null
 }
 
+/** 首页「订阅」的跳转目标：档位随 query 带进充值页，绝不指向商品中心。 */
+export const planSubscribeTarget = (planKey: PlanKey) => ({
+  path: '/recharge',
+  query: { plan: planKey },
+})
+
+/** 预选决策只看这两个字段：目录条目身份与是否可售。 */
+export type PlanCatalogEntry = { sku_id: string; sku_code: string; saleable: boolean }
+
+export type PlanSelection = {
+  /** 命中的可售档；null 表示不预选，交给买家自己点。 */
+  selectedId: string | null
+  /** query 指名了档位、但目录里没有该档或它不可售：页面必须提示，且不得换成别的档。 */
+  requestedUnavailable: boolean
+}
+
 /**
- * 从可售目录里挑出 query 指定的档：SKU 编码大小写不敏感；缺货或没有该档返回 null，
- * 调用方据此提示「所选套餐暂不可售」，而不是退而选别的档。
+ * 充值页的预选决策（唯一实现，组件只负责把它写进 UI 状态）：
+ * - 指定了档位且该档可售 → 选中它；
+ * - 指定了档位但缺货/不在目录 → 不预选，并标记需要提示（绝不退而选别的档）；
+ * - 没指定档位 → 仅当目录只有一档时才选它，否则不预选，不猜。
+ * SKU 编码大小写不敏感（后端 NormalizeSKUCode 下发大写）。
  */
-export const pickPlanForSkuCode = <T extends { sku_code: string; saleable: boolean }>(
-  plans: readonly T[],
-  skuCode: string,
-): T | null => {
-  const wanted = skuCode.trim().toUpperCase()
-  if (!wanted) return null
-  const target = plans.find((plan) => plan.sku_code.trim().toUpperCase() === wanted)
-  return target && target.saleable ? target : null
+export const resolvePlanSelection = (
+  plans: readonly PlanCatalogEntry[],
+  requestedSkuCode: string,
+): PlanSelection => {
+  const wanted = requestedSkuCode.trim().toUpperCase()
+  if (wanted) {
+    const target = plans.find((plan) => plan.sku_code.trim().toUpperCase() === wanted)
+    if (target && target.saleable) return { selectedId: target.sku_id, requestedUnavailable: false }
+    return { selectedId: null, requestedUnavailable: true }
+  }
+  const onlyPlan = plans.length === 1 ? plans[0] : undefined
+  return {
+    selectedId: onlyPlan && onlyPlan.saleable ? onlyPlan.sku_id : null,
+    requestedUnavailable: false,
+  }
 }
 
 /**

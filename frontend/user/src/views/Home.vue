@@ -126,7 +126,7 @@
       </div>
     </section>
 
-    <!-- 套餐：四档共用同一套交付与售后，订阅落到商品页 -->
+    <!-- 套餐：四档共用同一套交付与售后，订阅落到充值页（档位随 query 带过去） -->
     <section id="home-plans" class="container mx-auto px-4 pt-16 md:pt-20">
       <SectionHeading :title="t('home.plans.title')" />
       <div class="mt-8 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">

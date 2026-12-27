@@ -97,7 +97,7 @@ import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
-import { PLAN_SKU_CODES, parsePlanQuery, pickPlanForSkuCode } from '../constants/plans'
+import { PLAN_SKU_CODES, parsePlanQuery, resolvePlanSelection } from '../constants/plans'
 import { usePageSeo } from '../composables/usePageSeo'
 import { gptRechargeAPI, parsePlanCatalog, type RechargePlanItem } from '../api'
 import {
@@ -109,11 +109,6 @@ import {
 const { t } = useI18n()
 const router = useRouter()
 const route = useRoute()
-
-// 首页「订阅」带进来的档位（/recharge?plan=plus）。识别不了就当未指定：
-// 宁可让买家自己选，也不能静默落到另一个档位去买。
-const requestedPlan = parsePlanQuery(route.query.plan)
-const requestedSkuCode = requestedPlan ? PLAN_SKU_CODES[requestedPlan] : ''
 
 usePageSeo({
   title: () => t('gptRecharge.title'),
@@ -199,15 +194,17 @@ const loadPlans = async () => {
     await gptRechargeAPI.establishBrowser()
     const response = await gptRechargeAPI.plans()
     plans.value = parsePlanCatalog(response.data?.data)
-    const [firstPlan] = plans.value
-    if (requestedSkuCode) {
-      // 目录只返回可售套餐：点进来的档缺货时不给默认选中，避免买成别的档。
-      const target = pickPlanForSkuCode(plans.value, requestedSkuCode)
-      if (target) selectedId.value = target.sku_id
-      else notice.value = t('gptRecharge.planUnavailable')
-    } else if (plans.value.length === 1 && firstPlan) {
-      selectedId.value = firstPlan.sku_id
-    }
+    // 首页「订阅」带进来的档位（/recharge?plan=plus）。每次加载目录时按当前 URL 重新解析：
+    // 识别不了就当未指定，宁可让买家自己选，也不能静默落到另一个档位去买。
+    const requestedPlan = parsePlanQuery(route.query.plan)
+    const selection = resolvePlanSelection(
+      plans.value,
+      requestedPlan ? PLAN_SKU_CODES[requestedPlan] : '',
+    )
+    // 目录通常只含可售档；指名档缺货时可能整条都不返回。两种情况都由决策函数统一处理：
+    // 不预选 + 提示，绝不下沉到别的档。
+    selectedId.value = selection.selectedId
+    notice.value = selection.requestedUnavailable ? t('gptRecharge.planUnavailable') : ''
   } catch (err: any) {
     error.value = resolveErrorMessage(err)
   } finally {

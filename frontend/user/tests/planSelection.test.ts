@@ -9,7 +9,8 @@ import {
   POPULAR_PLAN,
   formatPlanPrice,
   parsePlanQuery,
-  pickPlanForSkuCode,
+  planSubscribeTarget,
+  resolvePlanSelection,
 } from '../src/constants/plans.ts'
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8')
@@ -149,16 +150,21 @@ test('plan copy stays verbatim to the official plan cards', () => {
 /**
  * 回归守卫：首页「订阅」曾经指向 /products?plan=...（商品中心），
  * 而 gpt_recharge 商品在商品中心加购会被后端拒绝，点进去永远买不到。
- * 订阅入口必须是 /recharge，且档位随 query 带过去。
+ * 链接目标本身是行为（返回的路由对象），所以直接断言函数输出；组件是否用了它
+ * 只能靠源码接线检查，故这里只剩一条收窄的接线断言。
  */
 test('plan card subscribes into the recharge entry, never the product mall', () => {
+  for (const key of PLAN_KEYS) {
+    const target = planSubscribeTarget(key)
+    assert.equal(target.path, '/recharge', `${key} 的订阅入口必须是充值页`)
+    assert.deepEqual(target.query, { plan: key }, `${key} 必须把档位带进 query`)
+    assert.notEqual(target.path, '/products')
+  }
   const card = read('../src/components/PlanCard.vue')
-  assert.match(card, /path:\s*'\/recharge'/, 'plan CTA must target the recharge entry')
-  assert.match(card, /query:\s*\{\s*plan:\s*planKey\s*\}/, 'plan CTA must carry the tier into the query')
-  assert.ok(!card.includes("path: '/products'"), 'plan CTA must not fall back to the product mall')
+  assert.ok(card.includes('planSubscribeTarget(planKey)'), 'PlanCard 必须用统一下发的跳转目标')
+  assert.ok(!card.includes("'/products'"), 'PlanCard 不得再指向商品中心')
   const recharge = read('../src/views/Recharge.vue')
-  assert.match(recharge, /parsePlanQuery\(route\.query\.plan\)/, 'recharge page must honour ?plan=')
-  assert.match(recharge, /PLAN_SKU_CODES/, 'recharge page must map the tier onto a SKU code')
+  assert.ok(recharge.includes('resolvePlanSelection'), 'Recharge 必须走统一的预选决策')
 })
 
 test('every plan key maps onto exactly one backend SKU code', () => {
@@ -173,8 +179,12 @@ test('?plan= parses leniently but never guesses a tier', () => {
   // query 收的是档位 key（pro200），不是 SKU 编码（PRO20）：后者不认识就该拒
   assert.equal(parsePlanQuery(' PRO200 '), 'pro200')
   assert.equal(parsePlanQuery('PRO20'), null)
-  assert.equal(parsePlanQuery(['pro500', 'plus']), 'pro500')
-  for (const junk of [undefined, null, '', 'pro', 'pro20', 'plus10', 'PRO5', 42, {}, ['']]) {
+  assert.equal(parsePlanQuery('PLUS'), 'plus', 'query 大小写不该决定成败')
+  assert.equal(parsePlanQuery(['pro500', 'plus']), 'pro500', '?plan=a&plan=b 取第一个')
+  // 逗号串（?plan=plus,pro100）不是单档，不许被拆开猜
+  assert.equal(parsePlanQuery('plus,pro100'), null)
+  assert.equal(parsePlanQuery('x'.repeat(512)), null)
+  for (const junk of [undefined, null, '', '   ', 'pro', 'pro20', 'plus10', 'PRO5', 42, {}, ['']]) {
     assert.equal(parsePlanQuery(junk), null, `should reject ${JSON.stringify(junk)}`)
   }
 })
@@ -187,18 +197,47 @@ test('the unavailable-tier notice exists in every locale', () => {
 })
 
 /**
- * 预选行为：点「Pro 100」进充值页时必须落在 Pro 100；该档缺货（/plans 不返回它）
- * 就提示不可售，绝不悄悄预选成 Plus。
+ * 预选决策是充值页真正会执行的那段逻辑，所以按行为断言：
+ * 点「Pro 100」进充值页必须落在 Pro 100；该档缺货/不在目录时必须「不预选 + 提示」，
+ * 而且绝不能落到目录里另一个可售档（尤其是默认的 Plus）。
  */
 test('the tier carried in the URL is preselected only when that exact tier is on sale', () => {
-  const catalog = [
+  // 真实目录形状：只含可售的 PLUS（线上当前就是这样）
+  const plusOnly = [{ sku_id: '3', sku_code: 'PLUS', saleable: true }]
+  assert.deepEqual(resolvePlanSelection(plusOnly, 'PLUS'), { selectedId: '3', requestedUnavailable: false })
+  assert.deepEqual(
+    resolvePlanSelection(plusOnly, 'plus'),
+    { selectedId: '3', requestedUnavailable: false },
+    'SKU 编码大小写不敏感',
+  )
+
+  // 点进来的档缺货：不许预选，而且必须提示
+  const withSoldOut = [
     { sku_id: '3', sku_code: 'PLUS', saleable: true },
-    { sku_id: '9', sku_code: 'pro5', saleable: false },
+    { sku_id: '9', sku_code: 'PRO5', saleable: false },
   ]
-  assert.equal(pickPlanForSkuCode(catalog, 'PLUS')?.sku_id, '3')
-  assert.equal(pickPlanForSkuCode(catalog, 'plus')?.sku_id, '3', 'SKU codes compare case-insensitively')
-  assert.equal(pickPlanForSkuCode(catalog, ' PRO5 '), null, 'a sold-out tier must never be preselected')
-  assert.equal(pickPlanForSkuCode(catalog, 'PRO20'), null, 'an absent tier must not fall back to another')
-  assert.equal(pickPlanForSkuCode(catalog, ''), null, 'no tier in the URL means no preselection')
-  assert.equal(pickPlanForSkuCode([], 'PLUS'), null)
+  const soldOut = resolvePlanSelection(withSoldOut, 'PRO5')
+  assert.equal(soldOut.selectedId, null, '缺货档不得被预选')
+  assert.equal(soldOut.selectedId === '3', false, '缺货时绝不能退而选中另一个可售档')
+  assert.equal(soldOut.requestedUnavailable, true, '缺货时必须给出「暂时不可售」提示')
+
+  // 点进来的档目录里根本没有：同上，不许猜
+  const absent = resolvePlanSelection(plusOnly, 'PRO20')
+  assert.deepEqual(absent, { selectedId: null, requestedUnavailable: true })
+
+  // /recharge 直接打开（没有 ?plan=）
+  assert.deepEqual(resolvePlanSelection(plusOnly, ''), { selectedId: '3', requestedUnavailable: false }, '目录仅一档时选它')
+  const twoTiers = [
+    { sku_id: '3', sku_code: 'PLUS', saleable: true },
+    { sku_id: '4', sku_code: 'PRO5', saleable: true },
+  ]
+  assert.deepEqual(resolvePlanSelection(twoTiers, ''), { selectedId: null, requestedUnavailable: false }, '多档且未指定时不预选、不提示')
+  assert.deepEqual(resolvePlanSelection([], ''), { selectedId: null, requestedUnavailable: false })
+  assert.deepEqual(
+    resolvePlanSelection([{ sku_id: '7', sku_code: 'PLUS', saleable: false }], ''),
+    { selectedId: null, requestedUnavailable: false },
+    '唯一一档也不可售时不预选',
+  )
+  // 空白 SKU 编码按「未指定」处理，不会匹配到任何档
+  assert.deepEqual(resolvePlanSelection(plusOnly, '   '), { selectedId: '3', requestedUnavailable: false })
 })
