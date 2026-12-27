@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dujiao-next/internal/logger"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 )
@@ -245,6 +246,7 @@ func (s *PollService) conflictToReview(ctx context.Context, exp gptcontract.Quer
 		s.alert("apply_review_failed", nil, reason)
 		return
 	}
+	logManualReviewEntered(exp.TaskID, exp.AttemptNo, reason)
 	s.eraseBoundSession(ctx, task, gptdomain.EraseReasonManualReview)
 }
 
@@ -323,8 +325,7 @@ func (s *PollService) Settle(taskID uint, attempt uint64, result gptcontract.Res
 		// 走普通查卡失败（否则隔离会被当成库存缺失反复重试，缺陷 N14）。
 		if errors.Is(err, gptcontract.ErrReservedCardQuarantined) {
 			s.alert("card_quarantined", task, gptcontract.SafeErrorDetail(err))
-			_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
-				"reserved_card_quarantined", gptcontract.EvidenceMerchantQuery, now)
+			s.markReviewSettle(task, "reserved_card_quarantined", now)
 			return ErrSettleNoCard
 		}
 		s.alert("card_lookup_failed", task, gptcontract.SafeErrorDetail(err))
@@ -333,22 +334,19 @@ func (s *PollService) Settle(taskID uint, attempt uint64, result gptcontract.Res
 	if card.CardID == 0 {
 		// 无预留卡：登记人工复核原因，避免无意义重复轮询。
 		s.alert("settle_no_card", task, "reserved card missing")
-		_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
-			"reserved_card_missing", gptcontract.EvidenceMerchantQuery, now)
+		s.markReviewSettle(task, "reserved_card_missing", now)
 		return ErrSettleNoCard
 	}
 	switch strings.TrimSpace(result.CardKey) {
 	case "":
 		// 回包缺卡密钥：证据不足，转人工核对，不按成功落账。
 		s.alert("card_key_missing", task, "result card key empty")
-		_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
-			"card_key_missing", gptcontract.EvidenceMerchantQuery, now)
+		s.markReviewSettle(task, "card_key_missing", now)
 		return ErrSettleEvidenceMismatch
 	case card.CardKey:
 	default:
 		s.alert("card_key_mismatch", task, "result card key does not match reserved card")
-		_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
-			"card_key_mismatch", gptcontract.EvidenceMerchantQuery, now)
+		s.markReviewSettle(task, "card_key_mismatch", now)
 		return ErrSettleEvidenceMismatch
 	}
 
@@ -356,8 +354,7 @@ func (s *PollService) Settle(taskID uint, attempt uint64, result gptcontract.Res
 	// 任一不符 / 缺失即视为不可证明归属，冻结待核，不换卡、不自动重发（缺陷 15）。
 	if reason := settleAttributionGap(task, card, result); reason != "" {
 		s.alert("settle_attribution_mismatch", task, reason)
-		_, _ = s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
-			reason, gptcontract.EvidenceMerchantQuery, now)
+		s.markReviewSettle(task, reason, now)
 		return ErrSettleEvidenceMismatch
 	}
 
@@ -417,6 +414,10 @@ func settleAttributionGap(task *gptdomain.Task, card gptcontract.ReservedCard, r
 // 两种 payment_confirmed 都不单独决定去向：success 但未确认转人工，pending_verification
 // 完全由核验子状态分流。待核验与轮询期间不退款、不重充、不放卡、不核销。
 func (s *PollService) dispatch(ctx context.Context, task *gptdomain.Task, result gptcontract.Result, now time.Time) error {
+	logger.Infow(eventQueryVerified,
+		"task_id", task.ID,
+		"status", result.Status,
+		"verification_state", result.VerificationState)
 	switch {
 	case result.IsDeliverable():
 		if err := s.Settle(task.ID, uint64(task.AttemptNo), result); err != nil {
@@ -569,12 +570,31 @@ func (s *PollService) eraseBoundSession(ctx context.Context, task *gptdomain.Tas
 	if s.sessions != nil {
 		if err := s.sessions.EraseAfterSubmit(ctx, session.ID, reason); err != nil {
 			s.alert("session_erase_failed", task, "erase after query failed")
+		} else {
+			s.logSessionErased(session.ID, orderIDOf(task), reason)
 		}
 		return
 	}
 	if _, err := s.store.EraseSessionByOrderID(*task.ParentOrderID, reason, s.now()); err != nil {
 		s.alert("session_erase_failed", task, "erase after query failed")
+	} else {
+		s.logSessionErased(session.ID, orderIDOf(task), reason)
 	}
+}
+
+// logSessionErased 按擦除原因记录会话结局事件：已消费（受理 / 落账）记 consumed，
+// 其余记 erased；只带受控标识，不携带凭据原文。
+func (s *PollService) logSessionErased(sessionID, orderID uint, reason string) {
+	if reason == gptdomain.EraseReasonConsumed {
+		logger.Infow(eventSessionConsumed,
+			"session_id", sessionID,
+			"order_id", orderID)
+		return
+	}
+	logger.Infow(eventSessionErased,
+		"session_id", sessionID,
+		"order_id", orderID,
+		"reason", reason)
 }
 
 // ErrRequeryNotAllowed 该任务没有可补查的原请求（未外发 / 无 UUID），只能走授权或回收流程。
@@ -755,7 +775,22 @@ func (s *PollService) RecordRefundDecision(taskID, receiptID uint, evidenceRef, 
 	if !ok {
 		return ErrDecisionInvalid
 	}
+	logger.Infow(eventRefundRecorded,
+		"receipt_id", receiptID,
+		"order_id", parentID,
+		"amount", matched.Amount.String())
 	return nil
+}
+
+// markReviewSettle 落账路径内联转人工：CAS 命中后登记 manual_review_entered；
+// CAS 未命中（并发推进）不重复登记，交由那一轮负责。
+func (s *PollService) markReviewSettle(task *gptdomain.Task, reason string, now time.Time) {
+	ok, err := s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
+		reason, gptcontract.EvidenceMerchantQuery, now)
+	if err != nil || !ok {
+		return
+	}
+	logManualReviewEntered(task.ID, task.AttemptNo, reason)
 }
 
 func (s *PollService) markReview(task *gptdomain.Task, reason, evidenceRef string, now time.Time) error {
@@ -766,6 +801,7 @@ func (s *PollService) markReview(task *gptdomain.Task, reason, evidenceRef strin
 	if !ok {
 		return ErrSettleConflict
 	}
+	logManualReviewEntered(task.ID, task.AttemptNo, reason)
 	return nil
 }
 

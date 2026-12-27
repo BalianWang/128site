@@ -13,9 +13,29 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/crypto"
+	"github.com/dujiao-next/internal/logger"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 )
+
+// 结构化日志事件名（一次定义，后续检索口径不得改名）。只携带受控标识与截断摘要，
+// 绝不落会话原文、完整邮箱或账号。
+const (
+	eventSessionCreated  = "gpt_recharge_session_created"
+	eventSessionAttached = "gpt_recharge_session_attached"
+	eventSessionConsumed = "gpt_recharge_session_consumed"
+	eventSessionErased   = "gpt_recharge_session_erased"
+)
+
+// emailIndexPrefix 取邮箱带密钥索引的截断前缀（前 8 位）；索引本身是 HMAC 摘要，
+// 前缀不可逆、不可反推邮箱原文。
+func emailIndexPrefix(index string) string {
+	index = strings.TrimSpace(index)
+	if len(index) > 8 {
+		return index[:8]
+	}
+	return index
+}
 
 // SessionStore 是凭据服务持久化窄端口：只收录本服务用到的会话能力，
 // 不把整个领域仓储暴露为依赖面。摘要派生方法一并走端口，派生规则单一留在仓储侧。
@@ -161,6 +181,10 @@ func (s *Service) Submit(ctx context.Context, tenantID, browserDigest, raw strin
 	if err := s.store.CreateSession(session); err != nil {
 		return result, err
 	}
+	logger.Infow(eventSessionCreated,
+		"session_id", session.ID,
+		"tenant_id", session.TenantID,
+		"email_index_prefix", emailIndexPrefix(session.EmailIndex))
 
 	result.SessionRef = ref
 	result.ExpiresAt = session.ExpiresAt
@@ -196,6 +220,10 @@ func (s *Service) Destroy(ctx context.Context, tenantID, ref, browserDigest stri
 	if !ok {
 		return gptcontract.ErrSessionNotAttachable
 	}
+	logger.Infow(eventSessionErased,
+		"session_id", session.ID,
+		"order_id", orderIDOrZero(session.OrderID),
+		"reason", gptdomain.EraseReasonBuyerDestroyed)
 	return nil
 }
 
@@ -260,6 +288,9 @@ func (s *Service) AttachToOrder(ctx context.Context, tenantID string, orderID ui
 	if !bound {
 		return gptcontract.ErrSessionOrderConflict
 	}
+	logger.Infow(eventSessionAttached,
+		"session_id", session.ID,
+		"order_id", orderID)
 
 	// 任务状态推进：CAS 命中才入队；任一步未命中一律拒绝，不投递、不重复推进。
 	// CAS 未命中时把本次刚绑定的新会话就地让位擦除（密文清零、释放绑单位），
@@ -419,6 +450,14 @@ func (s *Service) RefDigest(ref string) string {
 		return ""
 	}
 	return digest
+}
+
+// orderIDOrZero 解包绑定订单 ID；未绑定时返回 0，供事件字段使用。
+func orderIDOrZero(orderID *uint) uint {
+	if orderID == nil {
+		return 0
+	}
+	return *orderID
 }
 
 // MaskAccountID 脱敏账号 ID：保留前三位加掩码；不足三位保留首字符；空值返回占位。

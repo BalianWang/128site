@@ -12,6 +12,7 @@ import (
 
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/crypto"
+	"github.com/dujiao-next/internal/logger"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 )
@@ -410,11 +411,19 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		s.alert("accepted_stale_generation", task.ID, task.AttemptNo, accepted.UpstreamUUID)
 		return nil
 	}
+	logger.Infow(eventSubmitAccepted,
+		"task_id", task.ID,
+		"attempt_no", task.AttemptNo,
+		"upstream_uuid", accepted.UpstreamUUID)
 	// 受理已落库（明确结局）：擦除会话凭据本体（consumed）。擦除幂等，已擦除行 no-op；
 	// 失败只告警，不回滚受理事实。legacy 授权路径无会话行，不消费本端口。
 	if session != nil && s.sessions != nil {
 		if err := s.sessions.EraseAfterSubmit(ctx, sessionID, gptdomain.EraseReasonConsumed); err != nil {
 			s.alert("session_erase_failed", task.ID, task.AttemptNo, "erase after accepted failed")
+		} else {
+			logger.Infow(eventSessionConsumed,
+				"session_id", sessionID,
+				"order_id", orderIDOf(task))
 		}
 	}
 	// 受理后立即排一次查询：上游从建单到进入可查询态有间隔，独立查询任务能在退避窗口内
@@ -447,17 +456,36 @@ func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain
 		// 回显卡密或目标邮箱，绝不落库、不落日志（缺陷 28）。凭据本体一并清零：人工后续
 		// 核查 / 补查都不需要会话凭据（设计 §7.4）。冻结编排与租约回收共用同一入口。
 		subReason := "submit_unknown"
-		if marked, err := s.freezeUnknownOutcome(ctx, task, task.Version+1, subReason, unknownEvidence(subReason, safeDetail), alertSubmitUnknown, alertDetail, now); err != nil || !marked {
+		marked, err := s.freezeUnknownOutcome(ctx, task, task.Version+1, subReason, unknownEvidence(subReason, safeDetail), alertSubmitUnknown, alertDetail, now)
+		if err != nil || !marked {
 			s.alert("manual_review_failed", task.ID, task.AttemptNo, UnknownOutcomeReason)
+			return
 		}
+		logger.Infow(eventSubmitUnknown,
+			"task_id", task.ID,
+			"attempt_no", task.AttemptNo,
+			"reason", UnknownOutcomeReason)
 		return
 	}
 	reason := "failure_" + string(class)
 	s.markManualReview(task.ID, task.Version+1, task.AttemptNo, reason, safeDetail, now)
+	logger.Infow(eventSubmitDefiniteFailure,
+		"task_id", task.ID,
+		"code", failureCode(failure),
+		"class", string(class),
+		"disposition", string(class.Disposition()))
 	if class.CardRule() == gptdomain.CardIsolate {
 		s.isolateReservedCard(task, card)
 	}
 	s.alert("failure_"+string(class), task.ID, task.AttemptNo, alertDetail)
+}
+
+// failureCode 取上游受控业务码；失败未携带 MerchantFailure 时落 0，不推断、不拼原文。
+func failureCode(failure *gptcontract.MerchantFailure) int {
+	if failure == nil {
+		return 0
+	}
+	return failure.Code
 }
 
 // isolateReservedCard 把本子单预留卡标记为风险隔离；端口缺失或卡已不持有本子单时
@@ -521,6 +549,7 @@ func (s *SubmitService) freezeUnknownOutcome(ctx context.Context, task *gptdomai
 	if !marked {
 		return false, nil
 	}
+	logManualReviewEntered(task.ID, task.AttemptNo, UnknownOutcomeReason)
 	s.eraseUnknownSession(ctx, task)
 	s.alert(alertKind, task.ID, task.AttemptNo, alertDetail)
 	return true, nil
@@ -554,11 +583,21 @@ func (s *SubmitService) eraseUnknownSession(ctx context.Context, task *gptdomain
 	if s.sessions != nil {
 		if err := s.sessions.EraseAfterSubmit(ctx, session.ID, gptdomain.EraseReasonManualReview); err != nil {
 			s.alert("session_erase_failed", task.ID, task.AttemptNo, "erase after unknown failed")
+		} else {
+			logger.Infow(eventSessionErased,
+				"session_id", session.ID,
+				"order_id", orderIDOf(task),
+				"reason", gptdomain.EraseReasonManualReview)
 		}
 		return
 	}
-	if _, err := s.store.EraseSessionByOrderID(*task.ParentOrderID, gptdomain.EraseReasonManualReview, s.now()); err != nil {
+	if _, err := s.store.EraseSessionByOrderID(orderIDOf(task), gptdomain.EraseReasonManualReview, s.now()); err != nil {
 		s.alert("session_erase_failed", task.ID, task.AttemptNo, "erase after unknown failed")
+	} else {
+		logger.Infow(eventSessionErased,
+			"session_id", session.ID,
+			"order_id", orderIDOf(task),
+			"reason", gptdomain.EraseReasonManualReview)
 	}
 }
 
@@ -714,7 +753,9 @@ func (s *SubmitService) markManualReview(id uint, expectedVersion uint64, attemp
 	marked, err := s.store.MarkManualReview(id, expectedVersion, attemptNo, reason, evidenceRef, now)
 	if err != nil || !marked {
 		s.alert("manual_review_failed", id, attemptNo, reason)
+		return
 	}
+	logManualReviewEntered(id, attemptNo, reason)
 }
 
 // recordAcceptedEvidence 先落受理引用证据再冻结：顺序上先落证，冻结 CAS 未命中（并发

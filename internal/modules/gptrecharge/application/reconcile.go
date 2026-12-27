@@ -558,11 +558,14 @@ func (s *ReconcileService) queryChunk(ctx context.Context, chunk []*gptdomain.Ta
 
 // markStuck 把超过 30 分钟无进展的在途任务转人工；状态机不允许的迁移由仓储 CAS 兜底。
 func (s *ReconcileService) markStuck(task *gptdomain.Task, now time.Time) {
+	reason := "stalled:" + string(task.Status)
 	ok, err := s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
-		"stalled:"+string(task.Status), gptcontract.EvidenceLocalRecord, now)
+		reason, gptcontract.EvidenceLocalRecord, now)
 	if err != nil || !ok {
 		s.alert("stuck_review_failed", task, err)
+		return
 	}
+	logManualReviewEntered(task.ID, task.AttemptNo, reason)
 }
 
 // scheduleNext 按退避策略推进下次动作时间；尊重上游 Retry-After。
