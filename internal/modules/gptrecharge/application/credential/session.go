@@ -355,6 +355,50 @@ func (s *Service) LoadForSubmit(ctx context.Context, orderID uint) (gptcontract.
 	}, session.ID, nil
 }
 
+// PeekByRef 按 ref 摘要 + 租户 + 浏览器摘要只读解出会话凭据：不推进状态、不落库、
+// 不写日志。供下单前的账号订阅核验使用；会话不存在 / 跨浏览器 / 非 attached /
+// 已过期 / 密文损坏统一返回 ErrSessionNotFound（不探测存在性）。明文只在返回值与
+// 本调用栈内存在，不进日志与错误串。
+func (s *Service) PeekByRef(ctx context.Context, tenantID, browserDigest, ref string) (gptcontract.Credential, error) {
+	tenantID = strings.TrimSpace(tenantID)
+	browserDigest = strings.TrimSpace(browserDigest)
+	ref = strings.TrimSpace(ref)
+	if tenantID == "" || browserDigest == "" || ref == "" {
+		return gptcontract.Credential{}, gptcontract.ErrSessionNotFound
+	}
+	refDigest, err := s.store.SessionRefDigest(ref)
+	if err != nil {
+		return gptcontract.Credential{}, err
+	}
+	session, err := s.store.GetSessionByRefDigest(refDigest)
+	if err != nil {
+		return gptcontract.Credential{}, err
+	}
+	if session == nil || session.TenantID != tenantID || session.BrowserDigest != browserDigest {
+		return gptcontract.Credential{}, gptcontract.ErrSessionNotFound
+	}
+	if session.State != gptdomain.SessionAttached || !session.ExpiresAt.After(s.now()) {
+		return gptcontract.Credential{}, gptcontract.ErrSessionNotFound
+	}
+	if session.PayloadCiphertext == "" {
+		return gptcontract.Credential{}, gptcontract.ErrSessionNotFound
+	}
+	plain, err := crypto.Decrypt(s.aesKey, session.PayloadCiphertext)
+	if err != nil {
+		return gptcontract.Credential{}, gptcontract.ErrSessionNotFound
+	}
+	var payload sessionPayload
+	if err := json.Unmarshal([]byte(plain), &payload); err != nil {
+		return gptcontract.Credential{}, gptcontract.ErrSessionNotFound
+	}
+	return gptcontract.Credential{
+		Email:        payload.Email,
+		AccountID:    payload.AccountID,
+		AccessToken:  payload.AccessToken,
+		SessionToken: payload.SessionToken,
+	}, nil
+}
+
 // EraseAfterSubmit 在得到明确结局后擦除凭据本体；已擦除行幂等返回，不报错。
 func (s *Service) EraseAfterSubmit(ctx context.Context, sessionID uint, reason string) error {
 	reason = strings.TrimSpace(reason)

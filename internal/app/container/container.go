@@ -180,6 +180,7 @@ type Container struct {
 	GptRechargeReconcile          *gptapplication.ReconcileService
 	GptRechargeBreaker            *gptapplication.Breaker
 	GptRechargeSaleSwitch         *gptapplication.SaleSwitch
+	GptRechargeAccountGate        gptcontract.SessionAccountSnapshotter
 	GptRechargeRefund             *orderrefund.RechargeRefundService
 	CardSecretService             *cardsecretapp.Service
 	GiftCardService               *giftcardapp.Service

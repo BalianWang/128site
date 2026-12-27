@@ -310,7 +310,8 @@ func rechargeCheckoutRejection(err error) (key string, ok bool) {
 		errors.Is(err, orderapplication.ErrRechargeUnavailable),
 		errors.Is(err, orderapplication.ErrCardSecretInsufficient):
 		return "error.recharge_checkout_invalid", true
-	case errors.Is(err, orderapplication.ErrRechargeSessionUnusable):
+	case errors.Is(err, orderapplication.ErrRechargeSessionUnusable),
+		errors.Is(err, gptcontract.ErrSessionNotFound):
 		// 会话不存在 / 已过期 / 已消费 / 已绑他单 / 浏览器或站点不一致，对外同一提示，
 		// 引导买家重新复制会话；不区分"存在但不可用"与"不存在"。
 		return "error.recharge_session_not_found", true
@@ -325,6 +326,18 @@ func rechargeCheckoutRejection(err error) (key string, ok bool) {
 func (h *StorefrontHandler) mapOrderError(c *gin.Context, err error) {
 	if errors.Is(err, application.ErrAccessDenied) {
 		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)
+		return
+	}
+	switch {
+	case errors.Is(err, gptcontract.ErrAccountCheckUnavailable):
+		// 核验服务不可用：fail-closed 拒绝，但属预期拒绝，不带 err 记 handler_error 噪音。
+		ginutil.RespondError(c, response.CodeServiceUnavailable, "error.recharge_account_check_unavailable", nil)
+		return
+	case errors.Is(err, gptcontract.ErrAccountActiveSubscription):
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_account_active_subscription", nil)
+		return
+	case errors.Is(err, gptcontract.ErrAccountStatusUnknown):
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_account_status_unknown", nil)
 		return
 	}
 	if key, ok := rechargeCheckoutRejection(err); ok {

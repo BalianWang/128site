@@ -21,8 +21,10 @@ import (
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
+	gptaccountcheck "github.com/dujiao-next/internal/modules/gptrecharge/application/accountcheck"
 	gptcredential "github.com/dujiao-next/internal/modules/gptrecharge/application/credential"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptaccountprobe "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/accountprobe"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
 	gptmerchant "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/merchant"
 	gptqueue "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/queueadapter"
@@ -124,6 +126,32 @@ func Assemble(c *container.Container) error {
 		Queue:     coordinator,
 		AESSecret: cfg.AESSecret,
 	})
+
+	// 账号订阅核验：独立探测客户端 + 60s 内存缓存用例；适配器同时服务提交回执快照与
+	// 下单闸门。开关关闭时不装配：下单跳过核验（保持既有行为），提交回执不带 account 对象。
+	if cfg.AccountProbeEnabled() {
+		probeClient, err := gptaccountprobe.NewClient(gptaccountprobe.Config{
+			BaseURL: cfg.AccountProbeBaseURL,
+			Timeout: cfg.AccountProbeTimeoutDuration(),
+		})
+		if err != nil {
+			return fmt.Errorf("%w: account probe base url", errWiringConfigMissing)
+		}
+		accountChecker := gptaccountcheck.NewService(gptaccountcheck.Options{Probe: probeClient})
+		accountGate := gptaccountcheck.NewSessionGate(sessionSvc, accountChecker)
+		c.GptRechargeAccountGate = accountGate
+		// 漏注入等于闸门静默失效（fail-open），所以装配期就报错，不留静默降级。
+		if c.OrderService == nil {
+			return fmt.Errorf("%w: order service required by account gate", errWiringConfigMissing)
+		}
+		c.OrderService.SetRechargeAccountChecker(accountGate)
+	} else {
+		// 关闭核验等于允许给仍在订阅有效期内的账号下单：要么是本地 / 演练环境，要么是
+		// 误配。误配必须能在日志里一眼看见，不能安静地少一层资金保护。
+		logger.Warnw("gpt_recharge_account_probe_disabled",
+			"effect", "recharge orders skip subscription check",
+			"config", "gpt_recharge.account_probe_enabled")
+	}
 
 	// 确认即投建单、受理即投查询：两条即时通道复用同一个协调器，省掉一次分钟级空档，
 	// 短授权窗口才赶得上（缺陷 38）。
@@ -321,6 +349,9 @@ func New(c *container.Container) Handlers {
 		}
 		accessHandler = gpthttp.NewHandler(c.GptRechargeAccess, resolver, nil)
 		sessionHandler = gpthttp.NewSessionHandler(c.GptRechargeSession, resolver)
+		if c.GptRechargeAccountGate != nil {
+			sessionHandler.SetAccountSnapshotter(c.GptRechargeAccountGate)
+		}
 		plans := &rechargePlanCatalog{
 			skus:      c.ProductSKURepo,
 			products:  c.ProductRepo,

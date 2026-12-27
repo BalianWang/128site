@@ -191,3 +191,74 @@ func jsonString(v string) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+type fakeAccountSnapshotter struct {
+	snap   gptcontract.AccountSnapshot
+	called bool
+}
+
+func (f *fakeAccountSnapshotter) SnapshotBySession(_ context.Context, _, _, _ string) gptcontract.AccountSnapshot {
+	f.called = true
+	return f.snap
+}
+
+// 装配了核验端口时，提交回执同时回 account_id（掩码账号串）与 account 快照对象。
+func TestSessionSubmitReturnsAccountSnapshot(t *testing.T) {
+	svc := &fakeSessionService{submitResult: gptcredential.Result{
+		SessionRef:      "ref-9f3a",
+		ExpiresAt:       time.Date(2026, 12, 26, 1, 0, 0, 0, time.UTC),
+		EmailMasked:     "b***@e***.com",
+		AccountIDMasked: "acc***",
+	}}
+	snap := gptcontract.AccountSnapshot{
+		Email:              "a@b.com",
+		Name:               "Zhang San",
+		PlanType:           "plus",
+		PlanLabel:          "Plus",
+		SubscriptionStatus: gptcontract.SubscriptionActive,
+		CheckStatus:        gptcontract.AccountCheckOK,
+		CheckedAt:          time.Date(2026, 12, 27, 13, 10, 0, 0, time.UTC),
+	}
+	snapshotter := &fakeAccountSnapshotter{snap: snap}
+	handler := NewSessionHandler(svc, &fakeOrderResolver{order: &orderdomain.Order{ID: 5001, OrderNo: "ORD-5001"}})
+	handler.SetAccountSnapshotter(snapshotter)
+	router := gin.New()
+	recharge := router.Group("/gpt-recharge")
+	recharge.POST("/sessions", handler.Submit)
+
+	nested := `{"user":{"email":"secret@example.com"},"accessToken":"tok-secret"}`
+	body := `{"session":` + jsonString(nested) + `}`
+	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/sessions", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	addSessionActor(req)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var out struct {
+		Data struct {
+			SessionRef string                      `json:"session_ref"`
+			Email      string                      `json:"email"`
+			AccountID  string                      `json:"account_id"`
+			Account    gptcontract.AccountSnapshot `json:"account"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v body=%s", err, rec.Body.String())
+	}
+	if out.Data.AccountID != "acc***" {
+		t.Fatalf("account_id = %q", out.Data.AccountID)
+	}
+	if out.Data.Account.PlanType != "plus" || out.Data.Account.SubscriptionStatus != "active" {
+		t.Fatalf("account 快照不完整: %+v", out.Data.Account)
+	}
+	if !snapshotter.called {
+		t.Fatal("快照端口未被调用")
+	}
+	// 快照对象不得回显原始 token 或完整邮箱之外的凭据。
+	if strings.Contains(rec.Body.String(), "tok-secret") {
+		t.Fatalf("响应泄露 token: %s", rec.Body.String())
+	}
+}

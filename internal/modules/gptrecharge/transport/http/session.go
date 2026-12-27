@@ -27,6 +27,7 @@ type SessionService interface {
 type SessionHandler struct {
 	svc      SessionService
 	resolver OrderResolver
+	accounts gptcontract.SessionAccountSnapshotter
 }
 
 // NewSessionHandler 构造会话处理器；svc 缺失时 fail-closed panic。
@@ -35,6 +36,15 @@ func NewSessionHandler(svc SessionService, resolver OrderResolver) *SessionHandl
 		panic("gpt recharge session handler: service is nil")
 	}
 	return &SessionHandler{svc: svc, resolver: resolver}
+}
+
+// SetAccountSnapshotter 注入账号核验快照端口；未装配时提交回执不带 account 对象，
+// 保持旧后端响应契约（前端按有无对象决定是否渲染账号卡）。
+func (h *SessionHandler) SetAccountSnapshotter(snap gptcontract.SessionAccountSnapshotter) {
+	if h == nil {
+		return
+	}
+	h.accounts = snap
 }
 
 // sessionSubmitRequest 提交会话请求体；session 为买家复制的整段会话 JSON。
@@ -68,12 +78,18 @@ func (h *SessionHandler) Submit(c *gin.Context) {
 		h.mapSessionError(c, err)
 		return
 	}
-	response.Success(c, gin.H{
+	// 旧的掩码账号串改名 account_id 继续回；account 为受控账号快照对象。
+	payload := gin.H{
 		"session_ref": res.SessionRef,
 		"expires_at":  res.ExpiresAt,
 		"email":       res.EmailMasked,
-		"account":     res.AccountIDMasked,
-	})
+		"account_id":  res.AccountIDMasked,
+	}
+	if h.accounts != nil {
+		payload["account"] = h.accounts.SnapshotBySession(
+			c.Request.Context(), actor.TenantID, actor.BrowserDigest, res.SessionRef)
+	}
+	response.Success(c, payload)
 }
 
 // Destroy 销毁当前浏览器持有的会话；成功返回 204，不回显任何凭据。

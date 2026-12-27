@@ -11,6 +11,7 @@ export type {
   RechargePlanItem,
   RechargeOrderSummary,
   RechargeSessionResult,
+  RechargeAccountSnapshot,
   GptRechargeAPI,
 } from './gptRecharge.ts'
 

@@ -1890,6 +1890,19 @@
     "copied": "Copied",
     "continueRecharge": "Recharge again",
     "saveOrderInfo": "Save order information",
+    "accountCard": {
+      "title": "Account check result",
+      "canRecharge": "Recharge available",
+      "activeSubscription": "Subscription still active",
+      "statusUnknown": "Account info unavailable",
+      "expiresAt": "Expires {date}",
+      "expiredAt": "Expired on {date}",
+      "noSubscription": "No subscription",
+      "planUnknown": "Subscription status unavailable",
+      "activeHint": "Please wait until it expires, or contact support",
+      "unavailableWarning": "Account info could not be verified; this order will be rejected",
+      "unavailableHint": "We could not read this account right now; the order would be rejected. Please retry later or contact support"
+    },
     "errors": {
       "generic": "Something went wrong. Please try again later",
       "rateLimited": "Too many requests. Please try again later",

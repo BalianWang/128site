@@ -63,6 +63,7 @@ type OrderService struct {
 	rechargeExpiryChecker   RechargeExpiryChecker
 	rechargeCollectability  RechargeCollectability
 	rechargeSessionEraser   gptcontract.SessionEraser
+	rechargeAccountChecker  gptcontract.SessionAccountChecker
 }
 
 type OrderMemberLevelService interface {
@@ -165,6 +166,15 @@ func (s *OrderService) SetRechargeSessionEraser(eraser gptcontract.SessionEraser
 		return
 	}
 	s.rechargeSessionEraser = eraser
+}
+
+// SetRechargeAccountChecker 注入账号订阅核验闸门：只允许给当前无生效订阅的账号充值。
+// 未装配（本地 / 测试）时跳过核验、保持既有行为；生产装配由 wiring 保证非 nil。
+func (s *OrderService) SetRechargeAccountChecker(checker gptcontract.SessionAccountChecker) {
+	if s == nil {
+		return
+	}
+	s.rechargeAccountChecker = checker
 }
 
 // RechargeProductID 返回装配注入的充值专用商品 ID；0 表示未配置。
@@ -398,6 +408,19 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 	if collectErr != nil {
 		logger.Warnw("recharge_order_not_collectable", "error", collectErr)
 		return nil, ErrRechargeUnavailable
+	}
+
+	// 账号订阅闸门：只允许给"当前没有生效订阅"的账号充值。核验不可用一律 fail-closed ——
+	// 放行会让买家为已有订阅的账号再付一次款，上游重复下单、钱却退不回来（重复扣款）。
+	// 闸门必须在事务外：核验要走网络 I/O，事务只持有唯一连接，事务内不访问外部上游。
+	// 缺 session_ref 的请求仍由事务内既有校验拒绝，这里不抢先归类。
+	// 60s 内存缓存让同一次点击的重试拿到同一结论；闸门在事务前，无法先看幂等回放，
+	// 重复提交以缓存结论为准（缓存口径与单进程边界见 accountcheck 用例注释）。
+	if s.rechargeAccountChecker != nil && req.SessionRef != "" {
+		if err := s.rechargeAccountChecker.EnsureSessionRechargeable(
+			context.Background(), req.SiteID, req.BrowserDigest, req.SessionRef); err != nil {
+			return nil, err
+		}
 	}
 
 	var parent *orderdomain.Order

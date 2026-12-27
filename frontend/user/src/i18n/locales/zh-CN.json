@@ -1890,6 +1890,19 @@
     "copied": "已复制",
     "continueRecharge": "继续充值",
     "saveOrderInfo": "保存订单信息",
+    "accountCard": {
+      "title": "账号核验结果",
+      "canRecharge": "可以充值",
+      "activeSubscription": "当前订阅未到期",
+      "statusUnknown": "暂时无法读取账号信息",
+      "expiresAt": "到期 {date}",
+      "expiredAt": "已于 {date} 到期",
+      "noSubscription": "无订阅",
+      "planUnknown": "套餐状态无法确认",
+      "activeHint": "等到期后再来，或联系客服",
+      "unavailableWarning": "暂时无法读取账号信息，下单会被拒绝",
+      "unavailableHint": "账号信息暂时读取不到，下单会被拒绝，请稍后重试或联系客服"
+    },
     "errors": {
       "generic": "操作失败，请稍后重试",
       "rateLimited": "请求过于频繁，请稍后再试",

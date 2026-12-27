@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
@@ -67,6 +68,33 @@ type GptRechargeConfig struct {
 	CardSecretKeyVersion     string `mapstructure:"card_secret_key_version"`
 	CSRFSecret               string `mapstructure:"csrf_secret"`
 	SubmitAllowed            bool   `mapstructure:"submit_allowed"`
+	// AccountProbeBaseURL 账号订阅核验上游域名；缺省 https://chatgpt.com。
+	AccountProbeBaseURL string `mapstructure:"account_probe_base_url"`
+	// AccountProbeTimeout 核验单次请求超时（Go duration）；缺省 / 非法回落 2s。
+	AccountProbeTimeout string `mapstructure:"account_probe_timeout"`
+	// AccountProbeEnabledRaw 核验闸门开关；缺省 true，显式 false/0/off 才关闭。
+	AccountProbeEnabledRaw string `mapstructure:"account_probe_enabled"`
+}
+
+// AccountProbeTimeoutDuration 解析核验超时；缺省或非法回落 2s。
+func (c GptRechargeConfig) AccountProbeTimeoutDuration() time.Duration {
+	raw := strings.TrimSpace(c.AccountProbeTimeout)
+	if raw == "" {
+		return 2 * time.Second
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+		return d
+	}
+	return 2 * time.Second
+}
+
+// AccountProbeEnabled 核验闸门是否装配；配置全缺时默认为启用。
+func (c GptRechargeConfig) AccountProbeEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(c.AccountProbeEnabledRaw)) {
+	case "false", "0", "off":
+		return false
+	}
+	return true
 }
 
 // CSRFTokenSecret 返回 CSRF 令牌签名密钥；未独立配置时回落到通用应用密钥。

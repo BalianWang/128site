@@ -1890,6 +1890,19 @@
     "copied": "已複製",
     "continueRecharge": "繼續充值",
     "saveOrderInfo": "保存訂單資訊",
+    "accountCard": {
+      "title": "帳號核驗結果",
+      "canRecharge": "可以充值",
+      "activeSubscription": "當前訂閱未到期",
+      "statusUnknown": "暫時無法讀取帳號資訊",
+      "expiresAt": "到期 {date}",
+      "expiredAt": "已於 {date} 到期",
+      "noSubscription": "無訂閱",
+      "planUnknown": "套餐狀態無法確認",
+      "activeHint": "等到期後再來，或聯繫客服",
+      "unavailableWarning": "暫時無法讀取帳號資訊，下單會被拒絕",
+      "unavailableHint": "帳號資訊暫時讀取不到，下單會被拒絕，請稍後重試或聯繫客服"
+    },
     "errors": {
       "generic": "操作失敗，請稍後重試",
       "rateLimited": "請求過於頻繁，請稍後再試",

@@ -36,12 +36,26 @@ export interface RechargeOrderSummary {
     target_masked?: string
 }
 
+/** 账号快照：后端核验后回传的受控视图；旧后端 / 回滚时整个对象可能缺省，前端不渲染卡片。 */
+export interface RechargeAccountSnapshot {
+    email?: string
+    name?: string
+    plan_type?: string
+    plan_label?: string
+    active_until?: string
+    subscription_status: 'active' | 'expired' | 'none' | 'unknown'
+    check_status: 'ok' | 'unavailable'
+    checked_at?: string
+}
+
 /** 提交会话回执：只回掩码与引用；凭据原文、原始 JSON 与 token 一律不回显。 */
 export interface RechargeSessionResult {
     session_ref: string
     expires_at: string
-    email: string
-    account: string
+    email?: string
+    /** 旧契约里的掩码账号串改名后继续回传；前端与外部均不消费。 */
+    account_id?: string
+    account?: RechargeAccountSnapshot
 }
 
 export interface RechargeRecoverInput {

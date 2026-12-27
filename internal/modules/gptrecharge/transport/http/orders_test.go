@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
@@ -364,5 +365,64 @@ func TestBreakerUnavailableBlocksSaleEntry(t *testing.T) {
 	}
 	if checkout.called {
 		t.Fatal("checkout service must not be reached while breaker unavailable")
+	}
+}
+
+type fakeCheckoutOrders struct {
+	input gptcontract.CheckoutInput
+	err   error
+}
+
+func (f *fakeCheckoutOrders) CreateRechargeOrder(in gptcontract.CheckoutInput) (*orderdomain.Order, error) {
+	f.input = in
+	return &orderdomain.Order{ID: 7001, OrderNo: "ORD-7001"}, f.err
+}
+
+func newCheckoutRouter(orders CheckoutOrderService) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	handler := NewStorefrontHandler(nil, orders, nil, fakeSaleGate{}, nil, nil, "test-secret")
+	router := gin.New()
+	recharge := router.Group("/gpt-recharge")
+	recharge.POST("/orders", handler.CreateOrder)
+	return router
+}
+
+// 下单闸门三个核验哨兵映射到 400/400/503；文案走 i18n，不带 err 噪音。
+func TestCheckoutMapsAccountGateErrors(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		wantCode int
+		wantMsg  string
+	}{
+		{"active subscription → 400", gptcontract.ErrAccountActiveSubscription, http.StatusBadRequest, "未到期"},
+		{"status unknown → 400", gptcontract.ErrAccountStatusUnknown, http.StatusBadRequest, "无法确认"},
+		{"unavailable → 503", gptcontract.ErrAccountCheckUnavailable, http.StatusServiceUnavailable, "无法核验"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			orders := &fakeCheckoutOrders{err: tc.err}
+			router := newCheckoutRouter(orders)
+			body := `{"sku":"PLUS","contact":"buyer@example.com","request_key":"req-gate-http","session_ref":"ref-1"}`
+			req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			var out struct {
+				StatusCode int    `json:"status_code"`
+				Msg        string `json:"msg"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+				t.Fatalf("decode: %v body=%s", err, rec.Body.String())
+			}
+			if out.StatusCode != tc.wantCode {
+				t.Fatalf("status_code=%d body=%s, want %d", out.StatusCode, rec.Body.String(), tc.wantCode)
+			}
+			if !strings.Contains(out.Msg, tc.wantMsg) {
+				t.Fatalf("msg=%q, want contains %q", out.Msg, tc.wantMsg)
+			}
+		})
 	}
 }

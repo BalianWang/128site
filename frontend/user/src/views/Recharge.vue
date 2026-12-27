@@ -15,6 +15,10 @@
         <Alert v-if="notice" class="mb-6">
           <AlertDescription>{{ notice }}</AlertDescription>
         </Alert>
+        <!-- 核验不可用：按钮仍可点（后端 fail-closed 会拒），这里只给中性警示条，不做成破坏性样式。 -->
+        <Alert v-if="accountUnavailable" class="mb-6">
+          <AlertDescription>{{ t('gptRecharge.accountCard.unavailableWarning') }}</AlertDescription>
+        </Alert>
 
         <p class="mb-4 text-sm font-semibold">{{ t('gptRecharge.plansTitle') }}</p>
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -64,6 +68,34 @@
             :disabled="submitting"
           />
 
+          <!-- 账号确认卡：快照来自同一次提交会话的响应，不另发请求；旧后端缺省 account 对象时整块不渲染。 -->
+          <div
+            v-if="accountInfo"
+            class="theme-float mt-5 rounded-[22px] border border-border bg-card p-4"
+            :aria-label="t('gptRecharge.accountCard.title')"
+          >
+            <div class="flex flex-col gap-4 sm:flex-row sm:items-center">
+              <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-sm font-semibold text-foreground">
+                {{ accountInitial }}
+              </div>
+              <div class="min-w-0 flex-1">
+                <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+                  <div class="min-w-0">
+                    <div class="truncate text-sm font-semibold">{{ accountName }}</div>
+                    <div v-if="accountInfo.email" class="truncate text-xs text-muted-foreground">{{ accountInfo.email }}</div>
+                  </div>
+                  <span class="inline-flex items-center rounded-full border border-border bg-muted px-2 py-0.5 text-xs">{{ accountPlanLabel }}</span>
+                  <span class="text-xs tabular-nums text-muted-foreground">{{ accountExpiryText }}</span>
+                </div>
+                <p v-if="accountHint" class="mt-2 text-xs text-muted-foreground">{{ accountHint }}</p>
+              </div>
+              <div class="flex items-center gap-2 sm:ml-auto">
+                <span class="h-2 w-2 rounded-full" :class="accountDotClass" aria-hidden="true" />
+                <span class="text-sm">{{ accountStatusText }}</span>
+              </div>
+            </div>
+          </div>
+
           <label class="mt-5 flex flex-wrap items-start gap-3 text-sm">
             <Checkbox v-model="consented" class="mt-1" :disabled="submitting" />
             <span>
@@ -76,13 +108,16 @@
           </label>
 
           <div class="mt-5 flex flex-wrap items-center gap-3">
-            <Button
-              class="font-bold"
-              :disabled="submitDisabled"
-              @click="handleSubmit"
-            >
-              {{ submitting ? t('gptRecharge.buying') : t('gptRecharge.buyButton') }}
-            </Button>
+            <div class="flex flex-col gap-1">
+              <Button
+                class="font-bold"
+                :disabled="submitDisabled"
+                @click="handleSubmit"
+              >
+                {{ submitting ? t('gptRecharge.buying') : t('gptRecharge.buyButton') }}
+              </Button>
+              <span v-if="accountActive" class="text-sm text-destructive">{{ t('gptRecharge.accountCard.activeSubscription') }}</span>
+            </div>
             <span v-if="saleClosed" class="text-sm text-muted-foreground">{{ t('gptRecharge.saleClosed') }}</span>
           </div>
         </section>
@@ -104,7 +139,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { PLAN_SKU_CODES, parsePlanQuery, resolvePlanSelection } from '../constants/plans'
 import { sessionExpired } from '../utils/sessionCredential'
 import { usePageSeo } from '../composables/usePageSeo'
-import { gptRechargeAPI, parsePlanCatalog, type RechargePlanItem } from '../api'
+import { gptRechargeAPI, parsePlanCatalog, type RechargePlanItem, type RechargeAccountSnapshot } from '../api'
 import {
   rechargeIntentFingerprint,
   resolveCheckoutRequestKey,
@@ -140,6 +175,107 @@ const saleClosed = computed(
   () => plans.value.length > 0 && plans.value.every((plan) => !plan.saleable),
 )
 
+// 账号快照：只取自提交会话的同一响应，不另发核验请求；旧后端缺省时为 null，卡片整块不渲染。
+const accountInfo = ref<RechargeAccountSnapshot | null>(null)
+
+const accountActive = computed(() => accountInfo.value?.subscription_status === 'active')
+const accountUnavailable = computed(() => accountInfo.value?.check_status === 'unavailable')
+
+/** 卡片展示态：rechargeable 可充值 / active 订阅未到期 / unknown 读不到状态 / unavailable 核验不可用。 */
+const accountState = computed<'rechargeable' | 'active' | 'unknown' | 'unavailable' | 'none'>(() => {
+  const snapshot = accountInfo.value
+  if (!snapshot) return 'none'
+  if (snapshot.check_status === 'unavailable') return 'unavailable'
+  switch (snapshot.subscription_status) {
+    case 'active': return 'active'
+    case 'none':
+    case 'expired': return 'rechargeable'
+    default: return 'unknown'
+  }
+})
+
+const accountName = computed(() => {
+  const snapshot = accountInfo.value
+  if (!snapshot) return ''
+  const emailLocal = (snapshot.email || '').split('@')[0]
+  return (snapshot.name || emailLocal || '').trim()
+})
+
+const accountInitial = computed(() => {
+  const source = accountName.value || accountInfo.value?.email || ''
+  return (source.trim()[0] || '').toUpperCase()
+})
+
+const PLAN_TYPE_FALLBACK: Record<string, string> = {
+  free: 'Free',
+  plus: 'Plus',
+  pro: 'Pro',
+  team: 'Team',
+  business: 'Business',
+}
+
+const accountPlanLabel = computed(() => {
+  const snapshot = accountInfo.value
+  if (!snapshot) return ''
+  const label = (snapshot.plan_label || '').trim()
+  if (label) return label
+  const type = (snapshot.plan_type || '').trim()
+  if (!type) return PLAN_TYPE_FALLBACK.free
+  return PLAN_TYPE_FALLBACK[type] || type.charAt(0).toUpperCase() + type.slice(1)
+})
+
+/** active_until 为 RFC3339 UTC；取 UTC 日期片段，避免本地时区把到期日平移一天。 */
+const formatAccountDate = (raw?: string): string => {
+  if (!raw) return ''
+  const date = new Date(raw)
+  if (Number.isNaN(date.getTime())) return raw
+  return date.toISOString().slice(0, 10)
+}
+
+const accountExpiryText = computed(() => {
+  const snapshot = accountInfo.value
+  if (!snapshot) return ''
+  const date = formatAccountDate(snapshot.active_until)
+  switch (snapshot.subscription_status) {
+    case 'active':
+      // 契约上 active 必带到期时间；缺了只显示状态，不渲染"到期 "这种半句话。
+      return date ? t('gptRecharge.accountCard.expiresAt', { date }) : t('gptRecharge.accountCard.activeSubscription')
+    case 'expired':
+      return date ? t('gptRecharge.accountCard.expiredAt', { date }) : t('gptRecharge.accountCard.planUnknown')
+    case 'none':
+      return t('gptRecharge.accountCard.noSubscription')
+    default:
+      return t('gptRecharge.accountCard.planUnknown')
+  }
+})
+
+const accountStatusText = computed(() => {
+  switch (accountState.value) {
+    case 'rechargeable': return t('gptRecharge.accountCard.canRecharge')
+    case 'active': return t('gptRecharge.accountCard.activeSubscription')
+    case 'unknown':
+    case 'unavailable': return t('gptRecharge.accountCard.statusUnknown')
+    default: return ''
+  }
+})
+
+const accountDotClass = computed(() => {
+  switch (accountState.value) {
+    case 'rechargeable': return 'bg-success'
+    case 'active': return 'bg-destructive'
+    case 'unavailable': return 'border border-border bg-muted'
+    default: return 'bg-destructive'
+  }
+})
+
+const accountHint = computed(() => {
+  if (accountState.value === 'active') return t('gptRecharge.accountCard.activeHint')
+  if (accountState.value === 'unknown' || accountState.value === 'unavailable') {
+    return t('gptRecharge.accountCard.unavailableHint')
+  }
+  return ''
+})
+
 const submitDisabled = computed(
   () =>
     submitting.value ||
@@ -147,6 +283,7 @@ const submitDisabled = computed(
     !contact.value.trim() ||
     !sessionText.value.trim() ||
     !consented.value ||
+    accountActive.value ||
     plans.value.every((p) => !p.saleable),
 )
 
@@ -246,6 +383,9 @@ const handleSubmit = async () => {
     const sessionResponse = await gptRechargeAPI.submitSession(submittedSession)
     const sessionData = sessionResponse.data?.data ?? {}
     sessionRef = typeof sessionData.session_ref === 'string' ? sessionData.session_ref.trim() : ''
+    accountInfo.value = sessionData.account && typeof sessionData.account === 'object'
+      ? sessionData.account as RechargeAccountSnapshot
+      : null
     if (!sessionRef) {
       error.value = t('gptRecharge.errors.generic')
       return
@@ -253,6 +393,12 @@ const handleSubmit = async () => {
     notice.value = t('gptRecharge.sessionSavedTip')
     // 后端已加密落库：本地立即清除粘贴内容，不再保留凭据副本。
     sessionText.value = ''
+
+    // 快照已判定订阅未到期：不再发下单请求（后端同样会拒）。原因由卡片与按钮下方
+    // 那行中性说明承担，不写进顶部 destructive 报错条——那不是错误，是业务规则。
+    if (accountActive.value) {
+      return
+    }
 
     // 意图（套餐 + 联系方式）未变才复用键：双击 / 网络重试只占一次卡；换了任一项就换新键。
     const intent = rechargeIntentFingerprint(planId, contactTrimmed)

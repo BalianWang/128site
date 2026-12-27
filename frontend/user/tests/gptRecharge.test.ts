@@ -234,7 +234,7 @@ const makeFakeHttp = (opts: FakeHttpOptions = {}) => {
       if (opts.recoverError && path === '/gpt-recharge/recover') throw opts.recoverError
       if (path === '/gpt-recharge/recover') return { data: { data: opts.recoverData ?? {} } }
       if (path.endsWith('/recovery-code')) return { data: { data: { recovery_code: 'RC-128' } } }
-      if (path === '/gpt-recharge/sessions') return { data: { data: { session_ref: 'sess-1', expires_at: '2026-12-26T09:00:00Z', email: 'a***@example.com', account: 'acc***' } } }
+      if (path === '/gpt-recharge/sessions') return { data: { data: { session_ref: 'sess-1', expires_at: '2026-12-26T09:00:00Z', email: 'a***@example.com', account_id: 'acc***', account: { email: 'a***@example.com', name: 'A', plan_type: 'free', plan_label: 'Free', subscription_status: 'none', check_status: 'ok', checked_at: '2026-12-26T08:55:00Z' } } } }
       return { data: { data: {} } }
     },
   }
@@ -327,7 +327,12 @@ test('API：提交会话 POST /gpt-recharge/sessions，body 为 { session }，�
   assert.deepEqual(writes[0].body, { session: '{"accessToken":"ey x"}' })
   const data = response.data.data
   assert.equal(data.session_ref, 'sess-1')
-  assert.ok(data.email && data.account)
+  // 掩码账号串改名 account_id 后继续回；account 是受控账号快照（无 token、无原始 JSON）。
+  assert.ok(data.email && data.account_id)
+  assert.equal(data.account.check_status, 'ok')
+  assert.equal(data.account.subscription_status, 'none')
+  const serialized = JSON.stringify(data)
+  assert.ok(!serialized.includes('accessToken') && !serialized.includes('"session"'), '回执不得回显凭据原文')
 })
 
 test('API：销毁会话 DELETE /gpt-recharge/sessions/:ref，携带同站凭据', async () => {

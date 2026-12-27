@@ -195,3 +195,143 @@ describe('充值页：授权说明与操作行', () => {
     wrapper.unmount()
   })
 })
+
+describe('充值页：账号确认卡', () => {
+  /** 提交会话后把快照塞进同一次响应；下单接口直接回空单，停留在本页便于断言卡片。 */
+  const fillAndSubmit = async (wrapper: any, account: Record<string, unknown> | null) => {
+    hoisted.submitSession.mockResolvedValue({ data: { data: { session_ref: 'sess-1', expires_at: '', account } } })
+    hoisted.createOrder.mockResolvedValue({ data: { data: {} } })
+    await wrapper.find('input[type="text"]').setValue('buyer@example.com')
+    await wrapper.find('textarea').setValue(validSession())
+    await wrapper.find('[role="checkbox"]').trigger('click')
+    await flushPromises()
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+  }
+
+  const buyButton = (wrapper: any) =>
+    wrapper.findAll('button').find((b: any) => b.text().includes(zhCN.gptRecharge.buyButton))
+
+  it('可充值（none）：头像首字母、姓名/邮箱、套餐胶囊、无订阅文案与绿色状态点齐全', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillAndSubmit(wrapper, {
+      email: 'zhang.san@example.com',
+      name: 'Zhang San',
+      plan_type: 'free',
+      plan_label: 'Free',
+      active_until: '',
+      subscription_status: 'none',
+      check_status: 'ok',
+    })
+    const card = wrapper.find('div[aria-label]')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('Zhang San')
+    expect(card.text()).toContain('zhang.san@example.com')
+    expect(card.text()).toContain('Free')
+    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.noSubscription)
+    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.canRecharge)
+    expect(card.find('.h-2').classes()).toContain('bg-success')
+    wrapper.unmount()
+  })
+
+  it('订阅未到期（active）：按钮禁用，按钮下方给出未到期原因', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillAndSubmit(wrapper, {
+      email: 'active@example.com',
+      name: 'Li Si',
+      plan_type: 'plus',
+      plan_label: 'Plus',
+      active_until: '2026-01-26T00:00:00Z',
+      subscription_status: 'active',
+      check_status: 'ok',
+    })
+    const card = wrapper.find('div[aria-label]')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('Li Si')
+    expect(card.text()).toContain('active@example.com')
+    expect(card.text()).toContain('Plus')
+    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.activeSubscription)
+    expect(card.text()).toContain('2026-01-26')
+    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.activeHint)
+    expect(card.find('.h-2').classes()).toContain('bg-destructive')
+
+    const buy = buyButton(wrapper)
+    expect(buy?.attributes('disabled')).toBeDefined()
+    // 按钮下方原因行与卡片状态文案一致
+    expect(wrapper.text()).toContain(zhCN.gptRecharge.accountCard.activeSubscription)
+    // 快照已判定未到期：不再发注定被拒的下单请求，也不销毁刚提交的会话。
+    expect(hoisted.createOrder).not.toHaveBeenCalled()
+    expect(hoisted.destroySession).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain(zhCN.gptRecharge.accountCard.activeHint)
+    // 业务规则不是报错：顶部不得出现 destructive 报错条。
+    expect(wrapper.findAll('[role="alert"]').some((a: any) => a.classes().some((c: string) => c.includes('destructive')))).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('已过期（expired）：展示到期日期与已过期文案，状态点仍为可充值', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillAndSubmit(wrapper, {
+      email: 'old@example.com',
+      name: 'Wang Wu',
+      plan_type: 'pro',
+      plan_label: 'Pro',
+      active_until: '2026-01-10T00:00:00Z',
+      subscription_status: 'expired',
+      check_status: 'ok',
+    })
+    const card = wrapper.find('div[aria-label]')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('Wang Wu')
+    expect(card.text()).toContain('old@example.com')
+    expect(card.text()).toContain('Pro')
+    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.expiredAt.replace('{date}', '2026-01-10'))
+    expect(card.text()).toContain('2026-01-10')
+    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.canRecharge)
+    expect(card.find('.h-2').classes()).toContain('bg-success')
+    wrapper.unmount()
+  })
+
+  it('核验不可用（unavailable）：按钮保持可点，页面顶部出现中性警示条（非破坏性样式）', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillAndSubmit(wrapper, {
+      email: 'ghost@example.com',
+      name: '',
+      plan_type: '',
+      plan_label: '',
+      active_until: '',
+      subscription_status: 'unknown',
+      check_status: 'unavailable',
+    })
+    const card = wrapper.find('div[aria-label]')
+    expect(card.exists()).toBe(true)
+    // name 缺失时退化到邮箱本地部分
+    expect(card.text()).toContain('ghost')
+    expect(card.text()).toContain('ghost@example.com')
+    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.statusUnknown)
+    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.planUnknown)
+    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.unavailableHint)
+
+    const alerts = wrapper.findAll('[role="alert"]')
+    const warning = alerts.find((a: any) => a.text().includes(zhCN.gptRecharge.accountCard.unavailableWarning))
+    expect(warning, '顶部应有中性警示条').toBeTruthy()
+    expect(warning.classes().some((c: string) => c.includes('destructive'))).toBe(false)
+
+    // 提交成功后凭据框已清空，按钮按既有规则禁用；补回一段有效会话后再验证本卡片闸门没有额外禁用它。
+    await wrapper.find('textarea').setValue(validSession())
+    const buy = buyButton(wrapper)
+    expect(buy?.attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('响应没有 account 对象（旧后端）：不渲染卡片、不抛异常', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillAndSubmit(wrapper, null)
+    expect(wrapper.find('div[aria-label]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain(zhCN.gptRecharge.accountCard.canRecharge)
+    expect(wrapper.text()).not.toContain(zhCN.gptRecharge.accountCard.statusUnknown)
+    expect(errorSpy).not.toHaveBeenCalled()
+    errorSpy.mockRestore()
+    wrapper.unmount()
+  })
+})

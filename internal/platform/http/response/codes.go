@@ -9,4 +9,6 @@ const (
 	CodeConflict        = 409
 	CodeTooManyRequests = 429
 	CodeInternal        = 500
+	// CodeServiceUnavailable 上游 / 依赖暂不可用（账号核验不可用等 fail-closed 拒绝）。
+	CodeServiceUnavailable = 503
 )
