@@ -512,6 +512,11 @@ type BreakerView struct {
 	RecoveredAt   string         `json:"recovered_at,omitempty"`
 	RecoveredBy   string         `json:"recovered_by,omitempty"`
 	RecoverReason string         `json:"recover_reason,omitempty"`
+	// UncertainAt / UncertainReason / UncertainClearedAt 记录最近一次「熔断写入结果
+	// 不确定」事件的发生类别、时间与解除时间；仅审计留痕，不参与当前停售判读。
+	UncertainAt        string `json:"uncertain_at,omitempty"`
+	UncertainReason    string `json:"uncertain_reason,omitempty"`
+	UncertainClearedAt string `json:"uncertain_cleared_at,omitempty"`
 }
 
 // BreakerSettingsStore 熔断状态持久化窄端口；实现为 settings 服务（经 bootstrap 适配），

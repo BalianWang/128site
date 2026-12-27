@@ -1935,7 +1935,8 @@ func TestBreakerTripWriteFailurePropagates(t *testing.T) {
 }
 
 // TestBreakerFifthTripWriteFailureKeepsStreakAndErrors：前四次成功计数，
-// 第五次写失败：错误传播，计数保持旧值，不得点亮熔断，也不得丢证据。
+// 第五次写失败：错误传播，计数保持旧值，不得点亮熔断，也不得丢证据。写不确定期间
+// Status 同样不可用；持久行未被失败写改动，用新实例回读校验计数。
 func TestBreakerFifthTripWriteFailureKeepsStreakAndErrors(t *testing.T) {
 	store := seededBreakerStore()
 	b := NewBreaker(store, nil, nil)
@@ -1948,9 +1949,14 @@ func TestBreakerFifthTripWriteFailureKeepsStreakAndErrors(t *testing.T) {
 	if err := b.Trip(gptcontract.Signal40022); !errors.Is(err, ErrSaleBreakerUnavailable) {
 		t.Fatalf("fifth Trip()=%v, want ErrSaleBreakerUnavailable", err)
 	}
-	view, err := b.Status()
+	if _, err := b.Status(); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("Status()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+	// 持久行未被不确定写失败改动：新实例回读计数保持 4，open 仍为 false。
+	fresh := NewBreaker(store, nil, nil)
+	view, err := fresh.Status()
 	if err != nil {
-		t.Fatalf("Status()=%v", err)
+		t.Fatalf("fresh Status()=%v", err)
 	}
 	if view.Streak[gptcontract.Signal40022] != breakerStreakThreshold-1 {
 		t.Fatalf("写失败计数=%d, want %d", view.Streak[gptcontract.Signal40022], breakerStreakThreshold-1)
@@ -1979,5 +1985,159 @@ func TestBreakerClearAllStreaksWriteFailurePropagates(t *testing.T) {
 	}
 	if !alerts.has(alertBreakerUnavailable) {
 		t.Fatal("清理写失败必须告警 breaker_unavailable")
+	}
+}
+
+// ---------- B07 回归：熔断写入结果不确定时必须 fail-closed 停售 ----------
+//
+// 背景：前一轮修复（Trip/ClearStreak/ClearAllStreaks 写失败返回 error 并告警）只把
+// 不确定性传播给了调用方；写失败之后 Breaker 实例的 Open() 仍只读持久化旧行，旧行
+// open=false 就被当成权威事实继续放行销售。B07 要求：写入状态不确定期间进程内必须
+// 记一个明确的「写不确定」事实，Open()/Status()/健康门一律不可用；解除只能靠后续一次
+// 成功写入或受权 Recover 成功，不得靠再读一次旧行。
+
+// TestBreakerWriteUncertainStopsSale：第 5 次 Trip 写失败后，旧行可读也必须停售。
+func TestBreakerWriteUncertainStopsSale(t *testing.T) {
+	ctx := context.Background()
+	store := seededBreakerStore()
+	alerts := breakerTestAlerts()
+	b := NewBreaker(store, alerts, nil)
+
+	for i := 0; i < breakerStreakThreshold-1; i++ {
+		if err := b.Trip(gptcontract.Signal40022); err != nil {
+			t.Fatalf("trip %d: %v", i+1, err)
+		}
+	}
+	store.mutateErr = errors.New("db down")
+	if err := b.Trip(gptcontract.Signal40022); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("fifth Trip()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+
+	// 旧行仍可读（open=false），但写结果不确定期间不得据此放行。
+	if err := b.Open(ctx); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("Open()=%v, want ErrSaleBreakerUnavailable（写不确定必须停售）", err)
+	}
+	if _, err := b.Status(); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("Status()=%v, want ErrSaleBreakerUnavailable（状态必须反映不可用）", err)
+	}
+	if !alerts.has(alertBreakerUnavailable) {
+		t.Fatal("写失败必须告警 breaker_unavailable")
+	}
+
+	// 健康门同步降级：ReadyForSale 复用同一 Open 闸，不确定期间不可放行。
+	svc := NewReconcileService(ReconcileOptions{
+		Store:          gptgormstore.New(nil, "test-reconcile-secret"),
+		Coordinator:    &fakeGateCoordinator{queueEnabled: true, limiterAvailable: true, heartbeat: &sharedGateHeartbeat{at: time.Now().UTC()}},
+		AuthCapability: fakeAuthCapability{ready: true},
+		Breaker:        b,
+	})
+	if err := svc.ReadyForSale(ctx); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("ReadyForSale()=%v, want ErrSaleBreakerUnavailable（健康门必须同步停售）", err)
+	}
+}
+
+// TestBreakerUncertainClearedBySuccessfulWrite：后续一次成功写入使状态重新确定，
+// 进程内不确定标记解除，不确定事实落持久行留痕；再读旧行不是解除依据。
+func TestBreakerUncertainClearedBySuccessfulWrite(t *testing.T) {
+	ctx := context.Background()
+	store := seededBreakerStore()
+	b := NewBreaker(store, nil, nil)
+
+	store.mutateErr = errors.New("db down")
+	if err := b.Trip(gptcontract.Signal40022); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("Trip()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+	if err := b.Open(ctx); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("Open()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+
+	// 仓储恢复后，下一次成功写入解除不确定。
+	store.mutateErr = nil
+	if err := b.Trip(gptcontract.Signal40022); err != nil {
+		t.Fatalf("recovery Trip()=%v", err)
+	}
+	if err := b.Open(ctx); err != nil {
+		t.Fatalf("成功写入后必须恢复可售: Open()=%v", err)
+	}
+
+	view, err := b.Status()
+	if err != nil {
+		t.Fatalf("Status()=%v", err)
+	}
+	if view.UncertainAt == "" || view.UncertainReason == "" || view.UncertainClearedAt == "" {
+		t.Fatalf("不确定事实必须在持久行留痕: %+v", view)
+	}
+}
+
+// TestBreakerUncertainClearedByRecover：受权 Recover 写入成功后解除不确定，
+// 不确定事实并入恢复留痕，不得只存内存。
+func TestBreakerUncertainClearedByRecover(t *testing.T) {
+	ctx := context.Background()
+	store := seededBreakerStore()
+	b := NewBreaker(store, nil, nil)
+
+	store.mutateErr = errors.New("db down")
+	if err := b.ClearAllStreaks(); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("ClearAllStreaks()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+	if err := b.Open(ctx); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("Open()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+
+	store.mutateErr = nil
+	view, err := b.Recover(7, "上游已恢复，复核通过")
+	if err != nil {
+		t.Fatalf("Recover()=%v", err)
+	}
+	if err := b.Open(ctx); err != nil {
+		t.Fatalf("Recover 成功后必须恢复可售: Open()=%v", err)
+	}
+	if view.RecoveredBy != "admin:7" || view.RecoverReason == "" {
+		t.Fatalf("恢复留痕缺失: %+v", view)
+	}
+	if view.UncertainAt == "" || view.UncertainClearedAt == "" {
+		t.Fatalf("不确定事实必须并入恢复留痕: %+v", view)
+	}
+}
+
+// TestBreakerClearStreakWriteUncertainStopsSale：单信号计数清理写失败同样停售。
+func TestBreakerClearStreakWriteUncertainStopsSale(t *testing.T) {
+	ctx := context.Background()
+	store := &fakeBreakerStore{row: defaultBreakerState().toJSON(), mutateErr: errors.New("db down")}
+	b := NewBreaker(store, nil, nil)
+
+	if err := b.ClearStreak(gptcontract.Signal40022); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("ClearStreak()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+	if err := b.Open(ctx); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("Open()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+}
+
+// TestBreakerUncertainRestartReadsPersistedRow：进程内不确定标记重启即失——
+// 新实例从持久行重建。本用例锁定当前口径：重启后新实例不继承旧实例的内存不确定态，
+// 按持久行判读；兜住手段是写失败当时已落 durable 的 breaker_unavailable 告警 / 日志，
+// 以及持久行上的不确定留痕字段（UncertainAt/UncertainClearedAt），运维按 runbook
+// 核查仓储健康后再由受权 Recover 放行，不靠重启自愈。
+func TestBreakerUncertainRestartReadsPersistedRow(t *testing.T) {
+	ctx := context.Background()
+	store := seededBreakerStore()
+	first := NewBreaker(store, nil, nil)
+	store.mutateErr = errors.New("db down")
+	if err := first.Trip(gptcontract.Signal40022); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("Trip()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+	if err := first.Open(ctx); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("first Open()=%v, want ErrSaleBreakerUnavailable", err)
+	}
+
+	// 模拟重启：新实例无内存态，从同一持久行重建。
+	fresh := NewBreaker(store, nil, nil)
+	if err := fresh.Open(ctx); err != nil {
+		t.Fatalf("新实例按持久行判读: Open()=%v", err)
+	}
+	row := store.row
+	if row["open"].(bool) {
+		t.Fatal("持久行未被不确定写失败改动，open 仍为 false")
 	}
 }

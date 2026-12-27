@@ -7,7 +7,7 @@
 
 - 状态行持久在 `settings` 表，键：`gpt_recharge_submit_breaker`。行由部署迁移一次性种下（`ON CONFLICT DO NOTHING`，冲突不覆盖既有行）；**新库 / 新部署播种为 `open=true`（默认停售）**，`opened_at` 记 `deploy_seed` 标记以区别故障 Trip 点亮的熔断。运行时 Open 只读，缺行 / 损坏 / 非法计数一律按不可用停售，不会在首次使用时回写默认态。
 - **存量库不因本次迁移改值**：迁移只在行不存在时插入；已是 `open=false` 的行不会被翻成停售，已点亮的熔断与恢复留痕也不被重置。
-- 状态 JSON（只记类别与计数，**不含** token/session 原文、完整邮箱、卡密、上游自由文本）：
+- 状态 JSON（只记类别与计数，**不含** token/session 原文、完整邮箱、卡密、上游自由文本；`uncertain_*` 仅审计留痕）：
 
 ```json
 {
@@ -16,7 +16,10 @@
   "opened_at": "2026-12-27T01:00:00Z",
   "recovered_at": "2026-12-27T03:00:00Z",
   "recovered_by": "admin:7",
-  "recover_reason": "上游已恢复，复核通过"
+  "recover_reason": "上游已恢复，复核通过",
+  "uncertain_at": "2026-12-27T02:40:00Z",
+  "uncertain_reason": "trip_write",
+  "uncertain_cleared_at": "2026-12-27T03:00:00Z"
 }
 ```
 
@@ -45,18 +48,43 @@
 - 事件 `breaker_tripped`：字段 `signal`、`streak`；点亮熔断时产生（T19 留空的事件在 T20 补产生点）。
 - 告警出口复用既有 `Alerts.AlertRecharge`，kind 口径：
   - `breaker_tripped`：熔断点亮；
-  - `breaker_unavailable`：熔断状态读取 / 解析 / 写入失败（fail-closed）；
+  - `breaker_unavailable`：熔断状态读取 / 解析 / 写入失败（含写入结果不确定，fail-closed）；
+  - `breaker_write_uncertain_resolved`：一次成功写入 / 受权 Recover 解除了写不确定，不确定事实已并入持久行留痕；
   - `submit_throttle_42902`：单次 42902 限流告警。
 - 对外 / 对内可见文案与事件字段只出现类别名、序号、计数，不出现上游自由文本。
 
 ### 2.3 两种拒绝口径
 
 - `ErrSaleBreakerOpen`（熔断已点亮）：上游/限流连续失败已达阈值，等待人工核实恢复。
-- `ErrSaleBreakerUnavailable`（状态不可用）：settings 读取错误、JSON 损坏、字段类型非法或写入失败。**损坏态一律按已熔断拒绝**，不得当作「未熔断」放行。
+- `ErrSaleBreakerUnavailable`（状态不可用）：settings 读取错误、JSON 损坏、字段类型非法，**或最近一次熔断写入结果不确定**（写是否落地未证实）。**损坏态 / 不确定态一律按已熔断拒绝**，不得当作「未熔断」放行，也不得把「旧行还能读」当成恢复依据。
 
 排查时先看后台只读状态（见 §5）与告警 kind，再核对最近 `submit_definite_failure` / `submit_unknown` 事件的 `code` / `signal` 字段。
 
 - 受理成功路径的计数清零（`ClearAllStreaks`）若写失败，只记 `breaker_unavailable` 告警，不回滚已落库的受理事实；该路径的 durable 停售判定仍由 Open 闸与健康门承担，不靠单次清零写成功与否放行。
+
+### 2.4 写入结果不确定（fail-closed 停售）
+
+**触发**：`Trip` / `ClearStreak` / `ClearAllStreaks` / `Recover` 的 settings 写入返回错误（事务回滚、连接中断、坏行导致 fn 报错等）时，本次写是否落地未被证实。进程内随即记下明确的「写不确定」事实（类别 + 时间），在该事实解除前：
+
+- `Open()` / `Status()` / 健康门 `ReadyForSale` 一律返回 `ErrSaleBreakerUnavailable`，新售被拒；
+- 已收款的失败证据与人工待办照常落地，不因停售而丢失；
+- 旧持久行即使可读、`open=false`，也**不**构成放行或恢复依据。
+
+**解除条件（仅以下两种，读旧行不算）**：
+
+1. 后续一次熔断写入成功（`Trip` / `ClearStreak` / `ClearAllStreaks` 的 Mutate 提交成功），状态重新确定；或
+2. 受权 `Recover` 写入成功（含恢复留痕）。
+
+解除时不确定事实（`uncertain_at` / `uncertain_reason` / `uncertain_cleared_at`）并入持久行留痕，并补发 `breaker_write_uncertain_resolved` 告警。
+
+**运维动作**：
+
+1. 收到 `breaker_unavailable`（写入失败 / 写不确定）告警后，先核查 settings 仓储连通性与行完整性（后台只读状态能否读出合法 JSON）；
+2. 期间不要靠重启、再读一次配置行、或业务回调自行恢复销售；
+3. 仓储恢复后，若不确定由计数类写入引起，下一次成功建单计数 / 清零写入会自动解除；若由 `Recover` 写失败或状态持续不确定引起，按 §4 受权恢复流程处理；
+4. 排查该不确定窗口内的在途单：按 §3 待办筛选口径核对，不新增外发。
+
+**重启口径**：进程内写不确定标记重启即失，新实例从持久行重建判读；兜住手段是写失败当时已落 durable 的 `breaker_unavailable` 告警 / 日志与持久行 `uncertain_*` 留痕。收到过该告警的环境，重启后必须先按本节核查仓储健康，再由受权 `Recover` 放行，不得默认恢复销售。
 
 ## 3. 停售后的旧链接收款与对账（必须照常处理）
 
@@ -118,8 +146,9 @@
 以下任何一种都**不构成**解除熔断的依据，也不允许被系统自动执行：
 
 - 不允许「测试通过」自动放行；
-- 不允许重启服务自动解除（熔断状态跨重启保持）；
+- 不允许重启服务自动解除（熔断状态跨重启保持；写不确定标记进程内重启即失，见 §2.4）；
 - 不允许业务成功回调、历史订单成功、对账成功、退款成功自动解闸；
+- 不允许把「旧行还能读 / 读出来 open=false」当作写不确定态的恢复依据；
 - 无自动半开、无定时自愈、无时间窗口到期自动恢复；
 - 不允许绕过受权恢复直接改 settings 配置放行；
 - 不允许在授权能力、队列、限流、心跳未确认就绪时，仅凭解除熔断即开售。
