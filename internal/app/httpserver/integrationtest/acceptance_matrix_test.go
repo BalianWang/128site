@@ -12,6 +12,7 @@ package integrationtest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -657,10 +658,9 @@ func TestAcceptanceMatrix(t *testing.T) {
 			return gptapplication.NewBreaker(store, alerts, nil), db, alerts, store
 		}
 
-		// 并发 5 次 40022：计数不丢并点亮熔断。
+		// 并发 5 次 40022：计数不丢并点亮熔断。无预热——行此前不存在，首个 Mutate 经原子
+		// upsert 占位 + 行锁完成首写；此用例钉住首写竞态（I-1 根因），不允许再用 Open 预热掩盖。
 		breaker, _, alerts, breakerStore := newBreaker()
-		// 先初始化熔断行（生产中首次放行时惰性落库），保证并发 Mutate 走行锁串行累加。
-		require.NoError(t, breaker.Open(ctx))
 		const trips = 5
 		var wg sync.WaitGroup
 		barrier := make(chan struct{})
@@ -678,7 +678,7 @@ func TestAcceptanceMatrix(t *testing.T) {
 		view, err := breaker.Status()
 		require.NoError(t, err)
 		require.True(t, view.Open, "5 consecutive 40022 must trip the breaker")
-		require.Equal(t, trips, view.Streak[gptcontract.Signal40022])
+		require.Equal(t, trips, view.Streak[gptcontract.Signal40022], "concurrent Trip must lose no count")
 
 		// 新实例（模拟重启）仍读到 open；ClearAllStreaks 不解闸。
 		freshBreaker := gptapplication.NewBreaker(breakerStore, alerts, nil)
@@ -852,7 +852,24 @@ func TestAcceptanceMatrix(t *testing.T) {
 		})
 		require.ErrorIs(t, noAuth.ReadyForSale(context.Background()), gptapplication.ErrSaleAuthorizationUnavailable)
 
-		// 目录 / 提交门禁未注入（关闭）→ 停售。构造器强制非空协调器，这里以门禁关闭的替身建模。
+		// 目录 / 提交门禁「未注入」：装配期 fail-closed——构造器对 nil Coordinator 直接 panic，
+		// 进程不可能在缺协调器的情况下启动，三入口（目录 / 下单 / 支付）也就不可能被打开。
+		// 这里显式断言构造期 panic，并核对 panic 信息不含地址 / 口令等受控事实。
+		var panicValue any
+		func() {
+			defer func() { panicValue = recover() }()
+			gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
+				Store: store, Coordinator: nil, Alerts: &acceptanceAlerts{}, AuthCapability: readyAuthContract{},
+			})
+		}()
+		require.NotNil(t, panicValue, "missing coordinator must fail fast at construction (startup fail-closed)")
+		panicMsg := fmt.Sprint(panicValue)
+		require.Contains(t, panicMsg, "coordinator")
+		require.NotContains(t, panicMsg, "127.0.0.1")
+		require.NotContains(t, panicMsg, "password")
+		require.NotContains(t, strings.ToLower(panicMsg), "dsn")
+
+		// 闸门关闭（协调器已注入但提交 / 队列开关为关）→ 停售；这是与「未注入」不同的状态。
 		gateOff := &flowCoordinator{queueEnabled: false, submissionOn: false}
 		require.NoError(t, gateOff.MarkAlive(context.Background()))
 		gateOffSvc := gptapplication.NewReconcileService(gptapplication.ReconcileOptions{
