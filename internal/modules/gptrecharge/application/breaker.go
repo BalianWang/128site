@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
@@ -24,10 +25,26 @@ const (
 
 	eventBreakerTripped = "breaker_tripped"
 
-	alertBreakerTripped     = "breaker_tripped"
-	alertBreakerUnavailable = "breaker_unavailable"
-	alertThrottle42902      = "submit_throttle_42902"
+	alertBreakerTripped          = "breaker_tripped"
+	alertBreakerUnavailable      = "breaker_unavailable"
+	alertBreakerUncertainCleared = "breaker_write_uncertain_resolved"
+	alertThrottle42902           = "submit_throttle_42902"
 )
+
+// 写不确定原因类别（只记类别，不记仓储错误原文 / 凭据）。
+const (
+	uncertainReasonTrip        = "trip_write"
+	uncertainReasonClearStreak = "clear_streak_write"
+	uncertainReasonClearAll    = "clear_all_streaks_write"
+	uncertainReasonRecover     = "recover_write"
+)
+
+// uncertainFact 是进程内记录的「最近一次熔断写入结果不确定」事实；重启即失，
+// durable 依据是写失败当时的 breaker_unavailable 告警 / 日志与持久行上的留痕字段。
+type uncertainFact struct {
+	Reason string
+	At     time.Time
+}
 
 // breakerSignals 是持久化计数覆盖的全部类别；恢复清零时按此集合归零。
 var breakerSignals = []string{
@@ -45,14 +62,25 @@ type breakerState struct {
 	RecoveredAt   string
 	RecoveredBy   string
 	RecoverReason string
+	// UncertainAt / UncertainReason / UncertainClearedAt 审计留痕：最近一次熔断写入
+	// 不确定事件的类别、发生时间与解除时间；不参与当前停售判读。
+	UncertainAt        string
+	UncertainReason    string
+	UncertainClearedAt string
 }
 
 // Breaker 熔断：原子计数 + fail-closed + 受权人工恢复。计数与状态全部经 settings
-// Mutate 事务行锁读写，进程内存不持有跨请求事实；重启后新实例从 settings 重建。
+// Mutate 事务行锁读写；除下面的写不确定标记外，进程内存不持有跨请求事实。
 type Breaker struct {
 	store  gptcontract.BreakerSettingsStore
 	alerts gptcontract.AlertSink
 	now    func() time.Time
+
+	// uncertain 标记上一次熔断写入结果不确定（写是否落地未证实）。该期间 Open /
+	// Status / 健康门一律按不可用停售；解除只能靠后续一次成功写入或受权 Recover
+	// 成功，再读一次旧行不构成解除依据。
+	uncertain     atomic.Bool
+	uncertainMeta atomic.Value // uncertainFact
 }
 
 // NewBreaker 构造熔断；缺省时钟取 UTC 当前时间。
@@ -63,10 +91,39 @@ func NewBreaker(store gptcontract.BreakerSettingsStore, alerts gptcontract.Alert
 	return &Breaker{store: store, alerts: alerts, now: now}
 }
 
-// Open 实现 gptcontract.BreakerGate：熔断打开返回 ErrSaleBreakerOpen；缺行、读取 /
-// 解析失败返回 ErrSaleBreakerUnavailable（fail-closed，绝不把损坏态当未熔断放行）。
-// Open 只读：熔断行由部署迁移一次性种下，运行时不得在缺行时回写默认态。
+// markUncertain 记录一次写入结果不确定：置进程内标记并保存类别 / 时间。持久行的
+// 本次写已失败，事实先落内存与告警，不回写旧行。
+func (b *Breaker) markUncertain(reason string) {
+	b.uncertainMeta.Store(uncertainFact{Reason: reason, At: b.now().UTC()})
+	b.uncertain.Store(true)
+}
+
+// resolveUncertain 在一次成功写入之后解除进程内不确定标记。只有成功写入才能解除；
+// 再读旧行不构成解除依据。调用方必须已在同一 Mutate 内把不确定事实并入持久行留痕。
+func (b *Breaker) resolveUncertain() {
+	if b.uncertain.CompareAndSwap(true, false) {
+		b.alert(alertBreakerUncertainCleared, "breaker write uncertainty cleared")
+	}
+}
+
+// applyUncertainTrace 把最近一次不确定事件的类别 / 时间与本次解除时间写进新行状态；
+// 仅审计留痕，不参与当前停售判读。
+func (b *Breaker) applyUncertainTrace(state *breakerState) {
+	fact, _ := b.uncertainMeta.Load().(uncertainFact)
+	state.UncertainAt = fact.At.Format(time.RFC3339)
+	state.UncertainReason = fact.Reason
+	state.UncertainClearedAt = b.now().UTC().Format(time.RFC3339)
+}
+
+// Open 实现 gptcontract.BreakerGate：熔断打开返回 ErrSaleBreakerOpen；写不确定、
+// 缺行、读取 / 解析失败返回 ErrSaleBreakerUnavailable（fail-closed，绝不把损坏态
+// 或旧行可读当作未熔断放行）。Open 只读：熔断行由部署迁移一次性种下，运行时不得
+// 在缺行时回写默认态。
 func (b *Breaker) Open(_ context.Context) error {
+	if b.uncertain.Load() {
+		b.alert(alertBreakerUnavailable, "breaker write state uncertain")
+		return ErrSaleBreakerUnavailable
+	}
 	state, _, err := b.readState()
 	if err != nil {
 		b.alert(alertBreakerUnavailable, "breaker state unavailable")
@@ -79,14 +136,15 @@ func (b *Breaker) Open(_ context.Context) error {
 }
 
 // Trip 记录一次建单失败信号并按阈值点亮熔断。同一 Mutate 内读改写，计数并发不丢。
-// 写失败（含坏行导致 fn 报错）返回 ErrSaleBreakerUnavailable 并告警：写结果不确定
-// 必须向调用方传播，不得把旧行可读当作未熔断放行。
+// 写失败（含坏行导致 fn 报错）置进程内写不确定标记并返回 ErrSaleBreakerUnavailable：
+// 写结果不确定期间 Open / Status / 健康门一律停售，不得把旧行可读当作未熔断放行。
 func (b *Breaker) Trip(signal string) error {
 	if b.store == nil || !isKnownSignal(signal) {
 		return nil
 	}
 	var tripped bool
 	var streak int
+	wasUncertain := b.uncertain.Load()
 	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
 		state, err := breakerStateFromCurrent(current, found)
 		if err != nil {
@@ -103,11 +161,18 @@ func (b *Breaker) Trip(signal string) error {
 			state.OpenedAt = b.now().Format(time.RFC3339)
 			tripped = true
 		}
+		if wasUncertain {
+			b.applyUncertainTrace(&state)
+		}
 		return state.toJSON(), nil
 	})
 	if err != nil {
+		b.markUncertain(uncertainReasonTrip)
 		b.alert(alertBreakerUnavailable, "breaker trip state write failed")
 		return ErrSaleBreakerUnavailable
+	}
+	if wasUncertain {
+		b.resolveUncertain()
 	}
 	if signal == gptcontract.SignalThrottle42902 {
 		// 单次 42902 只告警，不计三类阈值；第三次连续 42902 才点亮熔断。
@@ -120,32 +185,42 @@ func (b *Breaker) Trip(signal string) error {
 	return nil
 }
 
-// ClearStreak 清零单个信号的连续计数；不触碰 open 与恢复留痕。写失败返回错误并告警。
+// ClearStreak 清零单个信号的连续计数；不触碰 open 与恢复留痕。写失败置不确定标记并
+// 返回错误并告警，期间停售。
 func (b *Breaker) ClearStreak(signal string) error {
 	if b.store == nil || !isKnownSignal(signal) {
 		return nil
 	}
+	wasUncertain := b.uncertain.Load()
 	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
 		state, err := breakerStateFromCurrent(current, found)
 		if err != nil {
 			return nil, err
 		}
 		state.Streak[signal] = 0
+		if wasUncertain {
+			b.applyUncertainTrace(&state)
+		}
 		return state.toJSON(), nil
 	})
 	if err != nil {
+		b.markUncertain(uncertainReasonClearStreak)
 		b.alert(alertBreakerUnavailable, "breaker clear streak write failed")
 		return ErrSaleBreakerUnavailable
+	}
+	if wasUncertain {
+		b.resolveUncertain()
 	}
 	return nil
 }
 
 // ClearAllStreaks 一次受理成功后清零全部信号计数；不解闸、不改恢复留痕。
-// 历史成功 / 迟到成功都不会关闭已点亮的熔断。写失败返回错误并告警。
+// 历史成功 / 迟到成功都不会关闭已点亮的熔断。写失败置不确定标记并返回错误并告警。
 func (b *Breaker) ClearAllStreaks() error {
 	if b.store == nil {
 		return nil
 	}
+	wasUncertain := b.uncertain.Load()
 	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
 		state, err := breakerStateFromCurrent(current, found)
 		if err != nil {
@@ -154,22 +229,31 @@ func (b *Breaker) ClearAllStreaks() error {
 		for _, signal := range breakerSignals {
 			state.Streak[signal] = 0
 		}
+		if wasUncertain {
+			b.applyUncertainTrace(&state)
+		}
 		return state.toJSON(), nil
 	})
 	if err != nil {
+		b.markUncertain(uncertainReasonClearAll)
 		b.alert(alertBreakerUnavailable, "breaker clear all streaks write failed")
 		return ErrSaleBreakerUnavailable
+	}
+	if wasUncertain {
+		b.resolveUncertain()
 	}
 	return nil
 }
 
 // Recover 受权人工恢复：同一 Mutate 内关闭熔断、清零全部计数并写恢复留痕，返回恢复后
 // 只读视图。不自动放行任何在途事实；恢复动作本身由后台端点加 RBAC 与审计保护。
+// 恢复写入失败置不确定标记并按不可用返回，期间停售。
 func (b *Breaker) Recover(adminID uint, reason string) (gptcontract.BreakerView, error) {
 	if b.store == nil {
 		return gptcontract.BreakerView{}, ErrSaleBreakerUnavailable
 	}
 	var view gptcontract.BreakerView
+	wasUncertain := b.uncertain.Load()
 	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
 		state, err := breakerStateFromCurrent(current, found)
 		if err != nil {
@@ -182,17 +266,28 @@ func (b *Breaker) Recover(adminID uint, reason string) (gptcontract.BreakerView,
 		state.RecoveredAt = b.now().Format(time.RFC3339)
 		state.RecoveredBy = fmt.Sprintf("admin:%d", adminID)
 		state.RecoverReason = reason
+		if wasUncertain {
+			b.applyUncertainTrace(&state)
+		}
 		view = state.view()
 		return state.toJSON(), nil
 	})
 	if err != nil {
-		return gptcontract.BreakerView{}, err
+		b.markUncertain(uncertainReasonRecover)
+		b.alert(alertBreakerUnavailable, "breaker recover write failed")
+		return gptcontract.BreakerView{}, ErrSaleBreakerUnavailable
+	}
+	if wasUncertain {
+		b.resolveUncertain()
 	}
 	return view, nil
 }
 
-// Status 读取只读状态快照；缺行 / 损坏 / 读取失败一律返回不可用错误（fail-closed）。
+// Status 读取只读状态快照；写不确定、缺行 / 损坏 / 读取失败一律返回不可用错误（fail-closed）。
 func (b *Breaker) Status() (gptcontract.BreakerView, error) {
+	if b.uncertain.Load() {
+		return gptcontract.BreakerView{}, ErrSaleBreakerUnavailable
+	}
 	state, _, err := b.readState()
 	if err != nil {
 		return gptcontract.BreakerView{}, ErrSaleBreakerUnavailable
@@ -301,6 +396,15 @@ func breakerStateFromJSON(value jsonmap.JSON) (breakerState, error) {
 	if v, ok := value["recover_reason"].(string); ok {
 		state.RecoverReason = v
 	}
+	if v, ok := value["uncertain_at"].(string); ok {
+		state.UncertainAt = v
+	}
+	if v, ok := value["uncertain_reason"].(string); ok {
+		state.UncertainReason = v
+	}
+	if v, ok := value["uncertain_cleared_at"].(string); ok {
+		state.UncertainClearedAt = v
+	}
 	return state, nil
 }
 
@@ -355,6 +459,15 @@ func (s breakerState) toJSON() jsonmap.JSON {
 	if s.RecoverReason != "" {
 		out["recover_reason"] = s.RecoverReason
 	}
+	if s.UncertainAt != "" {
+		out["uncertain_at"] = s.UncertainAt
+	}
+	if s.UncertainReason != "" {
+		out["uncertain_reason"] = s.UncertainReason
+	}
+	if s.UncertainClearedAt != "" {
+		out["uncertain_cleared_at"] = s.UncertainClearedAt
+	}
 	return out
 }
 
@@ -364,12 +477,15 @@ func (s breakerState) view() gptcontract.BreakerView {
 		streak[k] = v
 	}
 	return gptcontract.BreakerView{
-		Open:          s.Open,
-		Streak:        streak,
-		OpenedAt:      s.OpenedAt,
-		RecoveredAt:   s.RecoveredAt,
-		RecoveredBy:   s.RecoveredBy,
-		RecoverReason: s.RecoverReason,
+		Open:               s.Open,
+		Streak:             streak,
+		OpenedAt:           s.OpenedAt,
+		RecoveredAt:        s.RecoveredAt,
+		RecoveredBy:        s.RecoveredBy,
+		RecoverReason:      s.RecoverReason,
+		UncertainAt:        s.UncertainAt,
+		UncertainReason:    s.UncertainReason,
+		UncertainClearedAt: s.UncertainClearedAt,
 	}
 }
 
