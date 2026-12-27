@@ -46,29 +46,16 @@
 
           <label class="mb-2 mt-5 block text-sm font-semibold">{{ t('gptRecharge.sessionLabel') }}</label>
           <p class="mb-2 text-xs text-muted-foreground">{{ t('gptRecharge.sessionHint') }}</p>
-          <!-- 半自动回填：跨域读不到会话（无 CORS、Cookie 是 HttpOnly+SameSite=Lax），
-               所以只做「新标签打开会话页 + 从剪贴板读回」，凭据不落任何持久化存储。 -->
+          <!-- 跨域读不到会话（无 CORS、Cookie 是 HttpOnly+SameSite=Lax），所以只提供
+               「新标签打开会话页」一个入口，复制粘贴由买家在下方输入框里自己完成：
+               不读剪贴板、不问权限，凭据也不落任何持久化存储。 -->
           <div class="mb-3 flex flex-wrap items-center gap-2">
             <Button variant="outline" as="a" href="https://chatgpt.com/api/auth/session" target="_blank" rel="noopener noreferrer">
               <ExternalLink class="h-4 w-4" aria-hidden="true" />
               {{ t('gptRecharge.openSessionButton') }}
             </Button>
-            <Button v-if="canPasteFromClipboard" variant="outline" type="button" :disabled="submitting" @click="pasteSession">
-              <ClipboardPaste class="h-4 w-4" aria-hidden="true" />
-              {{ t('gptRecharge.pasteButton') }}
-            </Button>
           </div>
-          <p
-            v-if="pasteFeedback"
-            :role="pasteFeedback.kind === 'error' ? 'alert' : 'status'"
-            aria-live="polite"
-            class="mb-2 text-xs"
-            :class="pasteFeedback.kind === 'error' ? 'text-destructive' : 'text-muted-foreground'"
-          >
-            {{ pasteFeedback.text }}
-          </p>
           <Textarea
-            ref="sessionInput"
             v-model="sessionText"
             class="min-h-[120px]"
             autocomplete="off"
@@ -84,8 +71,6 @@
               <ul class="mt-2 list-disc space-y-1 pl-5 text-muted-foreground">
                 <li>{{ t('gptRecharge.consentPoint1') }}</li>
                 <li>{{ t('gptRecharge.consentPoint2') }}</li>
-                <li>{{ t('gptRecharge.consentPoint3') }}</li>
-                <li>{{ t('gptRecharge.consentPoint4') }}</li>
               </ul>
             </span>
           </label>
@@ -99,10 +84,6 @@
               {{ submitting ? t('gptRecharge.buying') : t('gptRecharge.buyButton') }}
             </Button>
             <span v-if="saleClosed" class="text-sm text-muted-foreground">{{ t('gptRecharge.saleClosed') }}</span>
-            <!-- 找回入口：买家换了设备 / 丢了页面时，套餐页是它最可能落在的地方。 -->
-            <Button variant="outline" :disabled="submitting" @click="goRecover">
-              {{ t('gptRecharge.recoverTitle') }}
-            </Button>
           </div>
         </section>
       </template>
@@ -111,17 +92,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { ClipboardPaste, ExternalLink } from 'lucide-vue-next'
+import { ExternalLink } from 'lucide-vue-next'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { PLAN_SKU_CODES, parsePlanQuery, resolvePlanSelection } from '../constants/plans'
-import { clipboardReadable, resolveClipboardSession, sessionExpired } from '../utils/sessionCredential'
+import { sessionExpired } from '../utils/sessionCredential'
 import { usePageSeo } from '../composables/usePageSeo'
 import { gptRechargeAPI, parsePlanCatalog, type RechargePlanItem } from '../api'
 import {
@@ -139,10 +120,6 @@ usePageSeo({
   noindex: () => true,
 })
 
-const goRecover = () => {
-  void router.push('/recharge/recover')
-}
-
 const plans = ref<RechargePlanItem[]>([])
 const loading = ref(true)
 const submitting = ref(false)
@@ -159,13 +136,6 @@ const requestKey = ref<RechargeCheckoutKey | null>(null)
 // 「所选套餐不可售」是唯一一条会跟着档位走的提示：买家自己改选可售档后必须消失，
 // 所以它单独记一个标志，避免和提交过程中的其它 notice 混在一个字符串里互相踩。
 const planUnavailable = ref(false)
-const sessionInput = ref<{ $el?: HTMLTextAreaElement } | null>(null)
-const pasteFeedback = ref<{ kind: 'ok' | 'error'; text: string } | null>(null)
-let pasteFeedbackTimer: ReturnType<typeof setTimeout> | undefined
-
-// 非 HTTPS / 旧内核没有 navigator.clipboard.readText：直接不渲染这个按钮，只留手贴。
-const canPasteFromClipboard = clipboardReadable(typeof navigator === 'undefined' ? undefined : navigator)
-
 const saleClosed = computed(
   () => plans.value.length > 0 && plans.value.every((plan) => !plan.saleable),
 )
@@ -191,48 +161,6 @@ const resolveErrorMessage = (err: any): string => {
   }
   return err?.message || t('gptRecharge.errors.generic')
 }
-
-/**
- * 从剪贴板读回会话页内容：读不到 / 读到空 / 读到无效会话都给一句人话，
- * 无效内容仍然填进去（买家能看见自己复制到了什么），但立刻标红，别拖到付款才炸。
- */
-const pasteSession = async () => {
-  if (submitting.value) return
-  let raw = ''
-  try {
-    raw = await navigator.clipboard.readText()
-  } catch (err: any) {
-    // NotAllowedError = 用户/权限策略拒绝；其余（含无安全上下文）一律按未授权处理。
-    clearPasteFeedback()
-    pasteFeedback.value = { kind: 'error', text: t('gptRecharge.pasteDenied') }
-    return
-  }
-  const { text, error: errorKey } = resolveClipboardSession(raw)
-  if (text) {
-    sessionText.value = text
-    sessionInput.value?.$el?.focus()
-  }
-  clearPasteFeedback()
-  if (errorKey) {
-    pasteFeedback.value = { kind: 'error', text: t(errorKey) }
-    return
-  }
-  pasteFeedback.value = { kind: 'ok', text: t('gptRecharge.pasteSuccess') }
-  // 成功提示 3 秒后自行淡出，不占着版面。
-  pasteFeedbackTimer = setTimeout(() => {
-    pasteFeedback.value = null
-  }, 3000)
-}
-
-function clearPasteFeedback() {
-  if (pasteFeedbackTimer) {
-    clearTimeout(pasteFeedbackTimer)
-    pasteFeedbackTimer = undefined
-  }
-  pasteFeedback.value = null
-}
-
-onUnmounted(clearPasteFeedback)
 
 /**
  * 按当前 URL 里的 ?plan= 决定预选。目录已经拿到手时只重算不重取：
@@ -292,8 +220,6 @@ const newRequestKey = (): string => {
 const handleSubmit = async () => {
   error.value = ''
   notice.value = ''
-  // 剪贴板那行提示属于输入阶段，进入提交就撤掉，避免和提交结果混在一起。
-  clearPasteFeedback()
   const planId = selectedId.value
   if (planId === null) {
     error.value = t('gptRecharge.selectPlan')

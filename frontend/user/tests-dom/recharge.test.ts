@@ -6,8 +6,9 @@ import zhCN from '../src/i18n/locales/zh-CN.json'
 
 /**
  * 挂载级用例：这些结论只有把组件真挂起来、真点按钮才能证明——
- * 「缺货档进来不预选、也不静默换成别的档」、「点一下从剪贴板粘贴就填好」、
- * 「买家改选可售档后不可售提示必须消失」、「同一路由换 ?plan= 就地重算」。
+ * 「缺货档进来不预选、也不静默换成别的档」、「买家改选可售档后不可售提示必须消失」、
+ * 「同一路由换 ?plan= 就地重算」、以及会话凭据区块只剩「打开会话页」一个辅助入口、
+ * 授权说明只有两条、付款按钮旁不再有找回入口。
  */
 
 const hoisted = vi.hoisted(() => ({
@@ -75,10 +76,6 @@ const mountPage = async (url: string) => {
   return { wrapper, router }
 }
 
-const mockClipboard = (readText: () => Promise<string>) => {
-  Object.defineProperty(navigator, 'clipboard', { value: { readText }, configurable: true })
-}
-
 const planButtons = (wrapper: any) => wrapper.findAll('button.theme-float')
 const selectedPlanButtons = (wrapper: any) => planButtons(wrapper).filter((b: any) => b.classes().includes('ring-2'))
 const clickButtonByText = async (wrapper: any, text: string) => {
@@ -142,36 +139,24 @@ describe('充值页：档位预选与提示', () => {
   })
 })
 
-describe('充值页：会话页打开与剪贴板回填', () => {
-  it('会话页按钮是新标签外链，带 noopener noreferrer', async () => {
-    mockClipboard(async () => validSession())
+describe('充值页：会话凭据区块', () => {
+  it('只有「打开 ChatGPT 会话页」一个辅助按钮：新标签外链、带 noopener noreferrer', async () => {
     const { wrapper } = await mountPage('/recharge?plan=plus')
     const link = wrapper.find('a[href="https://chatgpt.com/api/auth/session"]')
     expect(link.exists()).toBe(true)
     expect(link.attributes('target')).toBe('_blank')
     expect(link.attributes('rel')).toBe('noopener noreferrer')
     expect(link.text()).toContain(zhCN.gptRecharge.openSessionButton)
+
+    // 剪贴板按钮已下线：辅助入口只剩这一个，页面也不再出现任何「从剪贴板…」按钮
+    const helperButtons = wrapper.findAll('button').filter((b: any) => b.text().includes('ChatGPT'))
+    expect(helperButtons).toHaveLength(0)
+    expect(wrapper.find('[role="status"]').exists()).toBe(false)
+    expect(wrapper.find('textarea').exists()).toBe(true)
     wrapper.unmount()
   })
 
-  it('点「从剪贴板粘贴」把内容填进 textarea 并给成功提示', async () => {
-    const session = validSession()
-    mockClipboard(async () => session)
-    const { wrapper } = await mountPage('/recharge?plan=plus')
-    await clickButtonByText(wrapper, zhCN.gptRecharge.pasteButton)
-    const textarea = wrapper.find('textarea')
-    expect((textarea.element as HTMLTextAreaElement).value).toBe(session)
-    expect(wrapper.text()).toContain(zhCN.gptRecharge.pasteSuccess)
-    // 成功提示是对读屏软件友好的 status 区域
-    expect(wrapper.find('[role="status"]').text()).toContain(zhCN.gptRecharge.pasteSuccess)
-    // 只进内存：不写任何持久化存储
-    expect(window.localStorage.length).toBe(0)
-    expect(window.sessionStorage.length).toBe(0)
-    wrapper.unmount()
-  })
-
-  it('提交进行中时「从剪贴板粘贴」按钮禁用，避免改掉正在提交的凭据', async () => {
-    mockClipboard(async () => validSession())
+  it('提交进行中时，输入框与勾选框整体禁用（凭据不会被改掉）', async () => {
     // 让第一次提交停在 pending：submitting 一直是 true
     hoisted.submitSession.mockReturnValue(new Promise(() => {}))
     const { wrapper } = await mountPage('/recharge?plan=plus')
@@ -183,58 +168,30 @@ describe('充值页：会话页打开与剪贴板回填', () => {
     await flushPromises()
     await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
 
-    const paste = wrapper.findAll('button').find((b: any) => b.text().trim() === zhCN.gptRecharge.pasteButton)
-    expect(paste?.attributes('disabled')).toBeDefined()
+    expect(wrapper.find('textarea').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('input[type="text"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+})
+
+describe('充值页：授权说明与操作行', () => {
+  it('授权说明只有两条，且都是指定的质保口径', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    const bullets = wrapper.findAll('ul li')
+    expect(bullets).toHaveLength(2)
+    expect(bullets[0].text()).toBe(zhCN.gptRecharge.consentPoint1)
+    expect(bullets[1].text()).toBe(zhCN.gptRecharge.consentPoint2)
+    expect(bullets[1].text()).toContain('质保30天')
     wrapper.unmount()
   })
 
-  it('剪贴板为空：不填、提示先去复制', async () => {
-    mockClipboard(async () => '  \n ')
+  it('付款按钮旁没有「找回我的充值单」入口，只留付款按钮', async () => {
     const { wrapper } = await mountPage('/recharge?plan=plus')
-    await clickButtonByText(wrapper, zhCN.gptRecharge.pasteButton)
-    expect((wrapper.find('textarea').element as HTMLTextAreaElement).value).toBe('')
-    expect(wrapper.text()).toContain(zhCN.gptRecharge.pasteEmpty)
-    // 失败提示走 alert，读屏软件会立刻播报
-    expect(wrapper.find('[role="alert"]').text()).toContain(zhCN.gptRecharge.pasteEmpty)
-    wrapper.unmount()
-  })
-
-  it('浏览器拒绝读剪贴板：提示手动粘贴，不抛错', async () => {
-    mockClipboard(async () => {
-      throw new DOMException('denied', 'NotAllowedError')
-    })
-    const { wrapper } = await mountPage('/recharge?plan=plus')
-    await clickButtonByText(wrapper, zhCN.gptRecharge.pasteButton)
-    expect(wrapper.text()).toContain(zhCN.gptRecharge.pasteDenied)
-    expect((wrapper.find('textarea').element as HTMLTextAreaElement).value).toBe('')
-    wrapper.unmount()
-  })
-
-  it('读到无效会话（{}）：仍然填入，但立刻标红说无效或过期', async () => {
-    mockClipboard(async () => '{}')
-    const { wrapper } = await mountPage('/recharge?plan=plus')
-    await clickButtonByText(wrapper, zhCN.gptRecharge.pasteButton)
-    expect((wrapper.find('textarea').element as HTMLTextAreaElement).value).toBe('{}')
-    expect(wrapper.text()).toContain(zhCN.gptRecharge.pasteInvalid)
-    wrapper.unmount()
-  })
-
-  it('读到已过期会话：同上，不让人走到付款才发现', async () => {
-    mockClipboard(async () => validSession(-60))
-    const { wrapper } = await mountPage('/recharge?plan=plus')
-    await clickButtonByText(wrapper, zhCN.gptRecharge.pasteButton)
-    expect(wrapper.text()).toContain(zhCN.gptRecharge.pasteInvalid)
-    wrapper.unmount()
-  })
-
-  it('浏览器不支持读剪贴板时隐藏该按钮，手贴路径照常可用', async () => {
-    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
-    const { wrapper } = await mountPage('/recharge?plan=plus')
-    // 注意别用整页文本判断：hint 文案里本身就提到了「从剪贴板粘贴」，要查没有这个按钮
-    const paste = wrapper.findAll('button').find((b: any) => b.text().trim() === zhCN.gptRecharge.pasteButton)
-    expect(paste).toBeUndefined()
-    expect(wrapper.find('textarea').exists()).toBe(true)
-    expect(wrapper.find('a[href="https://chatgpt.com/api/auth/session"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain(zhCN.gptRecharge.recoverTitle)
+    const actionRow = wrapper.findAll('button').filter((b: any) =>
+      b.text().includes(zhCN.gptRecharge.buyButton),
+    )
+    expect(actionRow).toHaveLength(1)
     wrapper.unmount()
   })
 })
