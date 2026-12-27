@@ -707,6 +707,118 @@ func TestRechargeRefundResolveUnpaidRestoresWithoutRevivingGrant(t *testing.T) {
 	}
 }
 
+// TestRechargeRefundUnpaidRestoreRequiresFreshDecision B04：已外发任务被证实未打款后退回人工，
+// 必须按审计恢复失败类别并推进版本；旧裁决失效，二次认领必须重新裁决。未重新裁决不得
+// 再次进入 refund_pending；重新裁决后只成功一次。
+func TestRechargeRefundUnpaidRestoreRequiresFreshDecision(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	upstream := "UP-B04-1"
+	_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		TaskStatus:    gptdomain.StatusManualReview,
+		PaymentAmount: decimal.NewFromInt(100),
+		ReceiptAmount: decimal.NewFromInt(100),
+		UpstreamUUID:  &upstream,
+	})
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+		Updates(map[string]any{"frozen_reason": "failure_business_rejected", "reason": "failure_business_rejected"}).Error; err != nil {
+		t.Fatalf("freeze seed failed: %v", err)
+	}
+	store := gptgormstore.New(db, testRechargeRefundSecret)
+
+	fresh := loadTask(t, db, task.ID)
+	if ok, err := store.RecordRefundDecision(fresh, receipt.ID, "ev-decision-1", "admin:7", now); err != nil || !ok {
+		t.Fatalf("record decision: ok=%v err=%v", ok, err)
+	}
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatalf("first BeginRefund failed: %v", err)
+	}
+	claimed := loadTask(t, db, task.ID)
+	if claimed.Status != gptdomain.StatusRefundPending {
+		t.Fatalf("status=%s, want refund_pending", claimed.Status)
+	}
+	claimedVersion := claimed.Version
+
+	proof := refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "")
+	proof.ChannelTerminated = true
+	proof.TerminationRef = "epay终止单号(脱敏):RGP-TERM-B04"
+	if err := fx.svc.ResolveUnpaidRefund(receipt.ID, 7, proof); err != nil {
+		t.Fatalf("resolve unpaid refund failed: %v", err)
+	}
+	restored := loadTask(t, db, task.ID)
+	if restored.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", restored.Status)
+	}
+	if restored.FrozenReason != "failure_business_rejected" {
+		t.Fatalf("frozen_reason=%q, want restored failure_business_rejected", restored.FrozenReason)
+	}
+	if restored.Version <= claimedVersion {
+		t.Fatalf("version=%d must advance past %d after restore", restored.Version, claimedVersion)
+	}
+
+	// 旧裁决已随版本推进失效：未重新裁决前二次认领必须拒绝，不产生在途号。
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+		t.Fatalf("stale decision BeginRefund err=%v, want NotEligible", err)
+	}
+	still := loadTask(t, db, task.ID)
+	if still.Status != gptdomain.StatusManualReview || still.Version != restored.Version {
+		t.Fatalf("task changed after rejected reclaim: %+v", still)
+	}
+	stillReceipt := loadReceipt(t, db, receipt.ID)
+	if stillReceipt.RefundRequestNo != nil {
+		t.Fatalf("receipt must not be half-claimed: %+v", stillReceipt)
+	}
+
+	// 重新裁决（绑定新版本）后只成功一次。
+	reloaded := loadTask(t, db, task.ID)
+	if ok, err := store.RecordRefundDecision(reloaded, receipt.ID, "ev-decision-2", "admin:7", now); err != nil || !ok {
+		t.Fatalf("record fresh decision: ok=%v err=%v", ok, err)
+	}
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatalf("fresh decision BeginRefund failed: %v", err)
+	}
+	second := loadTask(t, db, task.ID)
+	if second.Status != gptdomain.StatusRefundPending {
+		t.Fatalf("status=%s, want refund_pending", second.Status)
+	}
+}
+
+// 已外发但无裁决可恢复失败类别：退回人工后保持阻断，普通未冻结分支不得再次认领。
+func TestRechargeRefundUnpaidRestoreHoldsUnrecoverableOutbound(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	upstream := "UP-B04-2"
+	_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		TaskStatus:    gptdomain.StatusQueued,
+		PaymentAmount: decimal.NewFromInt(100),
+		ReceiptAmount: decimal.NewFromInt(100),
+		UpstreamUUID:  &upstream,
+	})
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatalf("begin refund failed: %v", err)
+	}
+	proof := refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "")
+	proof.ChannelTerminated = true
+	proof.TerminationRef = "epay终止单号(脱敏):RGP-TERM-B04-2"
+	if err := fx.svc.ResolveUnpaidRefund(receipt.ID, 7, proof); err != nil {
+		t.Fatalf("resolve unpaid refund failed: %v", err)
+	}
+	restored := loadTask(t, db, task.ID)
+	if restored.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", restored.Status)
+	}
+	if restored.FrozenReason == "" {
+		t.Fatalf("unrecoverable outbound task must stay frozen blocked: %+v", restored)
+	}
+	if gptdomain.RefundDecisionEligibleReason(restored.FrozenReason) {
+		t.Fatalf("held reason must not be refund-eligible: %q", restored.FrozenReason)
+	}
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+		t.Fatalf("blocked reclaim err=%v, want NotEligible", err)
+	}
+}
+
 // 解冻缺结构化终止证据（渠道已终止 + 确证未退）必须拒绝，自由文本截图不足为凭。
 func TestRechargeRefundResolveRequiresTerminationEvidence(t *testing.T) {
 	db := setupRechargeRefundDB(t)

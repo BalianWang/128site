@@ -557,13 +557,81 @@ func (s *Store) ClaimRefundAfterDecision(task *gptdomain.Task, receiptID uint, o
 		FromStatus: gptdomain.StatusManualReview,
 		ToStatus:   gptdomain.StatusRefundPending,
 		Operator:   strings.TrimSpace(operator),
-		DedupKey:   strPtr("receipt:" + strconv.FormatUint(uint64(receiptID), 10)),
-		At:         now,
+		DedupKey: strPtr("claim:" + strconv.FormatUint(uint64(receiptID), 10) +
+			"/v:" + strconv.FormatUint(task.Version, 10) +
+			"/a:" + strconv.Itoa(task.AttemptNo)),
+		At: now,
 	}
 	if err := s.db.Create(&event).Error; err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// RestoreManualReviewAfterUnpaid 已外发任务被证实未打款后退回人工复核：按审计恢复的失败
+// 类别重新冻结并推进版本，旧裁决随之失效。CAS 绑定 refund_pending + 当前版本 / 代次，
+// 条件不命中返回 (false, nil)；未恢复出失败类别时由调用方传入阻断用冻结原因。
+func (s *Store) RestoreManualReviewAfterUnpaid(task *gptdomain.Task, frozenReason, operator string, now time.Time) (bool, error) {
+	if task == nil || task.ID == 0 || strings.TrimSpace(frozenReason) == "" {
+		return false, nil
+	}
+	operator = strings.TrimSpace(operator)
+	if operator == "" {
+		operator = "worker"
+	}
+	restored := false
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var current gptdomain.Task
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("deleted_at IS NULL").First(&current, task.ID).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if current.Status != gptdomain.StatusRefundPending {
+			return nil
+		}
+		if current.Version != task.Version || current.AttemptNo != task.AttemptNo {
+			return nil
+		}
+		result := tx.Model(&gptdomain.Task{}).
+			Where("id = ? AND version = ? AND attempt_no = ? AND status = ? AND deleted_at IS NULL",
+				task.ID, task.Version, task.AttemptNo, string(gptdomain.StatusRefundPending)).
+			Updates(map[string]any{
+				"status":         string(gptdomain.StatusManualReview),
+				"frozen_reason":  frozenReason,
+				"reason":         frozenReason,
+				"version":        current.Version + 1,
+				"next_action_at": nil,
+				"updated_at":     now,
+			})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return nil
+		}
+		event := gptdomain.Event{
+			TaskID:      current.ID,
+			AttemptNo:   current.AttemptNo,
+			Event:       string(gptdomain.StatusManualReview),
+			FromStatus:  current.Status,
+			ToStatus:    gptdomain.StatusManualReview,
+			Operator:    operator,
+			EvidenceRef: "unpaid_restored:" + frozenReason,
+			At:          now,
+		}
+		if err := tx.Create(&event).Error; err != nil {
+			return err
+		}
+		restored = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return restored, nil
 }
 
 // operatorForFreeze 冻结事件经办人标签：按冻结来源区分，便于审计回溯。

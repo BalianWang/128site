@@ -643,18 +643,37 @@ func (s *RechargeRefundService) ResolveUnpaidRefund(receiptID, adminID uint, pro
 			}
 			// 是否"在途"只能看外发证据，不能只看代次（缺陷 N06）：代次非零也可能只是
 			// 撤销排队后推进过（从未外发），按代次判定会把它冻进人工、让买家卡在那儿等。
-			// 上游已受理（UUID）或本代次已有领取外发意图（幂等键）才算在途 → 保留人工复核；
-			// 否则一律退回全新授权，由买家重新预览确认。
-			restoreTo := gptdomain.StatusAwaitingAuth
-			if task.UpstreamUUID != nil || task.IdempotencyKey != nil {
-				restoreTo = gptdomain.StatusManualReview
-			}
-			advanced, err := rs.ClaimRefundTransition(task, task.Status, restoreTo, strconv.FormatUint(uint64(adminID), 10), now)
-			if err != nil {
-				return err
-			}
-			if !advanced {
-				return gptcontract.ErrRefundNotEligible
+			outbound := task.UpstreamUUID != nil || task.IdempotencyKey != nil
+			if !outbound {
+				// 从未外发：退回全新授权，由买家重新预览确认。
+				advanced, err := rs.ClaimRefundTransition(task, task.Status, gptdomain.StatusAwaitingAuth, strconv.FormatUint(uint64(adminID), 10), now)
+				if err != nil {
+					return err
+				}
+				if !advanced {
+					return gptcontract.ErrRefundNotEligible
+				}
+			} else {
+				// 已外发：退回人工复核并按审计恢复失败类别、推进版本。旧裁决绑定的版本已
+				// 失效，再次认领必须重新裁决；未恢复出失败类别时保持人工阻断。
+				decision, err := rs.LatestRefundDecision(task.ID)
+				if err != nil {
+					return err
+				}
+				restoredReason := ""
+				if decision != nil {
+					restoredReason = strings.TrimSpace(decision.FrozenReason)
+				}
+				if restoredReason == "" {
+					restoredReason = gptapplication.UnknownOutcomeReason
+				}
+				advanced, err := rs.RestoreManualReviewAfterUnpaid(task, restoredReason, strconv.FormatUint(uint64(adminID), 10), now)
+				if err != nil {
+					return err
+				}
+				if !advanced {
+					return gptcontract.ErrRefundNotEligible
+				}
 			}
 		}
 		if err := rs.ResolveUnpaidReceiptRefund(receipt, proof, now); err != nil {
