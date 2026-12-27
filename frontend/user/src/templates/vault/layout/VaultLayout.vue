@@ -111,8 +111,8 @@
           <h4 class="mb-3 text-sm font-bold">{{ t('vault.footer.support') }}</h4>
           <RouterLink v-if="aboutEnabled" to="/about" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary"><Info class="h-4 w-4" /> {{ t('nav.about') }}</RouterLink>
           <RouterLink v-if="!userAuthStore.isAuthenticated" to="/guest/orders" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary"><ClipboardList class="h-4 w-4" /> {{ t('navbar.guestOrders') }}</RouterLink>
-          <a v-if="contact?.telegram" :href="contact.telegram" target="_blank" rel="noopener noreferrer" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary"><Send class="h-4 w-4" /> Telegram</a>
-          <a v-if="contact?.whatsapp" :href="contact.whatsapp" target="_blank" rel="noopener noreferrer" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary"><MessageCircle class="h-4 w-4" /> WhatsApp</a>
+          <button type="button" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary" @click="openDialog('qq')"><QqIcon class="h-4 w-4" /> {{ t('contactQr.qq') }}</button>
+          <button type="button" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary" @click="openDialog('xhs')"><XhsIcon class="h-4 w-4" /> {{ t('contactQr.xhs') }}</button>
           <a v-if="contact?.email" :href="`mailto:${contact.email}`" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary"><Mail class="h-4 w-4" /> {{ t('footer.email') }}</a>
           <a v-if="contact?.support_url" :href="contact.support_url" :target="contact.support_url.startsWith('https://') ? '_blank' : undefined" rel="noopener noreferrer" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary"><Headphones class="h-4 w-4" /> {{ t('footer.supportUrl') }}</a>
         </div>
@@ -134,6 +134,7 @@
         <span>简体中文 · 繁體 · English</span>
       </div>
     </footer>
+    <ContactQrDialog v-model="dialogOpen" :channel="dialogChannel" />
   </div>
 </template>
 
@@ -142,8 +143,10 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Search, Moon, Sun, ShoppingCart, Languages, Menu, X, User, Info, ClipboardList, LogOut, Github,
-  LayoutGrid, Send, MessageCircle, Mail, Headphones,
+  LayoutGrid, Mail, Headphones,
 } from 'lucide-vue-next'
+import ContactQrDialog from '../../../components/ContactQrDialog.vue'
+import { QqIcon, XhsIcon } from '../../../components/ContactIcons'
 import { useAppStore } from '../../../stores/app'
 import { useCartStore } from '../../../stores/cart'
 import { useUserAuthStore } from '../../../stores/userAuth'
@@ -215,9 +218,16 @@ const footerLinks = computed(() => {
     .filter((item) => item.name)
 })
 
-const contact = computed(() => appStore.config?.contact as { telegram?: string; whatsapp?: string; email?: string; support_url?: string } | undefined)
+const contact = computed(() => appStore.config?.contact as { email?: string; support_url?: string } | undefined)
 
 const cartCount = computed(() => cartStore.totalItems)
+
+const dialogOpen = ref(false)
+const dialogChannel = ref<'qq' | 'xhs'>('qq')
+const openDialog = (channel: 'qq' | 'xhs') => {
+  dialogChannel.value = channel
+  dialogOpen.value = true
+}
 
 const languages = [
   { code: 'zh-CN', name: '简体中文' },

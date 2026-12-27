@@ -15,10 +15,6 @@
         <Alert v-if="notice" class="mb-6">
           <AlertDescription>{{ notice }}</AlertDescription>
         </Alert>
-        <!-- 核验不可用：按钮仍可点（后端 fail-closed 会拒），这里只给中性警示条，不做成破坏性样式。 -->
-        <Alert v-if="accountUnavailable" class="mb-6">
-          <AlertDescription>{{ t('gptRecharge.accountCard.unavailableWarning') }}</AlertDescription>
-        </Alert>
 
         <p class="mb-4 text-sm font-semibold">{{ t('gptRecharge.plansTitle') }}</p>
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -62,6 +58,7 @@
           <Textarea
             v-model="sessionText"
             class="min-h-[120px]"
+            :class="accountInfo ? 'bg-muted/30' : ''"
             autocomplete="off"
             spellcheck="false"
             :placeholder="t('gptRecharge.sessionPlaceholder')"
@@ -71,36 +68,42 @@
           <!-- 探测中轻量状态：不做骨架屏，也不禁用整个页面；卡片出来后这块自然消失。 -->
           <div
             v-if="probing && !accountInfo"
-            class="theme-float mt-5 rounded-[22px] border border-border bg-card p-4"
+            class="theme-float mt-5 flex items-center gap-3 rounded-[22px] border border-border bg-card p-5"
           >
+            <span class="h-2 w-2 animate-pulse rounded-full bg-muted-foreground" aria-hidden="true" />
             <span class="text-xs text-muted-foreground">{{ t('gptRecharge.accountCard.probing') }}</span>
           </div>
 
           <!-- 账号确认卡：快照来自同一次提交会话的响应，不另发请求；旧后端缺省 account 对象时整块不渲染。 -->
           <div
             v-if="accountInfo"
-            class="theme-float mt-5 rounded-[22px] border border-border bg-card p-4"
+            class="theme-float mt-5 overflow-hidden rounded-[22px] border border-border bg-card"
             :aria-label="t('gptRecharge.accountCard.title')"
           >
-            <div class="flex flex-col gap-4 sm:flex-row sm:items-center">
-              <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-sm font-semibold text-foreground">
+            <div class="flex items-start gap-3 p-4">
+              <div class="flex h-10 w-10 shrink-0 select-none items-center justify-center rounded-full bg-foreground text-sm font-semibold text-background">
                 {{ accountInitial }}
               </div>
               <div class="min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
-                  <div class="min-w-0">
-                    <div class="truncate text-sm font-semibold">{{ accountName }}</div>
-                    <div v-if="accountInfo.email" class="truncate text-xs text-muted-foreground">{{ accountInfo.email }}</div>
-                  </div>
-                  <span class="inline-flex items-center rounded-full border border-border bg-muted px-2 py-0.5 text-xs">{{ accountPlanLabel }}</span>
-                  <span class="text-xs tabular-nums text-muted-foreground">{{ accountExpiryText }}</span>
+                <div class="truncate text-[15px] font-semibold" :title="accountName">{{ accountName }}</div>
+                <div
+                  v-if="accountInfo.email"
+                  class="mt-0.5 truncate font-mono text-xs text-muted-foreground"
+                  :title="accountInfo.email"
+                >
+                  {{ accountInfo.email }}
                 </div>
-                <p v-if="accountHint" class="mt-2 text-xs text-muted-foreground">{{ accountHint }}</p>
+                <div class="mt-2 flex flex-wrap items-center gap-2">
+                  <span class="inline-flex items-center rounded-full border border-border px-2 py-0.5 text-[11px] font-medium">
+                    {{ accountPlanLabel }}
+                  </span>
+                  <span v-if="accountExpiryText" class="text-[11px] tabular-nums text-muted-foreground">{{ accountExpiryText }}</span>
+                </div>
               </div>
-              <div class="flex items-center gap-2 sm:ml-auto">
-                <span class="h-2 w-2 rounded-full" :class="accountDotClass" aria-hidden="true" />
-                <span class="text-sm">{{ accountStatusText }}</span>
-              </div>
+            </div>
+            <div role="status" class="flex items-center gap-2 border-t border-border px-4 py-2.5">
+              <span class="h-1.5 w-1.5 rounded-full" :class="accountDotClass" aria-hidden="true" />
+              <span class="text-sm">{{ accountStatusText }}</span>
             </div>
           </div>
 
@@ -109,23 +112,20 @@
             <span>
               <span class="font-semibold">{{ t('gptRecharge.consentCheck') }}</span>
               <ul class="mt-2 list-disc space-y-1 pl-5 text-muted-foreground">
-                <li>{{ t('gptRecharge.consentPoint1') }}</li>
+                <li class="text-foreground font-medium">{{ t('gptRecharge.consentPoint1') }}</li>
                 <li>{{ t('gptRecharge.consentPoint2') }}</li>
               </ul>
             </span>
           </label>
 
           <div class="mt-5 flex flex-wrap items-center gap-3">
-            <div class="flex flex-col gap-1">
-              <Button
-                class="font-bold"
-                :disabled="submitDisabled"
-                @click="handlePay"
-              >
-                {{ submitting ? t('gptRecharge.buying') : t('gptRecharge.buyButton') }}
-              </Button>
-              <span v-if="accountActive" class="text-sm text-destructive">{{ t('gptRecharge.accountCard.activeBlocked', { plan: accountPlanLabel }) }}</span>
-            </div>
+            <Button
+              class="font-bold"
+              :disabled="submitDisabled"
+              @click="handlePay"
+            >
+              {{ submitting ? t('gptRecharge.buying') : t('gptRecharge.buyButton') }}
+            </Button>
             <span v-if="saleClosed" class="text-sm text-muted-foreground">{{ t('gptRecharge.saleClosed') }}</span>
           </div>
         </section>
@@ -191,9 +191,6 @@ const sessionRef = ref('')
 const probing = ref(false)
 // 上次成功探测过的内容（trim 后原文）：同一段粘贴/改动后改回也不重复请求。
 const probedText = ref('')
-// 成功后由代码把 sessionText 清空：watch 靠这个标志位识别程序化清空，
-// 不能当成用户手动清空去销毁会话、拆掉卡片。
-const clearingSession = ref(false)
 let probeTimer: ReturnType<typeof setTimeout> | null = null
 // 递增序号：内容换成新一段时旧序号作废，迟到的旧响应一律丢弃，不得覆盖新内容的状态。
 let probeSeq = 0
@@ -204,9 +201,9 @@ let inflightProbe: { text: string; task: Promise<boolean> } | null = null
 const PROBE_DEBOUNCE_MS = 400
 
 const accountActive = computed(() => accountInfo.value?.subscription_status === 'active')
-const accountUnavailable = computed(() => accountInfo.value?.check_status === 'unavailable')
 
-/** 卡片展示态：rechargeable 可充值 / active 订阅未到期 / unknown 读不到状态 / unavailable 核验不可用。 */
+/** 卡片展示态：rechargeable 可充值 / active 订阅未到期 / unknown 读不到状态 / unavailable 核验不可用。
+ *  unknown 与 unavailable 共用同一条"状态未知"结论带与灰点，拆分仅用于内部区分，对买家不做两句区分。 */
 const accountState = computed<'rechargeable' | 'active' | 'unknown' | 'unavailable' | 'none'>(() => {
   const snapshot = accountInfo.value
   if (!snapshot) return 'none'
@@ -257,21 +254,15 @@ const formatAccountDate = (raw?: string): string => {
   return date.toISOString().slice(0, 10)
 }
 
+/** 到期日元信息：只在拿到真实 active_until 时给日期；没有日期则整段不渲染。 */
 const accountExpiryText = computed(() => {
   const snapshot = accountInfo.value
   if (!snapshot) return ''
   const date = formatAccountDate(snapshot.active_until)
-  switch (snapshot.subscription_status) {
-    case 'active':
-      // 契约上 active 必带到期时间；缺了只显示状态，不渲染"到期 "这种半句话。
-      return date ? t('gptRecharge.accountCard.expiresAt', { date }) : t('gptRecharge.accountCard.activeSubscription')
-    case 'expired':
-      return date ? t('gptRecharge.accountCard.expiredAt', { date }) : t('gptRecharge.accountCard.planUnknown')
-    case 'none':
-      return t('gptRecharge.accountCard.noSubscription')
-    default:
-      return t('gptRecharge.accountCard.planUnknown')
-  }
+  if (!date) return ''
+  if (snapshot.subscription_status === 'active') return t('gptRecharge.accountCard.expiresAt', { date })
+  if (snapshot.subscription_status === 'expired') return t('gptRecharge.accountCard.expiredAt', { date })
+  return ''
 })
 
 const accountStatusText = computed(() => {
@@ -279,7 +270,7 @@ const accountStatusText = computed(() => {
     case 'rechargeable': return t('gptRecharge.accountCard.canRecharge')
     case 'active': return t('gptRecharge.accountCard.activeBlocked', { plan: accountPlanLabel.value })
     case 'unknown':
-    case 'unavailable': return t('gptRecharge.accountCard.statusUnknown')
+    case 'unavailable': return t('gptRecharge.accountCard.unavailableHint')
     default: return ''
   }
 })
@@ -288,17 +279,10 @@ const accountDotClass = computed(() => {
   switch (accountState.value) {
     case 'rechargeable': return 'bg-success'
     case 'active': return 'bg-destructive'
-    case 'unavailable': return 'border border-border bg-muted'
-    default: return 'bg-destructive'
+    case 'unknown':
+    case 'unavailable': return 'bg-muted'
+    default: return 'bg-muted'
   }
-})
-
-const accountHint = computed(() => {
-  if (accountState.value === 'active') return t('gptRecharge.accountCard.activeBlocked', { plan: accountPlanLabel.value })
-  if (accountState.value === 'unknown' || accountState.value === 'unavailable') {
-    return t('gptRecharge.accountCard.unavailableHint')
-  }
-  return ''
 })
 
 const submitDisabled = computed(
@@ -379,13 +363,13 @@ const newRequestKey = (): string => {
   return `key-${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
 
-/** 尽力销毁未绑单的会话引用：失败不阻塞，会话按自身 TTL 到期回收。 */
+/** 尽力销毁未绑单的会话引用：失败不阻塞，会话由服务端到期回收。 */
 const destroyRefBestEffort = async (ref: string) => {
   if (!ref) return
   try {
     await gptRechargeAPI.destroySession(ref)
   } catch {
-    // 销毁失败不覆盖业务错误；会话按自身 TTL 到期回收。
+    // 销毁失败不覆盖业务错误；会话由服务端到期回收。
   }
 }
 
@@ -425,11 +409,6 @@ const probeSession = async (text: string): Promise<boolean> => {
     sessionRef.value = ref
     probedText.value = text
     error.value = ''
-    notice.value = t('gptRecharge.sessionSavedTip')
-    // 后端已加密落库：本地立即清除粘贴内容，不再保留凭据副本。
-    // 标志位由 watcher 消费一次：watcher 在下次渲染前才回调，这里不能同步复位。
-    clearingSession.value = true
-    sessionText.value = ''
     return true
   } catch (err: any) {
     if (seq !== probeSeq) return false
@@ -474,11 +453,6 @@ const scheduleProbe = (text: string) => {
 // 内容换成新一段时旧在途请求作废（序号递增），迟到响应不得覆盖新卡片。
 watch(sessionText, (newVal) => {
   const text = newVal.trim()
-  // 成功后程序化清空：标志位由这里消费一次，不当作用户手动清空，不销毁会话、不拆卡片。
-  if (clearingSession.value) {
-    clearingSession.value = false
-    return
-  }
   if (!text) {
     // 用户手动清空：作废在途探测与待发定时器，尽力销毁本地会话引用并清空卡片；
     // 重新粘贴同一段允许再探测。
@@ -500,6 +474,15 @@ watch(sessionText, (newVal) => {
     return
   }
   if (text === probedText.value) return
+  // 文本一换：旧引用与旧结论都属于被换掉的那段，同步立即作废并销毁，
+  // 不能等防抖到期再清——窗口期内旧 ref 不得配新文本去下单。
+  if (sessionRef.value) {
+    const oldRef = sessionRef.value
+    sessionRef.value = ''
+    void destroyRefBestEffort(oldRef)
+    accountInfo.value = null
+  }
+  probedText.value = ''
   probeSeq += 1
   scheduleProbe(text)
 })
@@ -529,6 +512,15 @@ const handlePay = async () => {
 
   let ref = sessionRef.value
   try {
+    // 防御：手上的引用必须对应输入框当前文本；文本已被改动就立即作废旧引用，
+    // 回到"无 ref 先探测"路径，绝不拿旧 ref 配新文本下单。
+    if (ref && probedText.value !== sessionText.value.trim()) {
+      void destroyRefBestEffort(ref)
+      sessionRef.value = ''
+      accountInfo.value = null
+      probedText.value = ''
+      ref = ''
+    }
     if (!ref) {
       // 点付款时还没有会话引用：先探测一次；若已有在途探测（刚粘贴、防抖已触发），
       // 复用它而不是再提交一次会话。探测期间不冻结整个页面。
@@ -537,8 +529,8 @@ const handlePay = async () => {
       ref = sessionRef.value
     }
 
-    // 快照已判定订阅未到期：不再发注定被拒的下单请求（后端同样会拒）。原因由卡片与
-    // 按钮下方那行中性说明承担，不写进顶部 destructive 报错条——那不是错误，是业务规则。
+    // 快照已判定订阅未到期：不再发注定被拒的下单请求（后端同样会拒）。原因由卡片底部
+    // 状态带承担，不写进顶部 destructive 报错条——那不是错误，是业务规则。
     if (accountActive.value) return
 
     // 只有下单段冻结输入与勾选框；探测段不冻结。
@@ -560,7 +552,7 @@ const handlePay = async () => {
       error.value = t('gptRecharge.errors.generic')
     }
   } catch (err: any) {
-    // 下单失败：清掉"凭据已保存"的成功提示；未绑单的会话引用主动销毁，不留可复用凭据。
+    // 下单失败：清空页面提示；未绑单的会话引用主动销毁，不留可复用凭据。
     notice.value = ''
     if (ref) {
       await destroyRefBestEffort(ref)

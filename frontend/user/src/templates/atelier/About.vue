@@ -8,7 +8,7 @@
         </p>
       </div>
 
-      <div v-if="hasIntroduction || hasServices || hasContact" class="atelier-card space-y-9 rounded-[16px] bg-card p-6 md:p-10">
+      <div class="atelier-card space-y-9 rounded-[16px] bg-card p-6 md:p-10">
         <section v-if="hasIntroduction">
           <p class="whitespace-pre-line text-base leading-relaxed text-muted-foreground md:text-[17px]">
             {{ introductionText }}
@@ -33,34 +33,30 @@
           </div>
         </section>
 
-        <section v-if="hasContact" class="border-t pt-8">
+        <section class="border-t pt-8">
           <h2 v-if="contactTitle" class="mb-3 text-base font-bold tracking-[-0.015em]">
             {{ contactTitle }}
           </h2>
           <p v-if="contactText" class="mb-6 whitespace-pre-line text-sm leading-relaxed text-muted-foreground">
             {{ contactText }}
           </p>
-          <div v-if="hasContactLinks" class="flex flex-wrap gap-2.5">
-            <a
-              v-if="contactConfig?.telegram"
-              :href="contactConfig.telegram"
-              target="_blank"
-              rel="noopener noreferrer"
+          <div class="flex flex-wrap gap-2.5">
+            <button
+              type="button"
               class="inline-flex h-11 items-center gap-2.5 rounded-full border bg-background px-5 text-sm font-semibold text-foreground transition-colors hover:border-primary hover:bg-primary hover:text-primary-foreground"
+              @click="openDialog('qq')"
             >
-              <Send class="h-4 w-4" />
-              <span>Telegram</span>
-            </a>
-            <a
-              v-if="contactConfig?.whatsapp"
-              :href="contactConfig.whatsapp"
-              target="_blank"
-              rel="noopener noreferrer"
+              <QqIcon class="h-4 w-4" />
+              <span>{{ t('contactQr.qq') }}</span>
+            </button>
+            <button
+              type="button"
               class="inline-flex h-11 items-center gap-2.5 rounded-full border bg-background px-5 text-sm font-semibold text-foreground transition-colors hover:border-primary hover:bg-primary hover:text-primary-foreground"
+              @click="openDialog('xhs')"
             >
-              <MessageCircle class="h-4 w-4" />
-              <span>WhatsApp</span>
-            </a>
+              <XhsIcon class="h-4 w-4" />
+              <span>{{ t('contactQr.xhs') }}</span>
+            </button>
             <a
               v-if="contactConfig?.email"
               :href="`mailto:${contactConfig.email}`"
@@ -84,17 +80,28 @@
       </div>
     </div>
   </div>
+  <ContactQrDialog v-model="dialogOpen" :channel="dialogChannel" />
 </template>
 
 <script setup lang="ts">
+import { ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Check, Headphones, Mail, MessageCircle, Send } from 'lucide-vue-next'
+import { Check, Headphones, Mail } from 'lucide-vue-next'
 import { useAbout } from '../../composables/useAbout'
+import ContactQrDialog from '../../components/ContactQrDialog.vue'
+import { QqIcon, XhsIcon } from '../../components/ContactIcons'
 
 const { t } = useI18n()
 
 const {
   contactConfig, heroTitle, heroSubtitle, introductionText, servicesTitle, contactTitle, contactText,
-  serviceItems, hasIntroduction, hasServices, hasContactLinks, hasContact,
+  serviceItems, hasIntroduction, hasServices,
 } = useAbout()
+
+const dialogOpen = ref(false)
+const dialogChannel = ref<'qq' | 'xhs'>('qq')
+const openDialog = (channel: 'qq' | 'xhs') => {
+  dialogChannel.value = channel
+  dialogOpen.value = true
+}
 </script>

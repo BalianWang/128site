@@ -123,6 +123,19 @@
   "checkoutSteps": {
     "label": "购买流程进度"
   },
+  "contactQr": {
+    "qq": "QQ 客服",
+    "xhs": "小红书",
+    "qqTitle": "QQ 客服",
+    "qqHint": "打开手机 QQ 扫描二维码，或复制加好友链接手动添加。",
+    "qqCopy": "复制加好友链接",
+    "qqCopied": "已复制",
+    "xhsTitle": "小红书",
+    "xhsHint": "打开小红书 App 扫描二维码关注。",
+    "qqAlt": "QQ 客服二维码",
+    "xhsAlt": "小红书二维码",
+    "close": "关闭"
+  },
   "footer": {
     "description": "长期专注于Codex / ChatGPT订阅服务。",
     "quickLinks": "快速链接",
@@ -1855,7 +1868,6 @@
     "consentPoint1": "凭据仅用于本次充值，不保存不泄露，安全可靠",
     "consentPoint2": "质保30天。如果中途出现掉订阅（账号正常但订阅失效）情况，按照使用天数进行质保（自身滥用账号导致的封号不在质保范围内）",
     "consentRequired": "请先阅读并勾选授权说明",
-    "sessionSavedTip": "凭据已加密保存，30 分钟内有效",
     "saleClosed": "当前暂停售卖，暂不可下单",
     "planUnavailable": "所选套餐暂时不可售或已售罄，请选择其他套餐。",
     "payButton": "去支付",
@@ -1893,15 +1905,10 @@
     "accountCard": {
       "title": "账号核验结果",
       "canRecharge": "可以充值",
-      "activeSubscription": "当前订阅未到期",
-      "statusUnknown": "暂时无法读取账号信息",
       "expiresAt": "到期 {date}",
       "expiredAt": "已于 {date} 到期",
-      "noSubscription": "无订阅",
-      "planUnknown": "套餐状态无法确认",
       "probing": "正在核验账号…",
       "activeBlocked": "当前已订阅{plan}套餐，无法再次订阅",
-      "unavailableWarning": "暂时无法读取账号信息，下单会被拒绝",
       "unavailableHint": "账号信息暂时读取不到，下单会被拒绝，请稍后重试或联系客服"
     },
     "errors": {

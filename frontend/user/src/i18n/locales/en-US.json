@@ -123,6 +123,19 @@
   "checkoutSteps": {
     "label": "Checkout progress"
   },
+  "contactQr": {
+    "qq": "QQ Support",
+    "xhs": "Xiaohongshu",
+    "qqTitle": "QQ Support",
+    "qqHint": "Open QQ on your phone to scan the QR code, or copy the add-friend link to add manually.",
+    "qqCopy": "Copy add-friend link",
+    "qqCopied": "Copied",
+    "xhsTitle": "Xiaohongshu",
+    "xhsHint": "Open the Xiaohongshu app to scan and follow.",
+    "qqAlt": "QQ support QR code",
+    "xhsAlt": "Xiaohongshu QR code",
+    "close": "Close"
+  },
   "footer": {
     "description": "Focused on Codex / ChatGPT subscriptions, for the long run.",
     "quickLinks": "Quick Links",
@@ -1855,7 +1868,6 @@
     "consentPoint1": "Credentials are used only for this recharge — not stored, not disclosed, safe and reliable",
     "consentPoint2": "30-day guarantee. If the subscription drops mid-term (the account is fine but the subscription stops working), the guarantee is pro-rated by unused days; accounts banned for abuse are not covered",
     "consentRequired": "Please read and check the authorization terms first",
-    "sessionSavedTip": "Credentials are encrypted and stored, valid for 30 minutes",
     "saleClosed": "Sales are paused right now; ordering is unavailable",
     "planUnavailable": "The selected plan is currently unavailable or sold out. Please choose another plan.",
     "payButton": "Pay now",
@@ -1893,15 +1905,10 @@
     "accountCard": {
       "title": "Account check result",
       "canRecharge": "Recharge available",
-      "activeSubscription": "Subscription still active",
-      "statusUnknown": "Account info unavailable",
       "expiresAt": "Expires {date}",
       "expiredAt": "Expired on {date}",
-      "noSubscription": "No subscription",
-      "planUnknown": "Subscription status unavailable",
       "probing": "Verifying account...",
       "activeBlocked": "This account already has an active {plan} plan, so it cannot be recharged again",
-      "unavailableWarning": "Account info could not be verified; this order will be rejected",
       "unavailableHint": "We could not read this account right now; the order would be rejected. Please retry later or contact support"
     },
     "errors": {

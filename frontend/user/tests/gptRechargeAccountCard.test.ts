@@ -12,15 +12,10 @@ const LOCALES = ['zh-CN', 'zh-TW', 'en-US']
 const CARD_KEYS = [
   'title',
   'canRecharge',
-  'activeSubscription',
-  'statusUnknown',
   'expiresAt',
   'expiredAt',
-  'noSubscription',
-  'planUnknown',
   'probing',
   'activeBlocked',
-  'unavailableWarning',
   'unavailableHint',
 ]
 

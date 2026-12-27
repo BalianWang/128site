@@ -301,10 +301,7 @@
     <!-- 精密科技三栏页脚 -->
     <footer class="relative z-10 border-t bg-card/85 text-muted-foreground backdrop-blur-md">
       <div class="mx-auto w-full max-w-[1240px] px-4 py-12 sm:px-6">
-        <div
-          class="grid grid-cols-1 gap-9 border-b pb-9 md:gap-10"
-          :class="hasContact ? 'md:grid-cols-[1.6fr_1fr_1.2fr]' : 'md:grid-cols-[1.6fr_1fr]'"
-        >
+        <div class="grid grid-cols-1 gap-9 border-b pb-9 md:gap-10 md:grid-cols-[1.6fr_1fr_1.2fr]">
           <!-- 品牌简介 -->
           <div>
             <RouterLink to="/" class="inline-flex items-center gap-2.5 text-[15px] font-bold tracking-[-0.025em] text-foreground">
@@ -347,31 +344,27 @@
           </div>
 
           <!-- 联系入口 -->
-          <div v-if="hasContact">
+          <div>
             <h4 class="mb-3.5 font-mono text-[11px] font-semibold tracking-[0.08em] text-muted-foreground uppercase">
               {{ t('footer.contact') }}
             </h4>
             <div class="flex flex-wrap gap-2">
-              <a
-                v-if="contact?.telegram"
-                :href="contact.telegram"
-                target="_blank"
-                rel="noopener noreferrer"
+              <button
+                type="button"
                 class="inline-flex h-8.5 items-center gap-2 rounded-[10px] border bg-background px-3 text-[12.5px] font-medium text-foreground/85 transition-colors hover:border-primary/40 hover:bg-secondary hover:text-foreground"
+                @click="openDialog('qq')"
               >
-                <Send class="h-3.5 w-3.5 text-primary" />
-                <span>Telegram</span>
-              </a>
-              <a
-                v-if="contact?.whatsapp"
-                :href="contact.whatsapp"
-                target="_blank"
-                rel="noopener noreferrer"
+                <QqIcon class="h-3.5 w-3.5 text-primary" />
+                <span>{{ t('contactQr.qq') }}</span>
+              </button>
+              <button
+                type="button"
                 class="inline-flex h-8.5 items-center gap-2 rounded-[10px] border bg-background px-3 text-[12.5px] font-medium text-foreground/85 transition-colors hover:border-primary/40 hover:bg-secondary hover:text-foreground"
+                @click="openDialog('xhs')"
               >
-                <MessageCircle class="h-3.5 w-3.5 text-primary" />
-                <span>WhatsApp</span>
-              </a>
+                <XhsIcon class="h-3.5 w-3.5 text-primary" />
+                <span>{{ t('contactQr.xhs') }}</span>
+              </button>
               <a
                 v-if="contact?.email"
                 :href="`mailto:${contact.email}`"
@@ -434,6 +427,7 @@
 
     <BackToTop />
     <MobileBottomNav v-if="route.name !== 'product-detail'" />
+    <ContactQrDialog v-model="dialogOpen" :channel="dialogChannel" />
   </div>
 </template>
 
@@ -449,15 +443,15 @@ import {
   LogOut,
   Mail,
   Menu,
-  MessageCircle,
   Moon,
   Search,
-  Send,
   ShoppingCart,
   Sun,
   User,
   X,
 } from 'lucide-vue-next'
+import ContactQrDialog from '../../../components/ContactQrDialog.vue'
+import { QqIcon, XhsIcon } from '../../../components/ContactIcons'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import BackToTop from '../../../components/BackToTop.vue'
 import MobileBottomNav from '../../../components/MobileBottomNav.vue'
@@ -484,10 +478,16 @@ const {
   brandLogo,
   brandDescription,
   contact,
-  hasContact,
   quickLinks,
   footerLinks,
 } = useFooterConfig({ includeNotice: true })
+
+const dialogOpen = ref(false)
+const dialogChannel = ref<'qq' | 'xhs'>('qq')
+const openDialog = (channel: 'qq' | 'xhs') => {
+  dialogChannel.value = channel
+  dialogOpen.value = true
+}
 
 const showMobileMenu = ref(false)
 const langOpen = ref(false)
