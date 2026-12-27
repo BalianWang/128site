@@ -124,3 +124,41 @@ spec v1.4 / plan v1.4 的 **T1–T21 全部 21 项已实现、逐项独立复审
 12/12 验收通过只是**必要条件**。仍需独立确认：上游提供限于本次交易的受托授权、真实履约能力、支付与人工原路退款链路，以及队列 / 限流 / 心跳 / 库存就绪。**任一条件未满足或无法确认，目录、下单、支付均不得开放；测试通过、配置开启、人工解除熔断都不能单独开售。**
 
 运维判读与恢复流程见 `docs/ops/gpt-recharge-breaker-runbook.md`。
+## 10. 第四轮：独立终审 B01–B09 修复（`8b0c4128..ba4f2dff`）
+
+评审清单：`/Users/wsd/Data/128plus/docs/128site-gpt-recharge-review-8b0c4128.md`（REQUEST CHANGES，P0×3 / P1×6）。本轮 9 项全部按 `systematic-debugging` 四阶段修复：先在自己的测试里造同构反例并留失败输出 → 指到具体函数与数据流断点 → 单点改动验证 → 失败用例进仓库成为回归。生产仍停售。
+
+| 项 | 根因（断点） | 先红用例 | 修复提交 | 变异（改回原逻辑→转红） |
+| --- | --- | --- | --- | --- |
+| B01 | `releaseUnusedHoldAfterRefund` 只核对交付/单卡/SKU/隔离即 `FinishRecharge(false)`，不读外发意图与受控失败证据 | `TestB01RefundReleaseRequiresUnconsumedProof`（6 子场景真事务） | `5cad0a25` | 守卫置 false → 4 子用例红（`缺证卡状态=available`、`跨代次证据卡状态=available`…） |
+| B02 | `RecordRefundDecision` 事务内重读 `current` 用 `current.Version` 写裁决，不比对传入快照、不判未解决冲突；`FreezeTask` 用 CASE 保留首因 | `TestRecordRefundDecisionRejectsStaleVersion` / `...RejectsBlockedReceipt` / `TestRechargeRefundBlocksAfterReceiptConflict` | `b25458bb` | 去掉版本条件/收据阻断/冻结事件扫描 → 分别转红 |
+| B03 | `ClassifyUpstreamFailure` 纯 switch 只看 code（忽略 httpStatus）；`protocolCodes={40904,42200}` 且白名单含 `failure_protocol`；查询侧从自由文本解析首段数字 | `TestSubmitIdempotencyConflictFreezesUnknown` / `TestSubmit5xxBusinessCodeGoesUnknown` / `TestSubmitParameterRejectionStaysProtocol` | `87424a11`+`2bf8f63e` | 去 5xx 守卫、40904 加回 protocol → 转红 |
+| B04 | 未打款退回人工时清空 `frozen_reason`，普通未冻结分支无需裁决即可再认领 | `TestRechargeRefundUnpaidRestoreRequiresFreshDecision` / `...HoldsUnrecoverableOutbound` | `1ce4dd0c` | 忽略审计恢复类别、不写冻结原因 → 转红 |
+| B05 | 资格只看 `frozen_reason` 字符串白名单；原始 HTTP 状态/业务码未结构化留存 | `TestRecordRefundDecisionUpstreamControlledCodesEligible` / `...RejectedWithoutProof` / `TestRecordRefundDecisionUpstreamControlledEvidence` | `77ad705a`（白名单去重 `0f9fc574`） | `failure_upstream` 无条件合格 → 8 子场景转红 |
+| B06 | `Open` 缺行主动写默认关闭态后放行；坏行在变更路径被覆盖成默认；坏 `open`/负计数被接受 | `TestBreakerMissingRowIsUnavailableReadOnly` / `...MalformedOpenRejected` / `...MalformedStreakRejected` / `...MutationCorruptRowDoesNotReset` / `...MissingRowOpenDoesNotOverwriteConcurrentTrip` | `dcd1f220` + `50f37c4a`（种子） | 坏 open 接受 / 缺行兜底 / 坏行回退默认 → 分别转红；种子回退 `open=false` → 迁移用例转红 |
+| B07 | `Trip` void + 写失败只告警；`ClearStreak(s)` 丢错；写不确定未落任何事实，`Open` 读旧行即放行 | `TestBreakerTripWriteFailurePropagates` / `TestBreakerWriteUncertainStopsSale` / `...ClearStreakWriteUncertainStopsSale` / `TestSubmitBreakerTripWriteFailureStillLandsEvidence` | `93db3585` + `bf1e04aa` | 旁路 `uncertain`、解除条件改成读旧行、Trip 吞错、ClearAll 吞错 → 均转红 |
+| B08 | `post()` 先解 JSON 再判非 2xx，HTML 502/空体 503 的 `HTTPStatus=0`；信号判定业务码优先于 5xx；传输错误裸 error | `TestMerchant5xxFailureCarriesHTTPStatusForBreaker`（4 子例）/ `TestMerchantTransportErrorHasNoHTTPStatus` / `TestBreakerFiveGateway5xxFailuresOpenBreaker` | `ded1362b` | 5xx 优先级回退、坏体丢状态码、传输回退裸错误 → 均转红 |
+| B09 | 后端 `refund-decision` 路由与 finance 授权都在，管理前端零调用点 | `frontend/admin/tests/gptRecharge.test.ts`（无权隐藏/证据必填/不自动认领/400 重读） | `e84bb830` | `canRefundDecision` 恒真 → 用例转红 |
+
+**门禁（Organizer 亲跑，HEAD `ba4f2dff`）**：`go build` rc=0；`go vet` rc=0；`gofmt -l internal cmd` 空；`go test -count=1 ./internal/...` rc=0（212 包）；`go test ./internal/architecture/...` rc=0；**验收矩阵 12/12 RC=0**（PG `dujiao_t21` 带口令 + Redis 56379，`/tmp/r4_acc.json`）；`frontend/admin` build ✓ + 151/151；`frontend/user` build ✓ + 268/0。
+
+**T21 矩阵增强（保编号）**：`48a9f3fd`（#09 八子例：# 播种停售→Recover、缺行不回写、坏 open×2、坏 streak×2、第五次写失败、初始化竞争屏障；#12 四子例：真实 gin 路由三入口零副作用、旧链接关闭单迟到款验款账务）、`27d0e459`（#05 真实 `FreezeTask` 四顺序+裁决与交付并发；#06 认领→未打款→二次认领拒绝、重新裁决只成功一次；#07 真实预占卡三组+缺证卡 FIFO 不可用，删除手工写隔离字段的假覆盖）、`62a767d7`（#09 第五次写失败改硬断言 + 解除留痕断言）。
+
+**第四轮口径裁定（含代价）**
+- R4-B02-1：用「历史渠道冻结事件 + 收款行冲正/冲突金额」永久阻断该收据的自动裁决退款。代价：冲突一旦登记即不可自动翻案，只能线下处置（解除入口属新增功能，本轮不做）。
+- R4-B03-1：未决复用 `FailureUnknown`，不新增 FailureClass。代价：审计层无法仅凭 class 区分「幂等冲突」与「超时」，原始 `status=`/`code=` 只进证据引用。
+- R4-B03-2：查询回执无受控状态码，故 poll 侧失败一律按未决转人工。代价：由补查发现的会话过期单不再进入可补交路径（可补交只由提交侧受控码产生）。
+- R4-B06-1：迁移种子 `open=true`（新库默认停售，`opened_at=deploy_seed`）。代价：新环境上线前必须受权 `recover` 一次。
+- R4-B06-2：存量库 `open=false` 不被迁移翻回。代价：已部署库本版上线后仍按原放行状态；需强制停售用生产停售开关，不新增反向端点。
+- R4-B07-1：受理成功后 `ClearAllStreaks` 写失败只告警、不回滚已落库受理事实；durable 停售由 `Open` 闸 + 健康门承担。
+- R4-B07-2：写不确定用进程内标记（不新增表/键），解除只允许「后续写入成功」或「受权 Recover 成功」，解除时留痕进既有 settings 行。代价见 §11 N1。
+- R4-B01-1：40902/40903 与会话过期不计入「未耗证明」集合。代价：这两类单退款时卡保持预占+隔离，需人工处置。
+- R4-B09-1：裁决资格展示复用 `listReceipts` 载荷，未新增只读接口；资格终判在服务端三处复核。
+
+**第四轮独立复审**：干净上下文复审员对 `8b0c4128..ba4f2dff` 逐项判定 **B01–B09 全 CLOSED**、8 组变异全部打到转红后还原、矩阵五格复核无弱化；**无 Critical**；**SPEC PASS / QUALITY PASS（带 Minor）**，可交用户验收，生产仍须停售。回执：`.superpowers/sdd/2026-12-26-gpt-recharge-session/broad-review-8b0c4128..ba4f2dff-receipt.md`。
+
+## 11. 第四轮遗留（开售前必须处理）
+
+1. **N1（Important，复审记）**：熔断「写不确定」是**进程内**标记，重启 / 多实例不共享，`Open` 不读持久 `uncertain_at`；进程崩溃在「标记已置、留痕未落」之间时只剩告警日志。已按 R4-B07-2 接受，并把「重启/扩容/切主后先核对告警台账与 `uncertain_*` 留痕、必要时受权 recover」写成 runbook §2.4 强制核对项；**开放真实收款前必须把该核对写进上线检查单**。若要彻底消除，需要可写且独立的持久停售闸（新表或外部开关），本轮按「避免过度设计」不做。
+2. **Minor（复审 N2–N8，不阻断）**：settings 用例 PG 计数未隔离（偶发红，清表即过）、竞态丢卡无风险事件、零证据事件遮蔽原证据、`ClearStreak` 死代码、告警无去重、legacy 三类免证据、application 包文件数触上沿。
+3. 上一轮 §8 的既有遗留照旧。
