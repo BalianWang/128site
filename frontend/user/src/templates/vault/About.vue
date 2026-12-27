@@ -29,11 +29,11 @@
         <p v-if="contactText" class="mb-[18px] whitespace-pre-line leading-relaxed text-muted-foreground">{{ contactText }}</p>
         <div class="grid gap-3.5 sm:grid-cols-2">
           <button type="button" class="flex items-center justify-center gap-3 rounded-md border bg-secondary p-4 font-bold text-muted-foreground transition hover:border-hairline-strong hover:text-foreground" @click="openDialog('qq')">
-            <QqIcon class="h-6 w-6 flex-none text-muted-foreground" />
+            <ContactGlyph channel="qq" size="md" />
             <span>{{ t('contactQr.qq') }}</span>
           </button>
           <button type="button" class="flex items-center justify-center gap-3 rounded-md border bg-secondary p-4 font-bold text-muted-foreground transition hover:border-hairline-strong hover:text-foreground" @click="openDialog('xhs')">
-            <XhsIcon class="h-6 w-6 flex-none text-muted-foreground" />
+            <ContactGlyph channel="xhs" size="md" />
             <span>{{ t('contactQr.xhs') }}</span>
           </button>
           <a v-if="contactConfig?.email" :href="`mailto:${contactConfig.email}`" class="flex items-center justify-center gap-3 rounded-md border bg-secondary p-4 font-bold text-muted-foreground transition hover:border-hairline-strong hover:text-foreground">
@@ -58,7 +58,7 @@ import { Check, Mail, Headphones } from 'lucide-vue-next'
 import { Card } from '@/components/ui/card'
 import { useAbout } from '../../composables/useAbout'
 import ContactQrDialog from '../../components/ContactQrDialog.vue'
-import { QqIcon, XhsIcon } from '../../components/ContactIcons'
+import ContactGlyph from '../../components/ContactGlyph.vue'
 
 const { t } = useI18n()
 

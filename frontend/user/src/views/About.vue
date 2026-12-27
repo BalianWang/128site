@@ -44,13 +44,13 @@
             <button type="button"
               class="flex items-center justify-center gap-3 rounded-2xl bg-secondary px-6 py-4 text-foreground transition-colors hover:bg-foreground hover:text-background"
               @click="openDialog('qq')">
-              <QqIcon class="w-6 h-6 text-muted-foreground" />
+              <ContactGlyph channel="qq" size="md" />
               <span class="font-semibold">{{ t('contactQr.qq') }}</span>
             </button>
             <button type="button"
               class="flex items-center justify-center gap-3 rounded-2xl bg-secondary px-6 py-4 text-foreground transition-colors hover:bg-foreground hover:text-background"
               @click="openDialog('xhs')">
-              <XhsIcon class="w-6 h-6 text-muted-foreground" />
+              <ContactGlyph channel="xhs" size="md" />
               <span class="font-semibold">{{ t('contactQr.xhs') }}</span>
             </button>
             <a v-if="contactConfig?.email" :href="`mailto:${contactConfig.email}`"
@@ -78,7 +78,7 @@ import { useI18n } from 'vue-i18n'
 import { Check, Mail, Headphones } from 'lucide-vue-next'
 import { useAbout } from '../composables/useAbout'
 import ContactQrDialog from '../components/ContactQrDialog.vue'
-import { QqIcon, XhsIcon } from '../components/ContactIcons'
+import ContactGlyph from '../components/ContactGlyph.vue'
 
 const { t } = useI18n()
 

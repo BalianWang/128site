@@ -127,6 +127,18 @@
               :disabled="submitDisabled"
               @click="handlePay"
             >
+              <!--
+                支付宝标记：官方白色图形（alipay-dark.svg）放进 24px 墨色胶囊。
+                白色图形自带胶囊底：浅色主题按钮本身就是墨色（#111114），暗色主题按钮翻成浅色，
+                没有这层墨底白标会直接消失。胶囊用固定墨色而不是 bg-foreground（暗色主题下是浅色）。
+                尺寸走 8pt 网格：24px 胶囊 / 16px 图形；文案切换、窄屏、disabled 都不会挤动它。
+              -->
+              <span
+                class="grid h-6 w-6 flex-none place-items-center rounded-md bg-[#111114]"
+                aria-hidden="true"
+              >
+                <AlipayGlyph class="h-4 w-4" />
+              </span>
               {{ submitting ? t('gptRecharge.buying') : t('gptRecharge.buyButton') }}
             </Button>
             <span v-if="saleClosed" class="text-sm text-muted-foreground">{{ t('gptRecharge.saleClosed') }}</span>
@@ -144,6 +156,7 @@ import { useI18n } from 'vue-i18n'
 import { ExternalLink } from 'lucide-vue-next'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { AlipayGlyph } from '@/components/BrandIcons'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'

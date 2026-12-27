@@ -18,9 +18,17 @@
         @click.stop
       >
         <div class="flex items-start justify-between gap-3">
-          <h2 :id="titleId" class="text-base font-semibold text-foreground">
-            {{ titleText }}
-          </h2>
+          <!-- 标题左侧真实品牌图标（24px）：与标题基线（行盒中线）对齐，纯装饰不参与朗读 -->
+          <div class="flex min-w-0 items-center gap-2">
+            <QqGlyph v-if="channel === 'qq'" class="h-6 w-auto shrink-0" />
+            <template v-else>
+              <XhsGlyph class="h-6 w-6 shrink-0 dark:hidden" />
+              <XhsGlyphDark class="hidden h-6 w-6 shrink-0 dark:block" />
+            </template>
+            <h2 :id="titleId" class="text-base font-semibold text-foreground">
+              {{ titleText }}
+            </h2>
+          </div>
           <button
             ref="closeBtnRef"
             type="button"
@@ -68,6 +76,7 @@
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { X } from 'lucide-vue-next'
+import { QqGlyph, XhsGlyph, XhsGlyphDark } from './BrandIcons'
 import qqQr from '@/assets/contact/qq-service.webp'
 import xhsQr from '@/assets/contact/xiaohongshu.jpg'
 

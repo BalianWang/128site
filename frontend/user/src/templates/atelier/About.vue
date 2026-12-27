@@ -46,7 +46,7 @@
               class="inline-flex h-11 items-center gap-2.5 rounded-full border bg-background px-5 text-sm font-semibold text-foreground transition-colors hover:border-primary hover:bg-primary hover:text-primary-foreground"
               @click="openDialog('qq')"
             >
-              <QqIcon class="h-4 w-4" />
+              <ContactGlyph channel="qq" />
               <span>{{ t('contactQr.qq') }}</span>
             </button>
             <button
@@ -54,7 +54,7 @@
               class="inline-flex h-11 items-center gap-2.5 rounded-full border bg-background px-5 text-sm font-semibold text-foreground transition-colors hover:border-primary hover:bg-primary hover:text-primary-foreground"
               @click="openDialog('xhs')"
             >
-              <XhsIcon class="h-4 w-4" />
+              <ContactGlyph channel="xhs" />
               <span>{{ t('contactQr.xhs') }}</span>
             </button>
             <a
@@ -89,7 +89,7 @@ import { useI18n } from 'vue-i18n'
 import { Check, Headphones, Mail } from 'lucide-vue-next'
 import { useAbout } from '../../composables/useAbout'
 import ContactQrDialog from '../../components/ContactQrDialog.vue'
-import { QqIcon, XhsIcon } from '../../components/ContactIcons'
+import ContactGlyph from '../../components/ContactGlyph.vue'
 
 const { t } = useI18n()
 

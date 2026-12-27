@@ -111,8 +111,14 @@
           <h4 class="mb-3 text-sm font-bold">{{ t('vault.footer.support') }}</h4>
           <RouterLink v-if="aboutEnabled" to="/about" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary"><Info class="h-4 w-4" /> {{ t('nav.about') }}</RouterLink>
           <RouterLink v-if="!userAuthStore.isAuthenticated" to="/guest/orders" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary"><ClipboardList class="h-4 w-4" /> {{ t('navbar.guestOrders') }}</RouterLink>
-          <button type="button" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary" @click="openDialog('qq')"><QqIcon class="h-4 w-4" /> {{ t('contactQr.qq') }}</button>
-          <button type="button" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary" @click="openDialog('xhs')"><XhsIcon class="h-4 w-4" /> {{ t('contactQr.xhs') }}</button>
+          <!--
+            站内联系渠道：品牌图标按视觉要求在 36px 圆角方形容器里，比上方的文字链更重，
+            因此收成独立一组（space-y + 上边距），两条入口类名完全一致，不再出现"首条 mt-1、次条没有"的不对称。
+          -->
+          <div class="mt-2 space-y-1">
+            <button type="button" class="flex w-full items-center gap-2.5 py-1 text-left text-[14.5px] text-muted-foreground hover:text-primary" @click="openDialog('qq')"><ContactGlyph channel="qq" /> {{ t('contactQr.qq') }}</button>
+            <button type="button" class="flex w-full items-center gap-2.5 py-1 text-left text-[14.5px] text-muted-foreground hover:text-primary" @click="openDialog('xhs')"><ContactGlyph channel="xhs" /> {{ t('contactQr.xhs') }}</button>
+          </div>
           <a v-if="contact?.email" :href="`mailto:${contact.email}`" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary"><Mail class="h-4 w-4" /> {{ t('footer.email') }}</a>
           <a v-if="contact?.support_url" :href="contact.support_url" :target="contact.support_url.startsWith('https://') ? '_blank' : undefined" rel="noopener noreferrer" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary"><Headphones class="h-4 w-4" /> {{ t('footer.supportUrl') }}</a>
         </div>
@@ -146,7 +152,7 @@ import {
   LayoutGrid, Mail, Headphones,
 } from 'lucide-vue-next'
 import ContactQrDialog from '../../../components/ContactQrDialog.vue'
-import { QqIcon, XhsIcon } from '../../../components/ContactIcons'
+import ContactGlyph from '../../../components/ContactGlyph.vue'
 import { useAppStore } from '../../../stores/app'
 import { useCartStore } from '../../../stores/cart'
 import { useUserAuthStore } from '../../../stores/userAuth'

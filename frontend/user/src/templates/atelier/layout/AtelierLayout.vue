@@ -351,24 +351,24 @@
             <div class="flex flex-wrap gap-2">
               <button
                 type="button"
-                class="inline-flex h-8.5 items-center gap-2 rounded-[10px] border bg-background px-3 text-[12.5px] font-medium text-foreground/85 transition-colors hover:border-primary/40 hover:bg-secondary hover:text-foreground"
+                class="inline-flex h-10 items-center gap-2 rounded-[10px] border bg-background px-3 text-[12.5px] font-medium text-foreground/85 transition-colors hover:border-primary/40 hover:bg-secondary hover:text-foreground"
                 @click="openDialog('qq')"
               >
-                <QqIcon class="h-3.5 w-3.5 text-primary" />
+                <ContactGlyph channel="qq" />
                 <span>{{ t('contactQr.qq') }}</span>
               </button>
               <button
                 type="button"
-                class="inline-flex h-8.5 items-center gap-2 rounded-[10px] border bg-background px-3 text-[12.5px] font-medium text-foreground/85 transition-colors hover:border-primary/40 hover:bg-secondary hover:text-foreground"
+                class="inline-flex h-10 items-center gap-2 rounded-[10px] border bg-background px-3 text-[12.5px] font-medium text-foreground/85 transition-colors hover:border-primary/40 hover:bg-secondary hover:text-foreground"
                 @click="openDialog('xhs')"
               >
-                <XhsIcon class="h-3.5 w-3.5 text-primary" />
+                <ContactGlyph channel="xhs" />
                 <span>{{ t('contactQr.xhs') }}</span>
               </button>
               <a
                 v-if="contact?.email"
                 :href="`mailto:${contact.email}`"
-                class="inline-flex h-8.5 items-center gap-2 rounded-[10px] border bg-background px-3 text-[12.5px] font-medium text-foreground/85 transition-colors hover:border-primary/40 hover:bg-secondary hover:text-foreground"
+                class="inline-flex h-10 items-center gap-2 rounded-[10px] border bg-background px-3 text-[12.5px] font-medium text-foreground/85 transition-colors hover:border-primary/40 hover:bg-secondary hover:text-foreground"
               >
                 <Mail class="h-3.5 w-3.5 text-primary" />
                 <span>{{ t('footer.email') }}</span>
@@ -378,7 +378,7 @@
                 :href="contact.support_url"
                 :target="contact.support_url.startsWith('https://') ? '_blank' : undefined"
                 rel="noopener noreferrer"
-                class="inline-flex h-8.5 items-center gap-2 rounded-[10px] border bg-background px-3 text-[12.5px] font-medium text-foreground/85 transition-colors hover:border-primary/40 hover:bg-secondary hover:text-foreground"
+                class="inline-flex h-10 items-center gap-2 rounded-[10px] border bg-background px-3 text-[12.5px] font-medium text-foreground/85 transition-colors hover:border-primary/40 hover:bg-secondary hover:text-foreground"
               >
                 <Headphones class="h-3.5 w-3.5 text-primary" />
                 <span>{{ t('footer.supportUrl') }}</span>
@@ -451,7 +451,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import ContactQrDialog from '../../../components/ContactQrDialog.vue'
-import { QqIcon, XhsIcon } from '../../../components/ContactIcons'
+import ContactGlyph from '../../../components/ContactGlyph.vue'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import BackToTop from '../../../components/BackToTop.vue'
 import MobileBottomNav from '../../../components/MobileBottomNav.vue'

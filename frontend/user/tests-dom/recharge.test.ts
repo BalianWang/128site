@@ -820,3 +820,61 @@ describe('充值页：账号确认卡', () => {
     wrapper.unmount()
   })
 })
+
+/**
+ * 支付宝标记守卫。
+ *
+ * 这条用例守的是两件已经踩过的坑：
+ * 1) 按钮里的 svg 必须是官方 `alipay-dark.svg`（viewBox 0 0 24 24）——被换成自绘图形或别的
+ *    渠道图标都会当场失败；
+ * 2) svg 上不许出现 width/height 属性。上游 qq.svg 根节点带着 width="1200" height="800"，
+ *    一旦有人「顺手把原始属性内联进来」，图标就会被按属性拉扁，而 class 尺寸救不回来。
+ */
+describe('充值页：付款按钮的支付宝标记', () => {
+  it('按钮内存在官方 alipay svg，viewBox 正确且不自带宽高', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    const buy = buyButton(wrapper)
+    expect(buy, '必须找到付款按钮').toBeTruthy()
+
+    const svg = buy!.find('svg')
+    expect(svg.exists(), '付款按钮里必须有支付宝图标').toBe(true)
+    expect(svg.attributes('viewBox')).toBe('0 0 24 24')
+    // 白色图形（alipay-dark）与墨色胶囊：颜色在 svg 的 fill 上，胶囊在 svg 的父节点上
+    expect(svg.attributes('fill')).toBe('#FFFFFF')
+    expect(svg.attributes('width')).toBeUndefined()
+    expect(svg.attributes('height')).toBeUndefined()
+
+    // 图形是纯装饰，不能进无障碍树，也不许打断按钮文字
+    expect(svg.attributes('aria-hidden')).toBe('true')
+    const capsule = svg.element.parentElement as HTMLElement
+    expect(capsule.getAttribute('aria-hidden')).toBe('true')
+    expect(capsule.className).toContain('bg-[#111114]')
+    expect(buy!.text()).toContain(zhCN.gptRecharge.buyButton)
+    wrapper.unmount()
+  })
+
+  it('文案在「购买」与「提交中」之间切换时图标不消失、不变形', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    hoisted.submitSession.mockResolvedValue(
+      sessionResponse(rechargeableAccount()),
+    )
+    // 下单永不返回：停在 loading 态，检查图标仍在原位
+    hoisted.createOrder.mockReturnValue(new Promise(() => {}))
+    await wrapper.find('input[type="text"]').setValue('buyer@example.com')
+    await wrapper.find('textarea').setValue(validSession())
+    await flushPromises()
+
+    const before = buyButton(wrapper)!.find('svg')
+    expect(before.attributes('viewBox')).toBe('0 0 24 24')
+
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    const submitting = wrapper
+      .findAll('button')
+      .find((b: any) => b.text().includes(zhCN.gptRecharge.buying))
+    expect(submitting, '提交中必须换成 buying 文案').toBeTruthy()
+    const after = submitting!.find('svg')
+    expect(after.exists(), 'loading 态图标不能消失').toBe(true)
+    expect(after.attributes('viewBox')).toBe('0 0 24 24')
+    wrapper.unmount()
+  })
+})
