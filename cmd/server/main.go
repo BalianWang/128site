@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/dujiao-next/internal/cache"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 
@@ -114,6 +115,11 @@ func main() {
 	}
 	logger.Init(cfg.Server.Mode, cfg.Log.ToLoggerOptions())
 	stdLog := logger.StdLogger()
+	// 临时目录可写性：SQLite 在需要临时 b-tree（排序、建索引、行数大的 UPDATE）时会往
+	// 临时目录落文件，目录不可写就报 SQLITE_IOERR_GETTEMPPATH(6410)，对外表现为「下单 500」
+	// 这种离根因很远的故障（2026-12-27 生产事故）。启动即探一次并打印实际 TMPDIR，
+	// 只告警不退出——临时目录坏掉也不该让整个服务起不来。
+	checkWritableTempDir(stdLog)
 	defaultAdminUser, defaultAdminPass := resolveDefaultAdminCredentials(cfg)
 	if unsafeBootstrapAdminPassword(cfg, defaultAdminPass) {
 		stdLog.Printf("警告: bootstrap.default_admin_password 为已知默认值或不符合密码策略")
@@ -464,4 +470,38 @@ func restorePreviousVersion(guard *selfupdate.StartupGuard) {
 		fmt.Fprintln(os.Stderr, "已在迁移前恢复旧二进制，等待进程管理器重启")
 		os.Exit(selfupdate.RestartExitCode)
 	}
+}
+
+// probeWritableTempDir 在 dir 里写一个 1 字节探针再删掉，返回第一个失败原因。
+// SQLite 需要临时 b-tree（排序、建索引、行数大的 UPDATE）时会往临时目录落文件，
+// 目录不可写就报 SQLITE_IOERR_GETTEMPPATH(6410)，对外表现为「下单 500」这种离根因
+// 很远的故障（2026-12-27 生产事故），所以启动时就探一次。
+func probeWritableTempDir(dir string) error {
+	file, err := os.CreateTemp(dir, ".tmpdir-probe-*")
+	if err != nil {
+		return err
+	}
+	name := file.Name()
+	_, writeErr := file.Write([]byte("x"))
+	closeErr := file.Close()
+	removeErr := os.Remove(name)
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return removeErr
+}
+
+// checkWritableTempDir 只告警不退出：临时目录坏掉也不该让整个服务起不来，
+// 但必须留下带实际 TMPDIR 的 error 级日志，别让人再靠翻 tail 定位 6410。
+func checkWritableTempDir(stdLog *log.Logger) {
+	dir := os.TempDir()
+	if err := probeWritableTempDir(dir); err != nil {
+		stdLog.Printf("错误: 临时目录不可写，SQLite 临时文件会失败（TMPDIR=%q os.TempDir()=%q）: %v",
+			os.Getenv("TMPDIR"), dir, err)
+		return
+	}
+	stdLog.Printf("临时目录可写: TMPDIR=%q dir=%q", os.Getenv("TMPDIR"), dir)
 }
