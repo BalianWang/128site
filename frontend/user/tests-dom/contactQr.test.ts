@@ -233,6 +233,33 @@ it('QQ 弹层底部：一行式「加好友：可点链接 + 复制图标」，�
     await wrapper.unmount()
   })
 
+  it('复制失败时不打勾，且会撤掉上一次的成功标记', async () => {
+    vi.useFakeTimers()
+    const wrapper = buildWrapper('qq')
+    await wrapper.get('button').trigger('click')
+    await vi.advanceTimersByTimeAsync(0)
+
+    const panel = dialog() as HTMLElement
+    const copyBtn = panel.querySelector(`button[aria-label="${zhCN.contactQr.copyLink}"]`) as HTMLButtonElement
+    const live = panel.querySelector('[aria-live="polite"]') as HTMLElement
+
+    // 第一次成功 → ✓
+    writeText.mockResolvedValueOnce(undefined)
+    copyBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(copyBtn.querySelector('svg')?.classList.contains('lucide-check')).toBe(true)
+
+    // 第二次失败（剪贴板拒绝）→ 回到 copy，播报区不留「已复制」
+    writeText.mockRejectedValueOnce(new Error('denied'))
+    copyBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(copyBtn.querySelector('svg')?.classList.contains('lucide-copy')).toBe(true)
+    expect(live.textContent?.trim()).toBe('')
+
+    vi.useRealTimers()
+    await wrapper.unmount()
+  })
+
   it('小红书弹层没有可点链接：不渲染复制按钮，也不硬加一行链接块', async () => {
     const wrapper = buildWrapper('xhs')
     await wrapper.get('button').trigger('click')

@@ -1868,7 +1868,7 @@
     "consentCheck": "我已阅读并同意下面说明",
     "consentPoint1": "凭据仅用于本次充值，不保存不泄露，安全可靠",
     "consentPoint2": "质保30天。如果中途出现掉订阅（账号正常但订阅失效）情况，按照使用天数进行质保（自身滥用账号导致的封号不在质保范围内）",
-    "consentRequired": "请先阅读并勾选授权说明",
+    "consentRequired": "请先阅读并勾选下面说明",
     "saleClosed": "当前暂停售卖，暂不可下单",
     "planUnavailable": "所选套餐暂时不可售或已售罄，请选择其他套餐。",
     "payButton": "去支付",

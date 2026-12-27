@@ -36,6 +36,7 @@
 <script setup lang="ts">
 import { onUnmounted, ref } from 'vue'
 import { Check, Copy } from 'lucide-vue-next'
+import { copyText } from '@/utils/clipboard'
 
 const props = defineProps<{
   /** 链接前缀标签，例如「加好友：」 */
@@ -54,38 +55,20 @@ const FEEDBACK_MS = 1600
 const copied = ref(false)
 let timer: number | undefined
 
-const legacyCopy = (text: string): boolean => {
-  const ta = document.createElement('textarea')
-  ta.value = text
-  ta.style.position = 'fixed'
-  ta.style.opacity = '0'
-  document.body.appendChild(ta)
-  ta.focus()
-  ta.select()
-  let ok = false
-  try {
-    ok = document.execCommand('copy')
-  } catch {
-    ok = false
-  }
-  document.body.removeChild(ta)
-  return ok
-}
-
 const copy = async () => {
-  let ok = false
+  // 走站内统一的 copyText（clipboard API + execCommand 兜底），不在组件里再写一份兜底实现。
+  let ok = true
   try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(props.href)
-      ok = true
-    }
+    await copyText(props.href)
   } catch {
     ok = false
   }
+  // 失败时连上一次的 ✓ 一起撤掉：不能出现"复制失败了但图标还打着勾"。
   if (!ok) {
-    ok = legacyCopy(props.href)
+    window.clearTimeout(timer)
+    copied.value = false
+    return
   }
-  if (!ok) return
   copied.value = true
   window.clearTimeout(timer)
   timer = window.setTimeout(() => {

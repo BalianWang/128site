@@ -69,10 +69,14 @@ test('会话凭据与授权说明的文案三语齐备且非空', () => {
       assert.equal(typeof value, 'string', `${loc} 缺 gptRecharge.${key}`)
       assert.ok(value.trim().length > 0, `${loc} 的 gptRecharge.${key} 是空的`)
     }
-    // 勾选文案指向"下面说明"（紧邻的两条），不再出现"上述授权说明"这类指代不明的旧措辞
-    assert.ok(/下面|below/i.test(block.consentCheck), `${loc} 的 consentCheck 没指向下方说明`)
-    assert.ok(!/上述|above/i.test(block.consentCheck), `${loc} 的 consentCheck 残留「上述/above」旧措辞`)
-    assert.ok(!/授权说明|授權說明|authorization terms/i.test(block.consentCheck), `${loc} 的 consentCheck 残留「授权说明/authorization terms」旧措辞`)
+    // 勾选文案与未勾选报错都指向"下面说明"（紧邻的两条），不再出现「上述授权说明」这类指代不明的旧措辞。
+    // 两个键必须一起守：只改 consentCheck 而漏掉 consentRequired，会出现"同意下面说明"与
+    // "请先勾选授权说明"自相矛盾（发布前复审 I-1 就是这么漏的）。
+    for (const key of ['consentCheck', 'consentRequired'] as const) {
+      assert.ok(/下面|below/i.test(block[key]), `${loc} 的 ${key} 没指向下方说明`)
+      assert.ok(!/上述|above/i.test(block[key]), `${loc} 的 ${key} 残留「上述/above」旧措辞`)
+      assert.ok(!/授权说明|授權說明|authorization terms/i.test(block[key]), `${loc} 的 ${key} 残留「授权说明/authorization terms」旧措辞`)
+    }
     // 提示讲清三步：先登录/打开会话页 → 复制 → 粘贴到下方输入框
     assert.ok(/会话页|會話頁|session page/i.test(block.sessionHint), `${loc} 的 sessionHint 没讲打开会话页`)
     assert.ok(/复制|複製|copy/i.test(block.sessionHint), `${loc} 的 sessionHint 没讲复制这一步`)
