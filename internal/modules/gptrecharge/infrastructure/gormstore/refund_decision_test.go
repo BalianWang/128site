@@ -29,17 +29,17 @@ func seedDecisionFixture(t *testing.T, db *gorm.DB, childID uint, frozenReason s
 	t.Helper()
 	now := time.Date(2026, 12, 26, 3, 0, 0, 0, time.UTC)
 	task := &gptdomain.Task{
-		TenantID:     "t1",
-		ChildOrderID: childID,
-		RequestKey:   fmt.Sprintf("req-decision-%d", childID),
-		Status:       gptdomain.StatusManualReview,
-		FrozenReason: frozenReason,
-		Reason:       frozenReason,
-		Version:      2,
-		AttemptNo:    1,
+		TenantID:      "t1",
+		ChildOrderID:  childID,
+		RequestKey:    fmt.Sprintf("req-decision-%d", childID),
+		Status:        gptdomain.StatusManualReview,
+		FrozenReason:  frozenReason,
+		Reason:        frozenReason,
+		Version:       2,
+		AttemptNo:     1,
 		BrowserDigest: "digest",
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		CreatedAt:     now,
+		UpdatedAt:     now,
 	}
 	require.NoError(t, gptgormstore.New(db, "").CreateTask(task))
 	receipt := &gptdomain.Receipt{

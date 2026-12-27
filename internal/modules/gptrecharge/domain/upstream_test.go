@@ -31,7 +31,7 @@ func TestClassifyUpstreamFailureTable(t *testing.T) {
 		{503, 50300, FailureUnknown, DisposeManualReview, CardHold},
 		{500, 50001, FailureUnknown, DisposeManualReview, CardHold},
 		{0, 40904, FailureUnknown, DisposeManualReview, CardHold}, // 无响应/无码 → 未决
-		{0, 0, FailureUnknown, DisposeManualReview, CardHold},         // 超时/无响应
+		{0, 0, FailureUnknown, DisposeManualReview, CardHold},     // 超时/无响应
 	}
 	for _, c := range cases {
 		class := ClassifyUpstreamFailure(c.status, c.code)
