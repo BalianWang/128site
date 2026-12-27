@@ -4,7 +4,7 @@
 
 ## 1. 一句话结论
 
-spec v1.4 / plan v1.4 的 **T1–T21 全部 21 项已实现、逐项独立复审通过**（另含计划外清理 T16b），整支分支共 **46 个提交**、**137 个文件**（+15111 / −3556），最终 HEAD **`10ec66b1`**。所有门禁在最终 HEAD 上全绿，T21 的 12 项生产验收矩阵已在**真实 PostgreSQL 16.16 + Redis 7.4.12** 上跑出 12/12。
+spec v1.4 / plan v1.4 的 **T1–T21 全部 21 项已实现、逐项独立复审通过**（另含计划外清理 T16b），并通过**整支分支跨任务终审**（2 项 Important 已修复并复核闭环）。整支分支共 **49 个提交**、**最终 HEAD `e9e0c8cc`**。所有门禁在最终 HEAD 上全绿，T21 的 12 项生产验收矩阵已在**真实 PostgreSQL 16.16 + Redis 7.4.12** 上跑出 12/12。
 
 未 push、未 merge、未改 `main`（`main` 仍 `df89d90d`）、未动线上 VPS（`dujiao-next:df89d90d` 保持原样）。**生产继续停售**。
 
@@ -14,7 +14,7 @@ spec v1.4 / plan v1.4 的 **T1–T21 全部 21 项已实现、逐项独立复审
 | --- | --- |
 | worktree | `/Users/wsd/Data/128plus/128site-gpt-recharge` |
 | 分支 | `feat/gpt-recharge-session`（从 `df89d90d` 拉出） |
-| 最终 HEAD | `10ec66b1` |
+| 最终 HEAD | `e9e0c8cc` |
 | 无关旧 worktree | `/Users/wsd/Data/128plus/.worktrees/gpt-recharge`（`wigo/gpt-recharge`，未触碰） |
 | SDD 记账（gitignored） | `.superpowers/sdd/2026-12-26-gpt-recharge-session/progress.md` |
 
@@ -44,6 +44,9 @@ spec v1.4 / plan v1.4 的 **T1–T21 全部 21 项已实现、逐项独立复审
 | T19 | 结构化事件与三个检索口径 | `b6687c27`→`ab4385e0` | Approved |
 | T20 | 熔断原子计数 + fail-closed + 人工恢复 | `2db707b5`→`184b2e62` | Approved（1 Important 修复） |
 | T21 | 生产验收矩阵 12 项（真实 PG + Redis） | `caf91a09`→`1f0d065d`→`ac81dac9`→`d33a0d7b`→`6424d814`→`a894cef3`→`7f542af9`→`9fd3b388`→`10ec66b1` | Approved（2 Important 修复） |
+| 终审 B-1 | 会话绑定口径统一到父单 ID（下单/取消/退款/兜底扫描全改父单） | `cead0274` | 已复核闭环 |
+| 终审 B-2 | 建单明确失败即时擦除会话（原因 `manual_review`） | `1a0bb5ac` | 已复核闭环 |
+| 终审 E2E | 贯通 integrationtest：会话→下单（绑父单）→收款（`queued`）→提交（凭据外呼 + `consumed` 擦除） | `e9e0c8cc` | 已复核闭环 |
 
 前置文档提交：`c885607b`（spec v1.4 + plan）、`027b24ba`（文件清单收敛）。
 
@@ -56,7 +59,7 @@ spec v1.4 / plan v1.4 的 **T1–T21 全部 21 项已实现、逐项独立复审
 | 格式 | `gofmt -l internal cmd` | 输出为空 |
 | 单测 | `go test -count=1 ./internal/...` | rc=0，**212 包 ok**，0 FAIL |
 | 架构/文件预算 | `go test ./internal/architecture/...` | ok |
-| 验收矩阵 | `bash scripts/verify-acceptance-matrix.sh --json-out ...` | **12/12，rc=0**，零 fail/skip/重复/额外子测试 |
+| 验收矩阵 | `bash scripts/verify-acceptance-matrix.sh --json-out ...` | **12/12，rc=0**，零 fail/skip/重复/额外子测试（约 66s） |
 | 门禁离线自测 | `bash scripts/tests/verify-acceptance-matrix_test.sh` | 12 passed / 0 failed |
 | 买家前端 | `pnpm run build`（frontend/user） | rc=0；`pnpm test` **268/268 pass** |
 | 管理前端 | `pnpm run build`（frontend/admin） | rc=0；`pnpm test`（vitest）**12 文件 / 145 用例全 PASS** |
@@ -94,12 +97,16 @@ spec v1.4 / plan v1.4 的 **T1–T21 全部 21 项已实现、逐项独立复审
 | T19 | 事件名以 spec §11 为准（`session_attached` 而非 plan 的 `session_bound`），plan 已回改 | 事件名一次定义后不得再改 |
 | T20-R1…R6 | 计数语义（受理成功清三类）、42902 连续 3 次独立阈值、恢复仅 integration + 审计先落库、fail-closed、默认停售口径、`Mutate` 多 `found` 参数 | 42902 阈值 3 为新增裁量；`ClearStreak` 目前无生产调用点 |
 | T21-R1/R2 | `Mutate` 改原子 upsert（`ON CONFLICT DO NOTHING` + 行锁）；「目录门禁未注入」取「启动期 fail-closed」口径（构造器 panic 即为覆盖） | 首写丢计数是**真缺陷**，靠验收发现；`requireNonNil` panic 保留 |
+| B1-R1 | 会话 `order_id` 绑定口径统一到**父单 ID**（读路径/`orderIDOf`/买家可见单/付款认路全按父单；唯一索引保证 1:1） | 修复前下单绑子单导致主链路付款后落 `awaiting_auth`；取消/退款擦不到旧行 |
+| B2 | 建单明确失败即时擦除会话，原因 `manual_review`（`consumed` 只表示已提交上游） | 三路擦除原因：受理 `consumed` / 未知 `manual_review` / 明确失败 `manual_review` |
 
 ## 7. 评审轨迹
 
 - 每个任务：BASE → 新实施者 → 报告 → `review-package` 生成 diff → **独立复审员**（不接触实施者上下文）双 verdict（SPEC / QUALITY）→ Critical/Important 进 fix loop → ledger 记账。
 - 触发 fix loop 的任务：T4、T8、T12（SPEC FAIL）、T13（双 FAIL）、T14（SPEC FAIL）、T17（3 Important）、T18（1 Important）、T20（1 Important）、T21（2 Important）；其余一次通过。
-- 全部 18 份任务回执在 `.superpowers/sdd/2026-12-26-gpt-recharge-session/review-*-receipt.md`（gitignored）。
+- 全部任务回执在 `.superpowers/sdd/2026-12-26-gpt-recharge-session/review-*-receipt.md`（gitignored）。
+- **整支分支跨任务终审**（`df89d90d..10ec66b1`）：首轮 Request Changes（2 Important + 6 Minor），修复后 round 2 **Approve（可交用户验收）**；回执 `.superpowers/sdd/2026-12-26-gpt-recharge-session/broad-review-df89d90d..10ec66b1-receipt.md`。
+- 终审两轮的核心价值：抓出 21 个任务逐个 Approved 却仍存在的**跨任务缝隙**（B-1 绑定口径分裂直接断主链路），并补了一条贯通 integrationtest 用例，避免同类缝隙再次靠分段单测蒙过。
 
 ## 8. 已知遗留（不阻断本期验收）
 
@@ -110,6 +117,7 @@ spec v1.4 / plan v1.4 的 **T1–T21 全部 21 项已实现、逐项独立复审
 5. **`ClearStreak(signal)` 死代码**、`sessions` 迁移测试替换全局 `gormdb.DB` 的并发安全、`#04` 错误口径偏宽、`#07` 缺 40902/40903 分类等 Minor，均已在 T20/T21 回执记档。
 6. **服务层纵深防御**：熔断键护栏目前在 settings 传输层（服务层 `UpdateWithEffects` 未二次拒绝），记 R2-M1。
 7. 本期矩阵**不覆盖**：真实上游外呼、真签名密钥、生产 Redis 持久化、多实例部署——这些属于开售前独立确认项。
+8. **终审 Minor（不阻断）**：`FailureThrottled` 死常量；`manual_review_entered.reason` 词表跨多套字面量未收敛；熔断「相关计数」vs「全部清零」措辞待统一；缺 gptrecharge 专属架构/预算门禁；`FailureUpstream` 落默认分支未显式分流；`ConfirmRefund` 不再二次擦除（擦除发生在 `BeginRefund` 认领后，属既有行为）。
 
 ## 9. 开售条件（生产继续停售）
 
