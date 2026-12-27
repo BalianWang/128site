@@ -3,7 +3,9 @@ package gptrecharge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,6 +24,85 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 	"gorm.io/gorm"
 )
+
+type fakeRechargeEnqueue struct {
+	taskID  uint
+	attempt int
+	delay   time.Duration
+}
+
+type fakeRechargeQueue struct {
+	mu     sync.Mutex
+	submit []fakeRechargeEnqueue
+	query  []fakeRechargeEnqueue
+}
+
+func (f *fakeRechargeQueue) EnqueueSubmit(taskID uint, attempt int, delay time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.submit = append(f.submit, fakeRechargeEnqueue{taskID: taskID, attempt: attempt, delay: delay})
+	return nil
+}
+
+func (f *fakeRechargeQueue) EnqueueQuery(taskID uint, attempt int, delay time.Duration) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.query = append(f.query, fakeRechargeEnqueue{taskID: taskID, attempt: attempt, delay: delay})
+	return nil
+}
+
+func (f *fakeRechargeQueue) EnqueueReconcile() error { return nil }
+
+func (f *fakeRechargeQueue) submitCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.submit)
+}
+
+type fakeRechargeAlerts struct {
+	mu      sync.Mutex
+	kinds   []string
+	details []string
+}
+
+func (f *fakeRechargeAlerts) AlertRecharge(kind string, taskID uint, attemptNo int, detail string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.kinds = append(f.kinds, kind)
+	f.details = append(f.details, detail)
+}
+
+func (f *fakeRechargeAlerts) has(kind string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, k := range f.kinds {
+		if k == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func seedRechargeSession(t *testing.T, db *gorm.DB, orderID uint, state gptdomain.SessionState, expiresAt time.Time) {
+	t.Helper()
+	now := time.Now().UTC()
+	boundOrder := orderID
+	session := &gptdomain.Session{
+		TenantID:          testRechargeSiteID,
+		RefDigest:         "ref-digest-" + fmt.Sprint(orderID),
+		BrowserDigest:     testRechargeDigest,
+		PayloadCiphertext: "ciphertext-not-plaintext",
+		EmailIndex:        "email-index-" + fmt.Sprint(orderID),
+		State:             state,
+		OrderID:           &boundOrder,
+		ExpiresAt:         expiresAt,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := db.Create(session).Error; err != nil {
+		t.Fatalf("create recharge session failed: %v", err)
+	}
+}
 
 func receiptEvidence(tradeNo, gatewayNo, amountRaw, source, proofKind string) paymentcontract.EpayEvidence {
 	return paymentcontract.EpayEvidence{
@@ -1314,5 +1395,97 @@ func TestRecheckRechargeByOrderRequiresOwnership(t *testing.T) {
 	if err := db.Model(&gptdomain.Task{}).Where("parent_order_id = ?", orderID).
 		Update("browser_digest", testRechargeDigest).Error; err != nil {
 		t.Fatalf("restore digest: %v", err)
+	}
+}
+
+// TestPaidTaskQueuesWhenSessionStillValid 付款确认且会话仍 attached 未过期：
+// 任务 pending_payment → queued，事务提交后投建单消息（delay 0）；密文尚未提交上游。
+func TestPaidTaskQueuesWhenSessionStillValid(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+	attemptID := seedRechargeAttempt(t, db, orderID, channelID, "RGP-QUEUED", constants.PaymentStatusInitiated, nil)
+	seedRechargeSession(t, db, orderID, gptdomain.SessionAttached, time.Now().Add(20*time.Minute))
+
+	queue := &fakeRechargeQueue{}
+	alerts := &fakeRechargeAlerts{}
+	svc := newTestServiceWithHooks(db, defaultConfig(channelID), &fakeCreator{}, nil, queue, alerts)
+
+	if _, err := svc.ApplyRechargeReceipt(context.Background(), receiptEvidence("T-Q1", "RGP-QUEUED", "100.00",
+		paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)); err != nil {
+		t.Fatalf("receipt failed: %v", err)
+	}
+	assertReceiptAttributed(t, db, attemptID, orderID, "T-Q1")
+	task := loadTestTaskByParent(t, db, orderID)
+	if task.Status != gptdomain.StatusQueued {
+		t.Fatalf("task status=%s, want queued", task.Status)
+	}
+	if queue.submitCount() != 1 {
+		t.Fatalf("submit enqueues=%d, want 1", queue.submitCount())
+	}
+	enq := queue.submit[0]
+	if enq.taskID != task.ID || enq.attempt != task.AttemptNo || enq.delay != 0 {
+		t.Fatalf("enqueue=%+v, want task=%d attempt=%d delay=0", enq, task.ID, task.AttemptNo)
+	}
+	if alerts.has("session_missing_at_payment") {
+		t.Error("valid session must not emit session_missing_at_payment")
+	}
+	var session gptdomain.Session
+	if err := db.Where("order_id = ?", orderID).First(&session).Error; err != nil {
+		t.Fatalf("load session failed: %v", err)
+	}
+	if session.PayloadCiphertext == "" {
+		t.Error("payload ciphertext must remain until submit upstream")
+	}
+}
+
+// TestPaidTaskAwaitsAuthWhenSessionUnavailable 会话过期 / 已消费 / 已擦除 / 缺失时，
+// 付款确认后任务落 awaiting_auth 并告警 session_missing_at_payment，不投建单消息。
+func TestPaidTaskAwaitsAuthWhenSessionUnavailable(t *testing.T) {
+	cases := []struct {
+		name      string
+		state     gptdomain.SessionState
+		expiresAt time.Time
+		missing   bool
+	}{
+		{name: "expired", state: gptdomain.SessionAttached, expiresAt: time.Now().Add(-time.Minute)},
+		{name: "consumed", state: gptdomain.SessionConsumed, expiresAt: time.Now().Add(20 * time.Minute)},
+		{name: "erased", state: gptdomain.SessionErased, expiresAt: time.Now().Add(20 * time.Minute)},
+		{name: "missing", missing: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupRechargePaymentDB(t)
+			channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+			orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+			seedRechargeAttempt(t, db, orderID, channelID, "RGP-AWAIT-"+tc.name, constants.PaymentStatusInitiated, nil)
+			if !tc.missing {
+				seedRechargeSession(t, db, orderID, tc.state, tc.expiresAt)
+			}
+			queue := &fakeRechargeQueue{}
+			alerts := &fakeRechargeAlerts{}
+			svc := newTestServiceWithHooks(db, defaultConfig(channelID), &fakeCreator{}, nil, queue, alerts)
+
+			if _, err := svc.ApplyRechargeReceipt(context.Background(), receiptEvidence("T-A-"+tc.name, "RGP-AWAIT-"+tc.name, "100.00",
+				paymentcontract.EpayEvidenceSourceCallback, paymentcontract.EpayProofCallbackMD5Signed)); err != nil {
+				t.Fatalf("receipt failed: %v", err)
+			}
+			task := loadTestTaskByParent(t, db, orderID)
+			if task.Status != gptdomain.StatusAwaitingAuth {
+				t.Fatalf("task status=%s, want awaiting_auth", task.Status)
+			}
+			if !alerts.has("session_missing_at_payment") {
+				t.Error("unavailable session must alert session_missing_at_payment")
+			}
+			if queue.submitCount() != 0 {
+				t.Fatalf("submit enqueues=%d, want 0 (awaiting_auth must not queue)", queue.submitCount())
+			}
+			// 告警 detail 不得携带会话密文 / ref 摘要。
+			for _, detail := range alerts.details {
+				if strings.Contains(detail, "ciphertext-not-plaintext") || strings.Contains(detail, "ref-digest-") {
+					t.Fatalf("alert detail leaks session material: %q", detail)
+				}
+			}
+		})
 	}
 }

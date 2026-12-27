@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
@@ -217,8 +218,9 @@ func TestReconcileScansBindEveryArgument(t *testing.T) {
 		name string
 		run  func() error
 	}{
-		// ListExpiredPendingParents 走 Scan，gorm 的 DryRun 直接拒绝执行，无法在无库环境
-		// 捕获 SQL；它的三个条件参数与三个占位符仍由人工核对 + PostgreSQL 联调覆盖。
+		// ListExpiredPendingParents 与 ListAwaitingAuthPaidBefore 走 Scan，gorm 的 DryRun 直接
+		// 拒绝执行，无法在无库环境捕获 SQL；它们的条件参数与占位符仍由人工核对 + PostgreSQL
+		// 联调覆盖。
 		{"ListExpiredQueued", func() error { _, err := store.ListExpiredQueued(now, 0, 25); return err }},
 		{"ListDueQueued", func() error { _, err := store.ListDueQueued(now, 0, 25); return err }},
 		{"ListDueInProgress", func() error { _, err := store.ListDueInProgress(now, 0, 25); return err }},
@@ -255,5 +257,100 @@ func TestReconcileScansBindEveryArgument(t *testing.T) {
 				t.Fatalf("%s: argument %d of %d has no placeholder: %s", c.name, i, vars, query)
 			}
 		}
+	}
+}
+
+// seedPaidOrder 造一条已付款父单，paidAt 落在不可变 paid_at；deletedAt 非空时模拟软删除。
+func seedPaidOrder(t *testing.T, db *gorm.DB, no string, paidAt time.Time, deletedAt *time.Time) *orderdomain.Order {
+	t.Helper()
+	order := &orderdomain.Order{
+		OrderNo:     no,
+		Status:      constants.OrderStatusPaid,
+		Currency:    "CNY",
+		BizType:     constants.FulfillmentTypeGPTRecharge,
+		TotalAmount: money.FromDecimal(decimal.NewFromInt(128)),
+		PaidAt:      &paidAt,
+		DeletedAt:   deletedAt,
+		CreatedAt:   paidAt,
+		UpdatedAt:   paidAt,
+	}
+	if err := db.Create(order).Error; err != nil {
+		t.Fatalf("seed order %s failed: %v", no, err)
+	}
+	return order
+}
+
+// TestReviewListAwaitingAuthOverdue 超时口径只认父单不可变 paid_at：awaiting_auth 且 paid_at
+// 满 3 小时才列出；未满 3 小时、已入队、父单软删除一律不列；游标按任务主键推进。
+func TestReviewListAwaitingAuthOverdue(t *testing.T) {
+	db := setupExpiredParentsDB(t)
+	store := gptgormstore.New(db, "expired-secret")
+	now := time.Now().UTC()
+	overdueAt := now.Add(-3*time.Hour - time.Minute)
+
+	overdueParent := seedPaidOrder(t, db, "ORD-OV-1", overdueAt, nil)
+	overdueTask := seedExpiredTask(t, db, overdueParent.ID, gptdomain.StatusAwaitingAuth)
+
+	freshParent := seedPaidOrder(t, db, "ORD-OV-2", now.Add(-10*time.Minute), nil)
+	seedExpiredTask(t, db, freshParent.ID, gptdomain.StatusAwaitingAuth)
+
+	queuedParent := seedPaidOrder(t, db, "ORD-OV-3", now.Add(-4*time.Hour), nil)
+	seedExpiredTask(t, db, queuedParent.ID, gptdomain.StatusQueued)
+
+	removedParent := seedPaidOrder(t, db, "ORD-OV-4", overdueAt, &now)
+	seedExpiredTask(t, db, removedParent.ID, gptdomain.StatusAwaitingAuth)
+
+	cutoff := now.Add(-3 * time.Hour)
+	page, err := store.ListAwaitingAuthPaidBefore(cutoff, 0, 10)
+	if err != nil {
+		t.Fatalf("list overdue failed: %v", err)
+	}
+	if len(page) != 1 {
+		t.Fatalf("rows=%+v, want only the overdue awaiting_auth task", page)
+	}
+	if page[0].TaskID != overdueTask.ID || page[0].ParentOrderID != overdueParent.ID {
+		t.Fatalf("row=%+v, want task=%d parent=%d", page[0], overdueTask.ID, overdueParent.ID)
+	}
+	if page[0].PaidAt.IsZero() || page[0].PaidAt.Sub(overdueAt) > time.Second {
+		t.Fatalf("paid_at=%v, want ~%v", page[0].PaidAt, overdueAt)
+	}
+
+	next, err := store.ListAwaitingAuthPaidBefore(cutoff, overdueTask.ID, 10)
+	if err != nil {
+		t.Fatalf("cursor relist failed: %v", err)
+	}
+	if len(next) != 0 {
+		t.Fatalf("cursor must skip consumed task, got %+v", next)
+	}
+}
+
+// TestListTasksFilteredOverdue 后台列表 `overdue=1` 过滤：只回 awaiting_auth 且 paid_at 已过
+// 截止时点的任务；不带该参数时既有口径不变。
+func TestListTasksFilteredOverdue(t *testing.T) {
+	db := setupExpiredParentsDB(t)
+	store := gptgormstore.New(db, "expired-secret")
+	now := time.Now().UTC()
+	overdueAt := now.Add(-3*time.Hour - time.Minute)
+
+	overdueParent := seedPaidOrder(t, db, "ORD-LF-1", overdueAt, nil)
+	overdueTask := seedExpiredTask(t, db, overdueParent.ID, gptdomain.StatusAwaitingAuth)
+	freshParent := seedPaidOrder(t, db, "ORD-LF-2", now.Add(-10*time.Minute), nil)
+	seedExpiredTask(t, db, freshParent.ID, gptdomain.StatusAwaitingAuth)
+
+	cutoff := now.Add(-3 * time.Hour)
+	tasks, total, err := store.ListTasksFiltered(gptcontract.TaskListFilter{OverdueBefore: &cutoff, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatalf("filtered list failed: %v", err)
+	}
+	if total != 1 || len(tasks) != 1 || tasks[0].ID != overdueTask.ID {
+		t.Fatalf("tasks=%+v total=%d, want only overdue task %d", tasks, total, overdueTask.ID)
+	}
+
+	all, totalAll, err := store.ListTasksFiltered(gptcontract.TaskListFilter{Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatalf("unfiltered list failed: %v", err)
+	}
+	if totalAll != 2 || len(all) != 2 {
+		t.Fatalf("all=%+v total=%d, want both tasks without overdue filter", all, totalAll)
 	}
 }

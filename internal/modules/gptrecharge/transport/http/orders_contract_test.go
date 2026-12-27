@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
@@ -38,15 +39,17 @@ func (f *fakeCheckoutService) CreateRechargeOrder(input gptcontract.CheckoutInpu
 type fakePlanCatalog struct {
 	items []PlanItem
 	err   error
+	calls int
 }
 
 func (f *fakePlanCatalog) Plans(_ context.Context) ([]PlanItem, error) {
+	f.calls++
 	return f.items, f.err
 }
 
 func newContractRouter(orders CheckoutOrderService, gate SaleGate, plans PlanCatalog) *gin.Engine {
 	gin.SetMode(gin.TestMode)
-	handler := NewStorefrontHandler(nil, orders, nil, nil, nil, gate, plans, nil, "test-secret")
+	handler := NewStorefrontHandler(nil, orders, nil, gate, plans, nil, "test-secret")
 	router := gin.New()
 	g := router.Group("/gpt-recharge")
 	g.GET("/plans", handler.Plans)
@@ -346,5 +349,175 @@ func TestReviewCheckoutCatalogSKUIDRoundTrip(t *testing.T) {
 	router.ServeHTTP(rec, newCreateRequest(body, ""))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("create status = %d, want 200, body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// newRegistryRouter 经真实路由注册表 RegisterStorefrontRoutes 挂载 handler（沿用生产
+// 同一 "/api/v1" 前缀与 "/gpt-recharge" 子组），不在测试里手抄路径或自建 mux 冒充注册表。
+// csrf / limiter 传直通替身：本组只证明开售门禁的行为拒绝，写保护由既有 CSRF 测试覆盖。
+func newRegistryRouter(orders CheckoutOrderService, payments RechargePaymentService, gate SaleGate, plans PlanCatalog, resolver OrderResolver) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	handler := NewStorefrontHandler(nil, orders, payments, gate, plans, resolver, "test-secret")
+	router := gin.New()
+	group := router.Group("/api/v1")
+	noop := func(c *gin.Context) { c.Next() }
+	RegisterStorefrontRoutes(group, handler, nil, nil, noop, nil)
+	return router
+}
+
+// newRegistryCreateRequest / newRegistryPayRequest 携带与生产一致的 "/api/v1" 前缀。
+func newRegistryCreateRequest(body string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/orders", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
+	return req
+}
+
+func newRegistryPayRequest(orderNo string) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/gpt-recharge/orders/"+orderNo+"/pay", nil)
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
+	return req
+}
+
+// TestStorefrontSaleGateClosesAllEntries 守住独立授权门禁（缺陷 02 / 验收矩阵第 12 项）：
+// 目录、下单、发起支付三个买家入口在门禁未注入、授权能力缺失、授权契约未就绪三种失败态下
+// 必须 fail-closed：目录回 200 空目录且目录服务零调用；下单与发起支付给明确业务拒绝，
+// 订单、占卡、支付尝试与网关调用增量全为零。对照组（门禁开放）必须真正到达业务服务，
+// 拒绝用 404 / 参数错误 / 中间件拦截冒充门禁生效。
+func TestStorefrontSaleGateClosesAllEntries(t *testing.T) {
+	resolver := &fakeOrderResolver{order: &orderdomain.Order{ID: 5001, OrderNo: "ORD-5001"}}
+	seedPlans := []PlanItem{{SKUID: 11, SKUCode: "PLUS", Name: "PLUS", Price: "100.00", Currency: "CNY", Saleable: true}}
+
+	// 对照组：门禁开放时三个入口都必须真正触达业务服务。
+	t.Run("control_reaches_business_services_when_gate_open", func(t *testing.T) {
+		orders := &fakeCheckoutService{}
+		payments := &fakeRechargePayments{}
+		plans := &fakePlanCatalog{items: seedPlans}
+		router := newRegistryRouter(orders, payments, fakeSaleGate{}, plans, resolver)
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/gpt-recharge/plans", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("plans status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if plans.calls != 1 {
+			t.Fatalf("control plans catalog calls=%d, want 1", plans.calls)
+		}
+		data := decodeContractBody(t, rec)
+		if raw, _ := data["plans"].([]any); len(raw) != 1 {
+			t.Fatalf("control plans len=%d, body=%s", len(raw), rec.Body.String())
+		}
+
+		rec = httptest.NewRecorder()
+		router.ServeHTTP(rec, newRegistryCreateRequest(`{"sku":"PLUS","contact":"buyer@example.com","request_key":"rk-control"}`))
+		if got := decodeOrderStatus(t, rec); got != 0 {
+			t.Fatalf("control create status=%d body=%s", got, rec.Body.String())
+		}
+		if !orders.called {
+			t.Fatal("control create must reach checkout service")
+		}
+
+		rec = httptest.NewRecorder()
+		router.ServeHTTP(rec, newRegistryPayRequest("ORD-5001"))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("control pay status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if !payments.called {
+			t.Fatal("control pay must reach payment service")
+		}
+	})
+
+	// 失败态：门禁未注入（gate 为 nil）、授权能力缺失（authCap==nil）、授权契约未就绪
+	// （AuthorizationContractReady()==false）。后两种在应用层 ReadyForSale 同为
+	// ErrSaleAuthorizationUnavailable（见 application/reconcile_test.go），传输层映射同一哨兵。
+	cases := []struct {
+		name string
+		gate SaleGate
+	}{
+		{name: "gate_not_injected", gate: nil},
+		{name: "auth_capability_missing", gate: fakeSaleGate{err: gptapplication.ErrSaleAuthorizationUnavailable}},
+		{name: "auth_contract_not_ready", gate: fakeSaleGate{err: gptapplication.ErrSaleAuthorizationUnavailable}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			orders := &fakeCheckoutService{}
+			payments := &fakeRechargePayments{}
+			plans := &fakePlanCatalog{items: seedPlans}
+			router := newRegistryRouter(orders, payments, tc.gate, plans, resolver)
+
+			// 目录：200 + 空目录，目录服务零调用。
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/gpt-recharge/plans", nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("plans status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			data := decodeContractBody(t, rec)
+			if raw, _ := data["plans"].([]any); len(raw) != 0 {
+				t.Fatalf("closed gate must return empty directory, body=%s", rec.Body.String())
+			}
+			if plans.calls != 0 {
+				t.Fatalf("closed gate must not reach catalog, calls=%d", plans.calls)
+			}
+
+			// 下单：明确业务拒绝，订单服务零调用（不建单、不占卡、不发支付尝试）。
+			rec = httptest.NewRecorder()
+			router.ServeHTTP(rec, newRegistryCreateRequest(`{"sku":"PLUS","contact":"buyer@example.com","request_key":"rk-closed"}`))
+			if got := decodeOrderStatus(t, rec); got == 0 {
+				t.Fatalf("closed gate must reject create order, body=%s", rec.Body.String())
+			}
+			if orders.called {
+				t.Fatal("closed gate must not reach checkout service")
+			}
+
+			// 发起支付：明确业务拒绝，支付服务零调用（不签发链接、不触达网关）。
+			rec = httptest.NewRecorder()
+			router.ServeHTTP(rec, newRegistryPayRequest("ORD-5001"))
+			if got := decodeOrderStatus(t, rec); got == 0 {
+				t.Fatalf("closed gate must reject pay, body=%s", rec.Body.String())
+			}
+			if payments.called {
+				t.Fatal("closed gate must not reach payment service")
+			}
+		})
+	}
+}
+
+// TestStorefrontRoutesDropLegacyGrantChain 安全回归：旧授权链（challenge / preview-grant /
+// confirm-grant / change-account）已整体废弃，路由表中不得再注册任何对应入口；
+// 新链（提交会话 / 绑定订单 / 补交 / 销毁）路由必须保留。
+func TestStorefrontRoutesDropLegacyGrantChain(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	group := router.Group("")
+	sessionHandler := NewSessionHandler(&fakeSessionService{}, &fakeOrderResolver{order: &orderdomain.Order{ID: 5001, OrderNo: "ORD-5001"}})
+	RegisterStorefrontRoutes(group, nil, nil, sessionHandler, nil, nil)
+
+	var routes []string
+	for _, r := range router.Routes() {
+		routes = append(routes, r.Method+" "+r.Path)
+	}
+
+	for _, legacy := range []string{"/challenge", "/preview-grant", "/confirm-grant", "/change-account"} {
+		for _, p := range routes {
+			if strings.Contains(p, legacy) {
+				t.Fatalf("legacy grant-chain endpoint must be unregistered: %s", p)
+			}
+		}
+	}
+
+	want := map[string]bool{
+		"POST /gpt-recharge/orders":                   true,
+		"POST /gpt-recharge/sessions":                 true,
+		"DELETE /gpt-recharge/sessions/:session_ref":  true,
+		"POST /gpt-recharge/orders/:order_id/session": true,
+	}
+	got := map[string]bool{}
+	for _, p := range routes {
+		got[p] = true
+	}
+	for route := range want {
+		if !got[route] {
+			t.Fatalf("retained new-chain route missing: %s; all=%v", route, routes)
+		}
 	}
 }

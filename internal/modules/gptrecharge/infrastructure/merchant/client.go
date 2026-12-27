@@ -73,15 +73,9 @@ func NewClient(cfg Config) (*Client, error) {
 	}, nil
 }
 
-// VerifyGrant 上游契约尚未提供托管授权 / 一次性授权接口；生产调用必须返回
-// ErrMerchantGrantNotConfigured，保持停卖，不杜撰接口、不返回假成功。
-func (c *Client) VerifyGrant(_ context.Context, _ string) (gptcontract.Grant, error) {
-	return gptcontract.Grant{}, gptcontract.ErrMerchantGrantNotConfigured
-}
-
-// AuthorizationContractReady 上游尚未提供受托授权契约：VerifyGrant 只有拒绝桩，
-// 此时开售必然出现"已收款但无法充值"，因此恒返回 false（缺陷 02）。
-// 供应商给出契约后，按契约版本判定并在此切换，不得用收集登录会话的方式绕过。
+// AuthorizationContractReady 上游尚未提供受托授权契约，此时开售必然出现"已收款但无法充值"，
+// 因此恒返回 false（缺陷 02）。供应商给出契约后，按契约版本判定并在此切换，
+// 不得用收集登录会话的方式绕过。
 func (c *Client) AuthorizationContractReady() bool { return false }
 
 // Create 以 card_key 模式创建上游充值订单；仅 HTTP 2xx 且业务 code=0 视为受理。
@@ -89,6 +83,13 @@ func (c *Client) Create(ctx context.Context, input gptcontract.CreateInput) (gpt
 	token := map[string]any{
 		"user":    map[string]string{"email": strings.TrimSpace(input.Email)},
 		"account": map[string]string{"id": strings.TrimSpace(input.AccountID)},
+	}
+	// 会话凭据只在本调用栈内组装；空值不写进请求体（legacy 授权路径不带会话字段）。
+	if accessToken := strings.TrimSpace(input.AccessToken); accessToken != "" {
+		token["accessToken"] = accessToken
+	}
+	if sessionToken := strings.TrimSpace(input.SessionToken); sessionToken != "" {
+		token["sessionToken"] = sessionToken
 	}
 	// 首发仅 card_key：不提交地区、planType、银行卡等直充字段。
 	payload := map[string]any{
@@ -230,13 +231,23 @@ func (c *Client) post(ctx context.Context, path string, payload any, headers map
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", gptcontract.ErrMerchantProtocol, err)
+		// 未收到 HTTP 响应：记传输故障，HTTPStatus 保持 0，不伪造状态码。
+		return nil, &gptcontract.MerchantFailure{
+			Kind:   gptcontract.ErrMerchantProtocol,
+			Reason: gptcontract.MerchantReasonTransport,
+		}
 	}
 	defer resp.Body.Close()
+	// 先保留数字状态码：读体 / 解码失败也要把状态码带出去，供 5xx 熔断判定。
+	statusCode := resp.StatusCode
+	correlation := merchantCorrelation(resp.Header)
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", gptcontract.ErrMerchantProtocol, err)
+		return nil, &gptcontract.MerchantFailure{
+			Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonInvalidJSON,
+			HTTPStatus: statusCode, Correlation: correlation,
+		}
 	}
 
 	// code 用指针：缺字段与 null 都不能解码成"成功"。message 故意不解析——上游原文
@@ -248,19 +259,21 @@ func (c *Client) post(ctx context.Context, path string, payload any, headers map
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil, &gptcontract.MerchantFailure{
 			Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonInvalidJSON,
-			Correlation: merchantCorrelation(resp.Header),
+			HTTPStatus: statusCode, Correlation: correlation,
 		}
 	}
 	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-	correlation := merchantCorrelation(resp.Header)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		code := 0
 		if envelope.Code != nil {
 			code = *envelope.Code
 		}
 		return nil, withRetryAfter(retryAfter, &gptcontract.MerchantFailure{
-			Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonNon2xx,
-			Code: code, Correlation: correlation,
+			Kind:        gptcontract.ErrMerchantProtocol,
+			Reason:      gptcontract.MerchantReasonNon2xx,
+			HTTPStatus:  resp.StatusCode,
+			Code:        code,
+			Correlation: correlation,
 		})
 	}
 	if envelope.Code == nil {
@@ -271,8 +284,11 @@ func (c *Client) post(ctx context.Context, path string, payload any, headers map
 	}
 	if *envelope.Code != 0 {
 		return nil, withRetryAfter(retryAfter, &gptcontract.MerchantFailure{
-			Kind: gptcontract.ErrMerchantRejected, Reason: gptcontract.MerchantReasonRejected,
-			Code: *envelope.Code, Correlation: correlation,
+			Kind:        gptcontract.ErrMerchantRejected,
+			Reason:      gptcontract.MerchantReasonRejected,
+			HTTPStatus:  resp.StatusCode,
+			Code:        *envelope.Code,
+			Correlation: correlation,
 		})
 	}
 	if len(bytes.TrimSpace(envelope.Data)) == 0 || string(bytes.TrimSpace(envelope.Data)) == "null" {

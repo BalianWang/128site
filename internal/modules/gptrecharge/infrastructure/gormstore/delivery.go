@@ -8,6 +8,7 @@ import (
 
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
+	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	cardsecretgormstore "github.com/dujiao-next/internal/modules/cardsecret/infrastructure/gormstore"
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
@@ -66,6 +67,11 @@ func (s *Store) Settle(taskID uint, expectedVersion uint64, attemptNo int, resul
 		}
 		if task.UpstreamUUID == nil || strings.TrimSpace(*task.UpstreamUUID) == "" ||
 			strings.TrimSpace(*task.UpstreamUUID) != strings.TrimSpace(result.UpstreamUUID) {
+			return nil
+		}
+		// 六条件之三、四：上游必须明确成功且支付已确认。IsDeliverable() 为真之后在事务内
+		// 再复核一遍，绕过应用层直接调用落账事务同样不得核销 / 落交付。
+		if strings.TrimSpace(result.Status) != gptcontract.MerchantStatusSuccess || !result.PaymentConfirmed {
 			return nil
 		}
 		if task.ParentOrderID == nil || task.ChildOrderID == 0 {
@@ -132,9 +138,10 @@ func (s *Store) Settle(taskID uint, expectedVersion uint64, attemptNo int, resul
 			return err
 		}
 
-		// 预留卡复核：恰好一张**可外发**卡、SKU 与订单项一致，随后核销。
-		// 隔离卡不可外发，因此这里必须用可发视角；隔离卡是否占着子单由关单/退款路径
-		// 用完整预留关系处置（缺陷 N14）。
+		// 预留卡复核：恰好一张**可外发**卡、绑本子单、处于预留态、用途与 SKU 与订单项一致，
+		// 随后核销。隔离卡不可外发，因此这里必须用可发视角；隔离卡是否占着子单由关单/退款路径
+		// 用完整预留关系处置（缺陷 N14）。身份与 SKU 断言在事务内显式完成，不只依赖
+		// FinishRecharge 的条件更新，也不把一致性责任推给应用层。
 		rechargeSecrets := cardsecretgormstore.NewRechargeStore(tx)
 		cards, err := rechargeSecrets.ListReleasableReservedByChildOrderID(child.ID)
 		if err != nil {
@@ -144,7 +151,10 @@ func (s *Store) Settle(taskID uint, expectedVersion uint64, attemptNo int, resul
 			return nil
 		}
 		card := cards[0]
-		if card.SKUID != item.SKUID {
+		if card.OrderID == nil || *card.OrderID != child.ID ||
+			card.Status != cardsecretdomain.StatusReserved ||
+			card.Purpose != cardsecretdomain.PurposeRecharge ||
+			card.SKUID != item.SKUID {
 			return nil
 		}
 		if err := rechargeSecrets.FinishRecharge(card.ID, item.SKUID, child.ID, true, now); err != nil {

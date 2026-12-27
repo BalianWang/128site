@@ -498,3 +498,70 @@ func TestRechargeMoneyIndexesRefuseDirtyHistory(t *testing.T) {
 }
 
 func ptrUint(v uint) *uint { return &v }
+
+func TestEnsureGptRechargeBreakerSeedIsIdempotentAndDoesNotOverwrite(t *testing.T) {
+	db := setupPaymentProviderRenameTestDB(t)
+
+	if err := ensureGptRechargeBreakerSeed(); err != nil {
+		t.Fatalf("first seed: %v", err)
+	}
+	var first settingsstore.SettingRecord
+	if err := db.Where("key = ?", constants.SettingKeyGptRechargeSubmitBreaker).First(&first).Error; err != nil {
+		t.Fatalf("seed row missing: %v", err)
+	}
+	// 新库播种默认停售（open=true），opened_at 为部署种子标记，四类计数清零。
+	if open, _ := first.ValueJSON["open"].(bool); !open {
+		t.Fatalf("seed default must be open (stopped): %#v", first.ValueJSON)
+	}
+	if openedAt, _ := first.ValueJSON["opened_at"].(string); openedAt != breakerSeedOpenedAt {
+		t.Fatalf("seed opened_at must carry %q marker: %#v", breakerSeedOpenedAt, first.ValueJSON)
+	}
+	streak, ok := first.ValueJSON["streak"].(map[string]any)
+	if !ok || len(streak) != 4 {
+		t.Fatalf("seed streak must cover all four signals: %#v", first.ValueJSON)
+	}
+
+	// 存量库已是关闭态（open=false）的行不得被种子翻成停售。
+	closed := settingsstore.SettingRecord{
+		Key:       constants.SettingKeyGptRechargeSubmitBreaker,
+		ValueJSON: jsonmap.JSON{"open": false, "opened_at": "2026-12-01T00:00:00Z", "streak": jsonmap.JSON{"40022": 1}},
+	}
+	if err := db.Save(&closed).Error; err != nil {
+		t.Fatalf("preserve closed row: %v", err)
+	}
+	if err := ensureGptRechargeBreakerSeed(); err != nil {
+		t.Fatalf("seed over closed row: %v", err)
+	}
+	var closedAfter settingsstore.SettingRecord
+	if err := db.Where("key = ?", constants.SettingKeyGptRechargeSubmitBreaker).First(&closedAfter).Error; err != nil {
+		t.Fatalf("closed row still missing: %v", err)
+	}
+	if open, _ := closedAfter.ValueJSON["open"].(bool); open {
+		t.Fatalf("seed must not flip existing closed breaker row to open: %#v", closedAfter.ValueJSON)
+	}
+	if streak, _ := closedAfter.ValueJSON["streak"].(map[string]any); streak["40022"].(float64) != 1 {
+		t.Fatalf("seed must not reset existing closed streak: %#v", closedAfter.ValueJSON)
+	}
+
+	// 已存在的打开态行（含计数与留痕）不得被二次初始化覆盖。
+	preserved := settingsstore.SettingRecord{
+		Key:       constants.SettingKeyGptRechargeSubmitBreaker,
+		ValueJSON: jsonmap.JSON{"open": true, "streak": jsonmap.JSON{"40022": 5}},
+	}
+	if err := db.Save(&preserved).Error; err != nil {
+		t.Fatalf("preserve open row: %v", err)
+	}
+	if err := ensureGptRechargeBreakerSeed(); err != nil {
+		t.Fatalf("second seed: %v", err)
+	}
+	var after settingsstore.SettingRecord
+	if err := db.Where("key = ?", constants.SettingKeyGptRechargeSubmitBreaker).First(&after).Error; err != nil {
+		t.Fatalf("row still missing: %v", err)
+	}
+	if open, _ := after.ValueJSON["open"].(bool); !open {
+		t.Fatalf("seed must not overwrite existing open breaker row: %#v", after.ValueJSON)
+	}
+	if streak, _ := after.ValueJSON["streak"].(map[string]any); streak["40022"].(float64) != 5 {
+		t.Fatalf("seed must not reset existing streak: %#v", after.ValueJSON)
+	}
+}

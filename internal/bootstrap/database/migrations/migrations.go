@@ -9,6 +9,8 @@ import (
 	"github.com/dujiao-next/internal/constants"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	cartdomain "github.com/dujiao-next/internal/modules/cart/domain"
+	gptrechargecontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptrechargedomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	externalidentitydomain "github.com/dujiao-next/internal/modules/identity/externalidentity/domain"
 
 	categorydomain "github.com/dujiao-next/internal/modules/catalog/category/domain"
@@ -22,6 +24,7 @@ import (
 	"github.com/dujiao-next/internal/shared/money"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -1048,4 +1051,51 @@ func ensureCategoryParentMigration() error {
 		},
 	}
 	return gormdb.DB.Save(&doneMarker).Error
+}
+
+// breakerSeedOpenedAt 是新库播种熔断行的 opened_at 留痕标记：区别于故障 Trip 点亮
+// 的熔断（opened_at 为 RFC3339 时间戳），便于运维在只读视图判断「默认停售」来源。
+const breakerSeedOpenedAt = "deploy_seed"
+
+// ensureGptRechargeBreakerSeed 一次性种下熔断默认停售行。新库 / 新部署在任何人工核实
+// 之前不得自动可售，故种子为 open=true；运行时 Open 只读、缺行不补默认态。
+// ON CONFLICT DO NOTHING 保证已存在的行（含存量库 open=false、已点亮熔断与恢复留痕）
+// 不被重复初始化覆盖。
+func ensureGptRechargeBreakerSeed() error {
+	if gormdb.DB == nil {
+		return errors.New("database is not initialized")
+	}
+	seed := settingsstore.SettingRecord{
+		Key: constants.SettingKeyGptRechargeSubmitBreaker,
+		ValueJSON: jsonmap.JSON{
+			"open":      true,
+			"opened_at": breakerSeedOpenedAt,
+			"streak": jsonmap.JSON{
+				gptrechargecontract.Signal40022:         0,
+				gptrechargecontract.Signal40012:         0,
+				gptrechargecontract.SignalUpstream5xx:   0,
+				gptrechargecontract.SignalThrottle42902: 0,
+			},
+		},
+	}
+	return gormdb.DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&seed).Error
+}
+
+// ensureRechargeSessionMaskedColumns 为 gpt_recharge_sessions 补齐不可逆展示列
+// email_masked / account_masked。AutoMigrate 已按模型补列，这里经 GORM Migrator 做幂等兜底：
+// 只走跨库抽象、不含数据库方言 SQL，SQLite 与 PostgreSQL 均可执行。
+func ensureRechargeSessionMaskedColumns(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	model := &gptrechargedomain.Session{}
+	for _, col := range []string{"email_masked", "account_masked"} {
+		if db.Migrator().HasColumn(model, col) {
+			continue
+		}
+		if err := db.Migrator().AddColumn(model, col); err != nil {
+			return err
+		}
+	}
+	return nil
 }

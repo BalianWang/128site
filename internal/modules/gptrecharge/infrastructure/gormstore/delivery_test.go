@@ -521,3 +521,145 @@ func TestSettlementSkipsQuarantinedCard(t *testing.T) {
 		t.Fatal("quarantine marker must be preserved")
 	}
 }
+
+// TestSettleRequiresAllSixConditions 钉住成功核销六条件：基线全满足才落账；逐条破坏
+// 任一条件都必须不核销、不落交付、卡保持预占。⑤ 预留卡与交付卡一致由应用层
+// poll.Settle 的卡密钥比对兜底（见 application/poll_test.go 的 card_key_mismatch 用例）。
+func TestSettleRequiresAllSixConditions(t *testing.T) {
+	now := time.Now().UTC()
+	baseline := gptcontract.Result{UpstreamUUID: "UP-A", Status: "success", PaymentConfirmed: true, CardKey: "PLUS-1"}
+
+	t.Run("baseline_all_conditions_met", func(t *testing.T) {
+		db := setupDeliveryDB(t)
+		fx := seedDeliveryScenario(t, db, "UP-A", gptdomain.StatusProcessing, "")
+		store := gptgormstore.New(db, "")
+
+		ok, err := store.Settle(fx.task.ID, fx.task.Version, fx.task.AttemptNo, baseline, now)
+		if err != nil || !ok {
+			t.Fatalf("settle must succeed: ok=%v err=%v", ok, err)
+		}
+		if got := reloadTask(t, db, fx.task.ID); got.Status != gptdomain.StatusSucceeded {
+			t.Fatalf("task status = %q, want succeeded", got.Status)
+		}
+		if countFulfillments(t, db, fx.childID) != 1 {
+			t.Fatal("baseline must write exactly one fulfillment")
+		}
+		if card := reloadCard(t, db, fx.card.ID); card.Status != cardsecretdomain.StatusUsed {
+			t.Fatalf("card status = %q, want used", card.Status)
+		}
+	})
+
+	mustNotSettle := func(name string, taskFrozen string, existingFulfillment bool, mutate func(t *testing.T, db *gorm.DB, fx deliveryFixture), result gptcontract.Result) {
+		t.Run(name, func(t *testing.T) {
+			db := setupDeliveryDB(t)
+			fx := seedDeliveryScenario(t, db, "UP-A", gptdomain.StatusProcessing, taskFrozen)
+			if mutate != nil {
+				mutate(t, db, fx)
+			}
+			store := gptgormstore.New(db, "")
+
+			ok, err := store.Settle(fx.task.ID, fx.task.Version, fx.task.AttemptNo, result, now)
+			if err != nil {
+				t.Fatalf("broken condition must not error: %v", err)
+			}
+			if ok {
+				t.Fatal("condition broken must not settle")
+			}
+			var wantFulfillments int64
+			if existingFulfillment {
+				wantFulfillments = 1
+			}
+			if countFulfillments(t, db, fx.childID) != wantFulfillments {
+				t.Fatalf("fulfillment count = %d, want %d", countFulfillments(t, db, fx.childID), wantFulfillments)
+			}
+			if card := reloadCard(t, db, fx.card.ID); card.Status != cardsecretdomain.StatusReserved {
+				t.Fatalf("card status = %q, want reserved", card.Status)
+			}
+			if got := reloadTask(t, db, fx.task.ID); got.Status != gptdomain.StatusProcessing {
+				t.Fatalf("task status = %q, want processing", got.Status)
+			}
+		})
+	}
+
+	// ① 收款未归属（异常款 / 迟到款不算实收）。
+	mustNotSettle("receipt_not_attributed", "", false, func(t *testing.T, db *gorm.DB, fx deliveryFixture) {
+		if err := db.Model(&gptdomain.Receipt{}).Where("fulfillment_order_id = ?", fx.parentID).
+			Updates(map[string]any{"disposition": gptdomain.ReceiptDispositionException}).Error; err != nil {
+			t.Fatalf("mutate receipt: %v", err)
+		}
+	}, baseline)
+
+	// ② 上游订单归属与本次尝试不一致。
+	mustNotSettle("upstream_uuid_mismatch", "", false, nil,
+		gptcontract.Result{UpstreamUUID: "UP-B", Status: "success", PaymentConfirmed: true})
+
+	// ③ 上游状态不是 success。
+	mustNotSettle("status_not_success", "", false, nil,
+		gptcontract.Result{UpstreamUUID: "UP-A", Status: "failed", PaymentConfirmed: true})
+
+	// ④ 上游支付未确认。
+	mustNotSettle("payment_not_confirmed", "", false, nil,
+		gptcontract.Result{UpstreamUUID: "UP-A", Status: "success", PaymentConfirmed: false})
+
+	// ⑥a 父单已退款。
+	mustNotSettle("parent_refunded", "", false, func(t *testing.T, db *gorm.DB, fx deliveryFixture) {
+		if err := db.Model(&orderdomain.Order{}).Where("id = ?", fx.parentID).
+			Updates(map[string]any{"status": constants.OrderStatusRefunded}).Error; err != nil {
+			t.Fatalf("mutate parent: %v", err)
+		}
+	}, baseline)
+
+	// ⑥b 任务已冻结。
+	mustNotSettle("task_frozen", "result_conflict", false, nil, baseline)
+
+	// ⑥c 已存在重复交付记录。
+	mustNotSettle("duplicate_fulfillment", "", true, func(t *testing.T, db *gorm.DB, fx deliveryFixture) {
+		existing := fulfillmentdomain.Fulfillment{
+			OrderID:     fx.childID,
+			Type:        constants.FulfillmentTypeGPTRecharge,
+			Status:      constants.FulfillmentStatusDelivered,
+			Payload:     "prior delivery",
+			DeliveredAt: &now,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		if err := db.Create(&existing).Error; err != nil {
+			t.Fatalf("seed existing fulfillment: %v", err)
+		}
+	}, baseline)
+
+	// ⑤ 预留卡与本子单不一致：子单上挂了两张可发预留卡，身份不唯一，不得核销。
+	mustNotSettle("reserved_card_not_unique", "", false, func(t *testing.T, db *gorm.DB, fx deliveryFixture) {
+		second := cardsecretdomain.Secret{
+			ProductID:   9001,
+			SKUID:       fx.skuID,
+			Secret:      "sealed-ciphertext-2",
+			Status:      cardsecretdomain.StatusReserved,
+			OrderID:     &fx.childID,
+			Purpose:     cardsecretdomain.PurposeRecharge,
+			Fingerprint: ptr("FP-2"),
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		if err := db.Create(&second).Error; err != nil {
+			t.Fatalf("seed second reserved card: %v", err)
+		}
+	}, baseline)
+
+	// ⑤ 预留卡绑在别的子单上（SKU 一致但身份不符），不得核销。
+	mustNotSettle("reserved_card_bound_other_order", "", false, func(t *testing.T, db *gorm.DB, fx deliveryFixture) {
+		if err := db.Model(&cardsecretdomain.Secret{}).Where("id = ?", fx.card.ID).
+			Update("order_id", fx.parentID).Error; err != nil {
+			t.Fatalf("rebind reserved card to parent: %v", err)
+		}
+	}, baseline)
+
+	// ⑥d 收款行存在在途退款认领（refund_pending），退款互斥，不得核销。
+	mustNotSettle("receipt_inflight_refund", "", false, func(t *testing.T, db *gorm.DB, fx deliveryFixture) {
+		requestNo := "RFD-1"
+		if err := db.Model(&gptdomain.Receipt{}).Where("fulfillment_order_id = ?", fx.parentID).
+			Update("refund_request_no", requestNo).Error; err != nil {
+			t.Fatalf("mark receipt inflight refund: %v", err)
+		}
+	}, baseline)
+}

@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"strings"
 	"time"
 
+	"github.com/dujiao-next/internal/logger"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 )
@@ -22,6 +24,11 @@ var (
 	// ErrSaleAuthorizationUnavailable 上游未提供受托授权契约，开售即"收款后无法充值"，
 	// 因此即使队列、限流与心跳全绿也必须拒绝新收款（缺陷 02）。
 	ErrSaleAuthorizationUnavailable = errors.New("recharge sale blocked: authorization contract unavailable")
+	// ErrSaleBreakerOpen 熔断已被连续失败次数点亮：拒绝新收款，待受权人工恢复。
+	ErrSaleBreakerOpen = errors.New("recharge breaker open")
+	// ErrSaleBreakerUnavailable 熔断状态读取 / 解析失败：fail-closed 拒绝新收款，
+	// 不得把损坏态当作未熔断放行。
+	ErrSaleBreakerUnavailable = errors.New("recharge breaker unavailable")
 )
 
 // 补偿扫描与查询退避参数。
@@ -38,6 +45,11 @@ const (
 	stallTimeout = 30 * time.Minute
 	// heartbeatMaxAge 心跳最大允许年龄；超过即判定 Worker 失活。
 	heartbeatMaxAge = 3 * time.Minute
+	// sessionSweepPageSize 过期会话回收每页条数。
+	sessionSweepPageSize = 100
+	// overdueAwaitingAuthAfter 已付款待补交任务的待跟进窗口：按父单不可变 paid_at 计算，
+	// 满 3 小时仅生成待办与告警，不改任务状态、不冻结、不释放、不退款。
+	overdueAwaitingAuthAfter = 3 * time.Hour
 )
 
 // ReconcileSubmitter 建单编排窄端口；实现为 SubmitService。
@@ -86,7 +98,9 @@ type ReconcileOptions struct {
 	SaleDisabled bool
 	// AuthCapability 上游受托授权契约能力；nil 或未就绪一律停售（fail-closed）。
 	AuthCapability gptcontract.AuthCapability
-	Now            func() time.Time
+	// Breaker 熔断判定闸门；nil 表示未装配（装配处必须显式传入）。
+	Breaker gptcontract.BreakerGate
+	Now     func() time.Time
 }
 
 // ReconcileService 周期补偿编排：过期租约回收、卡死转人工、到期任务入队与合并查询。
@@ -103,6 +117,7 @@ type ReconcileService struct {
 	expired     ExpiredOrderCanceller
 	saleOff     bool
 	authCap     gptcontract.AuthCapability
+	breaker     gptcontract.BreakerGate
 	now         func() time.Time
 	rng         *rand.Rand
 }
@@ -127,6 +142,7 @@ func NewReconcileService(opts ReconcileOptions) *ReconcileService {
 		expired:     opts.ExpiredOrders,
 		saleOff:     opts.SaleDisabled,
 		authCap:     opts.AuthCapability,
+		breaker:     opts.Breaker,
 		now:         now,
 		rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
@@ -166,6 +182,16 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 				}
 				if err := s.expired.CancelExpiredOrder(ctx, item.ParentOrderID); err != nil {
 					s.alert("expired_order_cancel_failed", nil, err)
+					continue
+				}
+				// 关单成功后尽力而为擦除绑定会话：密文清理是尽力而为的善后，失败只告警，
+				// 不回滚关单结果、也不中断本页扫描。会话按父单 ID 绑定，按任务父单 ID 定位。
+				// 这是兜底钩子：正常情况下 order 侧 CancelExpiredOrder 已擦，此处二次擦除
+				// 幂等 no-op（终态 miss 不告警、不重复记事件），保留以防 order 侧未走到。
+				if task, err := s.store.GetTaskByID(item.TaskID); err != nil {
+					s.alert("session_erase_failed", nil, err)
+				} else if task != nil && task.ParentOrderID != nil {
+					s.eraseBoundSession(*task.ParentOrderID, gptdomain.EraseReasonOrderCancelled)
 				}
 			}
 			if len(page) < reconcilePageSize {
@@ -174,7 +200,9 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 		}
 	}
 
-	// 过期租约：submitting 按未知请求处置，不恢复 queued、不重放建单。
+	// 过期租约：submitting 按未知请求冻结转人工，不恢复 queued、不重放建单、不退款、不回池；
+	// 凭据本体由 ResolveUnknown 按 manual_review 擦除。只扫租约（next_action_at）过期的
+	// submitting，不用只覆盖 processing/verification 的 ListStuckInFlight 判断建单租约。
 	afterID := uint(0)
 	for {
 		page, err := s.store.ListExpiredSubmitting(now, afterID, reconcilePageSize)
@@ -277,12 +305,119 @@ func (s *ReconcileService) Reconcile(ctx context.Context, now time.Time) error {
 		afterID = page[len(page)-1].ID
 	}
 
+	// 过期会话回收：TTL 到期只清零密文并置 expired，不推进履约任务、不退款、不放卡。
+	if err := s.sweepExpiredSessions(ctx, now); err != nil {
+		return err
+	}
+
+	// 已付款待补交满 3 小时：只生成待办 / 告警，不改状态、不冻结、不释放、不退款。
+	s.reportOverdueAwaitingAuth(ctx, now)
+
 	// 心跳口径：整轮扫描失败（任一类列表查询返回错误）已在前面直接 return，不写心跳；
 	// 单项任务失败仅告警、不中断整轮，整轮走完后仍刷新心跳。写心跳失败不回滚已完成的补偿。
 	if err := s.coordinator.MarkAlive(ctx); err != nil {
 		s.alert("heartbeat_write_failed", nil, err)
 	}
 	return nil
+}
+
+// eraseBoundSession 按绑定订单 ID 尽力而为擦除会话密文（超时/取消/退款等业务结局的
+// 善后钩子）。擦除只清密文与置 erased，不推进履约任务；失败只记 session_erase_failed
+// 告警，绝不回滚或阻断调用方的业务动作。已终态（erased/expired 终态）幂等跳过。
+// 日志事件只带 session_id/order_id/reason，不带 ref、token 或邮箱。
+func (s *ReconcileService) eraseBoundSession(orderID uint, reason string) {
+	if orderID == 0 {
+		return
+	}
+	session, err := s.store.GetSessionByOrderID(orderID)
+	if err != nil {
+		s.alert("session_erase_failed", nil, err)
+		return
+	}
+	if session == nil {
+		return
+	}
+	ok, err := s.store.EraseSessionByOrderID(orderID, reason, s.now())
+	if err != nil {
+		s.alert("session_erase_failed", nil, err)
+		return
+	}
+	if !ok {
+		// CAS 未命中：并发已擦除 / 状态终态，交给那一轮，不算失败。
+		return
+	}
+	logger.Infow("gpt_recharge_session_erased",
+		"session_id", session.ID,
+		"order_id", orderID,
+		"reason", reason)
+}
+
+// sweepExpiredSessions 回收 TTL 到期的会话：只清零密文并置 expired，不推进履约任务
+// 状态、不退款、不放卡。单条失败只累计告警、扫描继续；游标按主键升序分页，不重不漏。
+func (s *ReconcileService) sweepExpiredSessions(ctx context.Context, now time.Time) error {
+	afterID := uint(0)
+	for {
+		page, err := s.store.ListExpiredSessions(now, afterID, sessionSweepPageSize)
+		if err != nil {
+			return err
+		}
+		for _, session := range page {
+			afterID = session.ID
+			ok, err := s.store.ExpireSession(session.ID, now)
+			if err != nil {
+				s.alert("session_erase_failed", nil, err)
+				continue
+			}
+			if !ok {
+				// CAS 未命中：并发已擦除 / 状态变化，交给那一轮，不算失败。
+				continue
+			}
+			logger.Infow("gpt_recharge_session_expired",
+				"session_id", session.ID,
+				"tenant_id", session.TenantID,
+				"reason", gptdomain.EraseReasonExpired)
+		}
+		if len(page) < sessionSweepPageSize {
+			break
+		}
+	}
+	return nil
+}
+
+// reportOverdueAwaitingAuth 扫描已付款满 3 小时仍 awaiting_auth 的任务，逐条写待办日志与
+// 告警。窗口只按父单不可变 paid_at 计算；本方法不做任何状态迁移、冻结、密文擦除或退款，
+// 后续跟进由客服按证据裁决。单条失败不中断整轮扫描；游标按任务主键升序分页，不重不漏。
+func (s *ReconcileService) reportOverdueAwaitingAuth(ctx context.Context, now time.Time) {
+	paidBefore := now.Add(-overdueAwaitingAuthAfter)
+	afterID := uint(0)
+	for {
+		page, err := s.store.ListAwaitingAuthPaidBefore(paidBefore, afterID, reconcilePageSize)
+		if err != nil {
+			s.alert("awaiting_auth_overdue_scan_failed", nil, err)
+			return
+		}
+		for _, item := range page {
+			afterID = item.TaskID
+			paidAt := item.PaidAt.UTC()
+			overdueHours := now.Sub(paidAt).Hours()
+			// 日志 / 告警只带受控字段：task_id / order_id / paid_at / overdue_hours，
+			// 不带凭据、邮箱或上游自由文本。
+			logger.Warnw("gpt_recharge_awaiting_auth_overdue",
+				"task_id", item.TaskID,
+				"order_id", item.ParentOrderID,
+				"paid_at", paidAt,
+				"overdue_hours", math.Round(overdueHours*10)/10,
+			)
+			if s.alerts != nil {
+				detail := fmt.Sprintf("order_id=%d paid_at=%s overdue_hours=%.1f",
+					item.ParentOrderID, paidAt.Format(time.RFC3339), overdueHours)
+				s.alerts.AlertRecharge("awaiting_auth_overdue", item.TaskID, item.AttemptNo, detail)
+			}
+		}
+		if len(page) < reconcilePageSize {
+			break
+		}
+	}
 }
 
 // ReadyForSale 判断是否允许新收款：队列启用、共享限流可达、共享心跳新鲜可读。
@@ -322,6 +457,18 @@ func (s *ReconcileService) ReadyForSale(ctx context.Context) error {
 	}
 	if s.now().UTC().Sub(last) > heartbeatMaxAge {
 		return ErrSaleStale
+	}
+	// 熔断判定插在既有全部运行条件之后：既有判定一条不放宽。熔断开 / 状态不可用
+	// 都拒绝新售；回调验款、在途查询、对账与售后不走本闸。
+	if s.breaker != nil {
+		switch err := s.breaker.Open(ctx); {
+		case errors.Is(err, ErrSaleBreakerOpen):
+			return ErrSaleBreakerOpen
+		case errors.Is(err, ErrSaleBreakerUnavailable):
+			return ErrSaleBreakerUnavailable
+		case err != nil:
+			return ErrSaleNotReady
+		}
 	}
 	return nil
 }
@@ -432,11 +579,14 @@ func (s *ReconcileService) queryChunk(ctx context.Context, chunk []*gptdomain.Ta
 
 // markStuck 把超过 30 分钟无进展的在途任务转人工；状态机不允许的迁移由仓储 CAS 兜底。
 func (s *ReconcileService) markStuck(task *gptdomain.Task, now time.Time) {
+	reason := "stalled:" + string(task.Status)
 	ok, err := s.store.MarkReviewAfterQuery(task.ID, task.Version, task.AttemptNo,
-		"stalled:"+string(task.Status), gptcontract.EvidenceLocalRecord, now)
+		reason, gptcontract.EvidenceLocalRecord, now)
 	if err != nil || !ok {
 		s.alert("stuck_review_failed", task, err)
+		return
 	}
+	logManualReviewEntered(task.ID, task.AttemptNo, reason)
 }
 
 // scheduleNext 按退避策略推进下次动作时间；尊重上游 Retry-After。

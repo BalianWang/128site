@@ -255,6 +255,37 @@ func (s *OrderService) cancelRechargeOrderInTx(tx ordercontract.Transaction, par
 	return nil
 }
 
+// eraseBoundRechargeSession 关单后尽力而为擦除绑定会话（买家取消 / 超时关闭善后）。
+// 会话 1:1 绑定到父单（买家可见订单），直接按父单 ID 擦除；擦除是密文清理，失败只记
+// session_erase_failed 日志，绝不回滚或阻断已提交的关单结果。
+func (s *OrderService) eraseBoundRechargeSession(parentID uint, reason string) {
+	if s.rechargeSessionEraser == nil || parentID == 0 {
+		return
+	}
+	session, err := s.rechargeSessionEraser.GetSessionByOrderID(parentID)
+	if err != nil {
+		logger.Warnw("session_erase_failed",
+			"order_id", parentID, "reason", reason, "error", err)
+		return
+	}
+	if session == nil {
+		return
+	}
+	ok, err := s.rechargeSessionEraser.EraseSessionByOrderID(parentID, reason, time.Now())
+	if err != nil {
+		logger.Warnw("session_erase_failed",
+			"order_id", parentID, "reason", reason, "error", err)
+		return
+	}
+	if !ok {
+		return
+	}
+	logger.Infow("gpt_recharge_session_erased",
+		"session_id", session.ID,
+		"order_id", parentID,
+		"reason", reason)
+}
+
 // CancelOrder 用户取消订单
 func (s *OrderService) CancelOrder(orderID uint, userID uint) (*orderdomain.Order, error) {
 	order, err := s.orderStore.GetByIDAndUser(orderID, userID)
@@ -273,6 +304,9 @@ func (s *OrderService) CancelOrder(orderID uint, userID uint) (*orderdomain.Orde
 			return nil, err
 		}
 		return nil, ErrOrderUpdateFailed
+	}
+	if order.BizType == constants.FulfillmentTypeGPTRecharge {
+		s.eraseBoundRechargeSession(order.ID, gptdomain.EraseReasonBuyerDestroyed)
 	}
 	if s.affiliateSvc != nil {
 		if err := s.affiliateSvc.HandleOrderCanceled(order.ID, "order_canceled_by_user"); err != nil {
@@ -601,6 +635,9 @@ func (s *OrderService) CancelExpiredOrder(ctx context.Context, orderID uint) (*o
 	}
 	if err := s.cancelOrderWithChildren(order, true); err != nil {
 		return nil, err
+	}
+	if order.BizType == constants.FulfillmentTypeGPTRecharge {
+		s.eraseBoundRechargeSession(order.ID, gptdomain.EraseReasonOrderCancelled)
 	}
 	if s.affiliateSvc != nil {
 		if err := s.affiliateSvc.HandleOrderCanceled(order.ID, "order_expired_canceled"); err != nil {

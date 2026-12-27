@@ -21,6 +21,7 @@ import (
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
+	gptcredential "github.com/dujiao-next/internal/modules/gptrecharge/application/credential"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
 	gptmerchant "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/merchant"
@@ -101,6 +102,9 @@ func Assemble(c *container.Container) error {
 	}
 	alerts := &alertSink{store: store, orders: c.OrderStore}
 
+	// 熔断：状态持久在 settings 原子行，缺行首次初始化；统计 / 告警复用同一告警出口。
+	breaker := gptapplication.NewBreaker(c.SettingService, alerts, nil)
+
 	access := gptapplication.NewService(gptapplication.Options{
 		Store:          store,
 		Reader:         reader,
@@ -109,19 +113,15 @@ func Assemble(c *container.Container) error {
 		RecoverySecret: cfg.RecoveryCodeSecret,
 	})
 
-	// 确认即投建单、受理即投查询：两条即时通道复用同一个协调器，省掉一次分钟级空档，
-	// 短授权窗口才赶得上（缺陷 38）。
-	authorize := gptapplication.NewAuthorizeService(gptapplication.AuthorizeOptions{
-		Store:        store,
-		Merchant:     merchantClient,
-		Reader:       reader,
-		Queue:        coordinator,
-		Alerts:       alerts,
-		AESSecret:    cfg.AESSecret,
-		IndexSecret:  cfg.ContactIndexSecret,
-		ChallengeTTL: time.Duration(cfg.ChallengeTTLMinutes) * time.Minute,
+	// 买家会话凭据服务：提交 / 销毁 / 补交绑定；密文与带密钥摘要口径与任务仓储同源。
+	sessionSvc := gptcredential.NewService(gptcredential.Options{
+		Store:     store,
+		Queue:     coordinator,
+		AESSecret: cfg.AESSecret,
 	})
 
+	// 确认即投建单、受理即投查询：两条即时通道复用同一个协调器，省掉一次分钟级空档，
+	// 短授权窗口才赶得上（缺陷 38）。
 	submit := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
 		Store:       store,
 		Merchant:    merchantClient,
@@ -130,6 +130,8 @@ func Assemble(c *container.Container) error {
 		Cards:       cards,
 		Alerts:      alerts,
 		Reader:      reader,
+		Sessions:    sessionSvc,
+		Breaker:     breaker,
 		AESSecret:   cfg.AESSecret,
 		IndexSecret: cfg.ContactIndexSecret,
 	})
@@ -140,6 +142,7 @@ func Assemble(c *container.Container) error {
 		Cards:    cards,
 		Gate:     coordinator,
 		Alerts:   alerts,
+		Sessions: sessionSvc,
 	})
 
 	// 孤儿收款行回收：支付已标记成功但未产生归属收款行的记录（歧义恢复、回调丢失）
@@ -164,13 +167,19 @@ func Assemble(c *container.Container) error {
 		// 上游受托授权契约未提供时 AuthorizationContractReady() 恒 false，销售闸门据此停售；
 		// 与提交开关（coordinator.SubmissionAllowed）独立，任一不满足都停新售（缺陷 02）。
 		AuthCapability: merchantClient,
+		Breaker:        breaker,
 	})
 
 	refund := orderrefund.NewRechargeRefundService(orderrefund.RechargeRefundOptions{
 		OrderStore: c.OrderStore,
 		Payments:   c.PaymentStore,
 		Settings:   c.SettingService,
+		Sessions:   store,
 	})
+	// 订单取消 / 超时关单后尽力而为擦除绑定会话；擦除失败不阻断关单结果。
+	if c.OrderService != nil {
+		c.OrderService.SetRechargeSessionEraser(store)
+	}
 
 	// 启动期非空断言：协调器 / 版本解析器 / 闸门任一缺失即拒绝装配，
 	// 禁止运行时静默 nil。心跳新鲜度由 ReadyForSale 在入口处 fail-closed 判断。
@@ -181,14 +190,22 @@ func Assemble(c *container.Container) error {
 		return errors.New("gpt recharge: orphan receipt recovery must not be nil")
 	}
 
+	// 收款服务在集成容器内先行构建，协调器与告警哨兵在此补齐：付款确认且会话可用时
+	// 归属事务提交后由它投递建单消息，会话不可用时由它落告警。
+	if c.GptRechargeService != nil {
+		c.GptRechargeService.AttachRechargeQueue(coordinator)
+		c.GptRechargeService.AttachRechargeAlerts(alerts)
+	}
+
 	c.GptRechargeStore = store
 	c.GptRechargeCoordinator = coordinator
 	c.GptRechargeAccess = access
-	c.GptRechargeAuthorize = authorize
+	c.GptRechargeSession = sessionSvc
 	c.GptRechargeSubmit = submit
 	c.GptRechargePoll = poll
 	c.GptRechargeReconcile = reconcile
 	c.GptRechargeRefund = refund
+	c.GptRechargeBreaker = breaker
 
 	return nil
 }
@@ -275,6 +292,7 @@ func rechargeVerifier(c *container.Container) paymentcontract.EpayRechargeVerifi
 type Handlers struct {
 	Storefront *gpthttp.StorefrontHandler
 	Access     *gpthttp.Handler
+	Sessions   *gpthttp.SessionHandler
 	Admin      *gpthttp.AdminHandler
 	// Inventory 是内部卡库存只读汇总入口；卡密仓储与商品读端口齐备时才装配，
 	// 未装配时路由层不注册（后台建品/导入之外仍能看到四档可发量）。
@@ -287,6 +305,7 @@ type Handlers struct {
 func New(c *container.Container) Handlers {
 	var storefront *gpthttp.StorefrontHandler
 	var accessHandler *gpthttp.Handler
+	var sessionHandler *gpthttp.SessionHandler
 	var admin *gpthttp.AdminHandler
 	if c.GptRechargeStore != nil && c.GptRechargeService != nil {
 		resolver := &orderNoResolver{}
@@ -294,6 +313,7 @@ func New(c *container.Container) Handlers {
 			resolver.store = concrete
 		}
 		accessHandler = gpthttp.NewHandler(c.GptRechargeAccess, resolver, nil)
+		sessionHandler = gpthttp.NewSessionHandler(c.GptRechargeSession, resolver)
 		plans := &rechargePlanCatalog{
 			skus:      c.ProductSKURepo,
 			products:  c.ProductRepo,
@@ -308,8 +328,6 @@ func New(c *container.Container) Handlers {
 			accessHandler,
 			c.OrderService,
 			c.GptRechargeService,
-			c.GptRechargeAuthorize,
-			c.GptRechargeSubmit,
 			c.GptRechargeReconcile,
 			plans,
 			resolver,
@@ -323,10 +341,13 @@ func New(c *container.Container) Handlers {
 			c.GptRechargeRefund,
 			c.GptRechargePoll,
 			c.GptRechargePoll,
+			c.GptRechargePoll,
+			c.GptRechargeSession,
+			c.GptRechargeBreaker,
 		)
 	}
 	inventory := newRechargeInventory(c.ProductRepo, c.ProductSKURepo, c.CardSecretRepo)
-	return Handlers{Storefront: storefront, Access: accessHandler, Admin: admin,
+	return Handlers{Storefront: storefront, Access: accessHandler, Sessions: sessionHandler, Admin: admin,
 		Inventory: gpthttp.NewInventoryHandler(inventory)}
 }
 
@@ -522,13 +543,16 @@ func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, erro
 			price.GreaterThan(decimal.Zero) &&
 			available[sku.ID] > 0 &&
 			r.collectableOK(price)
+		if !saleable {
+			continue
+		}
 		items = append(items, gpthttp.PlanItem{
 			SKUID:    sku.ID,
 			SKUCode:  code,
 			Name:     code,
 			Price:    sku.PriceAmount.String(),
 			Currency: currency,
-			Saleable: saleable,
+			Saleable: true,
 		})
 	}
 	return items, nil
@@ -565,6 +589,8 @@ type rechargeCards struct {
 		ListReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error)
 		// 可外发预留卡（排除隔离卡）：隔离卡一律不得分配（缺陷 08）。
 		ListReleasableReservedByChildOrderID(childID uint) ([]cardsecretdomain.Secret, error)
+		// QuarantineReserved 把本子单预留卡标记为风险隔离。
+		QuarantineReserved(cardID, childID uint, now time.Time) error
 	}
 	policy *cardsecretrecharge.Policy
 	orders rechargeChildOrderReader
@@ -636,20 +662,28 @@ func (r *rechargeCards) ReservedRechargeCard(childID uint) (gptcontract.Reserved
 	if order == nil || len(order.Items) != 1 || order.Items[0].SKUID != card.SKUID {
 		return gptcontract.ReservedCard{}, ErrCardPlanMismatch
 	}
-	// 卡体前缀必须与订单不可变套餐编码一致：快照里的 sku_code → 保留前缀是固定映射，
+	// 套餐归属：预留卡前缀必须与订单不可变快照的套餐编码同属一个套餐（契约层单点映射）：
 	// 对不上说明预留卡不属于本单套餐（跨套餐发卡等于错发，缺陷 N04 外发前这道闸）。
-	// 该前缀同时给出本单套餐编码，供受理时核对上游回执的 plan_type。
-	skuCode := skuCodeOfItems(order.Items)
-	prefix, ok := cardsecretrecharge.PrefixForCode(skuCode)
-	if !ok || !strings.HasPrefix(plain, prefix) {
+	// 命中后返回的套餐码供受理时核对上游回执的 plan_type。
+	planCode, ok := gptcontract.MatchSKUPlan(skuCodeOfItems(order.Items), plain)
+	if !ok {
 		return gptcontract.ReservedCard{}, ErrCardPlanMismatch
 	}
 	return gptcontract.ReservedCard{
 		CardID:   card.ID,
 		SKUID:    card.SKUID,
 		CardKey:  plain,
-		PlanCode: strings.ToLower(strings.TrimSuffix(prefix, "-")),
+		PlanCode: planCode,
 	}, nil
+}
+
+// IsolateReservedCard 把本子单预留卡标记为风险隔离：不回池、不核销、不可分配。
+// 仅隔离既有预留关系，不释放占用；端口缺失或卡已不持有本子单时返回错误，由调用方告警。
+func (r *rechargeCards) IsolateReservedCard(childID, cardID uint) error {
+	if r == nil || r.secrets == nil {
+		return ErrCardSourceUnavailable
+	}
+	return r.secrets.QuarantineReserved(cardID, childID, time.Now().UTC())
 }
 
 // alertSink 缺通知出口时的兜底告警：只保留本地日志证据，不产生外部副作用。

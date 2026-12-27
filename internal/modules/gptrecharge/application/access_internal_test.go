@@ -10,30 +10,33 @@ import (
 func TestAllowedActionsByStatus(t *testing.T) {
 	cases := []struct {
 		status  gptdomain.Status
-		frozen  bool
+		reason  string
 		payment string
 		want    []string
 	}{
 		// 待付款单也允许保存找回码（付款前可存码、付款后才可换绑浏览器）。
-		{gptdomain.StatusPendingPayment, false, "unpaid", []string{"pay", "issue_recovery_code", "recheck"}},
+		{gptdomain.StatusPendingPayment, "", "unpaid", []string{"pay", "issue_recovery_code", "recheck"}},
 		// 已付款但任务未推进：不得再给"去支付"，按钮与真实能力一致。
-		{gptdomain.StatusPendingPayment, false, "paid", []string{"issue_recovery_code", "recheck"}},
-		{gptdomain.StatusAwaitingAuth, false, "", []string{"issue_recovery_code", "preview_grant", "confirm_grant", "change_account", "recheck"}},
-		{gptdomain.StatusQueued, false, "", []string{"recheck"}},
-		{gptdomain.StatusSubmitting, false, "", []string{"recheck"}},
-		{gptdomain.StatusProcessing, false, "", []string{"recheck"}},
-		{gptdomain.StatusVerification, false, "", []string{"recheck"}},
-		{gptdomain.StatusManualReview, false, "", []string{"recheck"}},
-		{gptdomain.StatusRefundPending, false, "", []string{"recheck"}},
-		{gptdomain.StatusSucceeded, false, "", []string{}},
-		{gptdomain.StatusClosed, false, "", []string{}},
-		// 冻结单：任何状态都不提供动作。
-		{gptdomain.StatusAwaitingAuth, true, "", []string{}},
-		{gptdomain.StatusPendingPayment, true, "", []string{}},
+		{gptdomain.StatusPendingPayment, "", "paid", []string{"issue_recovery_code", "recheck"}},
+		{gptdomain.StatusAwaitingAuth, "", "", []string{"issue_recovery_code", "recheck", "attach_session", "destroy_session"}},
+		{gptdomain.StatusQueued, "", "", []string{"recheck"}},
+		{gptdomain.StatusSubmitting, "", "", []string{"recheck"}},
+		{gptdomain.StatusProcessing, "", "", []string{"recheck"}},
+		{gptdomain.StatusVerification, "", "", []string{"recheck"}},
+		{gptdomain.StatusManualReview, "", "", []string{"recheck"}},
+		{gptdomain.StatusRefundPending, "", "", []string{"recheck"}},
+		{gptdomain.StatusSucceeded, "", "", []string{}},
+		{gptdomain.StatusClosed, "", "", []string{}},
+		// 会话过期类人工复核单：仅可补交恢复。
+		{gptdomain.StatusManualReview, gptdomain.FrozenReasonSessionExpired, "", []string{"attach_session"}},
+		// 冻结单：除会话过期类外任何状态都不提供动作。
+		{gptdomain.StatusAwaitingAuth, "failure_business_rejected", "", []string{}},
+		{gptdomain.StatusManualReview, "upstream_unknown", "", []string{}},
+		{gptdomain.StatusPendingPayment, "failure_card_unusable", "", []string{}},
 	}
 	for _, tc := range cases {
-		if got := allowedActions(tc.status, tc.frozen, tc.payment); !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("allowedActions(%s, frozen=%v, payment=%q) = %v, want %v", tc.status, tc.frozen, tc.payment, got, tc.want)
+		if got := allowedActions(tc.status, tc.reason, tc.payment); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("allowedActions(%s, reason=%q, payment=%q) = %v, want %v", tc.status, tc.reason, tc.payment, got, tc.want)
 		}
 	}
 }
@@ -42,14 +45,6 @@ func TestConstructorsRejectNilCoreDependencies(t *testing.T) {
 	t.Run("NewService nil store", func(t *testing.T) {
 		defer expectPanic(t)
 		_ = NewService(Options{})
-	})
-	t.Run("NewAuthorizeService nil store", func(t *testing.T) {
-		defer expectPanic(t)
-		_ = NewAuthorizeService(AuthorizeOptions{Merchant: nil})
-	})
-	t.Run("NewAuthorizeService nil merchant", func(t *testing.T) {
-		defer expectPanic(t)
-		_ = NewAuthorizeService(AuthorizeOptions{Store: nil, Merchant: nil})
 	})
 	t.Run("NewSubmitService nil store", func(t *testing.T) {
 		defer expectPanic(t)

@@ -21,7 +21,7 @@ func setupAttemptDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open sqlite failed: %v", err)
 	}
-	if err := db.AutoMigrate(&gptdomain.Task{}, &gptdomain.Receipt{}, &gptdomain.Event{}); err != nil {
+	if err := db.AutoMigrate(&gptdomain.Task{}, &gptdomain.Receipt{}, &gptdomain.Event{}, &gptdomain.Session{}); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
 	}
 	return db
@@ -407,33 +407,6 @@ func TestTransferOnRecoveryKeepsDispatchedOrders(t *testing.T) {
 	}
 }
 
-// R02-O1 同类出口：安全换号撤销旧挑战与授权时，也必须擦除授权目标邮箱密文。
-func TestRevokeAndAdvanceAttemptClearsTargetEmailCiphertext(t *testing.T) {
-	db := setupAttemptDB(t)
-	store := gptgormstore.New(db, attemptTestSecret)
-	now := time.Now().UTC()
-	task := seedRecoveryTask(t, db, gptdomain.StatusQueued, 2, 0, "digest-current", true)
-	if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
-		Update("target_email_ciphertext", "cipher-target").Error; err != nil {
-		t.Fatal(err)
-	}
-
-	ok, err := store.RevokeAndAdvanceAttempt(task.ID, task.Version, now)
-	if err != nil || !ok {
-		t.Fatalf("revoke ok=%v err=%v", ok, err)
-	}
-	after := reloadAttemptTask(t, db, task.ID)
-	if after.Status != gptdomain.StatusAwaitingAuth {
-		t.Errorf("status=%s, want awaiting_auth", after.Status)
-	}
-	if after.TargetEmailCiphertext != "" {
-		t.Errorf("target email ciphertext survived revoke: %q", after.TargetEmailCiphertext)
-	}
-	if after.GrantRefCiphertext != "" || after.GrantExpiresAt != nil || after.TargetAccountID != nil {
-		t.Errorf("grant not revoked: %+v", after)
-	}
-}
-
 // TestReviewS02ReleaseExpiredGrantCASMatrix 缺陷 2 / N08 复审补例（S02-O1/O2/O3）：撤销领取是
 // "外发前最后一道闸门"的反向动作，它的条件与清理列必须被独立钉住——版本错位、代次错位、
 // 已冻结、已绑定上游 UUID 四种行一律 0 行且不被改写；命中时版本与提交代次前进、在途授权材料
@@ -557,4 +530,146 @@ func TestReviewS02ReleaseExpiredGrantCASMatrix(t *testing.T) {
 			t.Fatalf("bound row must be untouched: %+v", got)
 		}
 	})
+}
+
+// TestClaimSubmitAcceptsSessionBoundTask 会话链路任务不带 legacy grant 三字段（引用 / 目标 /
+// 有效期），领取 CAS 必须仍能命中（I1：会话路径 queued 任务既领得到，补偿扫描也补得发）。
+func TestClaimSubmitAcceptsSessionBoundTask(t *testing.T) {
+	now := time.Now().UTC()
+	db := setupAttemptDB(t)
+	store := gptgormstore.New(db, attemptTestSecret)
+
+	parentID := uint(3301)
+	session := gptdomain.Session{
+		TenantID:          "main.example.test",
+		RefDigest:         "digest-sess-claim",
+		BrowserDigest:     "digest-A",
+		PayloadCiphertext: "cipher-dummy",
+		EmailIndex:        "email-index-claim",
+		State:             gptdomain.SessionAttached,
+		OrderID:           &parentID,
+		ExpiresAt:         now.Add(10 * time.Minute),
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := db.Create(&session).Error; err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	task := gptdomain.Task{
+		TenantID:      "main.example.test",
+		ParentOrderID: &parentID,
+		ChildOrderID:  3302,
+		RequestKey:    "req-attempt-sess-1",
+		Status:        gptdomain.StatusQueued,
+		AttemptNo:     0,
+		Version:       0,
+		BrowserDigest: "digest-A",
+		Contact:       "buyer@example.com",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := db.Create(&task).Error; err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+
+	leaseAt := now.Add(5 * time.Minute)
+	ok, err := store.ClaimSubmit(task.ID, 0, 0, "idem-sess-1", leaseAt, now)
+	if err != nil || !ok {
+		t.Fatalf("session-bound queued task must be claimable, ok=%v err=%v", ok, err)
+	}
+	reloaded := reloadAttemptTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusSubmitting {
+		t.Fatalf("status=%s, want submitting", reloaded.Status)
+	}
+}
+
+func seedResumeTask(t *testing.T, db *gorm.DB, status gptdomain.Status, reason string, version uint64, requestKey string, childOrder uint) gptdomain.Task {
+	t.Helper()
+	now := time.Now().UTC()
+	task := gptdomain.Task{
+		TenantID:      "main.example.test",
+		ParentOrderID: ptr(uint(3401)),
+		ChildOrderID:  childOrder,
+		RequestKey:    requestKey,
+		Status:        status,
+		FrozenReason:  reason,
+		Version:       version,
+		BrowserDigest: "digest-A",
+		Contact:       "buyer@example.com",
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if err := db.Create(&task).Error; err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+	return task
+}
+
+func TestResumeExpiredReviewClearsFrozenReasonAndAdvancesVersion(t *testing.T) {
+	now := time.Now().UTC()
+	db := setupAttemptDB(t)
+	store := gptgormstore.New(db, attemptTestSecret)
+
+	task := seedResumeTask(t, db, gptdomain.StatusManualReview, gptdomain.FrozenReasonSessionExpired, 2, "req-resume-1", 3402)
+
+	ok, err := store.ResumeExpiredReview(task.ID, 2, now)
+	if err != nil || !ok {
+		t.Fatalf("resume: ok=%v err=%v", ok, err)
+	}
+	reloaded := reloadAttemptTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusAwaitingAuth {
+		t.Fatalf("status=%s, want awaiting_auth", reloaded.Status)
+	}
+	if reloaded.FrozenReason != "" {
+		t.Fatalf("frozen_reason=%q, want cleared", reloaded.FrozenReason)
+	}
+	if reloaded.Version != 3 {
+		t.Fatalf("version=%d, want 3", reloaded.Version)
+	}
+	var events int64
+	db.Model(&gptdomain.Event{}).Where("task_id = ?", task.ID).Count(&events)
+	if events != 1 {
+		t.Fatalf("events=%d, want 1", events)
+	}
+}
+
+func TestResumeExpiredReviewRejectsMismatch(t *testing.T) {
+	now := time.Now().UTC()
+	db := setupAttemptDB(t)
+	store := gptgormstore.New(db, attemptTestSecret)
+
+	cases := []struct {
+		name   string
+		status gptdomain.Status
+		reason string
+		seedV  uint64
+	}{
+		{"other frozen reason", gptdomain.StatusManualReview, "upstream_unknown", 0},
+		{"stale version", gptdomain.StatusManualReview, gptdomain.FrozenReasonSessionExpired, 1},
+		{"wrong status", gptdomain.StatusAwaitingAuth, gptdomain.FrozenReasonSessionExpired, 0},
+	}
+	for i, tc := range cases {
+		task := seedResumeTask(t, db, tc.status, tc.reason, tc.seedV, "req-resume-"+tc.name, 3410+uint(i))
+		ok, err := store.ResumeExpiredReview(task.ID, 0, now)
+		if err != nil {
+			t.Errorf("%s: err=%v", tc.name, err)
+			continue
+		}
+		if ok {
+			t.Errorf("%s: should miss CAS", tc.name)
+		}
+		reloaded := reloadAttemptTask(t, db, task.ID)
+		if reloaded.Status != tc.status || reloaded.FrozenReason != tc.reason {
+			t.Errorf("%s: task changed: status=%s reason=%q", tc.name, reloaded.Status, reloaded.FrozenReason)
+		}
+		if reloaded.Version != tc.seedV {
+			t.Errorf("%s: version advanced: version=%d, want %d", tc.name, reloaded.Version, tc.seedV)
+		}
+		var events int64
+		db.Model(&gptdomain.Event{}).Where("task_id = ?", task.ID).Count(&events)
+		if events != 0 {
+			t.Errorf("%s: mismatch must not write event: events=%d", tc.name, events)
+		}
+	}
 }

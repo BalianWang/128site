@@ -1,6 +1,7 @@
 package settingsapp
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -160,5 +161,63 @@ func TestRegistryKeysAreSortedAndDetached(t *testing.T) {
 	keys[0] = "mutated"
 	if got := registry.Keys(); !reflect.DeepEqual(got, []string{"alpha", "zeta"}) {
 		t.Fatalf("registry keys leaked mutable state: %#v", got)
+	}
+}
+
+// TestServiceMutateDelegatesAtomicUpdate 锁定 Mutate 委托口径：fn 在仓储锁内读改写，
+// 拿到 found 区分"行不存在"与"值为 null"；fn 返回错误时整体回滚，原行不得被改动。
+func TestServiceMutateDelegatesAtomicUpdate(t *testing.T) {
+	repo := newMockSettingRepo()
+	repo.store["custom_key"] = jsonmap.JSON{"open": false, "streak": jsonmap.JSON{"40022": 3}}
+	svc := NewService(repo)
+
+	got, err := svc.Mutate("custom_key", func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
+		if !found {
+			t.Fatal("found must be true when the row exists")
+		}
+		current["open"] = true
+		return current, nil
+	})
+	if err != nil {
+		t.Fatalf("mutate: %v", err)
+	}
+	if got["open"] != true {
+		t.Fatalf("mutated value mismatch: %#v", got)
+	}
+	stored := repo.store["custom_key"]
+	if stored["open"] != true {
+		t.Fatalf("stored row not updated: %#v", stored)
+	}
+
+	if _, err := svc.Mutate("custom_key", func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
+		current["open"] = false
+		current["streak"] = jsonmap.JSON{}
+		return nil, errors.New("rollback requested")
+	}); err == nil {
+		t.Fatal("fn error must propagate")
+	}
+	stored = repo.store["custom_key"]
+	if stored["open"] != true {
+		t.Fatalf("fn error rolled back but row was mutated: %#v", stored)
+	}
+	if streak, _ := stored["streak"].(jsonmap.JSON); streak["40022"] != 3 {
+		t.Fatalf("fn in-place mutation leaked into stored row: %#v", stored)
+	}
+
+	// 行不存在时 found=false，fn 返回的新值落库。
+	got, err = svc.Mutate("absent_key", func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
+		if found {
+			t.Fatal("found must be false for absent row")
+		}
+		return jsonmap.JSON{"open": false}, nil
+	})
+	if err != nil {
+		t.Fatalf("mutate absent: %v", err)
+	}
+	if repo.store["absent_key"] == nil {
+		t.Fatal("absent row must be created by Mutate")
+	}
+	if !reflect.DeepEqual(got, jsonmap.JSON{"open": false}) {
+		t.Fatalf("absent mutate mismatch: %#v", got)
 	}
 }

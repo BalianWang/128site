@@ -30,6 +30,20 @@ func (m *mockSettingRepo) Upsert(key string, value jsonmap.JSON) (jsonmap.JSON, 
 	return value, nil
 }
 
+func (m *mockSettingRepo) Mutate(key string, fn func(current jsonmap.JSON, found bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	current, found := m.store[key]
+	snapshot := jsonmap.JSON{}
+	for k, v := range current {
+		snapshot[k] = v
+	}
+	next, err := fn(snapshot, found)
+	if err != nil {
+		return nil, err
+	}
+	m.store[key] = next
+	return next, nil
+}
+
 func TestNormalizeSMTPSetting(t *testing.T) {
 	setting := settingsmessaging.NormalizeSMTPSetting(settingsmessaging.SMTPSetting{})
 	if setting.Port != 587 {

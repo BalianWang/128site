@@ -62,7 +62,6 @@ type GptRechargeConfig struct {
 	CardSecretFingerprintKey string `mapstructure:"card_secret_fingerprint_key"`
 	CardSecretKeyVersion     string `mapstructure:"card_secret_key_version"`
 	CSRFSecret               string `mapstructure:"csrf_secret"`
-	ChallengeTTLMinutes      int    `mapstructure:"challenge_ttl_minutes"`
 	SubmitAllowed            bool   `mapstructure:"submit_allowed"`
 }
 
@@ -601,7 +600,6 @@ func Load(path string) (*Config, error) {
 	viper.SetDefault("gpt_recharge.contact_index_secret", "")
 	viper.SetDefault("gpt_recharge.recovery_code_secret", "")
 	viper.SetDefault("gpt_recharge.csrf_secret", "")
-	viper.SetDefault("gpt_recharge.challenge_ttl_minutes", 10)
 	viper.SetDefault("gpt_recharge.submit_allowed", false)
 	viper.SetDefault("reseller.enabled", false)
 	viper.SetDefault("reseller.main_hosts", []string{"localhost", "127.0.0.1", "::1"})

@@ -31,10 +31,11 @@ func (k Keys) Configured() bool {
 
 // Store 是充值领域持久化端口的 GORM 实现。
 type Store struct {
-	db       *gorm.DB
-	secret   string
-	aesKey   []byte
-	indexKey []byte
+	db          *gorm.DB
+	secret      string
+	indexSecret string
+	aesKey      []byte
+	indexKey    []byte
 }
 
 var _ contract.Store = (*Store)(nil)
@@ -46,6 +47,7 @@ func New(db *gorm.DB, secret ...string) *Store {
 	s := &Store{db: db}
 	if len(secret) > 0 {
 		s.secret = strings.TrimSpace(secret[0])
+		s.indexSecret = s.secret
 		s.aesKey = crypto.DeriveKey(s.secret)
 		sum := sha256.Sum256([]byte(s.secret + "|contact-index"))
 		s.indexKey = sum[:]
@@ -58,7 +60,7 @@ func New(db *gorm.DB, secret ...string) *Store {
 func NewWithKeys(db *gorm.DB, keys Keys) *Store {
 	aesSecret := strings.TrimSpace(keys.AESSecret)
 	indexSecret := strings.TrimSpace(keys.IndexSecret)
-	s := &Store{db: db, secret: aesSecret}
+	s := &Store{db: db, secret: aesSecret, indexSecret: indexSecret}
 	if aesSecret != "" {
 		s.aesKey = crypto.DeriveKey(aesSecret)
 	}
@@ -77,7 +79,7 @@ func (s *Store) BindTx(tx *gorm.DB) contract.Store {
 	if tx == nil {
 		return s
 	}
-	return &Store{db: tx, secret: s.secret, aesKey: s.aesKey, indexKey: s.indexKey}
+	return &Store{db: tx, secret: s.secret, indexSecret: s.indexSecret, aesKey: s.aesKey, indexKey: s.indexKey}
 }
 
 // Claim 在同一事务内完成状态条件更新与事件追加：先按版本与当前状态

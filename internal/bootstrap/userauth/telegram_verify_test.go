@@ -48,6 +48,10 @@ func (s unavailableTelegramSettingStore) GetByKey(key string) (jsonmap.JSON, boo
 	return s.Store.GetByKey(key)
 }
 
+func (s unavailableTelegramSettingStore) Mutate(key string, fn func(current jsonmap.JSON, found bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	return s.Store.Mutate(key, fn)
+}
+
 func TestPublicVerifyCodeRespectsTelegramSetting(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tt := range []struct {

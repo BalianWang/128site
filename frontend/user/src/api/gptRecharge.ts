@@ -36,19 +36,12 @@ export interface RechargeOrderSummary {
     target_masked?: string
 }
 
-/** 一次性授权挑战响应（POST .../challenge）。 */
-export interface RechargeChallenge {
-    challenge_id: string
-    order_id?: string | number
-    access_version?: number
-    attempt_no?: number
-    expires_at?: string
-}
-
-/** 授权目标脱敏预览响应（POST .../preview-grant）。 */
-export interface RechargeGrantPreview {
-    email_masked?: string
-    account_masked?: string
+/** 提交会话回执：只回掩码与引用；凭据原文、原始 JSON 与 token 一律不回显。 */
+export interface RechargeSessionResult {
+    session_ref: string
+    expires_at: string
+    email: string
+    account: string
 }
 
 export interface RechargeRecoverInput {
@@ -65,6 +58,7 @@ export interface RechargeHttpOptions {
 export interface RechargeHttp {
     get: (path: string, options?: RechargeHttpOptions) => Promise<{ data: any }>
     post: (path: string, body?: any, options?: RechargeHttpOptions) => Promise<{ data: any }>
+    delete: (path: string, options?: RechargeHttpOptions) => Promise<{ data: any }>
 }
 
 const SAME_ORIGIN = { credentials: 'same-origin' } as const
@@ -131,7 +125,7 @@ export function createGptRechargeAPI(http: RechargeHttp) {
 
     const ensureToken = async (): Promise<string> => csrfToken || establishSession()
 
-    /** 所有受保护的写请求统一走这里：缺令牌先安全补发，403 时重建身份并重试一次。 */
+    /** 所有受保护的 POST 写请求统一走这里：缺令牌先安全补发，403 时重建身份并重试一次。 */
     const write = async (
         path: string,
         body: any = {},
@@ -153,6 +147,23 @@ export function createGptRechargeAPI(http: RechargeHttp) {
         }
     }
 
+    /** 受保护的 DELETE 写请求：与 POST 同一套令牌补发 / 403 重试口径。 */
+    const writeDelete = async (path: string): Promise<{ data: any }> => {
+        const send = (token: string) =>
+            http.delete(path, {
+                ...SAME_ORIGIN,
+                headers: { [RECHARGE_CSRF_HEADER]: token },
+            })
+        try {
+            return await send(await ensureToken())
+        } catch (err) {
+            if (!isForbidden(err)) throw err
+            csrfToken = ''
+            writeStoredCsrfToken('')
+            return send(await establishSession())
+        }
+    }
+
     return {
         /** 启用套餐与可售标记；同时建立安全 Cookie。响应 data = { plans: RechargePlanItem[] }。 */
         plans: () => http.get('/gpt-recharge/plans', SAME_ORIGIN),
@@ -163,8 +174,8 @@ export function createGptRechargeAPI(http: RechargeHttp) {
          */
         establishBrowser: () => establishSession(),
 
-        /** 下单：body 为 sku_id + contact，Idempotency-Key 透传购买意图请求键。 */
-        createOrder: (body: { sku_id: string; contact: string }, requestKey: string) =>
+        /** 下单：body 为 sku_id + contact + session_ref，Idempotency-Key 透传购买意图请求键。 */
+        createOrder: (body: { sku_id: string; contact: string; session_ref: string }, requestKey: string) =>
             write('/gpt-recharge/orders', body, { 'Idempotency-Key': requestKey }),
 
         /** 读取充值单安全摘要；未验访问权由服务端拒绝。 */
@@ -186,21 +197,17 @@ export function createGptRechargeAPI(http: RechargeHttp) {
         /** 跨设备凭联系方式 + 找回码恢复单笔订单访问权。 */
         recover: (body: RechargeRecoverInput) => write('/gpt-recharge/recover', body),
 
-        /** 发起一次性授权挑战。空体；响应 data = { challenge_id, order_id, access_version, attempt_no, expires_at }。 */
-        challenge: (orderNo: string) =>
-            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/challenge`),
+        /** 提交会话：解析、本地预校验、加密落库；回执只回掩码与引用，不回显凭据。 */
+        submitSession: (session: string) =>
+            write('/gpt-recharge/sessions', { session }),
 
-        /** 授权目标账号脱敏预览。body = { ref, challenge_id }（两者均必填：预览必须绑定最近一次签发的挑战）。 */
-        previewGrant: (orderNo: string, body: { ref: string; challenge_id: string }) =>
-            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/preview-grant`, body),
+        /** 补交会话：把既有未绑单会话绑定到订单；服务端校验状态后推进排队。 */
+        attachOrderSession: (orderNo: string, sessionRef: string) =>
+            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/session`, { session_ref: sessionRef }),
 
-        /** 确认授权并入队。body = { challenge_id }（必须为最近一次 challenge 签发的挑战 ID）。 */
-        confirmGrant: (orderNo: string, body: { challenge_id: string }) =>
-            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/confirm-grant`, body),
-
-        /** 安全撤销/换号。空体；响应 data = { submitted: true }。 */
-        changeAccount: (orderNo: string) =>
-            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/change-account`),
+        /** 买家主动销毁当前浏览器持有的会话；成功返回 204，不回显任何凭据。 */
+        destroySession: (sessionRef: string) =>
+            writeDelete(`/gpt-recharge/sessions/${encodeURIComponent(sessionRef)}`),
     }
 }
 

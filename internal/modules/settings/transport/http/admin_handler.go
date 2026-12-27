@@ -73,6 +73,7 @@ var dedicatedSettingEndpoints = map[string]string{
 	constants.SettingKeyOrderEmailTemplateConfig: "/admin/settings/order-email-template",
 	constants.SettingKeyTelegramBotConfig:        "/admin/settings/telegram-bot",
 	constants.SettingKeyNotificationCenterConfig: "/admin/settings/notification-center",
+	constants.SettingKeyGptRechargeSubmitBreaker: "/admin/gpt-recharge/breaker/recover",
 }
 
 // Update 更新设置。

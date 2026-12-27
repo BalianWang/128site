@@ -27,6 +27,10 @@ func (*googleRuntimeSettingStore) Upsert(string, jsonmap.JSON) (jsonmap.JSON, er
 	return nil, errors.New("unexpected upsert")
 }
 
+func (*googleRuntimeSettingStore) Mutate(string, func(jsonmap.JSON, bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	return nil, errors.New("unexpected mutate")
+}
+
 func TestLoadRuntimeSettingsGoogleAuthThreeStateFailClosed(t *testing.T) {
 	tests := []struct {
 		name        string

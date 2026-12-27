@@ -44,20 +44,20 @@ type Task struct {
 	Contact           string `gorm:"-" json:"-"`
 	// FrozenReason 争议/冻结原因；空字符串表示未冻结。
 	FrozenReason string `gorm:"type:varchar(255);not null;default:''" json:"frozen_reason,omitempty"`
-	// ChallengeDigest 一次性授权挑战摘要；NULL 表示无在途挑战。
+	// ChallengeDigest 历史列（旧授权链遗留，已无写入方）；新链在受理/退款/释放时清空，保留仅为兼容存量 schema。
 	ChallengeDigest *string `gorm:"type:varchar(128)" json:"-"`
-	// ChallengeExpiresAt 挑战有效期截止；NULL 表示无在途挑战。
+	// ChallengeExpiresAt 历史列（旧授权链遗留，已无写入方）；新链不再使用，保留仅为兼容存量 schema。
 	ChallengeExpiresAt *time.Time `gorm:"index" json:"-"`
-	// TargetDigest 已预览授权的目标账号摘要；确认时与挑战绑定目标复核。
+	// TargetDigest 历史列（旧授权链遗留，已无写入方）；新链在受理/退款/释放时清空，保留仅为兼容存量 schema。
 	TargetDigest *string `gorm:"type:varchar(128)" json:"-"`
-	// TargetAccountID 已预览授权的目标账号 ID；账号级比对凭据，不落完整凭据。
+	// TargetAccountID 历史列（旧授权链遗留，已无写入方）；提交侧以 NULL 判定会话形状，保留仅为兼容存量 schema。
 	TargetAccountID *string `gorm:"type:varchar(128)" json:"-"`
-	// TargetEmailCiphertext 已核验授权目标的账号邮箱 AES-256-GCM 密文；空表示未绑定目标。
-	// 充值目标只来自授权，不来自买家联系方式——联系信息仅用于找回与售后（缺陷 19）。
+	// TargetEmailCiphertext 历史列（旧授权链遗留，已无写入方）。
+	// 充值目标只来自买家提交的会话，不来自联系方式——联系信息仅用于找回与售后（缺陷 19）。
 	TargetEmailCiphertext string `gorm:"type:text;not null;default:''" json:"-"`
-	// GrantRefCiphertext 受限授权引用 AES-256-GCM 密文；空表示未绑定授权。
+	// GrantRefCiphertext 历史列（旧授权链遗留，已无写入方）；提交侧以空串判定会话形状，保留仅为兼容存量 schema。
 	GrantRefCiphertext string `gorm:"type:text;not null;default:''" json:"-"`
-	// GrantExpiresAt 上游授权有效期截止；NULL 表示无在途授权。
+	// GrantExpiresAt 历史列（旧授权链遗留，已无写入方）；新链在受理/退款/释放时清空，保留仅为兼容存量 schema。
 	GrantExpiresAt *time.Time `gorm:"index" json:"-"`
 	// Attributed* 是上游受理时的不可逆归属快照：只落类型与指纹，不含卡号/邮箱明文。
 	// 核销时必须逐项复核，任一不符即视为不可证明归属，冻结待核而不落账（缺陷 15）。
@@ -130,17 +130,22 @@ func (Receipt) TableName() string {
 // Event 是 gpt_recharge_events 表的任务事件记录。关键转换与业务更新同事务追加，
 // 按任务与代次去重，不记录原始请求响应。
 type Event struct {
-	ID          uint      `gorm:"primarykey" json:"id"`
-	TaskID      uint      `gorm:"not null;index" json:"task_id"`
-	AttemptNo   int       `gorm:"not null;default:0;index" json:"attempt_no"`
-	Event       string    `gorm:"type:varchar(32);not null" json:"event"`
-	FromStatus  Status    `gorm:"type:varchar(32)" json:"from_status,omitempty"`
-	ToStatus    Status    `gorm:"type:varchar(32)" json:"to_status,omitempty"`
-	Operator    string    `gorm:"type:varchar(64)" json:"operator,omitempty"`
-	EvidenceRef string    `gorm:"type:varchar(255)" json:"evidence_ref,omitempty"`
-	DedupKey    *string   `gorm:"type:varchar(128);uniqueIndex" json:"dedup_key,omitempty"`
-	At          time.Time `gorm:"index" json:"at"`
-	CreatedAt   time.Time `gorm:"index" json:"created_at"`
+	ID          uint    `gorm:"primarykey" json:"id"`
+	TaskID      uint    `gorm:"not null;index" json:"task_id"`
+	AttemptNo   int     `gorm:"not null;default:0;index" json:"attempt_no"`
+	Event       string  `gorm:"type:varchar(32);not null" json:"event"`
+	FromStatus  Status  `gorm:"type:varchar(32)" json:"from_status,omitempty"`
+	ToStatus    Status  `gorm:"type:varchar(32)" json:"to_status,omitempty"`
+	Operator    string  `gorm:"type:varchar(64)" json:"operator,omitempty"`
+	EvidenceRef string  `gorm:"type:varchar(255)" json:"evidence_ref,omitempty"`
+	DedupKey    *string `gorm:"type:varchar(128);uniqueIndex" json:"dedup_key,omitempty"`
+	// FailureHTTPStatus / FailureCode 记录本次明确失败冻结事件的原始 HTTP 状态与业务码；
+	// 0 表示缺失（未收到可信响应或非提交链路失败）。结构化留存供退款裁决与未耗证明做
+	// 机器判定，不解析上游自由文本；二者均不记录响应原文。
+	FailureHTTPStatus int       `gorm:"not null;default:0" json:"-"`
+	FailureCode       int       `gorm:"not null;default:0" json:"-"`
+	At                time.Time `gorm:"index" json:"at"`
+	CreatedAt         time.Time `gorm:"index" json:"created_at"`
 }
 
 // TableName 指定表名。

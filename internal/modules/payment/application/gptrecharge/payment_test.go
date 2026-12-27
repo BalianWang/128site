@@ -51,6 +51,7 @@ func setupRechargePaymentDB(t *testing.T) *gorm.DB {
 		&gptdomain.Task{},
 		&gptdomain.Receipt{},
 		&gptdomain.Event{},
+		&gptdomain.Session{},
 	); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
 	}
@@ -286,6 +287,11 @@ func seedChannel(t *testing.T, db *gorm.DB, opts channelOpts) uint {
 }
 
 func newTestService(db *gorm.DB, cfg Config, creator Creator, verifier paymentcontract.EpayRechargeVerifier) *Service {
+	return newTestServiceWithHooks(db, cfg, creator, verifier, nil, nil)
+}
+
+func newTestServiceWithHooks(db *gorm.DB, cfg Config, creator Creator, verifier paymentcontract.EpayRechargeVerifier,
+	queue gptcontract.RechargeTaskQueue, alerts gptcontract.AlertSink) *Service {
 	paymentStore := paymentgormstore.New(db, testRechargeSecret)
 	return NewService(Options{
 		Config:       cfg,
@@ -293,6 +299,8 @@ func newTestService(db *gorm.DB, cfg Config, creator Creator, verifier paymentco
 		ChannelStore: paymentgormstore.NewChannelStore(db),
 		Creator:      creator,
 		Verifier:     verifier,
+		Queue:        queue,
+		Alerts:       alerts,
 	})
 }
 

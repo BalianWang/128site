@@ -204,6 +204,16 @@ const makeFakeHttp = (opts: FakeHttpOptions = {}) => {
       }
       return { data: { data: opts.orderData ?? {} } }
     },
+    async delete(path, options) {
+      calls.push({
+        method: 'DELETE',
+        path,
+        credentials: options?.credentials,
+        headers: options?.headers || {},
+        body: undefined,
+      })
+      return { data: { data: {} } }
+    },
     async post(path, body, options) {
       calls.push({
         method: 'POST',
@@ -224,10 +234,7 @@ const makeFakeHttp = (opts: FakeHttpOptions = {}) => {
       if (opts.recoverError && path === '/gpt-recharge/recover') throw opts.recoverError
       if (path === '/gpt-recharge/recover') return { data: { data: opts.recoverData ?? {} } }
       if (path.endsWith('/recovery-code')) return { data: { data: { recovery_code: 'RC-128' } } }
-      if (path.endsWith('/challenge')) return { data: { data: { challenge_id: 'ch-1' } } }
-      if (path.endsWith('/preview-grant')) return { data: { data: { account_masked: 'acc***' } } }
-      if (path.endsWith('/confirm-grant')) return { data: { data: { confirmed: true } } }
-      if (path.endsWith('/change-account')) return { data: { data: { submitted: true } } }
+      if (path === '/gpt-recharge/sessions') return { data: { data: { session_ref: 'sess-1', expires_at: '2026-12-26T09:00:00Z', email: 'a***@example.com', account: 'acc***' } } }
       return { data: { data: {} } }
     },
   }
@@ -244,10 +251,10 @@ test('API：读取充值单走 GET /gpt-recharge/orders/:order_no，携带同站
   assert.equal(call.credentials, 'same-origin')
 })
 
-test('API：下单 POST /gpt-recharge/orders，body 为 sku_id+contact，Idempotency-Key 头透传请求键', async () => {
+test('API：下单 POST /gpt-recharge/orders，body 为 sku_id+contact+session_ref，Idempotency-Key 头透传请求键', async () => {
   const { api, calls } = makeFakeHttp()
   await api.createOrder(
-    { sku_id: 'PLUS', contact: 'buyer@example.com' },
+    { sku_id: 'PLUS', contact: 'buyer@example.com', session_ref: 'sess-1' },
     'idem-key-001',
   )
   const writes = calls.filter((c) => c.path === '/gpt-recharge/orders')
@@ -255,7 +262,7 @@ test('API：下单 POST /gpt-recharge/orders，body 为 sku_id+contact，Idempot
   const call = writes[0]
   assert.equal(call.method, 'POST')
   assert.equal(call.path, '/gpt-recharge/orders')
-  assert.deepEqual(call.body, { sku_id: 'PLUS', contact: 'buyer@example.com' })
+  assert.deepEqual(call.body, { sku_id: 'PLUS', contact: 'buyer@example.com', session_ref: 'sess-1' })
   assert.equal(call.headers['Idempotency-Key'], 'idem-key-001')
   assert.equal(call.credentials, 'same-origin')
 })
@@ -297,31 +304,50 @@ test('API：套餐列表与浏览器凭证建立的方法/路径/凭据', async 
   assert.ok(calls.every((c) => c.credentials === 'same-origin'))
 })
 
-test('API：查单 / 找回码 / 授权链的方法与路径；空体与 {ref}/{challenge_id} 体契约', async () => {
+test('API：查单 / 找回码的方法与路径；均为空体', async () => {
   const { api, calls } = makeFakeHttp()
   await api.recheck('R2026001')
   await api.issueRecoveryCode('R2026001')
-  await api.previewGrant('R2026001', { ref: 'auth-ref-1', challenge_id: 'ch-1' })
-  await api.confirmGrant('R2026001', { challenge_id: 'ch-1' })
-  await api.changeAccount('R2026001')
   const business = calls.filter((c) => c.path !== '/gpt-recharge/browser')
   assert.deepEqual(business.map((c) => `${c.method} ${c.path}`), [
     'POST /gpt-recharge/orders/R2026001/recheck',
     'POST /gpt-recharge/orders/R2026001/recovery-code',
-    'POST /gpt-recharge/orders/R2026001/preview-grant',
-    'POST /gpt-recharge/orders/R2026001/confirm-grant',
-    'POST /gpt-recharge/orders/R2026001/change-account',
   ])
   assert.ok(calls.every((c) => c.credentials === 'same-origin'))
   const byPath = Object.fromEntries(business.map((c) => [c.path, c]))
   assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/recheck'].body, {})
   assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/recovery-code'].body, {})
-  assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/preview-grant'].body, {
-    ref: 'auth-ref-1',
-    challenge_id: 'ch-1',
-  })
-  assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/confirm-grant'].body, { challenge_id: 'ch-1' })
-  assert.deepEqual(byPath['/gpt-recharge/orders/R2026001/change-account'].body, {})
+})
+
+test('API：提交会话 POST /gpt-recharge/sessions，body 为 { session }，回执只回掩码与引用', async () => {
+  const { api, calls } = makeFakeHttp()
+  const response = await api.submitSession('{"accessToken":"ey x"}')
+  const writes = calls.filter((c) => c.path === '/gpt-recharge/sessions')
+  assert.equal(writes.length, 1)
+  assert.deepEqual(writes[0].body, { session: '{"accessToken":"ey x"}' })
+  const data = response.data.data
+  assert.equal(data.session_ref, 'sess-1')
+  assert.ok(data.email && data.account)
+})
+
+test('API：销毁会话 DELETE /gpt-recharge/sessions/:ref，携带同站凭据', async () => {
+  const { api, calls } = makeFakeHttp()
+  await api.destroySession('sess-1')
+  const writes = calls.filter((c) => c.path === '/gpt-recharge/sessions/sess-1')
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].method, 'DELETE')
+  assert.equal(writes[0].credentials, 'same-origin')
+})
+
+test('API：补交会话 POST /gpt-recharge/orders/:order_no/session，body 为 session_ref', async () => {
+  const { api, calls } = makeFakeHttp()
+  await api.attachOrderSession('R2026001', 'sess-1')
+  const writes = calls.filter((c) => c.path === '/gpt-recharge/orders/R2026001/session')
+  assert.equal(writes.length, 1)
+  const call = writes[0]
+  assert.equal(call.method, 'POST')
+  assert.deepEqual(call.body, { session_ref: 'sess-1' })
+  assert.equal(call.credentials, 'same-origin')
 })
 
 test('终态判定：成功 / 关闭 / 已退款停止轮询，在途与未知阶段继续轮询', () => {
@@ -351,11 +377,11 @@ const SUMMARY = {
   allowed_actions: ['recheck'],
 }
 
-/** 待授权态夹具：授权链动作全开。 */
+/** 待授权态夹具：找回码 / 重查动作全开。 */
 const AUTH_SUMMARY = {
   ...SUMMARY,
   stage: 'awaiting_auth',
-  allowed_actions: ['issue_recovery_code', 'preview_grant', 'confirm_grant', 'change_account', 'recheck'],
+  allowed_actions: ['issue_recovery_code', 'recheck'],
 }
 
 const makeOrderStore = (opts: {
@@ -544,7 +570,7 @@ test('已有订单数据静默刷新：第二次加载不进入 loading 骨架�
   assert.equal(store.viewState.value, 'detail')
 })
 
-test('确认授权 / 换号后清空一次性找回码，不残留', async () => {
+test('再次签发找回码覆盖上一次性找回码，不残留旧码', async () => {
   const { store } = makeOrderStore({
     query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
     orderData: AUTH_SUMMARY,
@@ -552,14 +578,7 @@ test('确认授权 / 换号后清空一次性找回码，不残留', async () =>
   store.init()
   await tick()
   await store.handleIssueRecoveryCode()
-  assert.ok(store.recoveryCode.value.length > 0)
-  await store.handleConfirmGrant()
-  assert.equal(store.recoveryCode.value, '')
-
-  await store.handleIssueRecoveryCode()
-  assert.ok(store.recoveryCode.value.length > 0)
-  await store.handleChangeAccount()
-  assert.equal(store.recoveryCode.value, '')
+  assert.equal(store.recoveryCode.value, 'RC-128')
 })
 
 // ---------------------------------------------------------------------------
@@ -616,16 +635,14 @@ test('重试前重查授权：动作已撤销时给出"不可用"而不是再打
   assert.equal(store.lastFailedAction.value, '')
 })
 
-test('重新查询 / 发找回码 / 更换账号失败同样落到动作级提示', async () => {
+test('重新查询 / 发找回码失败同样落到动作级提示', async () => {
   const paths = {
     recheck: '/gpt-recharge/orders/R2026001/recheck',
     issue_recovery_code: '/gpt-recharge/orders/R2026001/recovery-code',
-    change_account: '/gpt-recharge/orders/R2026001/change-account',
   }
   const failures: Record<string, any> = {
     [paths.recheck]: Object.assign(new Error('recheck failed'), { status: 503 }),
     [paths.issue_recovery_code]: Object.assign(new Error('code failed'), { status: 429 }),
-    [paths.change_account]: Object.assign(new Error('change failed'), { status: 500 }),
   }
   const { store } = makeOrderStore({ query: DETAIL_QUERY, orderData: AUTH_SUMMARY, pathWriteErrors: failures })
   store.init()
@@ -640,15 +657,85 @@ test('重新查询 / 发找回码 / 更换账号失败同样落到动作级提�
   // 429 走统一错误话术，说明动作级提示复用了同一套错误解析
   assert.equal(store.actionError.value, 'gptRecharge.errors.rateLimited')
   assert.equal(store.lastFailedAction.value, 'issue_recovery_code')
+})
 
-  await store.handleChangeAccount()
-  assert.equal(store.actionError.value, 'change failed')
-  assert.equal(store.lastFailedAction.value, 'change_account')
+test('补交：提交新会话后绑定到当前订单，成功清空本地粘贴内容与引用', async () => {
+  const attachSummary = { ...AUTH_SUMMARY, allowed_actions: ['attach_session', 'recheck'] }
+  const { store, calls } = makeOrderStore({ query: DETAIL_QUERY, orderData: attachSummary })
+  store.init()
+  await tick()
 
-  // 换动作时旧提示不残留
-  delete failures[paths.change_account]
-  await store.handleChangeAccount()
-  assert.equal(store.actionError.value, '')
+  store.sessionText.value = '{"accessToken":"ey x"}'
+  await store.handleAttach()
+
+  const sessionCalls = calls.filter((c) => c.path === '/gpt-recharge/sessions')
+  const attachCalls = calls.filter((c) => c.path === '/gpt-recharge/orders/R2026001/session')
+  const destroyCalls = calls.filter((c) => c.path.startsWith('/gpt-recharge/sessions/'))
+  assert.equal(sessionCalls.length, 1)
+  assert.equal(attachCalls.length, 1)
+  assert.deepEqual(attachCalls[0].body, { session_ref: 'sess-1' })
+  assert.equal(store.sessionText.value, '')
+  assert.equal(store.sessionRef.value, '')
+  assert.equal(destroyCalls.length, 0, '成功后不得销毁刚绑定的凭据')
+})
+
+test('补交失败：主动销毁本次新提交的会话，清空引用并落到 attach_session', async () => {
+  const failures: Record<string, any> = {
+    '/gpt-recharge/orders/R2026001/session': Object.assign(new Error('attach rejected'), { status: 400 }),
+  }
+  const attachSummary = { ...AUTH_SUMMARY, allowed_actions: ['attach_session', 'recheck'] }
+  const { store, calls } = makeOrderStore({ query: DETAIL_QUERY, orderData: attachSummary, pathWriteErrors: failures })
+  store.init()
+  await tick()
+
+  store.sessionText.value = '{"accessToken":"ey x"}'
+  await store.handleAttach()
+  assert.equal(store.actionError.value, 'attach rejected')
+  assert.equal(store.lastFailedAction.value, 'attach_session')
+  assert.equal(store.sessionRef.value, '')
+  const destroyCalls = calls.filter((c) => c.path === '/gpt-recharge/sessions/sess-1')
+  assert.equal(destroyCalls.length, 1, '补交失败须 best-effort 销毁新会话')
+})
+
+test('补交：空粘贴走必填提示，不提交会话', async () => {
+  const attachSummary = { ...AUTH_SUMMARY, allowed_actions: ['attach_session', 'recheck'] }
+  const { store, calls } = makeOrderStore({ query: DETAIL_QUERY, orderData: attachSummary })
+  store.init()
+  await tick()
+
+  store.sessionText.value = '   '
+  await store.handleAttach()
+  assert.equal(store.lastFailedAction.value, 'attach_session')
+  assert.equal(store.actionError.value, 'gptRecharge.sessionRequired')
+  assert.equal(calls.filter((c) => c.path === '/gpt-recharge/sessions').length, 0)
+  assert.equal(calls.filter((c) => c.path.endsWith('/session')).length, 0)
+})
+
+test('销毁：销毁本页持有的会话引用，成功后清空本地引用', async () => {
+  const destroySummary = { ...AUTH_SUMMARY, allowed_actions: ['destroy_session', 'recheck'] }
+  const { store, calls } = makeOrderStore({ query: DETAIL_QUERY, orderData: destroySummary })
+  store.init()
+  await tick()
+
+  store.sessionRef.value = 'sess-1'
+  await store.handleDestroy()
+
+  const destroyCalls = calls.filter((c) => c.path === '/gpt-recharge/sessions/sess-1')
+  assert.equal(destroyCalls.length, 1)
+  assert.equal(store.sessionRef.value, '')
+})
+
+test('销毁入口：本页未持有会话引用时不可点；后端未授权时 can 为 false', () => {
+  const plain = { ...AUTH_SUMMARY, allowed_actions: ['recheck'] }
+  const { store } = makeOrderStore({ query: DETAIL_QUERY, orderData: plain })
+  store.init()
+  return tick().then(() => {
+    assert.equal(store.can('attach_session'), false)
+    assert.equal(store.can('destroy_session'), false)
+    assert.equal(store.canDestroy.value, false)
+    store.sessionRef.value = 'sess-1'
+    assert.equal(store.canDestroy.value, false)
+  })
 })
 
 test('订单详情页把动作级提示渲染出来并接重试出口', () => {
@@ -787,7 +874,7 @@ test('缺陷10：令牌建立后复用，不重复补发会话（刷新/多标�
 test('缺陷10：显式 establishBrowser 同样缓存令牌，后续写请求直接复用', async () => {
   const { api, calls } = makeFakeHttp()
   await api.establishBrowser()
-  await api.createOrder({ sku_id: 'PLUS', contact: 'buyer@example.com' }, 'idem-1')
+  await api.createOrder({ sku_id: 'PLUS', contact: 'buyer@example.com', session_ref: 'sess-1' }, 'idem-1')
   const browserCalls = calls.filter((c) => c.path === '/gpt-recharge/browser')
   assert.equal(browserCalls.length, 1)
   const order = calls.find((c) => c.path === '/gpt-recharge/orders')
@@ -825,19 +912,17 @@ test('缺陷10：非 403 失败直接抛出，不做会话重建', async () => {
   assert.equal(browserCalls.length, 1)
 })
 
-test('缺陷10：所有受保护写端点都带令牌（下单/支付/查单/找回码/授权链/找回/换号）', async () => {
+test('缺陷10：所有受保护写端点都带令牌（下单/支付/查单/找回码/提交会话/销毁会话/找回）', async () => {
   const { api, calls } = makeFakeHttp()
-  await api.createOrder({ sku_id: 'PLUS', contact: 'a@b.com' }, 'k1')
+  await api.createOrder({ sku_id: 'PLUS', contact: 'a@b.com', session_ref: 'sess-1' }, 'k1')
   await api.pay('R1')
   await api.recheck('R1')
   await api.issueRecoveryCode('R1')
   await api.recover({ contact: 'a@b.com', code: 'rc' })
-  await api.challenge('R1')
-  await api.previewGrant('R1', { ref: 'ref-1', challenge_id: 'ch-1' })
-  await api.confirmGrant('R1', { challenge_id: 'ch-1' })
-  await api.changeAccount('R1')
+  await api.submitSession('{"accessToken":"x"}')
+  await api.destroySession('sess-1')
   const writes = calls.filter((c) => c.path !== '/gpt-recharge/browser')
-  assert.equal(writes.length, 9)
+  assert.equal(writes.length, 7)
   assert.ok(
     writes.every((c) => c.headers['X-CSRF-Token'] === 'csrf-token-1'),
     '每个受保护写请求都必须携带令牌',

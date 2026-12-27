@@ -51,6 +51,7 @@ func setupRechargeRefundDB(t *testing.T) *gorm.DB {
 		&gptdomain.Task{},
 		&gptdomain.Receipt{},
 		&gptdomain.Event{},
+		&gptdomain.Session{},
 		&cardsecretdomain.Secret{},
 	); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
@@ -68,6 +69,7 @@ func newRechargeRefundFixture(t *testing.T, db *gorm.DB) *rechargeRefundFixture 
 	svc := NewRechargeRefundService(RechargeRefundOptions{
 		OrderStore: orderStore,
 		Payments:   paymentStore,
+		Sessions:   gptgormstore.New(db, testRechargeRefundSecret),
 		Now:        func() time.Time { return time.Now().UTC().Truncate(time.Second) },
 	})
 	return &rechargeRefundFixture{db: db, svc: svc, orderStore: orderStore, payments: paymentStore}
@@ -318,6 +320,56 @@ func TestRechargeRefundBuyerPaidFeeRefundsGross(t *testing.T) {
 	refreshedTask := loadTask(t, db, task.ID)
 	if refreshedTask.Status != gptdomain.StatusClosed {
 		t.Fatalf("task status=%s, want closed", refreshedTask.Status)
+	}
+}
+
+// TestRechargeRefundErasesBoundSession BeginRefund 认领成功后，绑定到子单的会话立即擦除，
+// 原因 refunded；退款事务与认领结果不被擦除动作影响。
+func TestRechargeRefundErasesBoundSession(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		PaymentAmount: decimal.NewFromInt(102),
+		FeeAmount:     decimal.NewFromInt(2),
+		FeePolicy:     constants.PaymentFeePolicyCustomerSurcharge,
+		ReceiptAmount: decimal.NewFromInt(102),
+	})
+
+	session := gptdomain.Session{
+		TenantID:          "test-tenant",
+		RefDigest:         "digest-erase-refund",
+		BrowserDigest:     "digest",
+		PayloadCiphertext: "seed-ciphertext",
+		EmailIndex:        "seed-index",
+		State:             gptdomain.SessionAttached,
+		OrderID:           task.ParentOrderID,
+		ExpiresAt:         time.Now().Add(10 * time.Minute),
+		CreatedAt:         time.Now(),
+		UpdatedAt:         time.Now(),
+	}
+	if err := db.Create(&session).Error; err != nil {
+		t.Fatalf("seed session failed: %v", err)
+	}
+
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatalf("begin refund failed: %v", err)
+	}
+
+	var got gptdomain.Session
+	if err := db.First(&got, session.ID).Error; err != nil {
+		t.Fatalf("load session failed: %v", err)
+	}
+	if got.State != gptdomain.SessionErased {
+		t.Fatalf("session state=%s, want erased", got.State)
+	}
+	if got.EraseReason != gptdomain.EraseReasonRefunded {
+		t.Fatalf("erase_reason=%s, want %s", got.EraseReason, gptdomain.EraseReasonRefunded)
+	}
+	if got.PayloadCiphertext != "" {
+		t.Fatalf("session ciphertext must be cleared after erase")
+	}
+	if got.ErasedAt == nil {
+		t.Fatalf("session erased_at must be recorded")
 	}
 }
 
@@ -652,6 +704,118 @@ func TestRechargeRefundResolveUnpaidRestoresWithoutRevivingGrant(t *testing.T) {
 	}
 	if refreshedReceipt.RefundRequestNo != nil {
 		t.Fatalf("in-flight refund marker must be cleared after resolve: %+v", refreshedReceipt)
+	}
+}
+
+// TestRechargeRefundUnpaidRestoreRequiresFreshDecision B04：已外发任务被证实未打款后退回人工，
+// 必须按审计恢复失败类别并推进版本；旧裁决失效，二次认领必须重新裁决。未重新裁决不得
+// 再次进入 refund_pending；重新裁决后只成功一次。
+func TestRechargeRefundUnpaidRestoreRequiresFreshDecision(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	upstream := "UP-B04-1"
+	_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		TaskStatus:    gptdomain.StatusManualReview,
+		PaymentAmount: decimal.NewFromInt(100),
+		ReceiptAmount: decimal.NewFromInt(100),
+		UpstreamUUID:  &upstream,
+	})
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+		Updates(map[string]any{"frozen_reason": "failure_business_rejected", "reason": "failure_business_rejected"}).Error; err != nil {
+		t.Fatalf("freeze seed failed: %v", err)
+	}
+	store := gptgormstore.New(db, testRechargeRefundSecret)
+
+	fresh := loadTask(t, db, task.ID)
+	if ok, err := store.RecordRefundDecision(fresh, receipt.ID, "ev-decision-1", "admin:7", now); err != nil || !ok {
+		t.Fatalf("record decision: ok=%v err=%v", ok, err)
+	}
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatalf("first BeginRefund failed: %v", err)
+	}
+	claimed := loadTask(t, db, task.ID)
+	if claimed.Status != gptdomain.StatusRefundPending {
+		t.Fatalf("status=%s, want refund_pending", claimed.Status)
+	}
+	claimedVersion := claimed.Version
+
+	proof := refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "")
+	proof.ChannelTerminated = true
+	proof.TerminationRef = "epay终止单号(脱敏):RGP-TERM-B04"
+	if err := fx.svc.ResolveUnpaidRefund(receipt.ID, 7, proof); err != nil {
+		t.Fatalf("resolve unpaid refund failed: %v", err)
+	}
+	restored := loadTask(t, db, task.ID)
+	if restored.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", restored.Status)
+	}
+	if restored.FrozenReason != "failure_business_rejected" {
+		t.Fatalf("frozen_reason=%q, want restored failure_business_rejected", restored.FrozenReason)
+	}
+	if restored.Version <= claimedVersion {
+		t.Fatalf("version=%d must advance past %d after restore", restored.Version, claimedVersion)
+	}
+
+	// 旧裁决已随版本推进失效：未重新裁决前二次认领必须拒绝，不产生在途号。
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+		t.Fatalf("stale decision BeginRefund err=%v, want NotEligible", err)
+	}
+	still := loadTask(t, db, task.ID)
+	if still.Status != gptdomain.StatusManualReview || still.Version != restored.Version {
+		t.Fatalf("task changed after rejected reclaim: %+v", still)
+	}
+	stillReceipt := loadReceipt(t, db, receipt.ID)
+	if stillReceipt.RefundRequestNo != nil {
+		t.Fatalf("receipt must not be half-claimed: %+v", stillReceipt)
+	}
+
+	// 重新裁决（绑定新版本）后只成功一次。
+	reloaded := loadTask(t, db, task.ID)
+	if ok, err := store.RecordRefundDecision(reloaded, receipt.ID, "ev-decision-2", "admin:7", now); err != nil || !ok {
+		t.Fatalf("record fresh decision: ok=%v err=%v", ok, err)
+	}
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatalf("fresh decision BeginRefund failed: %v", err)
+	}
+	second := loadTask(t, db, task.ID)
+	if second.Status != gptdomain.StatusRefundPending {
+		t.Fatalf("status=%s, want refund_pending", second.Status)
+	}
+}
+
+// 已外发但无裁决可恢复失败类别：退回人工后保持阻断，普通未冻结分支不得再次认领。
+func TestRechargeRefundUnpaidRestoreHoldsUnrecoverableOutbound(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	upstream := "UP-B04-2"
+	_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		TaskStatus:    gptdomain.StatusQueued,
+		PaymentAmount: decimal.NewFromInt(100),
+		ReceiptAmount: decimal.NewFromInt(100),
+		UpstreamUUID:  &upstream,
+	})
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatalf("begin refund failed: %v", err)
+	}
+	proof := refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "")
+	proof.ChannelTerminated = true
+	proof.TerminationRef = "epay终止单号(脱敏):RGP-TERM-B04-2"
+	if err := fx.svc.ResolveUnpaidRefund(receipt.ID, 7, proof); err != nil {
+		t.Fatalf("resolve unpaid refund failed: %v", err)
+	}
+	restored := loadTask(t, db, task.ID)
+	if restored.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", restored.Status)
+	}
+	if restored.FrozenReason == "" {
+		t.Fatalf("unrecoverable outbound task must stay frozen blocked: %+v", restored)
+	}
+	if gptdomain.RefundDecisionEligibleReason(restored.FrozenReason) {
+		t.Fatalf("held reason must not be refund-eligible: %q", restored.FrozenReason)
+	}
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+		t.Fatalf("blocked reclaim err=%v, want NotEligible", err)
 	}
 }
 
@@ -1188,5 +1352,296 @@ func TestReviewRefundIdentity(t *testing.T) {
 	proof.ChannelRefundNo = strPtr("REF-B")
 	if err := fx.svc.ConfirmRefund(receipt.ID, 7, proof); err == nil {
 		t.Error("accepted inconsistent refund number on replay")
+	}
+}
+
+// 明确失败冻结任务：无裁决 / 普通备注一律拒绝认领；有效裁决经专用 CAS 认领后转 refund_pending，
+// 本次失败冻结清除（审计事件保留）。
+func TestRechargeRefundFrozenTaskRequiresValidDecision(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		TaskStatus:    gptdomain.StatusManualReview,
+		PaymentAmount: decimal.NewFromInt(100),
+		ReceiptAmount: decimal.NewFromInt(100),
+	})
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+		Updates(map[string]any{"frozen_reason": "failure_business_rejected", "reason": "failure_business_rejected"}).Error; err != nil {
+		t.Fatalf("freeze seed failed: %v", err)
+	}
+	store := gptgormstore.New(db, testRechargeRefundSecret)
+
+	// 无裁决：拒绝认领，不产生 refund_pending。
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+		t.Fatalf("无裁决 BeginRefund err=%v, want NotEligible", err)
+	}
+	// 普通复核备注（admin_review）不授予退款资格。
+	if ok, err := store.RecordAdminReview(task.ID, "manual note", "ev-note", "admin:7", now); err != nil || !ok {
+		t.Fatalf("record admin review: ok=%v err=%v", ok, err)
+	}
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+		t.Fatalf("普通备注后 BeginRefund err=%v, want NotEligible", err)
+	}
+
+	// 登记有效裁决后认领成功。
+	fresh := loadTask(t, db, task.ID)
+	if ok, err := store.RecordRefundDecision(fresh, receipt.ID, "ev-decision", "admin:7", now); err != nil || !ok {
+		t.Fatalf("record decision: ok=%v err=%v", ok, err)
+	}
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatalf("有效裁决后 BeginRefund failed: %v", err)
+	}
+	claimed := loadTask(t, db, task.ID)
+	if claimed.Status != gptdomain.StatusRefundPending {
+		t.Fatalf("status=%s, want refund_pending", claimed.Status)
+	}
+	if claimed.FrozenReason != "" {
+		t.Fatalf("认领后本次失败冻结必须清除: %q", claimed.FrozenReason)
+	}
+}
+
+// 裁决后发生新的冻结冲突 / 版本推进：旧裁决失效，认领必须拒绝。
+func TestRechargeRefundRejectsStaleDecisionAfterConflict(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		TaskStatus:    gptdomain.StatusManualReview,
+		PaymentAmount: decimal.NewFromInt(100),
+		ReceiptAmount: decimal.NewFromInt(100),
+	})
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+		Updates(map[string]any{"frozen_reason": "failure_business_rejected", "reason": "failure_business_rejected"}).Error; err != nil {
+		t.Fatalf("freeze seed failed: %v", err)
+	}
+	store := gptgormstore.New(db, testRechargeRefundSecret)
+	fresh := loadTask(t, db, task.ID)
+	if ok, err := store.RecordRefundDecision(fresh, receipt.ID, "ev-decision", "admin:7", now); err != nil || !ok {
+		t.Fatalf("record decision: ok=%v err=%v", ok, err)
+	}
+
+	// 后到的收款行冲突冻结：版本推进、冻结原因变更（FreezeTask 语义），旧裁决随之失效。
+	if err := db.Model(&gptdomain.Task{}).Where("id = ? AND version = ?", task.ID, fresh.Version).
+		Updates(map[string]any{"version": fresh.Version + 1, "frozen_reason": gptcontract.FreezeReasonReceiptConflict, "reason": gptcontract.FreezeReasonReceiptConflict}).Error; err != nil {
+		t.Fatalf("conflict seed failed: %v", err)
+	}
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+		t.Fatalf("失效裁决 BeginRefund err=%v, want NotEligible", err)
+	}
+}
+
+// 非白名单冻结一律不得凭裁决退款：未知结果、归属待核、结果冲突、卡密不符、渠道冲正等冻结，
+// 仓储复校直接拒绝登记裁决，认领亦拒绝；任务状态 / 版本 / 代次不变、不产生裁决事件、收款行
+// 不被半认领。
+func TestRechargeRefundRejectsIneligibleFrozenReason(t *testing.T) {
+	ineligible := []string{
+		"upstream_unknown",
+		"submit_attribution_mismatch",
+		"result_conflict",
+		"card_key_mismatch",
+		"channel_reversal",
+	}
+	for _, reason := range ineligible {
+		db := setupRechargeRefundDB(t)
+		fx := newRechargeRefundFixture(t, db)
+		_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+			TaskStatus:    gptdomain.StatusManualReview,
+			PaymentAmount: decimal.NewFromInt(100),
+			ReceiptAmount: decimal.NewFromInt(100),
+		})
+		if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+			Updates(map[string]any{"frozen_reason": reason, "reason": reason}).Error; err != nil {
+			t.Fatalf("seed %s failed: %v", reason, err)
+		}
+		store := gptgormstore.New(db, testRechargeRefundSecret)
+		fresh := loadTask(t, db, task.ID)
+		now := time.Now().UTC().Truncate(time.Second)
+
+		// 仓储复校拒绝登记裁决。
+		if ok, err := store.RecordRefundDecision(fresh, receipt.ID, "ev-decision", "admin:7", now); err != nil || ok {
+			t.Fatalf("%s: record decision ok=%v err=%v, want rejected", reason, ok, err)
+		}
+		// 认领仍被拒，任务不进入 refund_pending。
+		if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+			t.Fatalf("%s: BeginRefund err=%v, want NotEligible", reason, err)
+		}
+		after := loadTask(t, db, task.ID)
+		if after.Status != gptdomain.StatusManualReview || after.FrozenReason != reason ||
+			after.Version != fresh.Version || after.AttemptNo != fresh.AttemptNo {
+			t.Fatalf("%s: task changed: %+v", reason, after)
+		}
+		var verdictCount int64
+		db.Model(&gptdomain.Event{}).Where("task_id = ? AND event = ?", task.ID, "refund_decision").Count(&verdictCount)
+		if verdictCount != 0 {
+			t.Fatalf("%s: verdict events=%d, want 0", reason, verdictCount)
+		}
+		claimed := loadReceipt(t, db, receipt.ID)
+		if claimed.Disposition != gptdomain.ReceiptDispositionAttributed {
+			t.Fatalf("%s: receipt disposition=%s, want attributed", reason, claimed.Disposition)
+		}
+	}
+}
+
+// TestRechargeRefundBlocksAfterReceiptConflict B02：已有未解决的实收冲突 / 冲正事实时，
+// 不得再登记有效退款裁决，也不得认领。FreezeTask 保留首因用于审计，阻断必须依据收款行
+// 冲突事实与冻结事件独立判定，不能只看首个冻结原因是否在白名单。
+func TestRechargeRefundBlocksAfterReceiptConflict(t *testing.T) {
+	t.Run("decision_after_conflict_rejected", func(t *testing.T) {
+		db := setupRechargeRefundDB(t)
+		fx := newRechargeRefundFixture(t, db)
+		_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+			TaskStatus:    gptdomain.StatusManualReview,
+			PaymentAmount: decimal.NewFromInt(100),
+			ReceiptAmount: decimal.NewFromInt(100),
+		})
+		now := time.Now().UTC().Truncate(time.Second)
+		if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+			Updates(map[string]any{"frozen_reason": "failure_business_rejected", "reason": "failure_business_rejected"}).Error; err != nil {
+			t.Fatalf("freeze seed failed: %v", err)
+		}
+		store := gptgormstore.New(db, testRechargeRefundSecret)
+
+		// 后到的收款行冲突：真实 FreezeTask，版本递增、首因保留。
+		pre := loadTask(t, db, task.ID)
+		frozen, err := store.FreezeTask(pre, gptcontract.FreezeReasonReceiptConflict, receipt.ChannelTradeNo, now)
+		if err != nil || !frozen {
+			t.Fatalf("freeze conflict: frozen=%v err=%v", frozen, err)
+		}
+		conflictTask := loadTask(t, db, task.ID)
+		if conflictTask.FrozenReason != "failure_business_rejected" {
+			t.Fatalf("keep-first reason = %q, want failure_business_rejected", conflictTask.FrozenReason)
+		}
+
+		// 冲突后快照登记裁决：必须拒绝，不写裁决事件。
+		if ok, err := store.RecordRefundDecision(conflictTask, receipt.ID, "ev-decision", "admin:7", now); err != nil || ok {
+			t.Fatalf("conflict decision ok=%v err=%v, want rejected", ok, err)
+		}
+		var verdictCount int64
+		db.Model(&gptdomain.Event{}).Where("task_id = ? AND event = ?", task.ID, "refund_decision").Count(&verdictCount)
+		if verdictCount != 0 {
+			t.Fatalf("verdict events=%d, want 0", verdictCount)
+		}
+		// 认领同样被拒：无在途号、任务不迁移、版本不变。
+		if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+			t.Fatalf("BeginRefund err=%v, want NotEligible", err)
+		}
+		after := loadTask(t, db, task.ID)
+		if after.Status != gptdomain.StatusManualReview || after.Version != conflictTask.Version {
+			t.Fatalf("task changed: %+v", after)
+		}
+		claimed := loadReceipt(t, db, receipt.ID)
+		if claimed.RefundRequestNo != nil {
+			t.Fatalf("receipt must not be half-claimed: %+v", claimed)
+		}
+	})
+
+	t.Run("stale_snapshot_decision_rejected", func(t *testing.T) {
+		db := setupRechargeRefundDB(t)
+		fx := newRechargeRefundFixture(t, db)
+		_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+			TaskStatus:    gptdomain.StatusManualReview,
+			PaymentAmount: decimal.NewFromInt(100),
+			ReceiptAmount: decimal.NewFromInt(100),
+		})
+		now := time.Now().UTC().Truncate(time.Second)
+		if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+			Updates(map[string]any{"frozen_reason": "failure_business_rejected", "reason": "failure_business_rejected"}).Error; err != nil {
+			t.Fatalf("freeze seed failed: %v", err)
+		}
+		store := gptgormstore.New(db, testRechargeRefundSecret)
+
+		// 冲突前快照：随后 FreezeTask 推进版本，登记仍持旧快照必须按预期版本拒绝。
+		stale := loadTask(t, db, task.ID)
+		frozen, err := store.FreezeTask(stale, gptcontract.FreezeReasonReceiptConflict, receipt.ChannelTradeNo, now)
+		if err != nil || !frozen {
+			t.Fatalf("freeze conflict: frozen=%v err=%v", frozen, err)
+		}
+		if ok, err := store.RecordRefundDecision(stale, receipt.ID, "ev-decision", "admin:7", now); err != nil || ok {
+			t.Fatalf("stale snapshot decision ok=%v err=%v, want rejected", ok, err)
+		}
+		var verdictCount int64
+		db.Model(&gptdomain.Event{}).Where("task_id = ? AND event = ?", task.ID, "refund_decision").Count(&verdictCount)
+		if verdictCount != 0 {
+			t.Fatalf("verdict events=%d, want 0", verdictCount)
+		}
+		if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+			t.Fatalf("BeginRefund err=%v, want NotEligible", err)
+		}
+	})
+
+	t.Run("decision_then_conflict_claim_rejected", func(t *testing.T) {
+		db := setupRechargeRefundDB(t)
+		fx := newRechargeRefundFixture(t, db)
+		_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+			TaskStatus:    gptdomain.StatusManualReview,
+			PaymentAmount: decimal.NewFromInt(100),
+			ReceiptAmount: decimal.NewFromInt(100),
+		})
+		now := time.Now().UTC().Truncate(time.Second)
+		if err := db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+			Updates(map[string]any{"frozen_reason": "failure_business_rejected", "reason": "failure_business_rejected"}).Error; err != nil {
+			t.Fatalf("freeze seed failed: %v", err)
+		}
+		store := gptgormstore.New(db, testRechargeRefundSecret)
+		pristine := loadTask(t, db, task.ID)
+		if ok, err := store.RecordRefundDecision(pristine, receipt.ID, "ev-decision", "admin:7", now); err != nil || !ok {
+			t.Fatalf("pristine decision ok=%v err=%v", ok, err)
+		}
+
+		// 裁决后到的收款行冲突：旧裁决失效，认领必须拒绝。
+		frozen, err := store.FreezeTask(pristine, gptcontract.FreezeReasonReceiptConflict, receipt.ChannelTradeNo, now)
+		if err != nil || !frozen {
+			t.Fatalf("freeze conflict: frozen=%v err=%v", frozen, err)
+		}
+		if _, err := fx.svc.BeginRefund(receipt.ID, 7); !errors.Is(err, gptcontract.ErrRefundNotEligible) {
+			t.Fatalf("stale decision BeginRefund err=%v, want NotEligible", err)
+		}
+		after := loadTask(t, db, task.ID)
+		if after.Status != gptdomain.StatusManualReview {
+			t.Fatalf("task must stay manual_review: %+v", after)
+		}
+		claimed := loadReceipt(t, db, receipt.ID)
+		if claimed.RefundRequestNo != nil {
+			t.Fatalf("receipt must not be half-claimed: %+v", claimed)
+		}
+	})
+}
+
+// 隔离卡不回池：退款落账后保持原预占与隔离标记，不 FinishRecharge、不核销。
+func TestRechargeRefundKeepsQuarantinedHold(t *testing.T) {
+	db := setupRechargeRefundDB(t)
+	fx := newRechargeRefundFixture(t, db)
+	_, receipt, task := seedRechargeRefundScenario(t, db, seedRefundReceiptInput{
+		PaymentAmount: decimal.NewFromInt(100),
+		ReceiptAmount: decimal.NewFromInt(100),
+	})
+	card := seedRechargeHold(t, db, task.ChildOrderID, cardsecretdomain.StatusReserved)
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := db.Model(&cardsecretdomain.Secret{}).Where("id = ?", card.ID).
+		Update("quarantined_at", now).Error; err != nil {
+		t.Fatalf("quarantine seed failed: %v", err)
+	}
+
+	if _, err := fx.svc.BeginRefund(receipt.ID, 7); err != nil {
+		t.Fatalf("begin refund failed: %v", err)
+	}
+	proof := refundProofFor(loadReceipt(t, db, receipt.ID), 7, decimal.NewFromInt(100), "RF-QUAR-1")
+	if err := fx.svc.ConfirmRefund(receipt.ID, 7, proof); err != nil {
+		t.Fatalf("confirm refund failed: %v", err)
+	}
+
+	var after cardsecretdomain.Secret
+	if err := db.First(&after, card.ID).Error; err != nil {
+		t.Fatalf("reload card failed: %v", err)
+	}
+	if after.Status != cardsecretdomain.StatusReserved {
+		t.Fatalf("隔离卡状态=%s, 必须保持 reserved", after.Status)
+	}
+	if after.QuarantinedAt == nil {
+		t.Fatalf("隔离标记必须保留")
+	}
+	if after.OrderID == nil || *after.OrderID != task.ChildOrderID {
+		t.Fatalf("隔离卡占用必须保留: order_id=%v", after.OrderID)
 	}
 }

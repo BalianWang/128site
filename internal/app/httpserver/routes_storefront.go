@@ -182,7 +182,7 @@ func registerStorefrontRoutes(
 	if gptRecharge.Storefront != nil && gptRecharge.Access != nil {
 		csrf := middleware.RechargeCsrfMiddleware(cfg.GptRecharge.CSRFTokenSecret(cfg.App.SecretKey), gptcontract.DefaultTenantID)
 		rechargeLimiter := middleware.RateLimitMiddleware(redisClient, guestWriteRule, middleware.KeyByIP)
-		gpthttp.RegisterStorefrontRoutes(storefront, gptRecharge.Storefront, gptRecharge.Access, csrf, rechargeLimiter)
+		gpthttp.RegisterStorefrontRoutes(storefront, gptRecharge.Storefront, gptRecharge.Access, gptRecharge.Sessions, csrf, rechargeLimiter)
 	}
 }
 

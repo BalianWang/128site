@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/modules/gptrecharge/domain"
+	"github.com/dujiao-next/internal/shared/jsonmap"
 	"github.com/dujiao-next/internal/shared/money"
 )
 
@@ -71,12 +72,41 @@ func RequeryConclusionFromDetail(detail string, attemptNo int, at time.Time) (Re
 	return conclusion, true
 }
 
+// RefundDecision 是财务对明确失败任务登记的可退款裁决快照：绑定任务、版本、代次、当前
+// 冻结原因、收款行、证据引用与经办人。裁决后版本 / 代次 / 冻结原因一旦变化，旧裁决失效。
+type RefundDecision struct {
+	TaskID       uint
+	ReceiptID    uint
+	Version      uint64
+	AttemptNo    int
+	FrozenReason string
+	EvidenceRef  string
+	Operator     string
+	At           time.Time
+}
+
+// OutboundEvidence 某一代次留下的受理引用（上游单号）事实；用于判断是否有其它尝试用过
+// 本单预留卡外发。只含代次与受控关联号，不含请求 / 凭据原文。
+type OutboundEvidence struct {
+	AttemptNo    int
+	UpstreamUUID string
+}
+
 // Store 是充值领域在持久化端口上的窄接口。绑定同一事务的实现由
 // gormstore 提供，应用层不感知具体 ORM 连接。
 type Store interface {
 	// Claim 按版本条件把任务从 from 迁移到 to，并在同一事务内追加事件。
 	// 版本或当前状态不匹配、迁移不被状态机允许时返回 (false, nil)。
 	Claim(id uint, version uint64, from, to domain.Status, now time.Time) (bool, error)
+
+	// ResumeExpiredReview 会话过期类人工复核单的受控恢复：复核版本 / 原状态（manual_review）
+	// 与冻结原因（FrozenReasonSessionExpired）后，清冻结原因回到 awaiting_auth；
+	// 条件不命中返回 (false, nil)。不推进提交代次、不清空在途授权材料。
+	ResumeExpiredReview(id uint, expectedVersion uint64, now time.Time) (bool, error)
+
+	// SupersedeSessionForOrder 释放目标订单旧会话绑单：旧行未擦除时按 superseded 擦除
+	// （清密文、置 erased、写 erased_at），已擦除行只释放 order_id；命中一行返回 true。
+	SupersedeSessionForOrder(orderID uint, now time.Time) (bool, error)
 
 	// CreateTask 在调用方事务内落库待付款任务。
 	CreateTask(task *domain.Task) error
@@ -93,6 +123,9 @@ type Store interface {
 	// ContactIndex 计算联系方式的带密钥检索索引：下单回放只比对索引，不落明文、不反查。
 	// 索引密钥缺失时返回错误（fail-closed，绝不以空索引放行身份比对）。
 	ContactIndex(contact string) (string, error)
+	// SessionRefDigest 计算会话 ref 的带密钥摘要：下单事务内按摘要定位会话行；
+	// 明文 ref 不落库、不可反查。索引密钥缺失时返回错误（fail-closed）。
+	SessionRefDigest(ref string) (string, error)
 	// IssueRecoveryDigest 条件写入找回码摘要与有效期；条件含访问版本、可转移状态与冻结判定，
 	// 版本 / 状态 / 冻结不匹配时影响行数为 0。调用方须先校验当前访问持有权。
 	IssueRecoveryDigest(id uint, expectedVersion uint64, digest string, expiresAt time.Time, now time.Time) error
@@ -127,15 +160,6 @@ type Store interface {
 	// （差异金额 + 脱敏来源），不改写原金额/币种，也不改变处置（缺陷 N10）。
 	RecordReceiptAmountConflict(receiptID uint, amount money.Amount, evidenceRef string, now time.Time) error
 
-	// IssueChallenge 在事务内签发一次性挑战；条件含版本、状态、冻结与在途状态，
-	// 覆盖旧挑战摘要与到期时间；不匹配时影响行数为 0。
-	IssueChallenge(id uint, expectedVersion uint64, challengeDigest string, expiresAt time.Time, now time.Time) error
-	// BindGrantPreview 事务内绑定已预览授权引用密文、目标摘要、目标账号 ID 与授权期限；
-	// 条件含版本、状态、冻结与在途挑战；不匹配时影响行数为 0。
-	BindGrantPreview(id uint, expectedVersion uint64, challengeDigest, grantCiphertext, targetDigest, targetAccountID, targetEmailCiphertext string, grantExpiresAt, now time.Time) error
-	// ConsumeChallengeAndQueue 在同一事务内复核并消费挑战、把任务从 awaiting_auth
-	// 领取到 queued 并追加事件；任一步失败整体回滚，挑战不被擦除。命中一行返回 true。
-	ConsumeChallengeAndQueue(id uint, expectedVersion uint64, challengeDigest, targetDigest string, now time.Time) (bool, error)
 	// GetAttributedReceipt 按履约父单查询已归属实收；不存在返回 (nil, nil)。
 	GetAttributedReceipt(fulfillmentOrderID uint) (*domain.Receipt, error)
 	// GetReceiptByIDForUpdate 锁内读取收款行；不存在返回 (nil, nil)。
@@ -165,6 +189,19 @@ type Store interface {
 	// ClaimRefundTransition 退款链路任务状态 CAS：复核版本 / 原状态后推进到目标状态并
 	// 追加带经办人的事件；状态机不允许的迁移返回 (false, nil)。
 	ClaimRefundTransition(task *domain.Task, from, to domain.Status, operator string, now time.Time) (bool, error)
+	// RecordRefundDecision 同事务登记一条可退款裁决事件：绑定任务、版本、代次、当前冻结
+	// 原因、收款行、证据引用与经办人。任务终态或收款行不匹配时不登记。
+	RecordRefundDecision(task *domain.Task, receiptID uint, evidenceRef, operator string, now time.Time) (bool, error)
+	// LatestRefundDecision 读取任务最近一条退款裁决；没有裁决返回 (nil, nil)。
+	LatestRefundDecision(taskID uint) (*RefundDecision, error)
+	// ClaimRefundAfterDecision 已裁决的明确失败冻结专用 CAS：复核版本 / 原状态 / 冻结
+	// 原因 / 收款行后 manual_review → refund_pending，清除本次失败冻结（审计事件保留），
+	// 版本 +1；条件不命中返回 (false, nil)。
+	ClaimRefundAfterDecision(task *domain.Task, receiptID uint, operator string, now time.Time) (bool, error)
+	// RestoreManualReviewAfterUnpaid 已外发任务被证实未打款后退回人工复核：按审计恢复的
+	// 失败类别重新冻结并推进版本，旧裁决随之失效；CAS 绑定 refund_pending + 当前版本 /
+	// 代次，条件不命中返回 (false, nil)。未恢复出失败类别时由调用方传入阻断用冻结原因。
+	RestoreManualReviewAfterUnpaid(task *domain.Task, frozenReason, operator string, now time.Time) (bool, error)
 
 	// GetTaskByID 按主键查询任务；不存在返回 (nil, nil)。
 	GetTaskByID(id uint) (*domain.Task, error)
@@ -187,11 +224,21 @@ type Store interface {
 	// 版本 / 状态 / 已绑定 UUID 不匹配返回 (false, nil)。
 	RecordAccepted(id uint, expectedVersion uint64, accepted Accepted, attribution Attribution, now time.Time) (bool, error)
 	// MarkManualReview 事务内把不确定结果冻结到 manual_review，保留脱敏证据；
-	// 不擦除已有授权事实。版本 / 状态不匹配返回 (false, nil)。
-	MarkManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error)
-	// RevokeAndAdvanceAttempt 事务内撤销旧挑战与授权、推进提交代次、作废旧代次，
-	// 状态回到 awaiting_auth；供安全换号使用，条件复核版本 / 状态 / 冻结。
-	RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now time.Time) (bool, error)
+	// 不擦除已有授权事实。版本 / 状态不匹配返回 (false, nil)。failure 携带本次明确失败的
+	// 原始 HTTP 状态与业务码（未知 / 非提交链路失败传零值），随冻结事件结构化留存。
+	MarkManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, failure domain.FailureEvidence, now time.Time) (bool, error)
+	// LatestDefiniteFailureEvidence 读取指定代次最近一条明确失败冻结事件的受控证据；
+	// 没有事件、代次不符或证据字段缺失时返回 (nil, nil)。
+	LatestDefiniteFailureEvidence(taskID uint, attemptNo int) (*domain.FailureEvidence, error)
+	// ListTaskOutboundEvidence 列出任务全部代次留下的受理引用事件（accepted_evidence /
+	// late_evidence），供未耗证明判断是否有其它尝试用过本单预留卡外发。
+	ListTaskOutboundEvidence(taskID uint) ([]OutboundEvidence, error)
+	// RecordHoldRisk 登记退款后保留预占的风险原因事件（受控 token + 脱敏引用），
+	// 不改状态；供对账 / 人工跟进审计。
+	RecordHoldRisk(taskID uint, attemptNo int, reasonToken, evidenceRef string, now time.Time) (bool, error)
+	// HasOtherAttemptFailureEvidence 是否存在其它代次的明确失败冻结事件：说明本单曾在
+	// 旧代次外发过，不能按"从未外发"回池。
+	HasOtherAttemptFailureEvidence(taskID uint, currentAttempt int) (bool, error)
 	// RequeueForAuthorization 事务内把"授权已失效"的排队任务退回 awaiting_auth 并推进代次，
 	// 作废旧代次的队列投递；供领取阶段发现授权过期 / 被清空时受控兜底，避免任务永远卡在 queued。
 	RequeueForAuthorization(id uint, expectedVersion uint64, attemptNo int, reason string, now time.Time) (bool, error)
@@ -256,6 +303,36 @@ type Store interface {
 	ListAttributedDueTasks(now time.Time, afterID uint, limit int) ([]*domain.Task, error)
 	// ScheduleNextAction 条件推进下次动作时间；版本 / 状态不匹配返回 (false, nil)。
 	ScheduleNextAction(id uint, expectedVersion uint64, nextAt time.Time, now time.Time) (bool, error)
+
+	// CreateSession 在调用方事务内落库充值会话；PayloadCiphertext 是唯一密文列，
+	// 会话原文不落库、不设独立明文列。
+	CreateSession(session *domain.Session) error
+	// GetSessionByRefDigest 按 ref 带密钥摘要查询会话；不存在返回 (nil, nil)。
+	GetSessionByRefDigest(refDigest string) (*domain.Session, error)
+	// GetSessionByOrderID 按绑定订单 ID 查询会话；不存在返回 (nil, nil)。
+	GetSessionByOrderID(orderID uint) (*domain.Session, error)
+	// BindSessionToOrder 条件把会话绑定到订单：仅 attached 且尚未绑单可绑定；CAS 命中一行返回 true，
+	// 状态不符或已绑单返回 (false, ErrSessionOrderConflict)。
+	BindSessionToOrder(sessionID, orderID uint, now time.Time) (bool, error)
+	// MarkSessionConsumed 标记会话已提交上游：清空密文、置 consumed 与 consumed_at；
+	// 条件不命中返回 (false, ErrSessionNotAttachable)。
+	MarkSessionConsumed(sessionID uint, now time.Time) (bool, error)
+	// EraseSession 清空密文并置 erased，写 erased_at 与 erase_reason；条件不命中返回 (false, ErrSessionNotAttachable)。
+	EraseSession(sessionID uint, reason string, now time.Time) (bool, error)
+	// ExpireSession TTL 到期回收：仅 attached/consumed 可命中，清空密文、置 expired、
+	// 写 erased_at 与 erase_reason=expired；状态已并发变化返回 (false, nil)，数据库错误返回 error。
+	ExpireSession(sessionID uint, now time.Time) (bool, error)
+	// EraseSessionByOrderID 按绑定订单 ID 擦除会话凭据：清空密文、置 erased、写 erased_at
+	// 与 erase_reason。未绑定 / 已终态（并发已擦除等）幂等返回 (false, nil)，只有数据库
+	// 错误返回 error；miss 不视为失败（与按 sessionID 的 EraseSession 语义不同）。
+	EraseSessionByOrderID(orderID uint, reason string, now time.Time) (bool, error)
+	// ListExpiredSessions 列出 attached / consumed 且已到期的会话，按主键升序、afterID 之后分页；
+	// 已擦除 / 已到期终态不在扫描集合内。
+	ListExpiredSessions(now time.Time, afterID uint, limit int) ([]*domain.Session, error)
+	// ListAwaitingAuthPaidBefore 列出 awaiting_auth 且父单 paid_at <= paidBefore 的任务，
+	// 按任务主键升序、afterID 之后分页。窗口只按父单不可变 paid_at 计算，不读任务
+	// updated_at / created_at；扫描结果只用于待办与告警，不触发状态迁移、冻结或释放。
+	ListAwaitingAuthPaidBefore(paidBefore time.Time, afterID uint, limit int) ([]AwaitingAuthOverdueTask, error)
 }
 
 // RechargeVersionResolver 按商户解析接口协议版本；供补偿分组 fail-closed 使用。
@@ -295,6 +372,15 @@ type RechargeCoordinator interface {
 // 获取充值领域端口；缺能力时调用方中止充值事务。
 type RechargeTx interface {
 	Recharge() Store
+}
+
+// SessionEraser 是订单取消/关闭与退款路径在业务动作成功后，尽力而为擦除绑定会话
+// 凭据的窄端口。实现为 gpt 仓储；擦除是善后清理，失败不得回滚或阻断调用方事务与结果。
+type SessionEraser interface {
+	// GetSessionByOrderID 按绑定订单 ID 查询会话；不存在返回 (nil, nil)。
+	GetSessionByOrderID(orderID uint) (*domain.Session, error)
+	// EraseSessionByOrderID 按绑定订单 ID 擦除；未绑定 / 已终态幂等返回 (false, nil)。
+	EraseSessionByOrderID(orderID uint, reason string, now time.Time) (bool, error)
 }
 
 // ErrSettleConflict 落账事务内任务 CAS 未命中（并发推进 / 旧代次 / 已被冻结）：
@@ -344,6 +430,16 @@ type ExpiredPendingParent struct {
 	ExpiresAt time.Time
 }
 
+// AwaitingAuthOverdueTask 一笔已付款但满 3 小时仍等待授权的任务定位行；只含待办 / 告警
+// 所需的受控字段（任务 / 父单主键、代次、父单不可变 paid_at），不带凭据、上游自由文本或
+// 联系方式明文。
+type AwaitingAuthOverdueTask struct {
+	TaskID        uint
+	ParentOrderID uint
+	AttemptNo     int
+	PaidAt        time.Time
+}
+
 // ReservedCard 提交边界读取的本单预留内部卡信息。
 type ReservedCard struct {
 	CardID  uint
@@ -358,6 +454,9 @@ type ReservedCard struct {
 type RechargeCardSource interface {
 	// ReservedRechargeCard 按子单读取预留内部卡；无预留卡或已核销返回零值 CardKey。
 	ReservedRechargeCard(childID uint) (ReservedCard, error)
+	// IsolateReservedCard 把本子单预留卡标记为风险隔离；不回池、不核销、不可分配。
+	// 端口缺失或卡已不持有本子单时按未命中处理，调用方只告警不阻断冻结留证。
+	IsolateReservedCard(childID, cardID uint) error
 }
 
 // AlertSink 充值异常告警出口；装配归 T13，未注入时仅保留本地证据。
@@ -373,8 +472,11 @@ type TaskListFilter struct {
 	Contact     string
 	CreatedFrom *time.Time
 	CreatedTo   *time.Time
-	Page        int
-	PageSize    int
+	// OverdueBefore 非空时只返回 awaiting_auth 且父单 paid_at <= OverdueBefore 的任务；
+	// 按不可变 paid_at 计算，不读任务 updated_at。空值表示不启用超时过滤。
+	OverdueBefore *time.Time
+	Page          int
+	PageSize      int
 }
 
 // ReceiptListFilter 后台收款行列表过滤与分页条件。空字段不过滤；时间为闭区间。
@@ -412,3 +514,39 @@ type InventoryReader interface {
 // 也不可转普通可售，必须转人工处置（缺陷 N14）。与"无预留卡"必须区分，
 // 否则隔离会被误报成库存缺失并触发无意义的重试。
 var ErrReservedCardQuarantined = errors.New("gpt recharge: reserved card quarantined")
+
+// 熔断信号类别：40022 / 40012 / 建单 5xx 各计连续次数；throttle_42902 是限流
+// 独立计数，不进三类阈值判定。信号名只记类别与计数，绝不携带上游自由文本。
+const (
+	Signal40022         = "40022"
+	Signal40012         = "40012"
+	SignalUpstream5xx   = "upstream_5xx"
+	SignalThrottle42902 = "throttle_42902"
+)
+
+// BreakerView 熔断只读状态快照；不含任何凭据、邮箱、卡密或上游自由文本。
+type BreakerView struct {
+	Open          bool           `json:"open"`
+	Streak        map[string]int `json:"streak"`
+	OpenedAt      string         `json:"opened_at,omitempty"`
+	RecoveredAt   string         `json:"recovered_at,omitempty"`
+	RecoveredBy   string         `json:"recovered_by,omitempty"`
+	RecoverReason string         `json:"recover_reason,omitempty"`
+	// UncertainAt / UncertainReason / UncertainClearedAt 记录最近一次「熔断写入结果
+	// 不确定」事件的发生类别、时间与解除时间；仅审计留痕，不参与当前停售判读。
+	UncertainAt        string `json:"uncertain_at,omitempty"`
+	UncertainReason    string `json:"uncertain_reason,omitempty"`
+	UncertainClearedAt string `json:"uncertain_cleared_at,omitempty"`
+}
+
+// BreakerSettingsStore 熔断状态持久化窄端口；实现为 settings 服务（经 bootstrap 适配），
+// 熔断键不进通用设置注册表，不能被通用后台设置 API 直写放行。
+type BreakerSettingsStore interface {
+	GetByKey(key string) (jsonmap.JSON, error)
+	Mutate(key string, fn func(current jsonmap.JSON, found bool) (jsonmap.JSON, error)) (jsonmap.JSON, error)
+}
+
+// BreakerGate 开售侧熔断判定闸门；熔断打开或状态不可用都拒绝新售。
+type BreakerGate interface {
+	Open(ctx context.Context) error
+}

@@ -6,6 +6,7 @@ import { createApp, nextTick, type App } from 'vue'
 import {
   canBeginRefund,
   canConfirmRefund,
+  canRefundDecision,
   canResolveUnpaid,
   canReverseReceipt,
   canReview,
@@ -14,6 +15,7 @@ import {
   isSettleEligible,
   permissionKeys,
   toRfc3339,
+  validateRefundDecision,
   validateRechargeProof,
   validateUnpaidResolution,
 } from '../src/utils/gptRecharge'
@@ -117,6 +119,21 @@ describe('gpt refund / reversal eligibility', () => {
     expect(canResolveUnpaid({ disposition: 'refunded', refund_request_no: 'RF-3' } as any)).toBe(false)
     expect(canResolveUnpaid({ disposition: 'reversed', refund_request_no: 'RF-4' } as any)).toBe(false)
     expect(canResolveUnpaid(null)).toBe(false)
+  })
+})
+
+describe('refund decision eligibility', () => {
+  it('shows the entry only on attributed receipts with a frozen parent task', () => {
+    expect(canRefundDecision({ disposition: 'attributed', task: { frozen_reason: 'failure_upstream' } } as any)).toBe(true)
+    expect(canRefundDecision({ disposition: 'exception', task: { frozen_reason: 'x' } } as any)).toBe(false)
+    expect(canRefundDecision({ disposition: 'attributed' } as any)).toBe(false)
+    expect(canRefundDecision(null)).toBe(false)
+  })
+
+  it('requires an independent verification reference; a plain remark cannot substitute', () => {
+    expect(validateRefundDecision({ evidence_ref: '' }).ok).toBe(false)
+    expect(validateRefundDecision({ evidence_ref: '   ' }).ok).toBe(false)
+    expect(validateRefundDecision({ evidence_ref: 'ticket-7' }).ok).toBe(true)
   })
 })
 
@@ -241,6 +258,14 @@ describe('gpt recharge admin API contract', () => {
     expect(api.post).toHaveBeenCalledWith('/admin/gpt-recharge/orders/101/review', {
       reason: '渠道已核验，落账',
       evidence_ref: 'EPAY-REF-1',
+    })
+  })
+
+  it('registers a refund decision bound to the target receipt and independent evidence', async () => {
+    await gptRechargeAPI.refundDecision(104, { receipt_id: 204, evidence_ref: 'ticket-7' })
+    expect(api.post).toHaveBeenCalledWith('/admin/gpt-recharge/orders/104/refund-decision', {
+      receipt_id: 204,
+      evidence_ref: 'ticket-7',
     })
   })
 
@@ -438,7 +463,7 @@ const fixtureReceipts = [
     evidence_source: 'callback',
     proof_kind: 'signed',
     audit_reason: '',
-    task: { status: 'manual_review', attempt_no: 1, frozen_reason: '上游风控冻结' },
+    task: { id: 104, status: 'manual_review', attempt_no: 1, frozen_reason: '上游风控冻结' },
     created_at: '2026-12-25T07:04:00Z',
   },
   {
@@ -831,6 +856,64 @@ describe('gpt recharge admin page', () => {
     expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/205/resolve-unpaid-refund', expect.anything())
   })
 
+  it('hides the refund decision entry without the finance permission', async () => {
+    mountPage()
+    await flush()
+    await switchToReceipts()
+    expect(buttonIn(rowFor('T-FRZ-BEGIN'), 'admin.gptRecharge.actions.refundDecision')).toBeUndefined()
+  })
+
+  it('registers a decision from the frozen attributed row without posting a refund claim', async () => {
+    granted.add(permissionKeys.refundDecision)
+    mountPage()
+    await flush()
+    await switchToReceipts()
+    buttonIn(rowFor('T-FRZ-BEGIN'), 'admin.gptRecharge.actions.refundDecision')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[role="dialog"]')).toBeTruthy())
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement
+    const submitBtn = [...dialog.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('admin.common.confirm'),
+    ) as HTMLButtonElement
+    // 独立核实证据未填前提交按钮保持禁用；普通备注不能替代证据引用。
+    expect(submitBtn.disabled).toBe(true)
+    const evidenceInput = dialog.querySelector<HTMLTextAreaElement>('#gpt-decision-evidence')!
+    evidenceInput.value = 'ticket-7'
+    evidenceInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    expect(submitBtn.disabled).toBe(false)
+    submitBtn.click()
+    await vi.waitFor(() =>
+      expect(api.post).toHaveBeenCalledWith(
+        '/admin/gpt-recharge/orders/104/refund-decision',
+        expect.objectContaining({ receipt_id: 204, evidence_ref: 'ticket-7' }),
+      ),
+    )
+    // 裁决不是退款认领：不得自动发起 begin-refund / confirm-refund。
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/204/begin-refund', expect.anything())
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/204/confirm-refund', expect.anything())
+  })
+
+  it('shows the stale-data prompt on backend rejection without posting a refund claim', async () => {
+    granted.add(permissionKeys.refundDecision)
+    vi.mocked(api.post).mockRejectedValueOnce(new Error('recharge decision invalid'))
+    mountPage()
+    await flush()
+    await switchToReceipts()
+    buttonIn(rowFor('T-FRZ-BEGIN'), 'admin.gptRecharge.actions.refundDecision')!.click()
+    await vi.waitFor(() => expect(document.body.querySelector('[role="dialog"]')).toBeTruthy())
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement
+    const evidenceInput = dialog.querySelector<HTMLTextAreaElement>('#gpt-decision-evidence')!
+    evidenceInput.value = 'ticket-7'
+    evidenceInput.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    const submitBtn = [...dialog.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('admin.common.confirm'),
+    ) as HTMLButtonElement
+    submitBtn.click()
+    await vi.waitFor(() => expect(dialog.textContent).toContain('admin.gptRecharge.decision.stale'))
+    expect(api.post).not.toHaveBeenCalledWith('/admin/gpt-recharge/receipts/204/begin-refund', expect.anything())
+  })
+
   it('confirm refund declines without posting when the admin cancels the confirmation', async () => {
     granted.add(permissionKeys.refundConfirm)
     vi.mocked(confirmAction).mockResolvedValueOnce(false)
@@ -911,6 +994,108 @@ describe('gpt recharge admin page', () => {
       expect(api.post).toHaveBeenCalledWith('/admin/gpt-recharge/receipts/203/resolve-unpaid-refund', expect.anything()),
     )
     expect(api.post.mock.calls.filter(([p]) => p === '/admin/gpt-recharge/receipts/203/resolve-unpaid-refund')).toHaveLength(1)
+  })
+
+  // ── 会话脱敏查看（reveal-session）：二次确认 / 确认头 / 410 擦除 / 权限门禁 ─────────────
+
+  const revealSessionPath = '/admin/gpt-recharge/orders/101/reveal-session'
+
+  function buttonByLabel(container: HTMLElement, label: string): HTMLButtonElement | undefined {
+    return [...container.querySelectorAll('button')].find((b) => b.textContent?.includes(label)) as
+      | HTMLButtonElement
+      | undefined
+  }
+
+  async function openOrderDetail(): Promise<HTMLElement> {
+    const row = rowFor('RGP-101')
+    buttonIn(row, 'admin.gptRecharge.actions.detail')!.click()
+    await vi.waitFor(() => expect(api.get).toHaveBeenCalledWith('/admin/gpt-recharge/orders/101'))
+    await nextTick()
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement
+    expect(dialog).not.toBeNull()
+    return dialog
+  }
+
+  function mockOrderDetail() {
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === '/admin/gpt-recharge/orders/101') {
+        return { data: { data: { ...fixtureOrders[0], session_email_masked: 'b***@e***.com' } } }
+      }
+      if (path === '/admin/gpt-recharge/orders') {
+        return { data: { data: fixtureOrders, pagination: { page: 1, page_size: 20, total: 2, total_page: 1 } } }
+      }
+      return { data: { data: fixtureReceipts, pagination: { page: 1, page_size: 20, total: 3, total_page: 1 } } }
+    })
+  }
+
+  it('reveal session asks for confirmation first and does not post when cancelled', async () => {
+    granted.add(permissionKeys.orderRead)
+    granted.add(permissionKeys.sessionReveal)
+    mockOrderDetail()
+    vi.mocked(confirmAction).mockResolvedValueOnce(false)
+    mountPage()
+    await flush()
+
+    const dialog = await openOrderDetail()
+    buttonByLabel(dialog, 'admin.gptRecharge.actions.revealSession')!.click()
+    await nextTick()
+
+    expect(confirmAction).toHaveBeenCalledTimes(1)
+    expect(api.post).not.toHaveBeenCalledWith(revealSessionPath, expect.anything())
+  })
+
+  it('reveal session sends the X-Confirm-Reveal header after confirmation', async () => {
+    granted.add(permissionKeys.orderRead)
+    granted.add(permissionKeys.sessionReveal)
+    mockOrderDetail()
+    vi.mocked(api.post).mockResolvedValueOnce({
+      data: {
+        data: {
+          session_state: 'attached',
+          email: 'buyer@example.com',
+          account: 'acc***',
+          erased_at: null,
+          evidence_fingerprint: 'fp-123',
+          revealable: true,
+        },
+      },
+    })
+    mountPage()
+    await flush()
+
+    const dialog = await openOrderDetail()
+    buttonByLabel(dialog, 'admin.gptRecharge.actions.revealSession')!.click()
+    await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith(revealSessionPath, {}, expect.objectContaining({
+      headers: { 'X-Confirm-Reveal': '1' },
+    })))
+  })
+
+  it('reveal session shows the erased message and never displays the email on 410', async () => {
+    granted.add(permissionKeys.orderRead)
+    granted.add(permissionKeys.sessionReveal)
+    mockOrderDetail()
+    vi.mocked(api.post).mockRejectedValueOnce(new Error('凭据已按策略擦除'))
+    mountPage()
+    await flush()
+
+    const dialog = await openOrderDetail()
+    buttonByLabel(dialog, 'admin.gptRecharge.actions.revealSession')!.click()
+    await vi.waitFor(() => expect(dialog.textContent).toContain('凭据已按策略擦除'))
+
+    // 410 后 detailSession 不落地，会话子块（状态 / 账号 / 指纹）不出现，也不带出完整邮箱。
+    expect(dialog.textContent).not.toContain('admin.gptRecharge.detail.sessionState')
+    expect(dialog.textContent).not.toContain('buyer@example.com')
+  })
+
+  it('hides the reveal-session button without the session reveal permission', async () => {
+    granted.add(permissionKeys.orderRead)
+    mockOrderDetail()
+    mountPage()
+    await flush()
+
+    const dialog = await openOrderDetail()
+    expect(buttonByLabel(dialog, 'admin.gptRecharge.actions.revealSession')).toBeUndefined()
+    expect(api.post).not.toHaveBeenCalledWith(revealSessionPath, expect.anything())
   })
 
   it('passes receipt filters through to the receipts API', async () => {

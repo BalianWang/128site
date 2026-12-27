@@ -36,10 +36,6 @@ type fakeBatchMerchant struct {
 	err     error
 }
 
-func (f *fakeBatchMerchant) VerifyGrant(context.Context, string) (gptcontract.Grant, error) {
-	return gptcontract.Grant{}, gptcontract.ErrMerchantGrantNotConfigured
-}
-
 func (f *fakeBatchMerchant) Create(context.Context, gptcontract.CreateInput) (gptcontract.Accepted, error) {
 	return gptcontract.Accepted{}, nil
 }

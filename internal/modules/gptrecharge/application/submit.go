@@ -12,6 +12,7 @@ import (
 
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/crypto"
+	"github.com/dujiao-next/internal/logger"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 )
@@ -29,10 +30,26 @@ var (
 	ErrStaleAttempt = errors.New("recharge stale attempt")
 	// ErrSubmitInvalid 授权、卡、实收等前置事实不满足。
 	ErrSubmitInvalid = errors.New("recharge submit invalid")
+	// ErrSubmitSessionSourceMissing 会话路径任务未装配凭据端口；fail-closed，
+	// 不得 panic、不得用空凭据提交上游。
+	ErrSubmitSessionSourceMissing = errors.New("recharge submit session source missing")
 )
 
 // submitLeaseTTL 领取后执行租约；到期未决按未知请求转人工，不恢复 queued。
 const submitLeaseTTL = 5 * time.Minute
+
+// UnknownOutcomeReason 结局不明（超时 / 无响应 / 5xx / 429 / 领取后崩溃 / 租约过期）的
+// 冻结原因：一律冻结转人工，不重发、不退款、不回池；后台按此原因检索待人工单量。
+const UnknownOutcomeReason = "upstream_unknown"
+
+// 结局不明冻结的告警名族；两条来源（建单失败分流 / 租约回收）共用同一冻结入口，
+// 告警名由入口参数决定，不在各分支内硬编码。
+const (
+	// alertSubmitUnknown 建单外呼结局不明（超时 / 无响应 / 5xx / 429 / 未识别码）。
+	alertSubmitUnknown = "submit_unknown"
+	// alertSubmitUnknownResolved 领取后崩溃 / 租约过期的任务按未知请求处置。
+	alertSubmitUnknownResolved = "submit_unknown_resolved"
+)
 
 // submitDeferDelay 领取前暂时失败的退避窗口。额度按滚动窗口发放，立刻重试没有意义；
 // 但也不能拖到分钟级补偿扫描才恢复——短授权窗口可能就此错过（缺陷 38）。
@@ -48,8 +65,10 @@ type SubmitOptions struct {
 	Reader   gptcontract.OrderSnapshotReader
 	// Queue 查询任务入队端口；缺省时受理后只靠周期补偿扫描查询。
 	Queue gptcontract.RechargeTaskQueue
-	// AESSecret 联系方式解密主密钥；IndexSecret 联系索引 HMAC 密钥。
-	// 二者必须相互独立；Secret 为单密钥遗留兼容入口。
+	// Sessions 会话凭据端口；会话路径任务必填。未注入时会话路径 fail-closed，
+	// legacy 授权路径不消费本端口。
+	Sessions    gptcontract.SessionCredentialSource
+	Breaker     *Breaker
 	AESSecret   string
 	IndexSecret string
 	Secret      string
@@ -59,16 +78,18 @@ type SubmitOptions struct {
 // SubmitService 编排排队任务的上游建单领取、受理留证与不确定结果隔离。
 // 事务内不访问上游；建单外呼在领取事务之后，受理回执在独立事务内落库。
 type SubmitService struct {
-	store    gptcontract.Store
-	merchant gptcontract.Merchant
-	gate     gptcontract.SubmitGate
-	cards    gptcontract.RechargeCardSource
-	alerts   gptcontract.AlertSink
-	reader   gptcontract.OrderSnapshotReader
-	queue    gptcontract.RechargeTaskQueue
-	now      func() time.Time
-	aesKey   []byte
-	indexKey []byte
+	store       gptcontract.Store
+	merchant    gptcontract.Merchant
+	gate        gptcontract.SubmitGate
+	cards       gptcontract.RechargeCardSource
+	alerts      gptcontract.AlertSink
+	reader      gptcontract.OrderSnapshotReader
+	queue       gptcontract.RechargeTaskQueue
+	sessions    gptcontract.SessionCredentialSource
+	breaker     *Breaker
+	now         func() time.Time
+	aesKey      []byte
+	indexSecret string
 }
 
 // NewSubmitService 构造提交编排服务；AESSecret 派生联系方式解密主密钥，
@@ -82,18 +103,19 @@ func NewSubmitService(opts SubmitOptions) *SubmitService {
 	}
 	aesSecret := strings.TrimSpace(firstNonEmpty(opts.AESSecret, opts.Secret))
 	indexSecret := strings.TrimSpace(firstNonEmpty(opts.IndexSecret, opts.Secret))
-	sum := sha256.Sum256([]byte(indexSecret + "|contact-index"))
 	return &SubmitService{
-		store:    opts.Store,
-		merchant: opts.Merchant,
-		gate:     opts.Gate,
-		cards:    opts.Cards,
-		alerts:   opts.Alerts,
-		reader:   opts.Reader,
-		queue:    opts.Queue,
-		now:      now,
-		aesKey:   crypto.DeriveKey(aesSecret),
-		indexKey: sum[:],
+		store:       opts.Store,
+		merchant:    opts.Merchant,
+		gate:        opts.Gate,
+		cards:       opts.Cards,
+		alerts:      opts.Alerts,
+		reader:      opts.Reader,
+		queue:       opts.Queue,
+		sessions:    opts.Sessions,
+		breaker:     opts.Breaker,
+		now:         now,
+		aesKey:      crypto.DeriveKey(aesSecret),
+		indexSecret: indexSecret,
 	}
 }
 
@@ -123,6 +145,63 @@ func authorizationGap(task *gptdomain.Task, now time.Time) string {
 		return "grant_expired"
 	}
 	return ""
+}
+
+// lookupSession 返回订单绑定的会话行；查询错误通过第二个返回值上抛，行缺失返回 nil。
+func (s *SubmitService) lookupSession(task *gptdomain.Task) (*gptdomain.Session, error) {
+	if task.ParentOrderID == nil {
+		return nil, nil
+	}
+	return s.store.GetSessionByOrderID(*task.ParentOrderID)
+}
+
+// boundSession 返回任务绑定的会话行；无绑定、查询失败或行缺失时返回 nil。
+// 链路归属以"订单是否绑定会话"为准：有绑定行走会话链路，否则走 legacy 授权链路。
+func (s *SubmitService) boundSession(task *gptdomain.Task) *gptdomain.Session {
+	session, err := s.lookupSession(task)
+	if err != nil {
+		return nil
+	}
+	return session
+}
+
+// availabilityGap 按链路复核提交前事实；返回空串表示可领取。
+// legacy 链路复核授权引用 / 目标 / 有效期；会话链路复核绑定会话仍 attached 且未过期。
+// 返回的原因标签均为受控码，不含会话原文与上游回显。
+func (s *SubmitService) availabilityGap(task *gptdomain.Task, now time.Time) string {
+	session, err := s.lookupSession(task)
+	if err != nil {
+		return "session_lookup_error"
+	}
+	if session != nil {
+		if s.sessions == nil {
+			return "session_source_missing"
+		}
+		if session.State != gptdomain.SessionAttached {
+			return "session_unavailable"
+		}
+		if !session.ExpiresAt.After(now) {
+			return "session_expired"
+		}
+		return ""
+	}
+	return authorizationGap(task, now)
+}
+
+// guardAvailability 提交前事实闸门：不可用时按原因分流——端口缺失 / 读取失败 fail-closed，
+// 其余事实受控退回待授权并推进代次。返回 nil 表示可继续领取。
+func (s *SubmitService) guardAvailability(task *gptdomain.Task, now time.Time) error {
+	reason := s.availabilityGap(task, now)
+	if reason == "" {
+		return nil
+	}
+	switch reason {
+	case "session_source_missing":
+		return ErrSubmitSessionSourceMissing
+	case "session_lookup_error":
+		return ErrSubmitInvalid
+	}
+	return s.requeueAuthorization(task, reason, now)
 }
 
 // deferPreClaim 记录"领取前暂时失败"：只把下次动作时间推后，任务保持排队、版本与状态
@@ -204,6 +283,13 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		s.deferPreClaim(task, now, "submit_disabled")
 		return ErrSubmitDisabled
 	}
+	// 熔断外呼前复核：熔断开或状态不可用都不领取、不外呼，任务保持排队。
+	if s.breaker != nil {
+		if err := s.breaker.Open(ctx); errors.Is(err, ErrSaleBreakerOpen) || errors.Is(err, ErrSaleBreakerUnavailable) {
+			s.deferPreClaim(task, now, "breaker_blocked")
+			return ErrSubmitDisabled
+		}
+	}
 	slot, err := s.gate.TakeMerchantSlot(ctx, s.egress(task))
 	if err != nil {
 		s.deferPreClaim(task, now, "submit_quota_unavailable")
@@ -217,11 +303,11 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	if task.ParentOrderID == nil {
 		return ErrSubmitInvalid
 	}
-	// 授权链路不完整（目标被清空 / 授权引用被清空 / 授权过期）：多数来自找回转移或安全换号，
-	// 受控退回待授权并推进代次，让买家重新授权；否则任务会永远停在 queued 被反复重试，
-	// 自动推进彻底停摆（缺陷 07）。
-	if reason := authorizationGap(task, now); reason != "" {
-		return s.requeueAuthorization(task, reason, now)
+	// 授权 / 会话链路不完整（目标被清空 / 授权引用被清空 / 授权过期，或会话缺失 / 过期）：
+	// 多数来自找回转移、安全换号或会话 TTL 到期，受控退回待授权并推进代次，让买家重新
+	// 授权 / 补交；否则任务会永远停在 queued 被反复重试，自动推进彻底停摆（缺陷 07）。
+	if err := s.guardAvailability(task, now); err != nil {
+		return err
 	}
 	if err := s.requireAttributed(*task.ParentOrderID); err != nil {
 		return err
@@ -239,17 +325,17 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		return ErrSubmitInvalid
 	}
 
-	// 取额度与读卡都是真实 I/O，可能就此跨过授权过期点（第三轮复核 R02 / 缺陷 N08
-	// 残留）。授权有效性必须与"领取"用同一个当下时刻判定：进入函数时的时间只够做
+	// 取额度与读卡都是真实 I/O，可能就此跨过授权 / 会话过期点（第三轮复核 R02 / 缺陷 N08
+	// 残留）。事实有效性必须与"领取"用同一个当下时刻判定：进入函数时的时间只够做
 	// 早退，不能拿来当领取 CAS 与租约的基准，否则过期授权照样被领取并拿去外呼。
-	// 刷新后重新复核，过期即受控退回待授权（推进代次、可重试），绝不外呼。
+	// 刷新后重新复核，不可用即受控退回待授权（推进代次、可重试），绝不外呼。
 	now = s.now()
-	if reason := authorizationGap(task, now); reason != "" {
-		return s.requeueAuthorization(task, reason, now)
+	if err := s.guardAvailability(task, now); err != nil {
+		return err
 	}
 
 	// 每代一次幂等键；先持久化领取意图，再事务外建单。
-	idemKey := s.idempotencyKey(task.ID, task.AttemptNo)
+	idemKey := s.idempotencyKey(task)
 	leaseAt := now.Add(submitLeaseTTL)
 	claimed, err := s.store.ClaimSubmit(task.ID, task.Version, task.AttemptNo, idemKey, leaseAt, now)
 	if err != nil {
@@ -259,39 +345,59 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		return ErrSubmitConflict
 	}
 
-	// 领取本身是一次数据库事务（真实 I/O），时钟可能就在它内部越过授权过期点，而此前
-	// 所有复核都发生在领取之前。外呼前最后一道闸门固定在这里——用**当前时钟**重核授权，
+	// 领取本身是一次数据库事务（真实 I/O），时钟可能就在它内部越过授权 / 会话过期点，
+	// 而此前所有复核都发生在领取之前。外呼前最后一道闸门固定在这里——用**当前时钟**重核事实，
 	// 不成立就用本次领取得到的版本 / 代次 CAS 撤销领取、退回待授权，绝不外呼（缺陷 N08 / S02）。
 	// 撤销只在 Create 之前发生；已经外发的调用结果不明时只按原单查证，不撤销、不重放。
-	if reason := authorizationGap(task, s.now()); reason != "" {
+	if reason := s.availabilityGap(task, s.now()); reason != "" {
 		return s.releaseExpiredClaim(task, reason)
 	}
 
-	// 充值目标必须是已核验的授权目标邮箱：联系方式仅用于找回与售后（缺陷 19）。
-	email, err := s.decryptTargetEmail(task)
-	if err != nil {
-		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "target_email_decrypt_failed", "", now)
-		return ErrSubmitInvalid
+	// 充值目标与凭据按链路取数：legacy 用已核验授权目标邮箱；会话链路在本调用栈内解密
+	// 会话凭据，明文只留局部变量，不写日志 / 事件 / 错误串。联系方式仅用于找回与售后（缺陷 19）。
+	var email, accountID, accessToken, sessionToken string
+	var sessionID uint
+	session := s.boundSession(task)
+	if session == nil {
+		decrypted, err := s.decryptTargetEmail(task)
+		if err != nil {
+			s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "target_email_decrypt_failed", "", gptdomain.FailureEvidence{}, now)
+			return ErrSubmitInvalid
+		}
+		email = decrypted
+		accountID = strings.TrimSpace(*task.TargetAccountID)
+	} else {
+		cred, id, err := s.sessions.LoadForSubmit(ctx, *task.ParentOrderID)
+		if err != nil {
+			s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "session_credential_unavailable", "", gptdomain.FailureEvidence{}, now)
+			return ErrSubmitInvalid
+		}
+		email = strings.TrimSpace(cred.Email)
+		accountID = strings.TrimSpace(cred.AccountID)
+		accessToken = cred.AccessToken
+		sessionToken = cred.SessionToken
+		sessionID = id
 	}
 	input := gptcontract.CreateInput{
 		MerchantID:     strings.TrimSpace(merchantID(task.MerchantID)),
 		IdempotencyKey: idemKey,
 		CardKey:        card.CardKey,
 		Email:          email,
-		AccountID:      strings.TrimSpace(*task.TargetAccountID),
+		AccountID:      accountID,
+		AccessToken:    accessToken,
+		SessionToken:   sessionToken,
 	}
 
 	accepted, err := s.merchant.Create(ctx, input)
 	if err != nil {
-		// 结果不确定：不重放，按原请求留证转人工。留证与告警只写安全描述——上游原文可能
-		// 回显卡密或目标邮箱，绝不落库、不落日志（缺陷 28）。
-		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "submit_upstream_error",
-			truncate(gptcontract.SafeErrorDetail(err), 250), now)
-		s.alert("submit_unknown", task.ID, task.AttemptNo, truncate(gptcontract.SafeErrorDetail(err), 200))
+		breakerErr := s.handleCreateFailure(ctx, task, card, err, now)
+		if breakerErr != nil {
+			return breakerErr
+		}
 		return err
 	}
 	if accepted.UpstreamUUID == "" {
-		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "submit_missing_uuid", "", now)
+		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, "submit_missing_uuid", "", gptdomain.FailureEvidence{}, now)
 		s.alert("submit_missing_uuid", task.ID, task.AttemptNo, "accepted without upstream uuid")
 		return ErrSubmitInvalid
 	}
@@ -303,7 +409,7 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		// 这个单号落成证据：不落证的话本代次 upstream_uuid 永远为空、后台只读补查会被
 		// 判"无原请求"直接拒绝，运营只能靠人工猜（缺陷 N08 残留）。
 		s.recordAcceptedEvidence(task.ID, task.AttemptNo, reason, accepted.UpstreamUUID, now)
-		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, reason, accepted.UpstreamUUID, now)
+		s.markManualReview(task.ID, task.Version+1, task.AttemptNo, reason, accepted.UpstreamUUID, gptdomain.FailureEvidence{}, now)
 		s.alert("submit_attribution_mismatch", task.ID, task.AttemptNo, reason)
 		return ErrSubmitInvalid
 	}
@@ -318,6 +424,29 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		s.alert("accepted_stale_generation", task.ID, task.AttemptNo, accepted.UpstreamUUID)
 		return nil
 	}
+	// 受理成功（submit_accepted 口径）是唯一清零连续计数的事实：一次受理成功同时清零
+	// 三类信号与限流计数；查询 / 对账 / 复审 / 退款成功都不写熔断状态。
+	if s.breaker != nil {
+		if err := s.breaker.ClearAllStreaks(); err != nil {
+			// 受理事实已落库：计数清理写失败不回滚受理，仅按不可用告警，等待人工核查。
+			s.alert("breaker_unavailable", task.ID, task.AttemptNo, "clear streaks write failed")
+		}
+	}
+	logger.Infow(eventSubmitAccepted,
+		"task_id", task.ID,
+		"attempt_no", task.AttemptNo,
+		"upstream_uuid", accepted.UpstreamUUID)
+	// 受理已落库（明确结局）：擦除会话凭据本体（consumed）。擦除幂等，已擦除行 no-op；
+	// 失败只告警，不回滚受理事实。legacy 授权路径无会话行，不消费本端口。
+	if session != nil && s.sessions != nil {
+		if err := s.sessions.EraseAfterSubmit(ctx, sessionID, gptdomain.EraseReasonConsumed); err != nil {
+			s.alert("session_erase_failed", task.ID, task.AttemptNo, "erase after accepted failed")
+		} else {
+			logger.Infow(eventSessionConsumed,
+				"session_id", sessionID,
+				"order_id", orderIDOf(task))
+		}
+	}
 	// 受理后立即排一次查询：上游从建单到进入可查询态有间隔，独立查询任务能在退避窗口内
 	// 拿到结果，不必等分钟级扫描——短授权窗口下扫描可能已经错过（缺陷 38）。投递失败只
 	// 告警：受理事实已落库，补偿扫描仍会按 due 条件把该任务查起来。
@@ -330,9 +459,93 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	return nil
 }
 
+// handleCreateFailure 按上游失败分类分流建单失败：
+//   - 明确失败：落安全证据、CAS 转 manual_review，并按六行规则保持预占或隔离；
+//   - 结果不明（超时 / 无响应 / 5xx / 未识别码）：冻结转人工，保持占用并擦除凭据。
+//
+// 履约侧不产生 refund_pending、不自动换卡；卡的释放只能由订单结束事务按未耗证据独立判断。
+func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain.Task, card gptcontract.ReservedCard, err error, now time.Time) error {
+	var failure *gptcontract.MerchantFailure
+	class := gptdomain.FailureUnknown
+	if errors.As(err, &failure) {
+		class = gptdomain.ClassifyUpstreamFailure(failure.HTTPStatus, failure.Code)
+	}
+	// 熔断信号只在提交链路记录：40022 / 40012 / 5xx 各计连续次数，42902 走独立限流计数。
+	// 查询、对账、复审、退款等路径一律不写熔断状态。
+	var breakerErr error
+	if signal := BreakerSignalFromFailure(failure); signal != "" && s.breaker != nil {
+		if tripErr := s.breaker.Trip(signal); tripErr != nil {
+			// 熔断写结果不确定：下方失败证据与人工待办照常落地，错误向上传播按不可用处置，
+			// 不得把旧行可读当作未熔断放行。
+			breakerErr = tripErr
+		}
+	}
+	safeDetail := truncate(gptcontract.SafeErrorDetail(err), 250)
+	alertDetail := truncate(gptcontract.SafeErrorDetail(err), 200)
+	if class == gptdomain.FailureUnknown {
+		// 结果不确定：不重放，按原请求留证转人工。留证与告警只写安全描述——上游原文可能
+		// 回显卡密或目标邮箱，绝不落库、不落日志（缺陷 28）。凭据本体一并清零：人工后续
+		// 核查 / 补查都不需要会话凭据（设计 §7.4）。冻结编排与租约回收共用同一入口。
+		subReason := "submit_unknown"
+		marked, err := s.freezeUnknownOutcome(ctx, task, task.Version+1, subReason, unknownEvidence(subReason, safeDetail), alertSubmitUnknown, alertDetail, now)
+		if err != nil || !marked {
+			s.alert("manual_review_failed", task.ID, task.AttemptNo, UnknownOutcomeReason)
+			return breakerErr
+		}
+		logger.Infow(eventSubmitUnknown,
+			"task_id", task.ID,
+			"attempt_no", task.AttemptNo,
+			"reason", UnknownOutcomeReason)
+		return breakerErr
+	}
+	reason := "failure_" + string(class)
+	// 原始 HTTP 状态与业务码随冻结事件结构化留存：供退款裁决与未耗证明做机器判定，
+	// 不解析自由文本；failure 为 nil 时证据字段保持零值。
+	evidence := gptdomain.FailureEvidence{AttemptNo: task.AttemptNo}
+	if failure != nil {
+		evidence.HTTPStatus = failure.HTTPStatus
+		evidence.Code = failure.Code
+	}
+	s.markManualReview(task.ID, task.Version+1, task.AttemptNo, reason, safeDetail, evidence, now)
+	logger.Infow(eventSubmitDefiniteFailure,
+		"task_id", task.ID,
+		"code", failureCode(failure),
+		"class", string(class),
+		"disposition", string(class.Disposition()))
+	if class.CardRule() == gptdomain.CardIsolate {
+		s.isolateReservedCard(task, card)
+	}
+	// 明确失败（人工复核）是确定结局：失败证据落库后即时擦除绑定会话凭据本体，原因记
+	// manual_review（与查询侧转人工口径一致；consumed 仅表示已提交上游，不用于此分支）。
+	// 擦除是尽力而为：失败只告警，不回滚已落的失败事实；无绑定会话（legacy 授权路径）为 no-op。
+	s.eraseDefiniteFailureSession(ctx, task)
+	s.alert("failure_"+string(class), task.ID, task.AttemptNo, alertDetail)
+	return breakerErr
+}
+
+// failureCode 取上游受控业务码；失败未携带 MerchantFailure 时落 0，不推断、不拼原文。
+func failureCode(failure *gptcontract.MerchantFailure) int {
+	if failure == nil {
+		return 0
+	}
+	return failure.Code
+}
+
+// isolateReservedCard 把本子单预留卡标记为风险隔离；端口缺失或卡已不持有本子单时
+// 只告警，不阻断失败留证（冻结事实已落库，卡隔离由人工跟进）。
+func (s *SubmitService) isolateReservedCard(task *gptdomain.Task, card gptcontract.ReservedCard) {
+	if s.cards == nil || card.CardID == 0 || task.ChildOrderID == 0 {
+		return
+	}
+	if err := s.cards.IsolateReservedCard(task.ChildOrderID, card.CardID); err != nil {
+		s.alert("card_isolate_failed", task.ID, task.AttemptNo, "reserved card quarantine failed")
+	}
+}
+
 // ResolveUnknown 把领取后崩溃、租约过期或结果不确定的任务转入人工核查；
-// 只按原代次核实，不恢复 queued、不重发建单。
-func (s *SubmitService) ResolveUnknown(_ context.Context, taskID uint, attempt uint64, reason string) error {
+// 只按原代次核实，不恢复 queued、不重发建单、不退款、不回池。本函数只保留独有的
+// 前置代次 / 状态校验，冻结编排走共享入口 freezeUnknownOutcome。
+func (s *SubmitService) ResolveUnknown(ctx context.Context, taskID uint, attempt uint64, reason string) error {
 	now := s.now()
 	task, err := s.store.GetTaskByID(taskID)
 	if err != nil {
@@ -347,19 +560,125 @@ func (s *SubmitService) ResolveUnknown(_ context.Context, taskID uint, attempt u
 	if task.Status != gptdomain.StatusSubmitting {
 		return ErrSubmitNotReady
 	}
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		reason = "unknown_attempt"
+	subReason := strings.TrimSpace(reason)
+	if subReason == "" {
+		subReason = "unknown_attempt"
 	}
-	marked, err := s.store.MarkManualReview(task.ID, task.Version, task.AttemptNo, reason, "", now)
+	marked, err := s.freezeUnknownOutcome(ctx, task, task.Version, subReason, unknownEvidence(subReason, ""), alertSubmitUnknownResolved, subReason, now)
 	if err != nil {
 		return err
 	}
 	if !marked {
 		return ErrSubmitConflict
 	}
-	s.alert("submit_unknown_resolved", task.ID, task.AttemptNo, reason)
 	return nil
+}
+
+// freezeUnknownOutcome 是结局不明冻结转人工的唯一编排入口：CAS submitting→manual_review
+// （frozen_reason=UnknownOutcomeReason）→ 写证据 → 擦除绑定会话凭据 → 告警。建单失败分流
+// 与租约回收复用同一口径，不重发、不退款、不回池。
+//
+// expectedVersion 为 CAS 期望版本：建单失败分流的任务是领取后内存快照（版本 +1），
+// 租约回收的任务是仓储新鲜读取（当前版本），由调用方传入。subReason 为受控子因
+// （submit_unknown / lease_expired / unknown_attempt）；evidence 为脱敏证据串；
+// alertKind 取告警常量族；alertDetail 为告警明细；now 由调用方取当下时钟。
+// 返回 CAS 结果：marked=false 表示版本 / 状态已被并发推进，仓储错误经 err 上抛，
+// 由调用方按各自语义处理（ResolveUnknown 上抛 ErrSubmitConflict，失败分流尽力而为吞掉）。
+func (s *SubmitService) freezeUnknownOutcome(ctx context.Context, task *gptdomain.Task, expectedVersion uint64, subReason, evidence, alertKind, alertDetail string, now time.Time) (bool, error) {
+	marked, err := s.store.MarkManualReview(task.ID, expectedVersion, task.AttemptNo, UnknownOutcomeReason, evidence, gptdomain.FailureEvidence{}, now)
+	if err != nil {
+		return false, err
+	}
+	if !marked {
+		return false, nil
+	}
+	logManualReviewEntered(task.ID, task.AttemptNo, UnknownOutcomeReason)
+	s.eraseUnknownSession(ctx, task)
+	s.alert(alertKind, task.ID, task.AttemptNo, alertDetail)
+	return true, nil
+}
+
+// unknownEvidence 统一未知冻结的证据串口径：首段固定带 sub_reason，脱敏描述作为次段，
+// 两条来源（建单失败 / 租约回收）共用同一格式。
+func unknownEvidence(subReason, safeDetail string) string {
+	evidence := "sub_reason=" + subReason
+	if detail := strings.TrimSpace(safeDetail); detail != "" {
+		evidence += ";detail=" + truncate(detail, 200)
+	}
+	return evidence
+}
+
+// eraseUnknownSession 结局不明时善后擦除绑定会话凭据本体：密文清零、erase_reason=manual_review。
+// 凭据本体不进人工留证——人工后续核查与补查都不需要凭据（设计 §7.4）。擦除是尽力而为：
+// 失败只告警，不回滚冻结事实；无绑定会话（legacy 授权路径）为 no-op。
+func (s *SubmitService) eraseUnknownSession(ctx context.Context, task *gptdomain.Task) {
+	if task == nil {
+		return
+	}
+	session, err := s.lookupSession(task)
+	if err != nil {
+		s.alert("session_erase_failed", task.ID, task.AttemptNo, "unknown session lookup failed")
+		return
+	}
+	if session == nil {
+		return
+	}
+	if s.sessions != nil {
+		if err := s.sessions.EraseAfterSubmit(ctx, session.ID, gptdomain.EraseReasonManualReview); err != nil {
+			s.alert("session_erase_failed", task.ID, task.AttemptNo, "erase after unknown failed")
+		} else {
+			logger.Infow(eventSessionErased,
+				"session_id", session.ID,
+				"order_id", orderIDOf(task),
+				"reason", gptdomain.EraseReasonManualReview)
+		}
+		return
+	}
+	if _, err := s.store.EraseSessionByOrderID(orderIDOf(task), gptdomain.EraseReasonManualReview, s.now()); err != nil {
+		s.alert("session_erase_failed", task.ID, task.AttemptNo, "erase after unknown failed")
+	} else {
+		logger.Infow(eventSessionErased,
+			"session_id", session.ID,
+			"order_id", orderIDOf(task),
+			"reason", gptdomain.EraseReasonManualReview)
+	}
+}
+
+// eraseDefiniteFailureSession 明确失败（人工复核）结局落库后，按父单 ID 善后擦除绑定会话
+// 凭据本体：密文清零、erase_reason=manual_review。凭据本体不进人工留证——人工后续核查与
+// 补查都不需要凭据（设计 §7.4）。擦除是尽力而为：失败只告警，不回滚失败事实；无绑定
+// 会话（legacy 授权路径）为 no-op。
+func (s *SubmitService) eraseDefiniteFailureSession(ctx context.Context, task *gptdomain.Task) {
+	if task == nil {
+		return
+	}
+	session, err := s.lookupSession(task)
+	if err != nil {
+		s.alert("session_erase_failed", task.ID, task.AttemptNo, "definite failure session lookup failed")
+		return
+	}
+	if session == nil {
+		return
+	}
+	if s.sessions != nil {
+		if err := s.sessions.EraseAfterSubmit(ctx, session.ID, gptdomain.EraseReasonManualReview); err != nil {
+			s.alert("session_erase_failed", task.ID, task.AttemptNo, "erase after definite failure failed")
+		} else {
+			logger.Infow(eventSessionErased,
+				"session_id", session.ID,
+				"order_id", orderIDOf(task),
+				"reason", gptdomain.EraseReasonManualReview)
+		}
+		return
+	}
+	if _, err := s.store.EraseSessionByOrderID(orderIDOf(task), gptdomain.EraseReasonManualReview, s.now()); err != nil {
+		s.alert("session_erase_failed", task.ID, task.AttemptNo, "erase after definite failure failed")
+	} else {
+		logger.Infow(eventSessionErased,
+			"session_id", session.ID,
+			"order_id", orderIDOf(task),
+			"reason", gptdomain.EraseReasonManualReview)
+	}
 }
 
 // RecordLateEvidence 登记旧代次迟到结果的脱敏证据并冻结任务；
@@ -510,11 +829,13 @@ func (s *SubmitService) decryptContact(task *gptdomain.Task) (string, error) {
 	return ContactNormalize(contact), nil
 }
 
-func (s *SubmitService) markManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) {
-	marked, err := s.store.MarkManualReview(id, expectedVersion, attemptNo, reason, evidenceRef, now)
+func (s *SubmitService) markManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, failure gptdomain.FailureEvidence, now time.Time) {
+	marked, err := s.store.MarkManualReview(id, expectedVersion, attemptNo, reason, evidenceRef, failure, now)
 	if err != nil || !marked {
 		s.alert("manual_review_failed", id, attemptNo, reason)
+		return
 	}
+	logManualReviewEntered(id, attemptNo, reason)
 }
 
 // recordAcceptedEvidence 先落受理引用证据再冻结：顺序上先落证，冻结 CAS 未命中（并发
@@ -535,10 +856,18 @@ func (s *SubmitService) alert(kind string, taskID uint, attemptNo int, detail st
 	s.alerts.AlertRecharge(kind, taskID, attemptNo, truncate(detail, 200))
 }
 
-// idempotencyKey 按任务与代次生成稳定的每代一次幂等键；同代次重试复用同一键。
-func (s *SubmitService) idempotencyKey(taskID uint, attemptNo int) string {
-	mac := hmac.New(sha256.New, s.indexKey)
-	fmt.Fprintf(mac, "%d|%d", taskID, attemptNo)
+// idempotencyKey 按租户 + 订单 + 代次派生每代一次幂等键；同 (tenant, order, attempt)
+// 稳定，attempt+1 变化。域分离：派生密钥与联系索引 / 会话摘要互不可比。
+// 口径：hex(HMAC-SHA256(key=sha256(indexSecret+"|idempotency"),
+// msg=tenantID+"|"+orderID+"|"+attemptNo))，64 字符。
+func (s *SubmitService) idempotencyKey(task *gptdomain.Task) string {
+	sum := sha256.Sum256([]byte(s.indexSecret + "|idempotency"))
+	mac := hmac.New(sha256.New, sum[:])
+	orderID := uint(0)
+	if task.ParentOrderID != nil {
+		orderID = *task.ParentOrderID
+	}
+	fmt.Fprintf(mac, "%s|%d|%d", strings.TrimSpace(task.TenantID), orderID, task.AttemptNo)
 	return hex.EncodeToString(mac.Sum(nil))
 }
 

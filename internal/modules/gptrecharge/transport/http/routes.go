@@ -10,6 +10,7 @@ func RegisterStorefrontRoutes(
 	group *gin.RouterGroup,
 	storefront *StorefrontHandler,
 	access *Handler,
+	sessions *SessionHandler,
 	csrf gin.HandlerFunc,
 	limiter gin.HandlerFunc,
 ) {
@@ -28,10 +29,11 @@ func RegisterStorefrontRoutes(
 	protected.POST("/orders/:order_id/recheck", storefront.Recheck)
 	protected.POST("/orders/:order_id/recovery-code", func(c *gin.Context) { access.IssueRecovery(c, defaultSiteID) })
 	protected.POST("/recover", func(c *gin.Context) { access.Recover(c, defaultSiteID) })
-	protected.POST("/orders/:order_id/challenge", storefront.Challenge)
-	protected.POST("/orders/:order_id/preview-grant", storefront.PreviewGrant)
-	protected.POST("/orders/:order_id/confirm-grant", storefront.ConfirmGrant)
-	protected.POST("/orders/:order_id/change-account", storefront.ChangeAccount)
+	if sessions != nil {
+		protected.POST("/sessions", sessions.Submit)
+		protected.DELETE("/sessions/:session_ref", sessions.Destroy)
+		protected.POST("/orders/:order_id/session", sessions.Attach)
+	}
 }
 
 // RegisterAdminRoutes 注册订阅充值后台只读路由；鉴权与 RBAC 由上层中间件保证。
@@ -39,6 +41,7 @@ func RegisterAdminRoutes(admin gin.IRoutes, handler *AdminHandler) {
 	admin.GET("/gpt-recharge/orders", handler.ListTasks)
 	admin.GET("/gpt-recharge/orders/:id", handler.GetTask)
 	admin.POST("/gpt-recharge/orders/:id/contact", handler.RevealContact)
+	admin.POST("/gpt-recharge/orders/:id/reveal-session", handler.RevealSession)
 	admin.POST("/gpt-recharge/orders/:id/query", handler.Query)
 	admin.POST("/gpt-recharge/orders/:id/review", handler.Review)
 	admin.GET("/gpt-recharge/receipts", handler.ListReceipts)
@@ -48,6 +51,7 @@ func RegisterAdminRoutes(admin gin.IRoutes, handler *AdminHandler) {
 // 冲正登记 / 未决解冻），与既有财务写操作同挂支付合规声明闸。
 func RegisterAdminFinanceWriteRoutes(admin gin.IRoutes, handler *AdminHandler) {
 	admin.POST("/gpt-recharge/receipts/:id/begin-refund", handler.BeginRefund)
+	admin.POST("/gpt-recharge/orders/:id/refund-decision", handler.RefundDecision)
 	admin.POST("/gpt-recharge/receipts/:id/confirm-refund", handler.ConfirmRefund)
 	admin.POST("/gpt-recharge/receipts/:id/reversal", handler.RecordReversal)
 	admin.POST("/gpt-recharge/receipts/:id/resolve-unpaid-refund", handler.ResolveUnpaidRefund)
@@ -57,4 +61,11 @@ func RegisterAdminFinanceWriteRoutes(admin gin.IRoutes, handler *AdminHandler) {
 // 与各状态计数，没有码体与导出入口，普通卡一律不计入。
 func RegisterAdminInventoryRoutes(admin gin.IRoutes, handler *InventoryHandler) {
 	admin.GET("/gpt-recharge/inventory", handler.RechargeInventory)
+}
+
+// RegisterAdminBreakerRoutes 注册熔断后台路由：GET 只读状态，POST 受权人工恢复。
+// RBAC 由策略集区分：GET 为 support/integration/finance，POST recover 仅 integration。
+func RegisterAdminBreakerRoutes(admin gin.IRoutes, handler *AdminHandler) {
+	admin.GET("/gpt-recharge/breaker", handler.GetBreaker)
+	admin.POST("/gpt-recharge/breaker/recover", handler.RecoverBreaker)
 }

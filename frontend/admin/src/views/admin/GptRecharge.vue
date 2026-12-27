@@ -2,7 +2,7 @@
 import { onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { gptRechargeAPI, type RechargeInventoryRow, type RechargeReceiptItem, type RechargeRequeryConclusion, type RechargeTaskItem } from '@/api/gptRecharge'
+import { gptRechargeAPI, type RechargeInventoryRow, type RechargeReceiptItem, type RechargeRequeryConclusion, type RechargeSessionReveal, type RechargeTaskItem } from '@/api/gptRecharge'
 import { adminAPI } from '@/api/admin'
 import type { AdminProduct } from '@/api/types'
 import { useAdminAuthStore } from '@/stores/auth'
@@ -14,6 +14,7 @@ import {
   buildReceiptListParams,
   canBeginRefund,
   canConfirmRefund,
+  canRefundDecision,
   canResolveUnpaid,
   canReverseReceipt,
   isRechargeAdminTabVisible,
@@ -23,6 +24,7 @@ import {
   requeryOutcomeLabelKey,
   resolveRechargeAdminTab,
   toRfc3339,
+  validateRefundDecision,
   validateRechargeProof,
   validateReversalAmount,
   validateUnpaidResolution,
@@ -130,10 +132,12 @@ const queryConclusion = ref<RechargeRequeryConclusion | null>(null)
 
 const detailOrder = ref<RechargeTaskItem | null>(null)
 const detailContact = ref('')
+const detailSession = ref<RechargeSessionReveal | null>(null)
 
 const openDetail = async (order: RechargeTaskItem) => {
   detailOrder.value = order
   detailContact.value = ''
+  detailSession.value = null
   actionError.value = ''
   try {
     const response = await gptRechargeAPI.getOrder(order.id)
@@ -150,6 +154,34 @@ const handleRevealContact = async (order: RechargeTaskItem) => {
   try {
     const response = await gptRechargeAPI.revealContact(order.id)
     detailContact.value = response.data.data?.contact || ''
+  } catch (error) {
+    actionError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    busyAction.value = null
+  }
+}
+
+// 会话脱敏查看：先弹二次确认，再带确认头请求；后端只回受控邮箱与掩码账号 / 指纹，
+// 令牌与密文原文不下发，每次查看都在后端留审计记录。
+const handleRevealSession = async (order: RechargeTaskItem) => {
+  if (busyAction.value) return
+  let confirmed = false
+  try {
+    confirmed = await confirmAction({
+      title: t('admin.gptRecharge.revealSession.title'),
+      description: [{ text: t('admin.gptRecharge.revealSession.warning'), tone: 'danger' }],
+      confirmText: t('admin.gptRecharge.revealSession.confirm'),
+      variant: 'destructive',
+    })
+  } catch {
+    return
+  }
+  if (!confirmed) return
+  busyAction.value = `session:${order.id}`
+  actionError.value = ''
+  try {
+    const response = await gptRechargeAPI.revealSession(order.id)
+    detailSession.value = response.data.data || null
   } catch (error) {
     actionError.value = error instanceof Error ? error.message : String(error)
   } finally {
@@ -381,6 +413,45 @@ const handleBeginRefund = async (receipt: RechargeReceiptItem) => {
     pageError.value = actionError.value
   } finally {
     busyAction.value = null
+  }
+}
+
+// 财务退款裁决（独立于普通复核弹窗）：登记绑定目标收款行 + 独立核实证据；裁决后认领
+// （申请退款 / 确认到账）仍是后续独立动作。资格由后端复核，冲突 / 过期返回 400。
+const decisionTarget = ref<RechargeReceiptItem | null>(null)
+const decisionEvidence = ref('')
+const decisionBusy = ref(false)
+
+const openDecision = (receipt: RechargeReceiptItem) => {
+  decisionTarget.value = receipt
+  decisionEvidence.value = ''
+  actionError.value = ''
+}
+
+const decisionValidation = () => validateRefundDecision({ evidence_ref: decisionEvidence.value })
+
+const submitDecision = async () => {
+  if (!decisionTarget.value || decisionBusy.value) return
+  if (!decisionValidation().ok) return
+  const taskID = decisionTarget.value.task?.id
+  if (!taskID) {
+    actionError.value = t('admin.gptRecharge.decision.missingTask')
+    return
+  }
+  decisionBusy.value = true
+  actionError.value = ''
+  try {
+    await gptRechargeAPI.refundDecision(taskID, {
+      receipt_id: decisionTarget.value.id,
+      evidence_ref: decisionEvidence.value.trim(),
+    })
+    decisionTarget.value = null
+    await fetchReceipts(receiptsPagination.value.page)
+  } catch {
+    // 后端复核未通过 / 快照冲突过期：提示重新读取，不自动发起退款认领。
+    actionError.value = t('admin.gptRecharge.decision.stale')
+  } finally {
+    decisionBusy.value = false
   }
 }
 
@@ -778,6 +849,15 @@ onMounted(() => {
                   >
                     {{ t('admin.gptRecharge.actions.resolve') }}
                   </Button>
+                  <Button
+                    v-if="can(permissionKeys.refundDecision) && canRefundDecision(receipt)"
+                    size="xs"
+                    variant="secondary"
+                    :disabled="busyAction !== null || decisionBusy"
+                    @click="openDecision(receipt)"
+                  >
+                    {{ t('admin.gptRecharge.actions.refundDecision') }}
+                  </Button>
                 </div>
               </TableCell>
             </TableRow>
@@ -939,6 +1019,29 @@ onMounted(() => {
                 </Button>
               </div>
             </div>
+            <div class="col-span-2">
+              <span class="text-muted-foreground">{{ t('admin.gptRecharge.detail.session') }}</span>
+              <div class="flex flex-wrap items-center gap-2">
+                <span>{{ detailSession?.email || detailOrder.session_email_masked || '-' }}</span>
+                <Button
+                  v-if="can(permissionKeys.sessionReveal)"
+                  size="xs"
+                  variant="outline"
+                  :disabled="busyAction !== null"
+                  @click="handleRevealSession(detailOrder)"
+                >
+                  {{ t('admin.gptRecharge.actions.revealSession') }}
+                </Button>
+              </div>
+              <div v-if="detailSession" class="mt-1 space-y-1 text-xs text-muted-foreground">
+                <div>{{ t('admin.gptRecharge.detail.sessionState') }}: {{ detailSession.session_state || '-' }}</div>
+                <div>{{ t('admin.gptRecharge.detail.sessionAccount') }}: {{ detailSession.account || '-' }}</div>
+                <div>{{ t('admin.gptRecharge.detail.sessionFingerprint') }}: {{ detailSession.evidence_fingerprint || '-' }}</div>
+              </div>
+              <div v-else-if="detailOrder.session_erased_at" class="mt-1 text-xs text-muted-foreground">
+                {{ t('admin.gptRecharge.detail.sessionErased') }}: {{ formatDate(detailOrder.session_erased_at) }}
+              </div>
+            </div>
           </div>
           <div v-if="detailOrder.events?.length" class="space-y-2">
             <div class="text-xs uppercase text-muted-foreground">{{ t('admin.gptRecharge.detail.timeline') }}</div>
@@ -1044,6 +1147,48 @@ onMounted(() => {
               variant="destructive"
               @click="submitProof"
             >
+              {{ t('admin.common.confirm') }}
+            </Button>
+          </div>
+        </div>
+      </DialogScrollContent>
+    </Dialog>
+
+    <!-- 退款裁决对话框（财务登记；独立于普通复核，不直接发起退款认领） -->
+    <Dialog :open="decisionTarget !== null" @update:open="(value) => { if (!value) decisionTarget = null }">
+      <DialogScrollContent class="w-[calc(100vw-1rem)] max-w-lg p-4 sm:p-6">
+        <DialogHeader>
+          <DialogTitle>{{ t('admin.gptRecharge.decision.title') }}</DialogTitle>
+        </DialogHeader>
+        <div class="space-y-3">
+          <div class="space-y-1 rounded-xl border border-border p-3 text-sm">
+            <div>
+              <span class="text-muted-foreground">{{ t('admin.gptRecharge.decision.frozenReason') }}: </span>
+              {{ decisionTarget?.task?.frozen_reason || '-' }}
+            </div>
+            <div>
+              <span class="text-muted-foreground">{{ t('admin.gptRecharge.decision.targetReceipt') }}: </span>
+              {{ decisionTarget?.channel_trade_no }}{{ decisionTarget?.gateway_order_no ? ` / ${decisionTarget.gateway_order_no}` : '' }}
+            </div>
+            <div>
+              <span class="text-muted-foreground">{{ t('admin.gptRecharge.decision.paidAmount') }}: </span>
+              {{ formatMoney(decisionTarget?.amount, decisionTarget?.currency) }}
+            </div>
+          </div>
+          <div>
+            <Label for="gpt-decision-evidence">{{ t('admin.gptRecharge.decision.evidenceRef') }}</Label>
+            <Textarea
+              id="gpt-decision-evidence"
+              v-model="decisionEvidence"
+              rows="2"
+              :placeholder="t('admin.gptRecharge.decision.evidencePlaceholder')"
+            />
+          </div>
+          <p class="text-xs text-muted-foreground">{{ t('admin.gptRecharge.decision.note') }}</p>
+          <div v-if="actionError" role="alert" class="text-sm text-destructive">{{ actionError }}</div>
+          <div class="flex justify-end gap-2">
+            <Button variant="outline" :disabled="decisionBusy" @click="decisionTarget = null">{{ t('admin.common.cancel') }}</Button>
+            <Button :disabled="decisionBusy || !decisionValidation().ok" @click="submitDecision">
               {{ t('admin.common.confirm') }}
             </Button>
           </div>

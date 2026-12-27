@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/dujiao-next/internal/i18n"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	"github.com/dujiao-next/internal/platform/http/ginutil"
@@ -62,9 +64,21 @@ type AuditRecorder interface {
 	RecordContactReveal(entry AuditRecord) error
 }
 
+// SessionAdminSource 后台会话只读事实端口：列表批量脱敏事实 + 二次确认后单笔查看。
+// 实现侧只吐出掩码 / 受控 PII，令牌与密文原文绝不带出传输层。
+type SessionAdminSource interface {
+	ListSessionFacts(ctx context.Context, orderIDs []uint) ([]gptcontract.SessionFact, error)
+	RevealForAdmin(ctx context.Context, orderID uint) (gptcontract.SessionReveal, error)
+}
+
 // ReviewService 后台人工复核结论落账窄端口。
 type ReviewService interface {
 	RecordReview(taskID uint, reason, evidenceRef, operator string) error
+}
+
+// RefundDecisionService 退款裁决登记窄端口：明确失败冻结经裁决后才允许认领退款。
+type RefundDecisionService interface {
+	RecordRefundDecision(taskID, receiptID uint, evidenceRef, operator string) error
 }
 
 // RechargeRefundService 充值退款编排窄端口。
@@ -84,25 +98,46 @@ type RechargeQueryService interface {
 	LatestRequery(taskID uint) (gptcontract.RequeryConclusion, bool, error)
 }
 
+// BreakerAdminService 熔断后台只读与受权人工恢复窄端口。返回视图不含凭据 / 邮箱 /
+// 卡密 / 上游自由文本。
+type BreakerAdminService interface {
+	Status() (gptcontract.BreakerView, error)
+	Recover(adminID uint, reason string) (gptcontract.BreakerView, error)
+}
+
 // followUpThreshold 付款后超过该时长仍等待授权即标为待跟进；按 paid_at 实时计算。
 const followUpThreshold = 3 * time.Hour
 
 // AdminHandler 订阅充值后台入口（订单 / 收款行 / 退款）。
 type AdminHandler struct {
-	store    AdminReadStore
-	orders   OrderSummaryReader
-	revealer ContactRevealer
-	auditor  AuditRecorder
-	refunds  RechargeRefundService
-	query    RechargeQueryService
-	reviews  ReviewService
+	store     AdminReadStore
+	orders    OrderSummaryReader
+	revealer  ContactRevealer
+	auditor   AuditRecorder
+	refunds   RechargeRefundService
+	query     RechargeQueryService
+	reviews   ReviewService
+	decisions RefundDecisionService
+	sessions  SessionAdminSource
+	breaker   BreakerAdminService
 }
 
 // NewAdminHandler 构造后台处理器；缺服务时对应入口按停卖拒绝。
 func NewAdminHandler(store AdminReadStore, orders OrderSummaryReader, revealer ContactRevealer, auditor AuditRecorder,
-	refunds RechargeRefundService, query RechargeQueryService, reviews ReviewService) *AdminHandler {
+	refunds RechargeRefundService, query RechargeQueryService, reviews ReviewService, decisions RefundDecisionService,
+	sessions SessionAdminSource, breaker BreakerAdminService) *AdminHandler {
 	return &AdminHandler{store: store, orders: orders, revealer: revealer, auditor: auditor,
-		refunds: refunds, query: query, reviews: reviews}
+		refunds: refunds, query: query, reviews: reviews, decisions: decisions, sessions: sessions, breaker: breaker}
+}
+
+// overdueBeforeFilter 解析 `overdue=1`：返回按父单不可变 paid_at 计算的 3 小时截止时点；
+// 不带该参数或值非 1 时返回 nil，列表行为与既有口径一致。
+func overdueBeforeFilter(c *gin.Context) *time.Time {
+	if strings.TrimSpace(c.Query("overdue")) != "1" {
+		return nil
+	}
+	cutoff := time.Now().UTC().Add(-followUpThreshold)
+	return &cutoff
 }
 
 // ListTasks 分页列出充值任务（support / integration / finance 只读）。
@@ -119,13 +154,14 @@ func (h *AdminHandler) ListTasks(c *gin.Context) {
 		return
 	}
 	filter := gptcontract.TaskListFilter{
-		TenantID:    defaultSiteID,
-		Status:      strings.TrimSpace(c.Query("status")),
-		Contact:     strings.TrimSpace(c.Query("contact")),
-		CreatedFrom: createdFrom,
-		CreatedTo:   createdTo,
-		Page:        page,
-		PageSize:    pageSize,
+		TenantID:      defaultSiteID,
+		Status:        strings.TrimSpace(c.Query("status")),
+		Contact:       strings.TrimSpace(c.Query("contact")),
+		CreatedFrom:   createdFrom,
+		CreatedTo:     createdTo,
+		OverdueBefore: overdueBeforeFilter(c),
+		Page:          page,
+		PageSize:      pageSize,
 	}
 	tasks, total, err := h.store.ListTasksFiltered(filter)
 	if err != nil {
@@ -133,10 +169,11 @@ func (h *AdminHandler) ListTasks(c *gin.Context) {
 		return
 	}
 	summaries := h.batchOrderSummaries(parentOrderIDs(tasks))
+	facts := h.batchSessionFacts(c.Request.Context(), parentOrderIDs(tasks))
 	now := time.Now().UTC()
 	views := make([]gin.H, 0, len(tasks))
 	for _, task := range tasks {
-		views = append(views, taskView(task, summaries[parentOrderID(task)], now))
+		views = append(views, taskView(task, summaries[parentOrderID(task)], facts[parentOrderID(task)], now))
 	}
 	response.SuccessWithPage(c, views, response.BuildPagination(page, pageSize, total))
 }
@@ -148,7 +185,8 @@ func (h *AdminHandler) GetTask(c *gin.Context) {
 		return
 	}
 	summaries := h.batchOrderSummaries([]uint{parentOrderID(task)})
-	view := taskView(task, summaries[parentOrderID(task)], time.Now().UTC())
+	facts := h.batchSessionFacts(c.Request.Context(), []uint{parentOrderID(task)})
+	view := taskView(task, summaries[parentOrderID(task)], facts[parentOrderID(task)], time.Now().UTC())
 	// 详情页回读最近一次只读补查结论：刷新后仍能看到"上次查到了什么"，而不是只剩
 	// 一次性的弹窗。取不到就留空，不猜结论（缺陷 5 / S04）。
 	if h.query != nil {
@@ -228,6 +266,23 @@ func (h *AdminHandler) batchOrderSummaries(ids []uint) map[uint]OrderSummary {
 	return summaries
 }
 
+// batchSessionFacts 按父订单 ID 批量回读会话脱敏事实；端口缺失 / 查询失败返回空表，
+// 列表不因此整体失败（事实字段回落到 null）。
+func (h *AdminHandler) batchSessionFacts(ctx context.Context, orderIDs []uint) map[uint]gptcontract.SessionFact {
+	if h.sessions == nil || len(orderIDs) == 0 {
+		return map[uint]gptcontract.SessionFact{}
+	}
+	facts, err := h.sessions.ListSessionFacts(ctx, orderIDs)
+	if err != nil {
+		return map[uint]gptcontract.SessionFact{}
+	}
+	byOrder := make(map[uint]gptcontract.SessionFact, len(facts))
+	for _, fact := range facts {
+		byOrder[fact.OrderID] = fact
+	}
+	return byOrder
+}
+
 // batchTasksByParent 按父订单 ID 批量反查任务，供收款行补挂嵌套任务视图。
 func (h *AdminHandler) batchTasksByParent(orderIDs []uint) map[uint]*gptdomain.Task {
 	if h.store == nil || len(orderIDs) == 0 {
@@ -277,6 +332,65 @@ func (h *AdminHandler) RevealContact(c *gin.Context) {
 		return
 	}
 	response.Success(c, gin.H{"contact": plaintext})
+}
+
+// RevealSession 后台二次确认后只读会话脱敏事实：仅邮箱为受控 PII，令牌与密文绝不回传。
+// 缺 X-Confirm-Reveal: 1 → 428；密文已擦除 / 无绑定会话 → 410（仍记一条被拒查看审计）。
+// 审计只记指纹，不记邮箱 / 账号 / 令牌原文。
+func (h *AdminHandler) RevealSession(c *gin.Context) {
+	task, ok := h.loadTask(c)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(c.GetHeader("X-Confirm-Reveal")) != "1" {
+		response.ErrorWithHTTPStatus(c, http.StatusPreconditionRequired, response.CodeBadRequest,
+			i18n.T(i18n.ResolveLocale(c), "error.recharge_session_confirm_required"))
+		return
+	}
+	adminID := c.GetUint("admin_id")
+	if adminID == 0 || h.auditor == nil || h.sessions == nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_session_failed", nil)
+		return
+	}
+	orderID := parentOrderID(task)
+	info, err := h.sessions.RevealForAdmin(c.Request.Context(), orderID)
+	if err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_session_failed", err)
+		return
+	}
+	entry := AuditRecord{
+		OperatorAdminID: adminID,
+		TargetID:        task.ID,
+		Action:          "recharge_session_reveal",
+		Object:          fmt.Sprintf("gpt_recharge/session/%d", task.ID),
+		Method:          c.Request.Method,
+		SourceIP:        c.ClientIP(),
+		Detail:          jsonmap.JSON{"parent_order_id": orderID},
+	}
+	if !info.Revealable {
+		entry.Detail["rejected"] = true
+		if err := h.auditor.RecordContactReveal(entry); err != nil {
+			ginutil.RespondError(c, response.CodeInternal, "error.recharge_session_failed", err)
+			return
+		}
+		response.ErrorWithHTTPStatus(c, http.StatusGone, response.CodeNotFound,
+			i18n.T(i18n.ResolveLocale(c), "error.recharge_session_already_erased"))
+		return
+	}
+	entry.Detail["fingerprint"] = info.Fingerprint
+	if err := h.auditor.RecordContactReveal(entry); err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_session_failed", err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	response.Success(c, gin.H{
+		"session_state":        info.State,
+		"email":                info.Email,
+		"account":              info.AccountID,
+		"erased_at":            info.ErasedAt,
+		"evidence_fingerprint": info.Fingerprint,
+		"revealable":           true,
+	})
 }
 
 // Query 主动向上游补查单笔任务（integration）。
@@ -338,6 +452,36 @@ func (h *AdminHandler) Review(c *gin.Context) {
 		return
 	}
 	response.Success(c, gin.H{"reviewed": true})
+}
+
+// RefundDecision 登记可退款裁决（finance）；证据不全、非失败冻结或收款行不匹配返回 400。
+func (h *AdminHandler) RefundDecision(c *gin.Context) {
+	if h.decisions == nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
+		return
+	}
+	task, ok := h.loadTask(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		ReceiptID   uint   `json:"receipt_id"`
+		EvidenceRef string `json:"evidence_ref"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || req.ReceiptID == 0 {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+		return
+	}
+	operator := fmt.Sprintf("admin:%d", c.GetUint("admin_id"))
+	if err := h.decisions.RecordRefundDecision(task.ID, req.ReceiptID, req.EvidenceRef, operator); err != nil {
+		if errors.Is(err, gptcontract.ErrRefundDecisionInvalid) {
+			ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_status_invalid", err)
+			return
+		}
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_decision_failed", err)
+		return
+	}
+	response.Success(c, gin.H{"decision": true})
 }
 
 // ListReceipts 分页列出收款行（finance）。
@@ -510,7 +654,7 @@ func (h *AdminHandler) loadReceiptID(c *gin.Context) (uint, bool) {
 	return uint(id), true
 }
 
-func taskView(task *gptdomain.Task, summary OrderSummary, now time.Time) gin.H {
+func taskView(task *gptdomain.Task, summary OrderSummary, fact gptcontract.SessionFact, now time.Time) gin.H {
 	if task == nil {
 		return gin.H{}
 	}
@@ -522,25 +666,40 @@ func taskView(task *gptdomain.Task, summary OrderSummary, now time.Time) gin.H {
 	needsFollowUp := summary.PaidAt != nil &&
 		task.Status == gptdomain.StatusAwaitingAuth &&
 		now.Sub(summary.PaidAt.UTC()) >= followUpThreshold
+	var erasedAtJSON any
+	if fact.ErasedAt != nil {
+		erasedAtJSON = fact.ErasedAt.UTC()
+	}
+	var sessionState any
+	if fact.State != "" {
+		sessionState = fact.State
+	}
+	var sessionEmail any
+	if fact.EmailMasked != "" {
+		sessionEmail = fact.EmailMasked
+	}
 	return gin.H{
-		"id":              task.ID,
-		"parent_order_id": task.ParentOrderID,
-		"child_order_id":  task.ChildOrderID,
-		"order_no":        summary.OrderNo,
-		"sku":             summary.SKUCode,
-		"amount":          summary.Amount,
-		"currency":        summary.Currency,
-		"status":          task.Status,
-		"reason":          task.Reason,
-		"attempt_no":      task.AttemptNo,
-		"merchant_id":     task.MerchantID,
-		"upstream_uuid":   task.UpstreamUUID,
-		"contact":         "••••",
-		"frozen_reason":   task.FrozenReason,
-		"next_action_at":  task.NextActionAt,
-		"paid_at":         paidAtJSON,
-		"needs_follow_up": needsFollowUp,
-		"created_at":      task.CreatedAt,
+		"id":                   task.ID,
+		"parent_order_id":      task.ParentOrderID,
+		"child_order_id":       task.ChildOrderID,
+		"order_no":             summary.OrderNo,
+		"sku":                  summary.SKUCode,
+		"amount":               summary.Amount,
+		"currency":             summary.Currency,
+		"status":               task.Status,
+		"reason":               task.Reason,
+		"attempt_no":           task.AttemptNo,
+		"merchant_id":          task.MerchantID,
+		"upstream_uuid":        task.UpstreamUUID,
+		"contact":              "••••",
+		"frozen_reason":        task.FrozenReason,
+		"next_action_at":       task.NextActionAt,
+		"paid_at":              paidAtJSON,
+		"needs_follow_up":      needsFollowUp,
+		"created_at":           task.CreatedAt,
+		"session_state":        sessionState,
+		"session_email_masked": sessionEmail,
+		"session_erased_at":    erasedAtJSON,
 	}
 }
 
@@ -560,7 +719,7 @@ func receiptViews(receipts []*gptdomain.Receipt, summaries map[uint]OrderSummary
 			// 按钮被连带禁用，运营无法处置本该单独处理的重复实收（缺陷 N15 残留）。
 			if task, ok := tasksByParent[orderID]; ok &&
 				receipt.Disposition == string(gptdomain.ReceiptDispositionAttributed) {
-				taskJSON = taskView(task, summary, now)
+				taskJSON = taskView(task, summary, gptcontract.SessionFact{}, now)
 			}
 		}
 		views = append(views, gin.H{
@@ -585,4 +744,68 @@ func receiptViews(receipts []*gptdomain.Receipt, summaries map[uint]OrderSummary
 		})
 	}
 	return views
+}
+
+// GetBreaker 只读熔断状态（support / integration / finance）。返回视图只含开关、
+// 各类计数与恢复留痕，不含任何凭据、邮箱、卡密或上游自由文本。
+func (h *AdminHandler) GetBreaker(c *gin.Context) {
+	if h.breaker == nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
+		return
+	}
+	view, err := h.breaker.Status()
+	if err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_review_failed", err)
+		return
+	}
+	response.Success(c, gin.H{"breaker": view})
+}
+
+// RecoverBreaker 受权人工恢复熔断（integration）：body {"reason": "..."}。审计先于
+// 恢复落库；审计失败不得放行。reason 为经办人填写的人工复核结论，trim 后非空且 ≤200 字。
+func (h *AdminHandler) RecoverBreaker(c *gin.Context) {
+	if h.breaker == nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" || len([]rune(reason)) > 200 {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+		return
+	}
+	adminID := c.GetUint("admin_id")
+	if adminID == 0 {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_reveal_failed", nil)
+		return
+	}
+	if h.auditor == nil {
+		// 无审计出口时 fail-closed：不允许产生无留痕的解除熔断。
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_breaker_recover_failed", nil)
+		return
+	}
+	entry := AuditRecord{
+		OperatorAdminID: adminID,
+		Action:          "gpt_recharge.breaker_recover",
+		Object:          "gpt_recharge/breaker",
+		Method:          c.Request.Method,
+		SourceIP:        c.ClientIP(),
+		Detail:          jsonmap.JSON{"reason": reason},
+	}
+	if err := h.auditor.RecordContactReveal(entry); err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_breaker_recover_failed", err)
+		return
+	}
+	view, err := h.breaker.Recover(adminID, reason)
+	if err != nil {
+		ginutil.RespondError(c, response.CodeInternal, "error.recharge_breaker_recover_failed", err)
+		return
+	}
+	response.Success(c, gin.H{"breaker": view})
 }

@@ -62,6 +62,7 @@ type OrderService struct {
 	expireMinutes           int
 	rechargeExpiryChecker   RechargeExpiryChecker
 	rechargeCollectability  RechargeCollectability
+	rechargeSessionEraser   gptcontract.SessionEraser
 }
 
 type OrderMemberLevelService interface {
@@ -155,6 +156,15 @@ func (s *OrderService) SetRechargeExpiryChecker(svc RechargeExpiryChecker) {
 		return
 	}
 	s.rechargeExpiryChecker = svc
+}
+
+// SetRechargeSessionEraser 注入关单后尽力而为擦除绑定会话的窄端口。
+// 擦除是密文善后：失败只记告警，不回滚或阻断订单关单结果；未装配时跳过擦除。
+func (s *OrderService) SetRechargeSessionEraser(eraser gptcontract.SessionEraser) {
+	if s == nil {
+		return
+	}
+	s.rechargeSessionEraser = eraser
 }
 
 // RechargeProductID 返回装配注入的充值专用商品 ID；0 表示未配置。
@@ -341,8 +351,11 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 
 	req, err := gptapplication.Prepare(input)
 	if err != nil {
-		if errors.Is(err, gptapplication.ErrCheckoutSKUUnsupported) {
+		switch {
+		case errors.Is(err, gptapplication.ErrCheckoutSKUUnsupported):
 			return nil, ErrRechargeSKUUnsupported
+		case errors.Is(err, gptapplication.ErrSKUPlanMismatch):
+			return nil, ErrRechargePlanMismatch
 		}
 		return nil, ErrRechargeCheckoutInvalid
 	}
@@ -467,6 +480,27 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			return ErrRechargeCheckoutInvalid
 		}
 
+		// 2b) 新单路径：必须携带会话引用。回放命中已在上一步返回原单、不校验会话；
+		// 这里只拦截新单缺 ref。
+		if req.SessionRef == "" {
+			return ErrRechargeSessionRequired
+		}
+
+		// 2c) 事务内校验会话可用（attached、未绑单、未过期、浏览器与站点归属），
+		// 再进入建单占卡；任一条件不成立整体回滚，不留父子单也不留占卡。明文 ref 只在这里
+		// 派生摘要，不写库、不进日志或事件。
+		refDigest, err := rechargeStore.SessionRefDigest(req.SessionRef)
+		if err != nil {
+			return err
+		}
+		session, err := rechargeStore.GetSessionByRefDigest(refDigest)
+		if err != nil {
+			return err
+		}
+		if !rechargeSessionUsable(session, req.SiteID, req.BrowserDigest, now) {
+			return ErrRechargeSessionUnusable
+		}
+
 		// 3) 占位：同站点/浏览器/套餐只允许一张未付单。
 		taskBySlot, err := rechargeStore.GetTaskByPendingSlot(req.SiteID, req.PendingSlot)
 		if err != nil {
@@ -581,6 +615,21 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			return ErrCardSecretInsufficient
 		}
 
+		// 会话与订单 1:1 绑定到父单（买家可见订单）：CAS 仅命中 attached 且未绑单的会话行；
+		// 绑定竞争失败整体回滚，已建父子单与已占卡一并撤销。CAS 未命中（并发竞争 / 已被
+		// 他单抢先绑定）归对外不可用哨兵；其余持久化错误仍是服务端故障，原样上抛走 5xx。
+		// 口径与读路径（submit/poll/receipt 按 ParentOrderID 取会话）保持一致。
+		bound, err := rechargeStore.BindSessionToOrder(session.ID, parentOrder.ID, now)
+		if err != nil {
+			if errors.Is(err, gptcontract.ErrSessionOrderConflict) {
+				return ErrRechargeSessionUnusable
+			}
+			return err
+		}
+		if !bound {
+			return ErrRechargeSessionUnusable
+		}
+
 		// 6) 落库待付款任务。浏览器摘要绑定本设备；联系方式由充值仓储加密落库。
 		task := &gptdomain.Task{
 			TenantID:      req.SiteID,
@@ -629,6 +678,17 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 		}
 	}
 	return s.orderStore.GetByID(parent.ID)
+}
+
+// rechargeSessionUsable 校验下单会话五条件：attached、未绑单、未过期、浏览器凭证一致、
+// 同站点归属。不存在的会话同样落到 false——对外不区分"存在但不可用"与"不存在"。
+func rechargeSessionUsable(s *gptdomain.Session, siteID, browserDigest string, now time.Time) bool {
+	return s != nil &&
+		s.State == gptdomain.SessionAttached &&
+		s.OrderID == nil &&
+		s.ExpiresAt.After(now) &&
+		s.BrowserDigest == browserDigest &&
+		s.TenantID == siteID
 }
 
 // verifyRechargeReplay 复核同键在途任务对应的原单是否仍可返回。

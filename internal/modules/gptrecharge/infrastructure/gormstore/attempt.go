@@ -48,13 +48,17 @@ func (s *Store) ClaimSubmit(id uint, expectedVersion uint64, attemptNo int, idem
 			return err
 		}
 
-		// 授权有效性必须与领取在同一条 CAS 里复核（缺陷 N08）：应用层在取额度、读卡、
-		// 等数据库锁之前读过一次授权，从那次判断到这里可能已经跨过授权过期点；过期授权
-		// 仍被领取就会拿它去外发。有效期、授权引用与目标账号缺失一律不许领取。
+		// 事实有效性必须与领取在同一条 CAS 里复核（缺陷 N08）：应用层在取额度、读卡、
+		// 等数据库锁之前读过一次事实，从那次判断到这里可能已经跨过有效期；过期事实仍被
+		// 领取就会拿它去外发。两条链路二选一：legacy 授权要求引用 / 目标 / 有效期齐备；
+		// 会话链路任务不带 legacy grant 字段（引用 / 目标 / 目标邮箱均空），其会话可用性
+		// 由提交前闸门与领取后的复核拦截。
 		result := tx.Model(&gptdomain.Task{}).
 			Where("id = ? AND version = ? AND attempt_no = ? AND status = ? AND frozen_reason = ? "+
-				"AND upstream_uuid IS NULL AND grant_expires_at IS NOT NULL AND grant_expires_at > ? "+
-				"AND grant_ref_ciphertext <> '' AND target_account_id IS NOT NULL AND deleted_at IS NULL",
+				"AND upstream_uuid IS NULL AND deleted_at IS NULL AND ( "+
+				"  (grant_expires_at IS NOT NULL AND grant_expires_at > ? AND grant_ref_ciphertext <> '' AND target_account_id IS NOT NULL) "+
+				"  OR (grant_ref_ciphertext = '' AND target_account_id IS NULL AND target_email_ciphertext = '') "+
+				")",
 				id, expectedVersion, attemptNo, string(gptdomain.StatusQueued), "", now).
 			Updates(map[string]any{
 				"status":          string(gptdomain.StatusSubmitting),
@@ -312,7 +316,7 @@ func (s *Store) RecordAccepted(id uint, expectedVersion uint64, accepted gptcont
 
 // MarkManualReview 事务内把不确定结果冻结到 manual_review，保留脱敏证据；
 // 不擦除已有授权事实。仅允许 submitting→manual_review（状态机显式边）；版本 / 状态不匹配返回 (false, nil)。
-func (s *Store) MarkManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, now time.Time) (bool, error) {
+func (s *Store) MarkManualReview(id uint, expectedVersion uint64, attemptNo int, reason, evidenceRef string, failure gptdomain.FailureEvidence, now time.Time) (bool, error) {
 	if id == 0 || reason == "" {
 		return false, nil
 	}
@@ -349,14 +353,16 @@ func (s *Store) MarkManualReview(id uint, expectedVersion uint64, attemptNo int,
 		}
 
 		event := gptdomain.Event{
-			TaskID:      id,
-			AttemptNo:   attemptNo,
-			Event:       string(gptdomain.StatusManualReview),
-			FromStatus:  task.Status,
-			ToStatus:    gptdomain.StatusManualReview,
-			Operator:    "worker",
-			EvidenceRef: evidenceRef,
-			At:          now,
+			TaskID:            id,
+			AttemptNo:         attemptNo,
+			Event:             string(gptdomain.StatusManualReview),
+			FromStatus:        task.Status,
+			ToStatus:          gptdomain.StatusManualReview,
+			Operator:          "worker",
+			EvidenceRef:       evidenceRef,
+			FailureHTTPStatus: failure.HTTPStatus,
+			FailureCode:       failure.Code,
+			At:                now,
 		}
 		if err := tx.Create(&event).Error; err != nil {
 			return err
@@ -370,14 +376,101 @@ func (s *Store) MarkManualReview(id uint, expectedVersion uint64, attemptNo int,
 	return marked, nil
 }
 
-// RevokeAndAdvanceAttempt 事务内撤销旧挑战与授权、推进提交代次、作废旧代次，
-// 状态回到 awaiting_auth。来源仅限 queued / awaiting_auth（状态机显式边）；条件复核版本 / 冻结。
-func (s *Store) RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now time.Time) (bool, error) {
+// LatestDefiniteFailureEvidence 读取指定代次最近一条 manual_review 失败冻结事件的受控
+// 证据；事件存在但状态 / 业务码均缺失时按无证据返回 (nil, nil)。
+func (s *Store) LatestDefiniteFailureEvidence(taskID uint, attemptNo int) (*gptdomain.FailureEvidence, error) {
+	if taskID == 0 {
+		return nil, nil
+	}
+	var event gptdomain.Event
+	err := s.db.
+		Where("task_id = ? AND attempt_no = ? AND event = ?", taskID, attemptNo, string(gptdomain.StatusManualReview)).
+		Order("id DESC").First(&event).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if event.FailureHTTPStatus == 0 && event.FailureCode == 0 {
+		return nil, nil
+	}
+	return &gptdomain.FailureEvidence{
+		AttemptNo:  event.AttemptNo,
+		HTTPStatus: event.FailureHTTPStatus,
+		Code:       event.FailureCode,
+	}, nil
+}
+
+// HasOtherAttemptFailureEvidence 是否存在其它代次的 manual_review 失败冻结事件。
+func (s *Store) HasOtherAttemptFailureEvidence(taskID uint, currentAttempt int) (bool, error) {
+	if taskID == 0 {
+		return false, nil
+	}
+	var count int64
+	err := s.db.Model(&gptdomain.Event{}).
+		Where("task_id = ? AND attempt_no <> ? AND event = ?", taskID, currentAttempt, string(gptdomain.StatusManualReview)).
+		Count(&count).Error
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// ListTaskOutboundEvidence 列出任务全部代次的受理引用事件；事件名与 LatestLateAccepted
+// 口径一致（accepted_evidence / late_evidence），只回当代次与上游单号。
+func (s *Store) ListTaskOutboundEvidence(taskID uint) ([]gptcontract.OutboundEvidence, error) {
+	if taskID == 0 {
+		return nil, nil
+	}
+	var events []gptdomain.Event
+	err := s.db.
+		Where("task_id = ? AND event IN ? AND evidence_ref <> ''", taskID,
+			[]string{acceptedEvidenceEvent, "late_evidence"}).
+		Order("id ASC").Find(&events).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make([]gptcontract.OutboundEvidence, 0, len(events))
+	for _, e := range events {
+		out = append(out, gptcontract.OutboundEvidence{
+			AttemptNo:    e.AttemptNo,
+			UpstreamUUID: strings.TrimSpace(e.EvidenceRef),
+		})
+	}
+	return out, nil
+}
+
+// RecordHoldRisk 追加退款保留预占的风险原因事件；只留受控 token 与脱敏引用，不改状态。
+func (s *Store) RecordHoldRisk(taskID uint, attemptNo int, reasonToken, evidenceRef string, now time.Time) (bool, error) {
+	if taskID == 0 || strings.TrimSpace(reasonToken) == "" {
+		return false, nil
+	}
+	event := gptdomain.Event{
+		TaskID:      taskID,
+		AttemptNo:   attemptNo,
+		Event:       "refund_hold_risk",
+		Operator:    "system",
+		EvidenceRef: strings.TrimSpace(reasonToken),
+		At:          now,
+	}
+	if strings.TrimSpace(evidenceRef) != "" {
+		event.EvidenceRef = strings.TrimSpace(reasonToken) + ":" + strings.TrimSpace(evidenceRef)
+	}
+	if err := s.db.Create(&event).Error; err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ResumeExpiredReview 会话过期类人工复核单的受控恢复：复核版本 / 原状态（manual_review）
+// 与冻结原因（FrozenReasonSessionExpired）后，清冻结原因回到 awaiting_auth。
+// 条件不命中返回 (false, nil)；不推进提交代次、不清空在途授权材料。
+func (s *Store) ResumeExpiredReview(id uint, expectedVersion uint64, now time.Time) (bool, error) {
 	if id == 0 {
 		return false, nil
 	}
-
-	advanced := false
+	resumed := false
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		var task gptdomain.Task
 		if err := tx.Where("deleted_at IS NULL").First(&task, id).Error; err != nil {
@@ -386,30 +479,14 @@ func (s *Store) RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now tim
 			}
 			return err
 		}
-		if !gptdomain.CanTransition(task.Status, gptdomain.StatusAwaitingAuth) {
-			return nil
-		}
-
 		result := tx.Model(&gptdomain.Task{}).
-			Where("id = ? AND version = ? AND status IN ? AND frozen_reason = ? AND deleted_at IS NULL",
-				id, expectedVersion,
-				[]string{string(gptdomain.StatusQueued), string(gptdomain.StatusAwaitingAuth)},
-				"").
+			Where("id = ? AND version = ? AND status = ? AND frozen_reason = ? AND deleted_at IS NULL",
+				id, expectedVersion, string(gptdomain.StatusManualReview), gptdomain.FrozenReasonSessionExpired).
 			Updates(map[string]any{
-				"status":               string(gptdomain.StatusAwaitingAuth),
-				"version":              expectedVersion + 1,
-				"attempt_no":           task.AttemptNo + 1,
-				"challenge_digest":     nil,
-				"challenge_expires_at": nil,
-				"target_digest":        nil,
-				"target_account_id":    nil,
-				// 授权目标邮箱密文同属在途授权材料：退回待授权后不得残留，否则下一次
-				// 授权之前仍留着一份可解密的目标邮箱（复审 R02-O1）。
-				"target_email_ciphertext": "",
-				"grant_ref_ciphertext":    "",
-				"grant_expires_at":        nil,
-				"next_action_at":          nil,
-				"updated_at":              now,
+				"status":        string(gptdomain.StatusAwaitingAuth),
+				"frozen_reason": "",
+				"version":       expectedVersion + 1,
+				"updated_at":    now,
 			})
 		if result.Error != nil {
 			return result.Error
@@ -417,12 +494,11 @@ func (s *Store) RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now tim
 		if result.RowsAffected != 1 {
 			return nil
 		}
-
 		event := gptdomain.Event{
 			TaskID:     id,
 			AttemptNo:  task.AttemptNo,
-			Event:      "account_change",
-			FromStatus: task.Status,
+			Event:      "resume_after_session_expired",
+			FromStatus: gptdomain.StatusManualReview,
 			ToStatus:   gptdomain.StatusAwaitingAuth,
 			Operator:   "customer",
 			At:         now,
@@ -430,13 +506,13 @@ func (s *Store) RevokeAndAdvanceAttempt(id uint, expectedVersion uint64, now tim
 		if err := tx.Create(&event).Error; err != nil {
 			return err
 		}
-		advanced = true
+		resumed = true
 		return nil
 	})
 	if err != nil {
 		return false, err
 	}
-	return advanced, nil
+	return resumed, nil
 }
 
 // acceptedEvidenceEvent 受理引用证据的事件名。与 late_evidence 分开取名，是为了让

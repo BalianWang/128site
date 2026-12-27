@@ -92,15 +92,48 @@ func (s *Service) ApplyRechargeReceipt(ctx context.Context, evidence paymentcont
 	}
 
 	var applied *paymentdomain.Payment
+	var enqueue *submitEnqueue
 	err = s.withReceiptTx(func(tx paymentcontract.Transaction, store gptcontract.Store) error {
 		var txErr error
-		applied, txErr = s.applyReceiptInTx(tx, store, attempt, evidence)
+		applied, txErr = s.applyReceiptInTx(tx, store, attempt, evidence, &enqueue)
 		return txErr
 	})
 	if err != nil {
 		return nil, err
 	}
+	// 建单投递必须在归属事务提交之后：否则队列消费者读不到已落库的 queued 任务。
+	s.enqueueAfterCommit(enqueue)
 	return applied, nil
+}
+
+// submitEnqueue 记录归属事务提交后需要投递的建单任务；仅会话可用、任务进入 queued 时填充。
+type submitEnqueue struct {
+	taskID  uint
+	attempt int
+}
+
+// enqueueAfterCommit 在归属事务提交后投递建单任务（delay 0）。投递失败只告警：
+// 任务已是 queued，周期补偿扫描的 ListDueQueued 会把会话链路任务一并列出并补发建单；
+// 会话可用性由提交前闸门与领取后复核拦截，不产生"queued 但永不提交"的静默卡死。
+func (s *Service) enqueueAfterCommit(enqueue *submitEnqueue) {
+	if enqueue == nil || enqueue.taskID == 0 || s.queue == nil {
+		return
+	}
+	if err := s.queue.EnqueueSubmit(enqueue.taskID, enqueue.attempt, 0); err != nil {
+		s.alert("enqueue_submit_failed", enqueue.taskID, enqueue.attempt, "submit task enqueue failed")
+	}
+}
+
+// sessionUnavailableReason 给出会话不可用的短原因标签；只含状态事实，不含密文 / ref。
+func sessionUnavailableReason(session *gptdomain.Session) string {
+	switch {
+	case session == nil:
+		return "session_missing"
+	case session.State != gptdomain.SessionAttached:
+		return "session_state_" + string(session.State)
+	default:
+		return "session_expired"
+	}
 }
 
 // withReceiptTx 仅在已确认冲突标记时提交并在提交后拒绝业务请求。
@@ -505,6 +538,7 @@ func (s *Service) applyReceiptInTx(
 	rechargeStore gptcontract.Store,
 	attempt *paymentdomain.Payment,
 	evidence paymentcontract.EpayEvidence,
+	enqueue **submitEnqueue,
 ) (*paymentdomain.Payment, error) {
 	parent, err := tx.Orders().GetByIDForUpdate(attempt.OrderID)
 	if err != nil || parent == nil {
@@ -677,7 +711,7 @@ func (s *Service) applyReceiptInTx(
 						evidence, amount, currency, constants.PaymentExceptionRechargeFrozen, true, false, pendingReceipt)
 				}
 				return s.recordAttributed(tx, rechargeStore, lockedPayment, parent, lockedChild, task,
-					evidence, amount, currency, pendingReceipt)
+					evidence, amount, currency, pendingReceipt, enqueue)
 			}
 			// 同网关单号第二笔不同交易号，原单已归属：重复款登记异常。
 			// 该交易号若已有待核行（先待核再成功），把同一行转成异常实收，
@@ -728,7 +762,7 @@ func (s *Service) applyReceiptInTx(
 
 	default:
 		return s.recordAttributed(tx, rechargeStore, lockedPayment, parent, lockedChild, task,
-			evidence, amount, currency, pendingReceipt)
+			evidence, amount, currency, pendingReceipt, enqueue)
 	}
 }
 
@@ -772,6 +806,7 @@ func (s *Service) recordAttributed(
 	amount decimal.Decimal,
 	currency string,
 	pendingReceipt *gptdomain.Receipt,
+	enqueue **submitEnqueue,
 ) (*paymentdomain.Payment, error) {
 	now := time.Now().UTC()
 
@@ -785,8 +820,22 @@ func (s *Service) recordAttributed(
 		return nil, ErrRechargeReceiptInvalid
 	}
 
+	// 付款确认后按会话可用性二选一：会话仍 attached 且未过期才进 queued 并在事务
+	// 提交后投建单；否则落 awaiting_auth 并告警，等待买家补交。两条路互斥，单次 CAS 落定。
+	session, err := rechargeStore.GetSessionByOrderID(parent.ID)
+	if err != nil {
+		return nil, ErrRechargeUpdateFailed
+	}
+	sessionValid := session != nil &&
+		session.State == gptdomain.SessionAttached &&
+		session.ExpiresAt.After(now)
+
+	target := gptdomain.StatusAwaitingAuth
+	if sessionValid {
+		target = gptdomain.StatusQueued
+	}
 	claimed, err := rechargeStore.Claim(
-		task.ID, task.Version, gptdomain.StatusPendingPayment, gptdomain.StatusAwaitingAuth, now)
+		task.ID, task.Version, gptdomain.StatusPendingPayment, target, now)
 	if err != nil {
 		return nil, err
 	}
@@ -795,6 +844,12 @@ func (s *Service) recordAttributed(
 	}
 	if err := rechargeStore.ClearPendingSlot(task.ID, now); err != nil {
 		return nil, err
+	}
+
+	if sessionValid {
+		*enqueue = &submitEnqueue{taskID: task.ID, attempt: task.AttemptNo}
+	} else {
+		s.alert("session_missing_at_payment", task.ID, task.AttemptNo, sessionUnavailableReason(session))
 	}
 
 	lockedPayment.Status = constants.PaymentStatusSuccess

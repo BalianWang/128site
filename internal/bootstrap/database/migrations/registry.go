@@ -103,10 +103,17 @@ func AutoMigrate() error {
 		&gptrechargedomain.Task{},
 		&gptrechargedomain.Receipt{},
 		&gptrechargedomain.Event{},
+		&gptrechargedomain.Session{},
 	); err != nil {
 		return err
 	}
 
+	if err := ensureRechargeSessionMaskedColumns(db); err != nil {
+		return err
+	}
+	if err := ensureGptRechargeBreakerSeed(); err != nil {
+		return err
+	}
 	if err := ensureUserOAuthIdentityUserProviderUniqueIndex(); err != nil {
 		return err
 	}

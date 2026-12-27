@@ -45,10 +45,16 @@ var (
 	ErrRechargeProductNotConfigured = errors.New("recharge product not configured")
 	ErrRechargeCheckoutInvalid      = errors.New("recharge checkout invalid")
 	ErrRechargeSKUUnsupported       = errors.New("recharge sku code unsupported")
+	ErrRechargePlanMismatch         = errors.New("recharge sku plan mismatch")
 	ErrRechargeSlotConflict         = errors.New("recharge pending slot conflict")
 	ErrRechargeTxAdapterMissing     = errors.New("recharge transaction adapter missing")
 	ErrRechargeTaskMissing          = errors.New("recharge task missing")
 	ErrRechargeFrozen               = errors.New("recharge order frozen: purpose inconsistent")
+	// ErrRechargeSessionRequired 下单未携带会话引用（session_ref）。
+	ErrRechargeSessionRequired = errors.New("recharge session ref required")
+	// ErrRechargeSessionUnusable 会话不可用：不存在、已过期、已消费、已绑定别的订单、
+	// 或浏览器凭证 / 站点归属不一致；不区分"存在但不可用"与"不存在"，对外同一哨兵。
+	ErrRechargeSessionUnusable = errors.New("recharge session unusable")
 	// ErrRechargeUnavailable 站点币种不是 CNY，或按当前配置收不到钱（渠道停用/配置不全/
 	// 金额超限/收款链路未装配）。目录、下单与发起支付必须同口径停卖（缺陷 N20）。
 	ErrRechargeUnavailable   = errors.New("recharge not collectable")

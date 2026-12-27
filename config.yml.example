@@ -213,5 +213,4 @@ gpt_recharge:
   card_secret_fingerprint_key: "" # 内部卡密去重指纹 HMAC 密钥（与加密密钥分开轮换）
   card_secret_key_version: "v1"   # 内部卡密密文版本标签，随密文落库
   csrf_secret: ""              # 浏览器写入口 CSRF 令牌签名密钥（独立轮换；留空回落到 app.secret_key，生产建议独立生成 32 字节以上随机串）
-  challenge_ttl_minutes: 10    # 授权挑战有效期（分钟）
   submit_allowed: false        # 是否允许提交账号变更（灰度开关）

@@ -32,8 +32,22 @@ export interface RechargeTaskItem {
   currency?: string
   created_at?: string
   updated_at?: string
+  /** 会话脱敏事实：状态 / 掩码邮箱 / 擦除时点；不含完整邮箱与凭据原文。 */
+  session_state?: string | null
+  session_email_masked?: string | null
+  session_erased_at?: string | null
   events?: RechargeEventItem[]
   last_requery?: RechargeRequeryConclusion | null
+}
+
+/** 二次确认审计后回读的会话事实：仅邮箱为受控明文 PII，账号回掩码；不含令牌 / 密文原文。 */
+export interface RechargeSessionReveal {
+  session_state: string
+  email: string
+  account: string
+  erased_at: string | null
+  evidence_fingerprint: string
+  revealable: boolean
 }
 
 /** 只读补查的脱敏结论（后端 contract.RequeryConclusion）：只描述查到什么，不含上游自由文本。 */
@@ -105,6 +119,12 @@ export interface RechargeReviewPayload {
   evidence_ref?: string
 }
 
+/** 退款裁决登记：绑定目标收款行 + 财务独立核实证据引用；认领（退款）仍是独立动作。 */
+export interface RechargeRefundDecisionPayload {
+  receipt_id: number
+  evidence_ref: string
+}
+
 /** 内部卡库存只读汇总行：只有 SKU 与计数，后端不返回任何码体字段。 */
 export interface RechargeInventoryRow {
   sku_id: number
@@ -134,10 +154,17 @@ export const gptRechargeAPI = {
   inventory: (productId: number) =>
     api.get('/admin/gpt-recharge/inventory', { params: { product_id: productId } }),
   revealContact: (id: number) => api.post(`/admin/gpt-recharge/orders/${id}/contact`, {}),
+  // 会话脱敏查看：必须带 X-Confirm-Reveal: 1 二次确认头；后端只回受控 PII 与掩码事实，
+  // 令牌 / 密文原文不下发。
+  revealSession: (id: number) =>
+    api.post(`/admin/gpt-recharge/orders/${id}/reveal-session`, {}, { headers: { 'X-Confirm-Reveal': '1' } }),
   // 补查响应带回本次脱敏结论（未查到 / 结果冲突 / 上游称成功），供后台直接展示。
   queryOrder: (id: number) => api.post(`/admin/gpt-recharge/orders/${id}/query`, {}),
   reviewOrder: (id: number, body: RechargeReviewPayload) =>
     api.post(`/admin/gpt-recharge/orders/${id}/review`, body),
+  // 财务登记退款裁决：绑定目标收款行与独立核实证据；后端复核资格，冲突 / 过期返回 400。
+  refundDecision: (id: number, body: RechargeRefundDecisionPayload) =>
+    api.post(`/admin/gpt-recharge/orders/${id}/refund-decision`, body),
   beginRefund: (id: number) => api.post(`/admin/gpt-recharge/receipts/${id}/begin-refund`, {}),
   confirmRefund: (id: number, body: RechargeRefundProofPayload) =>
     api.post(`/admin/gpt-recharge/receipts/${id}/confirm-refund`, body),

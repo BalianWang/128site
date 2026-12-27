@@ -56,6 +56,11 @@ type Options struct {
 	ChannelStore paymentcontract.ChannelStore
 	Creator      Creator
 	Verifier     paymentcontract.EpayRechargeVerifier
+	// Queue 建单任务入队端口；付款确认且会话可用时在归属事务提交后投递。
+	// 缺省时只靠周期补偿扫描补发，不静默入队。
+	Queue gptcontract.RechargeTaskQueue
+	// Alerts 会话不可用等付款推进告警出口；未注入时仅保留本地证据。
+	Alerts gptcontract.AlertSink
 }
 
 // Service 订阅充值的支付尝试编排：复用待决/已付尝试，固定易支付支付宝渠道，
@@ -66,6 +71,8 @@ type Service struct {
 	channelStore paymentcontract.ChannelStore
 	creator      Creator
 	verifier     paymentcontract.EpayRechargeVerifier
+	queue        gptcontract.RechargeTaskQueue
+	alerts       gptcontract.AlertSink
 }
 
 // NewService 构造充值收款服务。
@@ -76,7 +83,28 @@ func NewService(opts Options) *Service {
 		channelStore: opts.ChannelStore,
 		creator:      opts.Creator,
 		verifier:     opts.Verifier,
+		queue:        opts.Queue,
+		alerts:       opts.Alerts,
 	}
+}
+
+// alert 记录付款推进类告警；未注入告警出口时静默，业务结果不受影响——
+// 会话不可用的任务已落 awaiting_auth，补交入口与补偿扫描仍可跟进。
+func (s *Service) alert(kind string, taskID uint, attemptNo int, detail string) {
+	if s.alerts == nil {
+		return
+	}
+	s.alerts.AlertRecharge(kind, taskID, attemptNo, detail)
+}
+
+// AttachRechargeQueue 注入建单任务入队端口；协调器在装配层构建完成后回调注入。
+func (s *Service) AttachRechargeQueue(queue gptcontract.RechargeTaskQueue) {
+	s.queue = queue
+}
+
+// AttachRechargeAlerts 注入告警出口；装配层告警哨兵构建完成后回调注入。
+func (s *Service) AttachRechargeAlerts(alerts gptcontract.AlertSink) {
+	s.alerts = alerts
 }
 
 // PaymentCreatorReady 报告建单器依赖是否已装配。装配层在开售时必须据此预检：

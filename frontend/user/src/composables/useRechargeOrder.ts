@@ -1,8 +1,6 @@
 import { computed, ref } from 'vue'
 import type {
   GptRechargeAPI,
-  RechargeChallenge,
-  RechargeGrantPreview,
   RechargeOrderSummary,
 } from '../api'
 import {
@@ -20,12 +18,17 @@ export type RechargeViewState = 'loading' | 'recover' | 'detail' | 'empty' | 'er
 
 /**
  * 会产生"买家动作失败提示"的动作（缺陷 N21）。
- * 授权预览 / 确认已有独立 `grantError` 展示位，找回已有 `recoverError`，故不重复纳入。
+ * 找回已有 `recoverError`，故不重复纳入。
  */
-export type RechargeActionKey = 'pay' | 'recheck' | 'issue_recovery_code' | 'change_account'
+export type RechargeActionKey =
+  | 'pay'
+  | 'recheck'
+  | 'issue_recovery_code'
+  | 'attach_session'
+  | 'destroy_session'
 
 /**
- * 后端授权动作词表（与后端 allowed_actions 逐字对齐）。
+ * 后端动作词表（与后端 allowed_actions 逐字对齐）。
  * can() 只判定「后端是否授权该动作」，不在这里复制订单状态白名单；
  * 状态→阶段聚合仍由 rechargeStage 纯函数负责。
  */
@@ -33,9 +36,8 @@ export const RECHARGE_ACTIONS = [
   'pay',
   'recheck',
   'issue_recovery_code',
-  'preview_grant',
-  'confirm_grant',
-  'change_account',
+  'attach_session',
+  'destroy_session',
 ] as const
 
 export type RechargeAction = (typeof RECHARGE_ACTIONS)[number]
@@ -61,12 +63,9 @@ export interface RechargeOrderDeps {
 }
 
 /**
- * 充值订单页状态机：回跳落地、找回、支付/查单/授权/换号与轮询。
+ * 充值订单页状态机：回跳落地、找回、支付/查单与轮询。
  * API 与路由入参经依赖注入，便于在 node 下用伪传输断言调用与落地状态。
- *
- * 授权链：进入待授权态 → challenge 签发一次性 challenge_id → 填写上游授权引用
- * ref → previewGrant({ ref }) 预览脱敏账号 → confirmGrant({ challenge_id }) 入队。
- * 授权是否成功只以后端返回为准，前端不自报成功。
+ * 订单状态以后端返回为准，前端不自报成功。
  */
 export function useRechargeOrder(deps: RechargeOrderDeps) {
   const { api, t, query, params } = deps
@@ -80,7 +79,7 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   const error = ref('')
   /**
    * 动作级失败提示（缺陷 N21）：详情已渲染时 `error` 只用于整页错误态，
-   * 买家点"去支付 / 重新查询 / 发找回码 / 更换账号"失败若只写 `error`，
+   * 买家点"去支付 / 重新查询 / 发找回码"失败若只写 `error`，
    * 详情态下没有任何可见反馈。这里单独记一条并在页面详情区展示 + 提供重试。
    */
   const actionError = ref('')
@@ -90,15 +89,10 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   const recoverError = ref('')
   const recoverForm = ref({ contact: '', code: '' })
   const recoveryCode = ref('')
-  /** 预览到的授权目标脱敏串（account_masked / email_masked）。 */
-  const grantTarget = ref('')
-  /** 买家从上游授权流程拿到的授权引用（必填，trim 后非空）。 */
-  const grantRef = ref('')
-  /** 最近一次 challenge 签发的挑战 ID；空串表示尚无有效挑战。 */
-  const challengeId = ref('')
-  /** 授权区块内的可见错误（不顶掉订单级 error）。 */
-  const grantError = ref('')
   const copied = ref(false)
+  /** 本页提交过的会话引用：只存组件内存，不进 storage / URL / console；凭据原文不落库到本地。 */
+  const sessionText = ref('')
+  const sessionRef = ref('')
   /** 网关只给二维码时展示的支付码内容；空串表示当前没有二维码入口。 */
   const payQRCode = ref('')
   /** 发起支付后的中性提示（如"处理中"）。与订单级 error 分离：刷新订单会清 error。 */
@@ -143,6 +137,9 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     const allowed = order.value?.allowed_actions ?? []
     return allowed.includes(action)
   }
+
+  /** 销毁入口仅在本页持有会话引用时可点；后端动作词表再按订单状态把关。 */
+  const canDestroy = computed(() => can('destroy_session') && Boolean(sessionRef.value))
 
   // 展示口径唯一：币种符号与千分位都交给 utils/money，wrapper 不自己拼接
   const formatMoney = (amount?: string, currency?: string) => formatMoneyOrDash(amount, currency, locale)
@@ -190,13 +187,6 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     pollTimer = timers.setInterval(() => void reloadCurrent(), 15000)
   }
 
-  const resetGrantState = () => {
-    grantTarget.value = ''
-    grantRef.value = ''
-    challengeId.value = ''
-    grantError.value = ''
-  }
-
   const loadOrder = async (orderNo: string, opts?: { silent?: boolean }) => {
     // 已有订单数据时静默刷新，不重置到骨架屏；仅首屏加载进入 loading
     const firstLoad = order.value === null
@@ -205,9 +195,8 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     try {
       const response = await api.getOrder(orderNo)
       const data = (response.data?.data ?? null) as RechargeOrderSummary | null
-      // 换单或摘要缺失时清空旧的授权/找回码状态，避免串单残留
+      // 换单或摘要缺失时清空旧的找回码状态，避免串单残留
       if (!data || data.order_no !== order.value?.order_no) {
-        resetGrantState()
         resetPayEntry()
       }
       order.value = data ?? null
@@ -217,10 +206,6 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
         startPolling()
       } else {
         stopPolling()
-      }
-      // 进入待授权态即预签一次性挑战；失败不阻断渲染，后续预览/确认可重试
-      if (can('preview_grant') || can('confirm_grant')) {
-        void ensureChallenge()
       }
     } catch (err: any) {
       error.value = resolveErrorMessage(err)
@@ -332,82 +317,64 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     }
   }
 
-  /** 预签（或重签）一次性授权挑战；已有有效挑战时直接复用。 */
-  const ensureChallenge = async (): Promise<boolean> => {
-    if (!order.value) return false
-    if (challengeId.value) return true
-    grantError.value = ''
-    try {
-      const response = await api.challenge(order.value.order_no)
-      const data = (response.data?.data ?? {}) as RechargeChallenge
-      challengeId.value = data.challenge_id || ''
-      return Boolean(challengeId.value)
-    } catch (err: any) {
-      grantError.value = resolveErrorMessage(err)
-      return false
-    }
-  }
-
-  const handlePreviewGrant = async () => {
-    if (!order.value || acting.value) return
-    const ref = grantRef.value.trim()
-    if (!ref) {
-      grantError.value = t('gptRecharge.refRequired')
+  /**
+   * 补交会话：先提交新会话（回执只回引用），再绑定到当前订单。
+   * 服务端复核订单状态与冻结原因；不合法的目标由后端拒绝，前端不复制状态白名单。
+   * 成功后清空本地粘贴内容与引用，凭据副本不留组件内存；补交失败主动销毁本次新提交的会话。
+   */
+  const handleAttach = async () => {
+    if (!order.value) return
+    const raw = sessionText.value.trim()
+    if (!raw) {
+      actionError.value = t('gptRecharge.sessionRequired')
+      lastFailedAction.value = 'attach_session'
       return
     }
     acting.value = true
+    beginAction()
+    let submittedRef = ''
     try {
-      if (!(await ensureChallenge())) return
-      const response = await api.previewGrant(order.value.order_no, {
-        ref,
-        challenge_id: challengeId.value,
-      })
-      const data = (response.data?.data ?? {}) as RechargeGrantPreview
-      grantTarget.value = data.account_masked || data.email_masked || ''
-    } catch (err: any) {
-      // 挑战可能已过期 / 被重签：丢弃本地挑战，下一次预览重新签发，
-      // 否则会一直复用失效 ID 反复失败（缺陷 20）。
-      challengeId.value = ''
-      grantError.value = resolveErrorMessage(err)
-    } finally {
-      acting.value = false
-    }
-  }
-
-  const handleConfirmGrant = async () => {
-    if (!order.value || acting.value) return
-    acting.value = true
-    try {
-      if (!challengeId.value && !(await ensureChallenge())) return
-      const response = await api.confirmGrant(order.value.order_no, {
-        challenge_id: challengeId.value,
-      })
-      const data = response.data.data || {}
-      if (data.confirmed !== true) {
-        grantError.value = t('gptRecharge.errors.generic')
+      const sessionResponse = await api.submitSession(raw)
+      const sessionData = sessionResponse.data?.data ?? {}
+      submittedRef = typeof sessionData.session_ref === 'string' ? sessionData.session_ref.trim() : ''
+      if (!submittedRef) {
+        failAction('attach_session', new Error(t('gptRecharge.errors.generic')))
         return
       }
-      resetGrantState()
-      recoveryCode.value = ''
+      sessionRef.value = submittedRef
+      sessionText.value = ''
+      await api.attachOrderSession(order.value.order_no, submittedRef)
+      // 补交成功：本地不再保留引用，避免买家在本页误点销毁刚绑定的凭据。
+      sessionRef.value = ''
       await reloadCurrent()
     } catch (err: any) {
-      grantError.value = resolveErrorMessage(err)
+      // 补交未推进：本次新提交的会话主动销毁（失败被吞，会话按 TTL 回收），不留可复用凭据。
+      if (submittedRef) {
+        try {
+          await api.destroySession(submittedRef)
+        } catch {
+          // 销毁失败不覆盖补交错误
+        }
+      }
+      sessionRef.value = ''
+      failAction('attach_session', err)
     } finally {
       acting.value = false
     }
   }
 
-  const handleChangeAccount = async () => {
-    if (!order.value || acting.value) return
+  /** 销毁本页提交过的会话凭据；后端按订单归属复核，不接受跨浏览器引用。 */
+  const handleDestroy = async () => {
+    if (!order.value || !sessionRef.value) return
     acting.value = true
     beginAction()
     try {
-      await api.changeAccount(order.value.order_no)
-      resetGrantState()
-      recoveryCode.value = ''
+      await api.destroySession(sessionRef.value)
+      sessionRef.value = ''
+      sessionText.value = ''
       await reloadCurrent()
     } catch (err: any) {
-      failAction('change_account', err)
+      failAction('destroy_session', err)
     } finally {
       acting.value = false
     }
@@ -426,8 +393,9 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     }
     if (key === 'pay') return handlePay()
     if (key === 'recheck') return handleRecheck()
-    if (key === 'issue_recovery_code') return handleIssueRecoveryCode()
-    return handleChangeAccount()
+    if (key === 'attach_session') return handleAttach()
+    if (key === 'destroy_session') return handleDestroy()
+    return handleIssueRecoveryCode()
   }
 
   return {
@@ -441,11 +409,10 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     recoverError,
     recoverForm,
     recoveryCode,
-    grantTarget,
-    grantRef,
-    challengeId,
-    grantError,
     copied,
+    sessionText,
+    sessionRef,
+    canDestroy,
     payQRCode,
     payNotice,
     isPaid,
@@ -462,11 +429,9 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     handlePay,
     handleRecheck,
     handleIssueRecoveryCode,
-    handlePreviewGrant,
-    handleConfirmGrant,
-    handleChangeAccount,
+    handleAttach,
+    handleDestroy,
     retryLastAction,
-    ensureChallenge,
     stopPolling,
   }
 }

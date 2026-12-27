@@ -153,7 +153,7 @@ func (f *fakeRechargeSubmitter) ResolveUnknown(_ context.Context, taskID uint, _
 		}
 		// 模拟 T09 ResolveUnknown 的未知处置：CAS 冻结到 manual_review，不回 queued。
 		_, _ = f.store.MarkManualReview(task.ID, task.Version, task.AttemptNo, reason,
-			gptcontract.EvidenceLocalRecord, time.Now().UTC())
+			gptcontract.EvidenceLocalRecord, gptdomain.FailureEvidence{}, time.Now().UTC())
 	}
 	return nil
 }
@@ -195,10 +195,6 @@ type fakeRechargeMerchant struct {
 	batches [][]string
 	results []gptcontract.Result
 	err     error
-}
-
-func (f *fakeRechargeMerchant) VerifyGrant(_ context.Context, _ string) (gptcontract.Grant, error) {
-	return gptcontract.Grant{}, gptcontract.ErrMerchantGrantNotConfigured
 }
 
 func (f *fakeRechargeMerchant) Create(_ context.Context, _ gptcontract.CreateInput) (gptcontract.Accepted, error) {
@@ -249,7 +245,7 @@ func setupRechargeJobsDB(t *testing.T) *gorm.DB {
 	}
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
-	if err := db.AutoMigrate(&gptdomain.Task{}, &gptdomain.Receipt{}, &gptdomain.Event{}); err != nil {
+	if err := db.AutoMigrate(&gptdomain.Task{}, &gptdomain.Receipt{}, &gptdomain.Event{}, &gptdomain.Session{}); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
 	}
 	return db

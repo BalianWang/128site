@@ -256,3 +256,57 @@ func TestImmutableBuiltinRoleRejectsPolicyMutationAndDeletion(t *testing.T) {
 		t.Fatal("rejected policy revoke must preserve builtin policy")
 	}
 }
+
+// TestFinanceRoleSeedIncludesRefundDecision 新裁决端点必须落在 finance 角色种子策略里，
+// 避免路由放开后 RBAC 漏授权。
+func TestFinanceRoleSeedIncludesRefundDecision(t *testing.T) {
+	want := Policy{Object: "/admin/gpt-recharge/orders/:id/refund-decision", Action: "POST"}
+	var finance *RoleSeed
+	for i := range BuiltinRoleSeeds() {
+		if BuiltinRoleSeeds()[i].Role == "finance" {
+			finance = &BuiltinRoleSeeds()[i]
+			break
+		}
+	}
+	if finance == nil {
+		t.Fatal("finance role seed missing")
+	}
+	found := false
+	for _, p := range finance.Policies {
+		if p == want {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("finance role seed missing policy %+v", want)
+	}
+}
+
+// TestRevealSessionSeedGrantedToRechargeRoles 会话脱敏查看端点必须落在持有订单只读权限的
+// 角色种子策略里（support / integration / finance），避免路由放开后 RBAC 漏授权或越权裸奔。
+func TestRevealSessionSeedGrantedToRechargeRoles(t *testing.T) {
+	want := Policy{Object: "/admin/gpt-recharge/orders/:id/reveal-session", Action: "POST"}
+	for _, role := range []string{"support", "integration", "finance"} {
+		var seed *RoleSeed
+		for i := range BuiltinRoleSeeds() {
+			if BuiltinRoleSeeds()[i].Role == role {
+				seed = &BuiltinRoleSeeds()[i]
+				break
+			}
+		}
+		if seed == nil {
+			t.Fatalf("%s role seed missing", role)
+		}
+		found := false
+		for _, p := range seed.Policies {
+			if p == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("%s role seed missing policy %+v", role, want)
+		}
+	}
+}
