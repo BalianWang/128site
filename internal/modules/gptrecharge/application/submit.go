@@ -497,6 +497,10 @@ func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain
 	if class.CardRule() == gptdomain.CardIsolate {
 		s.isolateReservedCard(task, card)
 	}
+	// 明确失败（人工复核）是确定结局：失败证据落库后即时擦除绑定会话凭据本体，原因记
+	// manual_review（与查询侧转人工口径一致；consumed 仅表示已提交上游，不用于此分支）。
+	// 擦除是尽力而为：失败只告警，不回滚已落的失败事实；无绑定会话（legacy 授权路径）为 no-op。
+	s.eraseDefiniteFailureSession(ctx, task)
 	s.alert("failure_"+string(class), task.ID, task.AttemptNo, alertDetail)
 }
 
@@ -613,6 +617,43 @@ func (s *SubmitService) eraseUnknownSession(ctx context.Context, task *gptdomain
 	}
 	if _, err := s.store.EraseSessionByOrderID(orderIDOf(task), gptdomain.EraseReasonManualReview, s.now()); err != nil {
 		s.alert("session_erase_failed", task.ID, task.AttemptNo, "erase after unknown failed")
+	} else {
+		logger.Infow(eventSessionErased,
+			"session_id", session.ID,
+			"order_id", orderIDOf(task),
+			"reason", gptdomain.EraseReasonManualReview)
+	}
+}
+
+// eraseDefiniteFailureSession 明确失败（人工复核）结局落库后，按父单 ID 善后擦除绑定会话
+// 凭据本体：密文清零、erase_reason=manual_review。凭据本体不进人工留证——人工后续核查与
+// 补查都不需要凭据（设计 §7.4）。擦除是尽力而为：失败只告警，不回滚失败事实；无绑定
+// 会话（legacy 授权路径）为 no-op。
+func (s *SubmitService) eraseDefiniteFailureSession(ctx context.Context, task *gptdomain.Task) {
+	if task == nil {
+		return
+	}
+	session, err := s.lookupSession(task)
+	if err != nil {
+		s.alert("session_erase_failed", task.ID, task.AttemptNo, "definite failure session lookup failed")
+		return
+	}
+	if session == nil {
+		return
+	}
+	if s.sessions != nil {
+		if err := s.sessions.EraseAfterSubmit(ctx, session.ID, gptdomain.EraseReasonManualReview); err != nil {
+			s.alert("session_erase_failed", task.ID, task.AttemptNo, "erase after definite failure failed")
+		} else {
+			logger.Infow(eventSessionErased,
+				"session_id", session.ID,
+				"order_id", orderIDOf(task),
+				"reason", gptdomain.EraseReasonManualReview)
+		}
+		return
+	}
+	if _, err := s.store.EraseSessionByOrderID(orderIDOf(task), gptdomain.EraseReasonManualReview, s.now()); err != nil {
+		s.alert("session_erase_failed", task.ID, task.AttemptNo, "erase after definite failure failed")
 	} else {
 		logger.Infow(eventSessionErased,
 			"session_id", session.ID,

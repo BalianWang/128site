@@ -1619,6 +1619,7 @@ type fakeSubmitSessionSource struct {
 	sessionID  uint
 	loadErr    error
 	loadOrder  uint
+	eraseErr   error
 	eraseCalls []fakeSubmitSessionErase
 }
 
@@ -1633,7 +1634,7 @@ func (f *fakeSubmitSessionSource) EraseAfterSubmit(_ context.Context, sessionID 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.eraseCalls = append(f.eraseCalls, fakeSubmitSessionErase{id: sessionID, reason: reason})
-	return nil
+	return f.eraseErr
 }
 
 func (f *fakeSubmitSessionSource) erase() []fakeSubmitSessionErase {
@@ -2064,6 +2065,163 @@ func TestUnknownOutcomeFreezesWithoutRetry(t *testing.T) {
 		if strings.Contains(detail, "tok-secret") || strings.Contains(detail, "sess-secret") {
 			t.Fatalf("敏感原文流入告警: %q", detail)
 		}
+	}
+}
+
+// TestDefiniteFailureErasesSessionImmediately 建单明确失败（40020 业务驳回，人工复核）落库后，
+// 绑定会话凭据本体即时清零：state=erased、erase_reason=manual_review、密文清空；擦除按父单 ID。
+// 擦除失败只告警，不回滚已落的失败事实。
+func TestDefiniteFailureErasesSessionImmediately(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	db := setupSubmitDB(t)
+	parentID, childID := uint(5501), uint(6501)
+	session := seedSubmitSession(t, db, parentID, now)
+
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: parentID, childID: childID, grant: false, target: false})
+
+	merchant := &fakeSubmitMerchant{err: &gptcontract.MerchantFailure{
+		Kind: gptcontract.ErrMerchantRejected, Reason: gptcontract.MerchantReasonRejected,
+		HTTPStatus: 400, Code: 40020, Correlation: "corr-def-1",
+	}}
+	gate := &fakeSubmitGate{enabled: true, slot: true}
+	cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 55, SKUID: 21, CardKey: "PLUS-cdk-55"}}
+	alerts := &fakeSubmitAlerts{}
+	source := &fakeSubmitSessionSource{
+		cred: gptcontract.Credential{
+			Email: "buyer@example.com", AccountID: "acct-55",
+			AccessToken: "tok-secret", SessionToken: "sess-secret",
+		},
+		sessionID: session.ID,
+	}
+	svc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+		Store:    gptgormstore.New(db, testSubmitSecret),
+		Merchant: merchant,
+		Gate:     gate,
+		Cards:    cards,
+		Alerts:   alerts,
+		Reader:   &fakeSubmitSnapshotReader{},
+		Sessions: storeErasingSessionSource{inner: source, db: db},
+		Secret:   testSubmitSecret,
+		Now:      time.Now().UTC,
+	})
+
+	if err := svc.Submit(ctx, task.ID, 0); err == nil {
+		t.Fatalf("definite failure must surface upstream error")
+	}
+
+	reloaded := reloadSubmitTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusManualReview {
+		t.Fatalf("status=%s, want manual_review", reloaded.Status)
+	}
+	if reloaded.Reason != "failure_business_rejected" {
+		t.Fatalf("reason=%q, want failure_business_rejected", reloaded.Reason)
+	}
+
+	erase := source.erase()
+	if len(erase) != 1 {
+		t.Fatalf("erase calls=%d, want 1", len(erase))
+	}
+	if erase[0].id != session.ID || erase[0].reason != gptdomain.EraseReasonManualReview {
+		t.Fatalf("erase=%+v, want id=%d reason=%s", erase, session.ID, gptdomain.EraseReasonManualReview)
+	}
+
+	var erased gptdomain.Session
+	if err := db.First(&erased, session.ID).Error; err != nil {
+		t.Fatalf("reload session failed: %v", err)
+	}
+	if erased.State != gptdomain.SessionErased {
+		t.Fatalf("session state=%s, want erased", erased.State)
+	}
+	if erased.EraseReason != gptdomain.EraseReasonManualReview {
+		t.Fatalf("erase_reason=%q, want %q", erased.EraseReason, gptdomain.EraseReasonManualReview)
+	}
+	if erased.PayloadCiphertext != "" {
+		t.Fatalf("明确失败必须清零会话密文, payload=%q", erased.PayloadCiphertext)
+	}
+	if erased.ErasedAt == nil {
+		t.Fatalf("erased_at must be recorded")
+	}
+	if source.loadOrder != parentID {
+		t.Fatalf("lookup session order=%d, want parent %d", source.loadOrder, parentID)
+	}
+	for _, detail := range alerts.detailTexts() {
+		if strings.Contains(detail, "tok-secret") || strings.Contains(detail, "sess-secret") {
+			t.Fatalf("敏感原文流入告警: %q", detail)
+		}
+	}
+}
+
+// TestDefiniteFailureSessionEraseFailureKeepsFailureFact 擦除失败只告警：失败证据（人工复核事实）
+// 仍保留，不被擦除回滚；会话密文在擦除未成功前保持原样。
+func TestDefiniteFailureSessionEraseFailureKeepsFailureFact(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	db := setupSubmitDB(t)
+	parentID, childID := uint(5502), uint(6502)
+	session := seedSubmitSession(t, db, parentID, now)
+
+	task := seedSubmitTask(t, db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{status: gptdomain.StatusQueued, attemptNo: 0, parentID: parentID, childID: childID, grant: false, target: false})
+
+	merchant := &fakeSubmitMerchant{err: &gptcontract.MerchantFailure{
+		Kind: gptcontract.ErrMerchantRejected, Reason: gptcontract.MerchantReasonRejected,
+		HTTPStatus: 400, Code: 40020, Correlation: "corr-def-2",
+	}}
+	gate := &fakeSubmitGate{enabled: true, slot: true}
+	cards := &fakeSubmitCards{card: gptcontract.ReservedCard{CardID: 56, SKUID: 21, CardKey: "PLUS-cdk-56"}}
+	alerts := &fakeSubmitAlerts{}
+	source := &fakeSubmitSessionSource{
+		cred:      gptcontract.Credential{Email: "buyer@example.com", AccountID: "acct-56", AccessToken: "tok-secret", SessionToken: "sess-secret"},
+		sessionID: session.ID,
+		eraseErr:  errors.New("session store unavailable"),
+	}
+	svc := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+		Store:    gptgormstore.New(db, testSubmitSecret),
+		Merchant: merchant,
+		Gate:     gate,
+		Cards:    cards,
+		Alerts:   alerts,
+		Reader:   &fakeSubmitSnapshotReader{},
+		Sessions: source,
+		Secret:   testSubmitSecret,
+		Now:      time.Now().UTC,
+	})
+
+	if err := svc.Submit(ctx, task.ID, 0); err == nil {
+		t.Fatalf("definite failure must surface upstream error")
+	}
+
+	reloaded := reloadSubmitTask(t, db, task.ID)
+	if reloaded.Status != gptdomain.StatusManualReview {
+		t.Fatalf("失败事实必须保留: status=%s, want manual_review", reloaded.Status)
+	}
+	if reloaded.Reason != "failure_business_rejected" {
+		t.Fatalf("reason=%q, want failure_business_rejected", reloaded.Reason)
+	}
+	if !containsKind(alerts.kinds(), "session_erase_failed") {
+		t.Fatalf("擦除失败必须告警 session_erase_failed, kinds=%v", alerts.kinds())
+	}
+
+	var kept gptdomain.Session
+	if err := db.First(&kept, session.ID).Error; err != nil {
+		t.Fatalf("reload session failed: %v", err)
+	}
+	if kept.PayloadCiphertext == "" {
+		t.Fatalf("擦除未成功前密文必须保持原样")
 	}
 }
 
