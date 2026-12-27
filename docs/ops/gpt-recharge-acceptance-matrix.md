@@ -38,14 +38,16 @@
 - PostgreSQL 16.16：`127.0.0.1:55432`，专用隔离库 `dujiao_t21`（owner `dujiao`），容器 `128plus-staging-postgres-1`（`postgres:16-alpine`）。
 - Redis 7.4.12：`127.0.0.1:56379`，容器 `128plus-staging-redis-1`（`redis:7-alpine`，无密码）。
 - 未使用 5432/6379（属其它在跑生产栈）；未在既有 `dujiao` 库内造数据。每子测试在 `dujiao_t21` 内占用独立 schema（`flow_<n>`）。
-- 环境变量：`GPT_RECHARGE_TEST_PG_DSN`（必须含 `dujiao_t21`）、`GPT_RECHARGE_TEST_REDIS_ADDR`。任一为空或 DSN 未指向隔离库，父测试直接 `t.Fatalf`，不回退 SQLite / 内存库，不 `t.Skip`。
+- 环境变量：`GPT_RECHARGE_TEST_PG_DSN`（必须含 `dujiao_t21`，且必须带 `password=`——缺口令时 libpq 会退回无密码认证并以 `password authentication failed` 失败，不是「库不存在」）、`GPT_RECHARGE_TEST_REDIS_ADDR`。任一为空或 DSN 未指向隔离库，父测试直接 `t.Fatalf`，不回退 SQLite / 内存库，不 `t.Skip`。
 
 ## TESTS（逐字命令）
 
 门禁主路径（保留原命令退出码，原始 JSON 落盘）：
 
 ```bash
-export GPT_RECHARGE_TEST_PG_DSN="host=127.0.0.1 port=55432 user=dujiao dbname=dujiao_t21 sslmode=disable"
+# 口令只从环境变量取，不要写进命令历史或本文件（历史坑：旧示例缺 password=，照抄必认证失败）
+: "${GPT_RECHARGE_PG_PASSWORD:?请先 export GPT_RECHARGE_PG_PASSWORD=<dujiao 口令>}"
+export GPT_RECHARGE_TEST_PG_DSN="host=127.0.0.1 port=55432 user=dujiao password=${GPT_RECHARGE_PG_PASSWORD} dbname=dujiao_t21 sslmode=disable"
 export GPT_RECHARGE_TEST_REDIS_ADDR="127.0.0.1:56379"
 bash scripts/verify-acceptance-matrix.sh --json-out /tmp/acc_fix.json
 ```
