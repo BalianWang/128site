@@ -850,7 +850,7 @@ func TestRevealRequiresConfirmation(t *testing.T) { /* 缺 X-Confirm-Reveal → 
 **Interfaces:**
 - Consumes: `internal/logger`
 - Produces: 事件名与必需字段（一次定义，后续不得改名）
-  - `gpt_recharge_session_created{session_id,tenant_id,email_index_prefix}`、`session_bound{session_id,order_id}`、`session_consumed{session_id,order_id}`、`session_erased{session_id,order_id,reason}`、`session_expired{session_id,reason}`
+  - `gpt_recharge_session_created{session_id,tenant_id,email_index_prefix}`、`gpt_recharge_session_attached{session_id,order_id}`、`gpt_recharge_session_consumed{session_id,order_id}`、`gpt_recharge_session_erased{session_id,order_id,reason}`、`gpt_recharge_session_expired{session_id,reason}`（命名以 spec §11 为准；T19 已按下述串落地）
   - `submit_accepted{task_id,attempt_no,upstream_uuid}`、`submit_definite_failure{task_id,code,class,disposition}`、`submit_unknown{task_id,attempt_no,reason}`（**无 deadline 字段**：本期没有业务窗口）
   - `query_verified{task_id,status,verification_state}`、`manual_review_entered{task_id,attempt_no,reason}`、`refund_recorded{receipt_id,order_id,amount}`、`breaker_tripped{signal,streak}`、`gpt_recharge_awaiting_auth_overdue{task_id,order_id,paid_at,overdue_hours}`
   - 三个检索口径对应的字段必须齐全：**待人工单量** = `manual_review_entered` 的 `reason` 分布；**履约失败率** = `submit_definite_failure` + `submit_unknown` 对 `submit_accepted` 的比值；**擦除失败次数** = `session_erase_failed` 告警计数
