@@ -80,6 +80,8 @@ func newCreateRequest(body string, idempotencyKey string) *http.Request {
 }
 
 func TestPlansReturnsObjectArray(t *testing.T) {
+	// 生产目录会丢弃不可售档（出参里实际只有可售项），这里故意保留一条 Saleable=false，
+	// 用来覆盖接口「原样透出 saleable 字段」的契约与前端对不可售档的降级分支。
 	plans := &fakePlanCatalog{items: []PlanItem{
 		{SKUID: 11, SKUCode: "PLUS", Name: "PLUS", Price: "100.00", Currency: "CNY", Saleable: true},
 		{SKUID: 12, SKUCode: "PRO5", Name: "PRO5", Price: "500.00", Currency: "CNY", Saleable: false},
