@@ -24,6 +24,7 @@ import (
 
 	"github.com/dujiao-next/internal/constants"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
+	cardsecretgormstore "github.com/dujiao-next/internal/modules/cardsecret/infrastructure/gormstore"
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
@@ -364,6 +365,16 @@ func matrixCountReservedCards(t *testing.T, db *gorm.DB) int64 {
 	return n
 }
 
+// flowFreezeTask 用真实仓储 FreezeTask 把任务冻结到指定原因（保留首因、版本 +1、CAS 绑定）。
+func flowFreezeTask(t *testing.T, db *gorm.DB, task gptdomain.Task, reason string) gptdomain.Task {
+	t.Helper()
+	store := gptgormstore.New(db, flowRechargeSecret)
+	ok, err := store.FreezeTask(&task, reason, "acc-05-conflict-evidence", time.Now().UTC())
+	require.NoError(t, err)
+	require.True(t, ok, "freeze transition must apply")
+	return flowLoadTask(t, db, task.ID)
+}
+
 // TestAcceptanceMatrix 是 Task 21 生产验收矩阵父测试；其直属子测试必须逐字为下列 12 项。
 func TestAcceptanceMatrix(t *testing.T) {
 	acceptanceEnv(t)
@@ -555,63 +566,161 @@ func TestAcceptanceMatrix(t *testing.T) {
 		_ = acceptanceRedis(t, redisAddr, "acc05")
 		db, readDB := flowTestDB(t)
 		channel := seedAcceptanceChannel(t, db)
-		task := seedFlowOrder(t, db, 2105, constants.OrderStatusPaid, gptdomain.StatusManualReview, true, true)
-		parentID := *task.ParentOrderID
 
-		// 明确失败冻结（业务拒绝）才是可裁决退款类别；先落一条成功支付供快照核对。
-		receipts := flowListReceipts(t, db, parentID)
-		require.Len(t, receipts, 1)
-		payment := acceptanceSuccessPayment(t, db, parentID, channel.ID, receipts[0].GatewayOrderNo)
-		require.NoError(t, db.Model(&gptdomain.Receipt{}).Where("id = ?", receipts[0].ID).
-			Update("payment_id", payment.ID).Error)
+		// 干净可裁决基线：明确失败冻结（白名单原因）+ attributed 收款行 + 成功支付快照。
+		seedCleanFrozen := func(seq uint) (gptdomain.Task, gptdomain.Receipt) {
+			task := seedFlowOrder(t, db, seq, constants.OrderStatusPaid, gptdomain.StatusManualReview, true, true)
+			receipts := flowListReceipts(t, db, *task.ParentOrderID)
+			require.Len(t, receipts, 1)
+			payment := acceptanceSuccessPayment(t, db, *task.ParentOrderID, channel.ID, receipts[0].GatewayOrderNo)
+			require.NoError(t, db.Model(&gptdomain.Receipt{}).Where("id = ?", receipts[0].ID).
+				Update("payment_id", payment.ID).Error)
+			require.NoError(t, db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+				Updates(map[string]any{"frozen_reason": "failure_business_rejected", "reason": "failure_business_rejected"}).Error)
+			return flowLoadTask(t, db, task.ID), receipts[0]
+		}
 
 		store := gptgormstore.New(db, flowRechargeSecret)
-		frozen := flowLoadTask(t, db, task.ID)
-		frozen.FrozenReason = "failure_business_rejected"
-		require.NoError(t, db.Model(&gptdomain.Task{}).Where("id = ?", frozen.ID).
-			Updates(map[string]any{"frozen_reason": frozen.FrozenReason, "version": frozen.Version}).Error)
-
-		ok, err := store.RecordRefundDecision(&frozen, receipts[0].ID, "acc-05-evidence", "admin:1", time.Now().UTC())
-		require.NoError(t, err)
-		require.True(t, ok, "eligible failure decision must be recorded")
-
 		refundSvc := orderrefund.NewRechargeRefundService(orderrefund.RechargeRefundOptions{
 			OrderStore: ordergormstore.New(db, flowRechargeSecret),
 			Payments:   paymentgormstore.New(readDB, flowRechargeSecret),
 			Settings:   nil,
 		})
 
-		// 并发认领同一收款行：只成功一次，失败方无残留在途请求号。
-		const claimers = 2
-		var wg sync.WaitGroup
-		claimResults := make(chan error, claimers)
-		barrier := make(chan struct{})
-		for i := 0; i < claimers; i++ {
-			wg.Add(1)
+		decisionCount := func(taskID uint) int64 {
+			var n int64
+			require.NoError(t, db.Model(&gptdomain.Event{}).
+				Where("task_id = ? AND event = ?", taskID, "refund_decision").Count(&n).Error)
+			return n
+		}
+		reloadedReceipt := func(receiptID uint) gptdomain.Receipt {
+			var receipt gptdomain.Receipt
+			require.NoError(t, db.First(&receipt, receiptID).Error)
+			return receipt
+		}
+		// 拒绝后不变量：无在途退款请求号，任务未迁移到 refund_pending。
+		assertNoRefundLeak := func(t *testing.T, receipt gptdomain.Receipt, task gptdomain.Task) {
+			t.Helper()
+			require.Nil(t, receipt.RefundRequestNo, "rejected path must leave no in-flight refund request")
+			require.NotEqual(t, gptdomain.StatusRefundPending, task.Status, "rejected path must not migrate the task to refund_pending")
+		}
+
+		// 顺序一：裁决前冲突——先由真实 FreezeTask 落 receipt_conflict，登记裁决必须被独立阻断。
+		t.Run("conflict_before_decision_rejected", func(t *testing.T) {
+			task, receipt := seedCleanFrozen(2105)
+			conflict := flowFreezeTask(t, db, task, gptcontract.FreezeReasonReceiptConflict)
+
+			ok, err := store.RecordRefundDecision(&conflict, receipt.ID, "acc-05-evidence", "admin:1", time.Now().UTC())
+			require.NoError(t, err)
+			require.False(t, ok, "receipt conflict must block a new refund decision")
+			require.Equal(t, int64(0), decisionCount(conflict.ID), "no decision event recorded")
+			assertNoRefundLeak(t, reloadedReceipt(receipt.ID), flowLoadTask(t, db, conflict.ID))
+		})
+
+		// 顺序二：读后写前冲突——经办人读到快照后、登记前版本被冲突推进，按预期版本拒绝。
+		t.Run("stale_version_after_conflict_rejected", func(t *testing.T) {
+			task, receipt := seedCleanFrozen(2106)
+			snapshot := flowLoadTask(t, db, task.ID)
+			flowFreezeTask(t, db, task, gptcontract.FreezeReasonReceiptConflict)
+
+			ok, err := store.RecordRefundDecision(&snapshot, receipt.ID, "acc-05-evidence", "admin:1", time.Now().UTC())
+			require.NoError(t, err)
+			require.False(t, ok, "stale snapshot version must not record a decision")
+			require.Equal(t, int64(0), decisionCount(snapshot.ID), "no decision event recorded")
+			assertNoRefundLeak(t, reloadedReceipt(receipt.ID), flowLoadTask(t, db, task.ID))
+		})
+
+		// 顺序三：裁决后冲突——裁决先登记，随后冲突冻结推进版本；旧裁决失效，认领必须被拒。
+		t.Run("decision_then_conflict_rejects_claim", func(t *testing.T) {
+			task, receipt := seedCleanFrozen(2107)
+			ok, err := store.RecordRefundDecision(&task, receipt.ID, "acc-05-evidence", "admin:1", time.Now().UTC())
+			require.NoError(t, err)
+			require.True(t, ok, "clean eligible decision must be recorded")
+
+			flowFreezeTask(t, db, task, gptcontract.FreezeReasonReceiptConflict)
+
+			_, err = refundSvc.BeginRefund(receipt.ID, 1)
+			require.ErrorIs(t, err, gptcontract.ErrRefundNotEligible, "stale decision after conflict must not claim")
+			assertNoRefundLeak(t, reloadedReceipt(receipt.ID), flowLoadTask(t, db, task.ID))
+		})
+
+		// 顺序四：冲突后重新裁决——未解决冲突仍阻断再次登记。
+		t.Run("redecision_after_conflict_rejected", func(t *testing.T) {
+			task, receipt := seedCleanFrozen(2108)
+			flowFreezeTask(t, db, task, gptcontract.FreezeReasonReceiptConflict)
+			conflict := flowLoadTask(t, db, task.ID)
+
+			ok, err := store.RecordRefundDecision(&conflict, receipt.ID, "acc-05-evidence", "admin:1", time.Now().UTC())
+			require.NoError(t, err)
+			require.False(t, ok, "re-decision after unresolved conflict must be blocked")
+			require.Equal(t, int64(0), decisionCount(conflict.ID), "no decision event recorded")
+			assertNoRefundLeak(t, reloadedReceipt(receipt.ID), conflict)
+		})
+
+		// 裁决（认领）与交付并发：两个竞争者一方 BeginRefund、一方 Submit，恰有一方推进；
+		// 收款行至多一个在途退款请求，库存不被双耗。
+		t.Run("claim_vs_submit_exclusive", func(t *testing.T) {
+			task := seedFlowOrder(t, db, 2109, constants.OrderStatusPaid, gptdomain.StatusQueued, true, true)
+			receipts := flowListReceipts(t, db, *task.ParentOrderID)
+			require.Len(t, receipts, 1)
+			payment := acceptanceSuccessPayment(t, db, *task.ParentOrderID, channel.ID, receipts[0].GatewayOrderNo)
+			require.NoError(t, db.Model(&gptdomain.Receipt{}).Where("id = ?", receipts[0].ID).
+				Update("payment_id", payment.ID).Error)
+
+			merchant := &flowMerchant{accepted: gptcontract.Accepted{UpstreamUUID: "UP-ACC-05", CardKey: "PLUS-cdk-5", OrderType: "card_key", PlanType: "plus"}}
+			gate := &flowGate{enabled: true, slot: true}
+			cards := &flowCards{card: gptcontract.ReservedCard{CardID: 51, SKUID: 101, CardKey: "PLUS-cdk-5"}}
+			reader := &flowReader{}
+			submitSvc := flowSubmissionService(db, merchant, gate, cards, reader)
+
+			var wg sync.WaitGroup
+			claimResult := make(chan error, 1)
+			submitResult := make(chan error, 1)
+			barrier := make(chan struct{})
+			wg.Add(2)
 			go func() {
 				defer wg.Done()
 				<-barrier
 				_, err := refundSvc.BeginRefund(receipts[0].ID, 1)
-				claimResults <- err
+				claimResult <- err
 			}()
-		}
-		close(barrier)
-		wg.Wait()
-		close(claimResults)
+			go func() {
+				defer wg.Done()
+				<-barrier
+				submitResult <- submitSvc.Submit(context.Background(), task.ID, 0)
+			}()
+			close(barrier)
+			wg.Wait()
+			close(claimResult)
+			close(submitResult)
 
-		var winners, losers int
-		for err := range claimResults {
-			switch {
-			case err == nil:
-				winners++
-			case errors.Is(err, gptcontract.ErrRefundAlreadyPending):
-				losers++
-			default:
-				t.Fatalf("unexpected claim error: %v", err)
+			claimErr := <-claimResult
+			submitErr := <-submitResult
+			reloaded := flowLoadTask(t, db, task.ID)
+			reloadedReceipt := flowListReceipts(t, db, *task.ParentOrderID)[0]
+			refundWon := reloaded.Status == gptdomain.StatusRefundPending
+
+			if refundWon {
+				require.NoError(t, claimErr, "refund claim wins when it advances")
+				require.Error(t, submitErr, "submit rejected while refund in flight")
+				require.NotNil(t, reloadedReceipt.RefundRequestNo)
+				require.NotEmpty(t, *reloadedReceipt.RefundRequestNo)
+				require.Equal(t, 0, merchant.createCount(), "no outbound submit while refund in flight")
+				require.Equal(t, int64(0), flowDeliveryCount(db, task.ChildOrderID), "no delivery / card consumption while refund in flight")
+			} else {
+				require.Error(t, claimErr, "refund rejected when submit wins")
+				require.Nil(t, reloadedReceipt.RefundRequestNo, "no refund request claimed")
+				require.Equal(t, 1, merchant.createCount(), "submit winner creates exactly one outbound order")
 			}
-		}
-		require.Equal(t, 1, winners, "exactly one refund claim wins")
-		require.Equal(t, 1, losers, "competing claim rejected as already pending")
+
+			var refundRequests int
+			for _, r := range flowListReceipts(t, db, *task.ParentOrderID) {
+				if r.RefundRequestNo != nil && *r.RefundRequestNo != "" {
+					refundRequests++
+				}
+			}
+			require.LessOrEqual(t, refundRequests, 1, "at most one in-flight refund request per receipt")
+		})
 
 		// 白名单：结局不明 / 会话过期类冻结原因不构成可裁决退款。
 		require.False(t, gptdomain.RefundDecisionEligibleReason("upstream_unknown"))
@@ -626,47 +735,135 @@ func TestAcceptanceMatrix(t *testing.T) {
 		_ = acceptanceRedis(t, redisAddr, "acc06")
 		db, readDB := flowTestDB(t)
 		channel := seedAcceptanceChannel(t, db)
-		task := seedFlowOrder(t, db, 2106, constants.OrderStatusPaid, gptdomain.StatusAwaitingAuth, true, true)
-		parentID := *task.ParentOrderID
-		receipts := flowListReceipts(t, db, parentID)
-		require.Len(t, receipts, 1)
-		payment := acceptanceSuccessPayment(t, db, parentID, channel.ID, receipts[0].GatewayOrderNo)
-		require.NoError(t, db.Model(&gptdomain.Receipt{}).Where("id = ?", receipts[0].ID).
-			Update("payment_id", payment.ID).Error)
+		store := gptgormstore.New(db, flowRechargeSecret)
 
-		refundSvc := orderrefund.NewRechargeRefundService(orderrefund.RechargeRefundOptions{
-			OrderStore: ordergormstore.New(db, flowRechargeSecret),
-			Payments:   paymentgormstore.New(readDB, flowRechargeSecret),
-			Settings:   nil,
+		buildService := func() *orderrefund.RechargeRefundService {
+			return orderrefund.NewRechargeRefundService(orderrefund.RechargeRefundOptions{
+				OrderStore: ordergormstore.New(db, flowRechargeSecret),
+				Payments:   paymentgormstore.New(readDB, flowRechargeSecret),
+				Settings:   nil,
+			})
+		}
+		seedPaidTask := func(seq uint) (gptdomain.Task, gptdomain.Receipt) {
+			task := seedFlowOrder(t, db, seq, constants.OrderStatusPaid, gptdomain.StatusAwaitingAuth, true, true)
+			receipts := flowListReceipts(t, db, *task.ParentOrderID)
+			require.Len(t, receipts, 1)
+			payment := acceptanceSuccessPayment(t, db, *task.ParentOrderID, channel.ID, receipts[0].GatewayOrderNo)
+			require.NoError(t, db.Model(&gptdomain.Receipt{}).Where("id = ?", receipts[0].ID).
+				Update("payment_id", payment.ID).Error)
+			return flowLoadTask(t, db, task.ID), receipts[0]
+		}
+		proofFor := func(receipt gptdomain.Receipt, requestNo string, terminated bool) gptcontract.RefundProof {
+			return gptcontract.RefundProof{
+				RefundRequestNo:   requestNo,
+				OperatorID:        1,
+				OriginalTradeNo:   receipt.ChannelTradeNo,
+				Amount:            receipt.Amount,
+				Currency:          receipt.Currency,
+				VerifiedAt:        time.Now().UTC(),
+				EvidenceRef:       "acc-06-proof",
+				ChannelTerminated: terminated,
+				TerminationRef:    "acc-06-termination-ref",
+			}
+		}
+
+		// 认领 → 确认未打款 → 再次认领必须被拒（旧裁决随恢复失效，未知结果不具资格）。
+		t.Run("reclaim_after_unpaid_resolution_rejected", func(t *testing.T) {
+			task, receipt := seedPaidTask(2116)
+			svc := buildService()
+
+			requestNo, err := svc.BeginRefund(receipt.ID, 1)
+			require.NoError(t, err)
+			require.NotEmpty(t, requestNo)
+
+			// 标记已外发：未打款确认走"已外发 → 人工复核"恢复路径，旧裁决绑定版本失效。
+			require.NoError(t, db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+				Update("idempotency_key", "acc-06-idempotency").Error)
+
+			require.NoError(t, svc.ResolveUnpaidRefund(receipt.ID, 1, proofFor(receipt, requestNo, true)))
+
+			restored := flowLoadTask(t, db, task.ID)
+			require.Equal(t, gptdomain.StatusManualReview, restored.Status, "outbound unpaid restores to manual review")
+
+			// 未知结果（无有效裁决）下再次认领必须被拒，不能产生第二笔在途请求。
+			_, err = svc.BeginRefund(receipt.ID, 1)
+			require.ErrorIs(t, err, gptcontract.ErrRefundNotEligible, "re-claim without valid decision must be rejected")
 		})
 
-		requestNo, err := refundSvc.BeginRefund(receipts[0].ID, 1)
-		require.NoError(t, err)
-		require.NotEmpty(t, requestNo)
+		// 重新裁决后只成功一次：再次认领被并发 / 重复 CAS 挡回。
+		t.Run("redecision_claims_once", func(t *testing.T) {
+			task, receipt := seedPaidTask(2117)
+			svc := buildService()
 
-		// 重复认领：被拒，不产生第二笔在途请求。
-		_, err = refundSvc.BeginRefund(receipts[0].ID, 1)
-		require.ErrorIs(t, err, gptcontract.ErrRefundAlreadyPending)
+			requestNo, err := svc.BeginRefund(receipt.ID, 1)
+			require.NoError(t, err)
+			require.NotEmpty(t, requestNo)
+			require.NoError(t, db.Model(&gptdomain.Task{}).Where("id = ?", task.ID).
+				Update("idempotency_key", "acc-07-idempotency").Error)
+			require.NoError(t, svc.ResolveUnpaidRefund(receipt.ID, 1, proofFor(receipt, requestNo, true)))
 
-		proof := gptcontract.RefundProof{
-			RefundRequestNo: requestNo,
-			OperatorID:      1,
-			OriginalTradeNo: receipts[0].ChannelTradeNo,
-			Amount:          money.FromDecimal(decimal.NewFromInt(100)),
-			Currency:        "CNY",
-			VerifiedAt:      time.Now().UTC(),
-			EvidenceRef:     "acc-06-proof",
-		}
-		require.NoError(t, refundSvc.ConfirmRefund(receipts[0].ID, 1, proof))
-		// 重复确认：同一经办人 / 同一渠道退款号幂等返回，不重复写账本。
-		require.NoError(t, refundSvc.ConfirmRefund(receipts[0].ID, 1, proof))
+			// 新版本上重新登记一份可裁决失败冻结。
+			reloaded := flowLoadTask(t, db, task.ID)
+			require.NoError(t, db.Model(&gptdomain.Task{}).Where("id = ?", reloaded.ID).
+				Updates(map[string]any{"frozen_reason": "failure_business_rejected", "reason": "failure_business_rejected"}).Error)
+			refreshed := flowLoadTask(t, db, task.ID)
+			ok, err := store.RecordRefundDecision(&refreshed, receipt.ID, "acc-06-redecision", "admin:1", time.Now().UTC())
+			require.NoError(t, err)
+			require.True(t, ok, "re-decision on new version must record")
 
-		var refundRecords int64
-		require.NoError(t, db.Model(&orderdomain.OrderRefundRecord{}).Where("order_id = ?", parentID).Count(&refundRecords).Error)
-		require.Equal(t, int64(1), refundRecords, "refund ledger written exactly once")
+			first, err := svc.BeginRefund(receipt.ID, 1)
+			require.NoError(t, err)
+			require.NotEmpty(t, first)
+			// 重复认领：被拒，不产生第二笔在途请求。
+			_, err = svc.BeginRefund(receipt.ID, 1)
+			require.ErrorIs(t, err, gptcontract.ErrRefundAlreadyPending)
 
-		reloaded := flowLoadTask(t, db, task.ID)
-		require.Equal(t, gptdomain.StatusClosed, reloaded.Status)
+			var inFlight int
+			for _, r := range flowListReceipts(t, db, *task.ParentOrderID) {
+				if r.RefundRequestNo != nil && *r.RefundRequestNo != "" {
+					inFlight++
+				}
+			}
+			require.Equal(t, 1, inFlight, "exactly one in-flight refund request after re-decision")
+		})
+
+		// 渠道结果未知（无终止证据）时不撤销原申请：凭证校验失败，事务回滚，在途请求保留。
+		t.Run("unknown_outcome_keeps_original_application", func(t *testing.T) {
+			task, receipt := seedPaidTask(2118)
+			svc := buildService()
+
+			requestNo, err := svc.BeginRefund(receipt.ID, 1)
+			require.NoError(t, err)
+			require.NotEmpty(t, requestNo)
+
+			badProof := proofFor(receipt, requestNo, false)
+			badProof.TerminationRef = ""
+			require.ErrorIs(t, svc.ResolveUnpaidRefund(receipt.ID, 1, badProof), gptcontract.ErrRefundProofInvalid)
+
+			kept := flowListReceipts(t, db, *task.ParentOrderID)[0]
+			require.NotNil(t, kept.RefundRequestNo, "original refund request kept after invalid proof")
+			require.Equal(t, requestNo, *kept.RefundRequestNo)
+			stillPending := flowLoadTask(t, db, task.ID)
+			require.Equal(t, gptdomain.StatusRefundPending, stillPending.Status, "task stays refund_pending after rolled-back resolution")
+		})
+
+		// 确认已退款幂等：重复确认只写一笔账本。
+		t.Run("confirm_refund_idempotent", func(t *testing.T) {
+			task, receipt := seedPaidTask(2119)
+			svc := buildService()
+			requestNo, err := svc.BeginRefund(receipt.ID, 1)
+			require.NoError(t, err)
+			require.NotEmpty(t, requestNo)
+
+			proof := proofFor(receipt, requestNo, true)
+			require.NoError(t, svc.ConfirmRefund(receipt.ID, 1, proof))
+			require.NoError(t, svc.ConfirmRefund(receipt.ID, 1, proof))
+
+			var refundRecords int64
+			require.NoError(t, db.Model(&orderdomain.OrderRefundRecord{}).Where("order_id = ?", *task.ParentOrderID).Count(&refundRecords).Error)
+			require.Equal(t, int64(1), refundRecords, "refund ledger written exactly once")
+			require.Equal(t, gptdomain.StatusClosed, flowLoadTask(t, db, task.ID).Status)
+		})
 	})
 
 	t.Run("07_inventory_evidence", func(t *testing.T) {
@@ -675,47 +872,96 @@ func TestAcceptanceMatrix(t *testing.T) {
 		db, readDB := flowTestDB(t)
 		channel := seedAcceptanceChannel(t, db)
 
-		// 场景 A：未耗预留卡，退款确认后按 CAS 释放回池一次。
-		taskA := seedFlowOrder(t, db, 2107, constants.OrderStatusPaid, gptdomain.StatusAwaitingAuth, true, true)
-		parentA := *taskA.ParentOrderID
-		receiptsA := flowListReceipts(t, db, parentA)
-		require.Len(t, receiptsA, 1)
-		payA := acceptanceSuccessPayment(t, db, parentA, channel.ID, receiptsA[0].GatewayOrderNo)
-		require.NoError(t, db.Model(&gptdomain.Receipt{}).Where("id = ?", receiptsA[0].ID).Update("payment_id", payA.ID).Error)
-
-		refundSvc := orderrefund.NewRechargeRefundService(orderrefund.RechargeRefundOptions{
-			OrderStore: ordergormstore.New(db, flowRechargeSecret),
-			Payments:   paymentgormstore.New(readDB, flowRechargeSecret),
-			Settings:   nil,
-		})
-		reqNoA, err := refundSvc.BeginRefund(receiptsA[0].ID, 1)
-		require.NoError(t, err)
-		proofA := gptcontract.RefundProof{
-			RefundRequestNo: reqNoA,
-			OperatorID:      1,
-			OriginalTradeNo: receiptsA[0].ChannelTradeNo,
-			Amount:          money.FromDecimal(decimal.NewFromInt(100)),
-			Currency:        "CNY",
-			VerifiedAt:      time.Now().UTC(),
-			EvidenceRef:     "acc-07A-proof",
+		buildRefundSvc := func() *orderrefund.RechargeRefundService {
+			return orderrefund.NewRechargeRefundService(orderrefund.RechargeRefundOptions{
+				OrderStore: ordergormstore.New(db, flowRechargeSecret),
+				Payments:   paymentgormstore.New(readDB, flowRechargeSecret),
+				Settings:   nil,
+			})
 		}
-		require.NoError(t, refundSvc.ConfirmRefund(receiptsA[0].ID, 1, proofA))
-		released := flowReservedCards(t, db, taskA.ChildOrderID)
-		require.Len(t, released, 1)
-		require.Equal(t, cardsecretdomain.StatusAvailable, released[0].Status, "unused hold released to available after refund")
-		require.Nil(t, released[0].OrderID)
+		proofFor := func(receipt gptdomain.Receipt, requestNo, evidence string) gptcontract.RefundProof {
+			return gptcontract.RefundProof{
+				RefundRequestNo:   requestNo,
+				OperatorID:        1,
+				OriginalTradeNo:   receipt.ChannelTradeNo,
+				Amount:            receipt.Amount,
+				Currency:          receipt.Currency,
+				VerifiedAt:        time.Now().UTC(),
+				EvidenceRef:       evidence,
+				ChannelTerminated: true,
+				TerminationRef:    evidence + "-termination",
+			}
+		}
+		seedPaidTask := func(seq uint) (gptdomain.Task, gptdomain.Receipt) {
+			task := seedFlowOrder(t, db, seq, constants.OrderStatusPaid, gptdomain.StatusAwaitingAuth, true, true)
+			receipts := flowListReceipts(t, db, *task.ParentOrderID)
+			require.Len(t, receipts, 1)
+			payment := acceptanceSuccessPayment(t, db, *task.ParentOrderID, channel.ID, receipts[0].GatewayOrderNo)
+			require.NoError(t, db.Model(&gptdomain.Receipt{}).Where("id = ?", receipts[0].ID).
+				Update("payment_id", payment.ID).Error)
+			return flowLoadTask(t, db, task.ID), receipts[0]
+		}
+		releasable := func(childID uint) []cardsecretdomain.Secret {
+			secrets, err := cardsecretgormstore.NewRechargeStore(db).ListReleasableReservedByChildOrderID(childID)
+			require.NoError(t, err)
+			return secrets
+		}
 
-		// 场景 B：隔离卡（缺证 / 风险卡）不回池，保持预留与隔离标记。
-		taskB := seedFlowOrder(t, db, 2108, constants.OrderStatusPaid, gptdomain.StatusManualReview, true, true)
+		// 组 A：从未外发、记录自洽的预留卡，跑完整退款事务后释放回池一次。
+		taskA, receiptA := seedPaidTask(2127)
+		svcA := buildRefundSvc()
+		reqNoA, err := svcA.BeginRefund(receiptA.ID, 1)
+		require.NoError(t, err)
+		require.NoError(t, svcA.ConfirmRefund(receiptA.ID, 1, proofFor(receiptA, reqNoA, "acc-07A-proof")))
+
+		releasedA := flowReservedCards(t, db, taskA.ChildOrderID)
+		require.Len(t, releasedA, 1)
+		require.Equal(t, cardsecretdomain.StatusAvailable, releasedA[0].Status, "self-consistent unused hold released to available after refund")
+		require.Nil(t, releasedA[0].OrderID)
+		require.Empty(t, releasable(taskA.ChildOrderID), "released card leaves no reserved hold")
+
+		// 组 B：已外发意图但缺受控失败证据——完整退款事务后保留预占并隔离，不回池、不入 FIFO。
+		taskB, receiptB := seedPaidTask(2128)
+		svcB := buildRefundSvc()
+		reqNoB, err := svcB.BeginRefund(receiptB.ID, 1)
+		require.NoError(t, err)
+		require.NoError(t, db.Model(&gptdomain.Task{}).Where("id = ?", taskB.ID).
+			Update("idempotency_key", "acc-07B-idempotency").Error)
+		require.NoError(t, svcB.ConfirmRefund(receiptB.ID, 1, proofFor(receiptB, reqNoB, "acc-07B-proof")))
+
 		heldB := flowReservedCards(t, db, taskB.ChildOrderID)
 		require.Len(t, heldB, 1)
-		require.NoError(t, db.Model(&cardsecretdomain.Secret{}).Where("id = ?", heldB[0].ID).
-			Update("quarantined_at", time.Now().UTC()).Error)
-		// 隔离卡不可由退款路径释放：直接核验库存事实——卡仍绑定子单且处于隔离态。
-		heldBAfter := flowReservedCards(t, db, taskB.ChildOrderID)
-		require.Len(t, heldBAfter, 1)
-		require.NotNil(t, heldBAfter[0].QuarantinedAt, "quarantined card keeps isolation marker")
-		require.Equal(t, cardsecretdomain.StatusReserved, heldBAfter[0].Status)
+		require.Equal(t, cardsecretdomain.StatusReserved, heldB[0].Status, "missing-proof hold stays reserved")
+		require.NotNil(t, heldB[0].OrderID, "quarantined risk card stays bound to child order")
+		require.NotNil(t, heldB[0].QuarantinedAt, "missing-proof card quarantined by refund path")
+		require.Empty(t, releasable(taskB.ChildOrderID), "quarantined card excluded from next-order FIFO pool")
+
+		// 组 C：受控失败证据属于另一尝试——当前代次无有效未耗证明，保留预占并隔离。
+		taskC, receiptC := seedPaidTask(2129)
+		svcC := buildRefundSvc()
+		reqNoC, err := svcC.BeginRefund(receiptC.ID, 1)
+		require.NoError(t, err)
+		require.NoError(t, db.Model(&gptdomain.Task{}).Where("id = ?", taskC.ID).
+			Updates(map[string]any{"idempotency_key": "acc-07C-idempotency", "attempt_no": 1}).Error)
+		otherAttempt := gptdomain.Event{
+			TaskID:            taskC.ID,
+			AttemptNo:         0,
+			Event:             string(gptdomain.StatusManualReview),
+			EvidenceRef:       "acc-07C-evidence",
+			FailureHTTPStatus: 400,
+			FailureCode:       40022,
+			Operator:          "test",
+			At:                time.Now().UTC(),
+		}
+		require.NoError(t, db.Create(&otherAttempt).Error)
+		require.NoError(t, svcC.ConfirmRefund(receiptC.ID, 1, proofFor(receiptC, reqNoC, "acc-07C-proof")))
+
+		heldC := flowReservedCards(t, db, taskC.ChildOrderID)
+		require.Len(t, heldC, 1)
+		require.Equal(t, cardsecretdomain.StatusReserved, heldC[0].Status, "other-attempt evidence hold stays reserved")
+		require.NotNil(t, heldC[0].OrderID, "risk card stays bound to child order")
+		require.NotNil(t, heldC[0].QuarantinedAt, "other-attempt evidence card quarantined by refund path")
+		require.Empty(t, releasable(taskC.ChildOrderID), "quarantined card excluded from next-order FIFO pool")
 	})
 
 	t.Run("08_auto_verification", func(t *testing.T) {
