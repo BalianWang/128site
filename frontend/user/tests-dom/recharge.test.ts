@@ -230,7 +230,8 @@ const setPointerEnv = (width: number, coarse = false) => {
 const fakeBlankWindow = () => {
   const replace = vi.fn()
   const close = vi.fn()
-  return { replace, close, handle: { location: { replace }, close } as unknown as Window }
+  const handle = { location: { replace }, close, opener: {} as unknown } as unknown as Window
+  return { replace, close, handle }
 }
 
 beforeEach(() => {
@@ -1898,6 +1899,8 @@ describe('充值页：收银台新标签页与原地面板', () => {
     expect(assignSpy).not.toHaveBeenCalled()
     // 成功换页后不再 close 这个窗口（里面已经是收银台）。
     expect(blank.close).not.toHaveBeenCalled()
+    // 断掉 opener：不给外部收银台反向控制原页面的能力
+    expect((blank.handle as any).opener).toBeNull()
     expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
     expect(hoisted.pay).toHaveBeenCalledTimes(1)
     wrapper.unmount()
@@ -1992,6 +1995,9 @@ describe('充值页：收银台新标签页与原地面板', () => {
 
     // 第二次开窗用的是同一张单的 pay_url，不再走建单 / 支付接口
     expect(open).toHaveBeenCalledTimes(2)
+    // 重新打开的窗口同样要断 opener（不能用 'noopener' 第三参：那会拿不到句柄）
+    expect(open.mock.calls[1][2]).toBeUndefined()
+    expect((blank.handle as any).opener).toBeNull()
     expect(open.mock.calls[1][0]).toBe(PAY_URL)
     expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
     expect(hoisted.pay).toHaveBeenCalledTimes(1)

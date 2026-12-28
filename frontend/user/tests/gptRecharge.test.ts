@@ -809,7 +809,8 @@ test('主链路开窗：桌面同步开 about:blank 再 replace 成收银台，�
   // 且 replace 是为了不让 about:blank 留在历史里）
   assert.match(rechargeSrc, /window\.open\('about:blank', '_blank'\)/)
   assert.match(rechargeSrc, /opened\.location\.replace\(payUrl\)/)
-  // 不许把收银台地址直接交给 window.open：那要等 await 之后才调用，必被弹窗拦截
+  // 主链路不许把收银台地址直接交给 window.open：那要等 await 之后才调用，必被弹窗拦截。
+  // （面板里的「重新打开收银台」是 click 手势内的另一次开窗，允许直接带地址。）
   assert.doesNotMatch(rechargeSrc, /window\.open\(payUrl/)
   // 新标签页 vs 当前标签页的判定收在一处，别在调用点散落魔法值
   assert.match(rechargeSrc, /const NEW_TAB_MIN_WIDTH = 768/)

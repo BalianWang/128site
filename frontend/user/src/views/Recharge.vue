@@ -973,6 +973,13 @@ const runPayFlow = async (blankWindow: Window | null) => {
       if (win) {
         const opened = win
         win = null
+        // 不给外部收银台保留反向控制原页面的能力（与 usePayment.ts 的同款流程一致）：
+        // 先断 opener 再把空白页换成收银台地址。
+        try {
+          opened.opener = null
+        } catch {
+          /* 个别浏览器只读，断不掉也不影响跳转 */
+        }
         opened.location.replace(payUrl)
         createdCheckout.value = { orderNo, payUrl, opened: true }
         return
@@ -1037,8 +1044,18 @@ const continueCheckout = () => {
 const reopenCheckout = () => {
   const checkout = createdCheckout.value
   if (!checkout) return
+  // 注意：不能用第三参 'noopener' —— 那样 window.open 会返回 null，和"被拦截"分不开，
+  // 面板就没法判断到底开没开。改成拿到句柄再手动断开 opener，效果等价。
   const win = window.open(checkout.payUrl, '_blank')
-  if (!win) createdCheckout.value = { ...checkout, opened: false }
+  if (!win) {
+    createdCheckout.value = { ...checkout, opened: false }
+    return
+  }
+  try {
+    win.opener = null
+  } catch {
+    /* 断不掉就算了，收银台地址是自家后端下发的 */
+  }
 }
 
 onMounted(() => {
