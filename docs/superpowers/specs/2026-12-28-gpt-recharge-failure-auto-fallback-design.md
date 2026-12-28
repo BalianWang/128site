@@ -90,7 +90,7 @@ SubmitService（提交前）：会话探活 → 失效则 awaiting_auth 提示�
 1. **策略只是「预授权的判断」，不是绕过状态机**：自动动作只走状态机已有边与 CAS，仍然只有唯一一条推进路径。
 2. **不自动退款**：退款唯一入口仍是人工 `refund-decision → begin-refund`；策略台账只回答「这个指纹已定性、可以进入人工处置」，绝不代替财务做退款决定。
 3. **失败落库优先，自动化其次**：`manual_review` 一旦落库即持久事实；策略执行失败只告警、由周期清扫重试，绝不回滚留证。
-4. **默认不动、显式开启**：未知指纹不动作；全局自动策略开关默认关闭（fail-closed）；没有策略行的指纹不展示特定指引，也不解锁退款资格。
+4. **按台账动作、总闸可控**：未知指纹不动作；全局自动策略开关默认开启（`enabled=true`），但策略台账初始为空，没有策略行就没有任何自动动作、不展示特定指引、也不解锁退款资格；总闸可一键关闭作为止血开关。
 5. **幂等与审计**：所有动作依赖 CAS + 事件去重键，重复执行 no-op；事件 `operator` 写 `policy:<fingerprint>` 或 `admin:<id>`，与人工操作明确区分；策略行记录 `created_by`/`updated_by`。
 
 ---
@@ -116,7 +116,7 @@ SubmitService（提交前）：会话探活 → 失效则 awaiting_auth 提示�
 - `FailureFingerprint(frozenReason string) (string, bool)`：仅接受前缀 `upstream_failed:unclassified:` 且后缀为 12 位 `[0-9a-f]` 的冻结原因，其余返回 false（legacy 冻结原因不进入策略通道）。
 - `ValidFailureAction(action)` 与动作常量。
 
-全局自动策略开关：新增 settings key `constants.SettingKeyGptRechargeAutoPolicy = "gpt_recharge_auto_policy"`（JSON `{"enabled":bool}`，读写沿用 `breaker.go` 里 `BreakerSettingsStore` 同款 `GetByKey/Mutate` 模式）；**默认 `enabled=false`**。开关关闭时所有自动动作不执行，`manual_review` 照常落库、告警照常发。
+全局自动策略开关：新增 settings key `constants.SettingKeyGptRechargeAutoPolicy = "gpt_recharge_auto_policy"`（JSON `{"enabled":bool}`，读写沿用 `breaker.go` 里 `BreakerSettingsStore` 同款 `GetByKey/Mutate` 模式）；**默认 `enabled=true`**（设置缺失或读取失败时按 fail-safe 取默认开启）。开关关闭时所有自动动作不执行，`manual_review` 照常落库、告警照常发。由于策略台账初始为空，默认开启不会在无策略时产生任何自动动作。
 
 > 说明：策略行的存在与否同时决定两件事——自动引导动作是否执行；以及该指纹的 `manual_review` 单是否允许人工 `refund-decision`（见 §4.5）。`hold` 也视为「已定性」，因此人工可对 `hold` 指纹走退款流程；只有从未录入过的指纹继续被白名单拦截（仍保持 `manual_review` + 告警）。
 
@@ -228,12 +228,11 @@ SubmitService（提交前）：会话探活 → 失效则 awaiting_auth 提示�
 
 ## 5. 上线与回滚
 
-**上线（默认关闭 → 受控开启）**
+**上线（总闸默认开启，策略表为空即零自动动作）**
 
-1. 部署代码（全局开关默认 `enabled=false`，除告警外行为不变）。
-2. 集成管理员用 `PUT failure-policies/:fp` 录入策略并核对；
-3. `PUT auto-policy {"enabled":true}` 开启；
-4. 观察：下一轮 `Reconcile` 会自动处置存量 `manual_review`；
+1. 部署代码：总闸默认 `enabled=true`，但策略台账为空且**不写种子**，除告警外行为不变；
+2. 集成管理员用 `PUT failure-policies/:fp` 录入策略并核对，录入即生效；
+3. 观察：下一轮 `Reconcile` 按已录入策略处置存量 `manual_review`，日志中可见 `policy_applied` / `contact_support_requested` / 策略动作事件；如需紧急止血可 `PUT auto-policy {"enabled":false}`；
 5. 建议初始策略（**由 owner 确认后录入，不写代码**）：
    - `ea0458fb1c0b`（ChatGPT Token 无效或已过期。）→ `reauthorize`：任务 8 自动转 `awaiting_auth`，买家回页面补交新 Session 继续充值；
    - `860376e94c99`（银行卡被拒付：发卡行拒绝）→ `contact_support`：任务 6/7 保持人工审核，买家看到联系客服指引，客服告警；客服可手动「重新授权」让买家换 Session 重试，或转财务退款（该指纹已定性、退款资格已解锁）。
@@ -260,7 +259,7 @@ SubmitService（提交前）：会话探活 → 失效则 awaiting_auth 提示�
 | 风险 | 缓解 |
 |---|---|
 | 策略存在被当成「可退款通行证」，导致未联系客服的单被退 | 退款仍必须由 finance 管理员手动点 `refund-decision` + `begin-refund`；策略只是解除 `unclassified` 的双阻断；事件记录 `admin:<id>` 可审计；不提供自动退款代码路径 |
-| 策略被误录入/误删 | 全局开关默认关；PUT/DELETE 仅 integration 角色；写操作带 note 与操作人；删除后该指纹退款资格立刻收回，未退款单可凭恢复策略重新走流程 |
+| 策略被误录入/误删 | 台账初始为空（不写种子），只有显式录入的策略才生效；总闸可一键关闭止血；PUT/DELETE 仅 integration 角色；写操作带 note 与操作人；删除后该指纹退款资格立刻收回，未退款单可凭恢复策略重新走流程 |
 | 卡拒付单买家一直等 | `contact_support` 在订单页给出明确指引 + `contact_support_requested` 告警给客服；客服可手动重新授权协助重试，或转退款 |
 | 买家反复提交失效 Session | 提交前探活拦在 `merchant.Create` 之前，无效会话直接退回 `awaiting_auth`，不消耗卡密与上游失败次数 |
 | 即时钩子与清扫并发重复执行 | 全部动作 CAS + 去重键；重复执行 no-op |
@@ -274,4 +273,4 @@ SubmitService（提交前）：会话探活 → 失效则 awaiting_auth 提示�
 2. **退款口径落地**：系统无任何自动退款；对「已录入策略（含 `hold`）的指纹」，财务可对 `manual_review` 单手动走 `refund-decision → begin-refund`；未定性指纹继续被拦截（`manual_review` + 告警）。是否同意？
 3. **提交前探活口径**：401/403 → 自动退回 `awaiting_auth`；探活不可用（网络/5xx）→ 延后排队，不建单、不扣卡。
 4. **客服手动能力**：新增订单详情「重新授权」按钮/接口（support / integration），允许客服在买家联系后将任意 `manual_review` 单退回 `awaiting_auth` 让买家补交新 Session；策略台账首期不做管理页面（受权 API 配置）。
-5. **全局自动开关默认关闭**；连败止损阈值：30 分钟内同指纹 2 单 `manual_review` 自动停售（管理员可手动重开）。
+5. **全局自动开关默认开启**（策略台账初始为空，不写种子；可一键关闭止血）；连败止损阈值：30 分钟内同指纹 2 单 `manual_review` 自动停售（管理员可手动重开）。
