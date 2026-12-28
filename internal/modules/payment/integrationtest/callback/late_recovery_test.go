@@ -1,6 +1,7 @@
 package paymentcallback_test
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	fulfillmentgormstore "github.com/dujiao-next/internal/modules/fulfillment/infrastructure/gormstore"
 	userdomain "github.com/dujiao-next/internal/modules/identity/user/domain"
 	notificationcontract "github.com/dujiao-next/internal/modules/notification/contract"
+	orderapp "github.com/dujiao-next/internal/modules/order/application"
 	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	ordergormstore "github.com/dujiao-next/internal/modules/order/infrastructure/gormstore"
@@ -23,7 +25,9 @@ import (
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
 	paymentgormstore "github.com/dujiao-next/internal/modules/payment/infrastructure/gormstore"
+	resellercontract "github.com/dujiao-next/internal/modules/reseller/contract"
 	settingsapp "github.com/dujiao-next/internal/modules/settings/application"
+	settingscontract "github.com/dujiao-next/internal/modules/settings/contract"
 	settingsstore "github.com/dujiao-next/internal/modules/settings/infrastructure/gormstore"
 	walletapp "github.com/dujiao-next/internal/modules/wallet/application"
 	walletdomain "github.com/dujiao-next/internal/modules/wallet/domain"
@@ -173,9 +177,11 @@ type recordingLateQueue struct {
 	affiliate     []uint
 	botMessages   []paymentcontract.BotNotification
 	walletExpires []uint
+	disabled      bool
+	emailErr      error
 }
 
-func (q *recordingLateQueue) Enabled() bool { return true }
+func (q *recordingLateQueue) Enabled() bool { return !q.disabled }
 func (q *recordingLateQueue) EnqueueTimeoutCancel(uint, time.Duration) error {
 	return nil
 }
@@ -183,6 +189,9 @@ func (q *recordingLateQueue) EnqueueStatusEmail(orderID uint, status string) err
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.emails = append(q.emails, lateEmailTask{orderID: orderID, status: status})
+	if q.emailErr != nil {
+		return q.emailErr
+	}
 	return nil
 }
 func (q *recordingLateQueue) EnqueueOrderAutoFulfill(orderID uint) error {
@@ -253,6 +262,30 @@ type lateFixtureOptions struct {
 	inflateAmountAfterReopen bool
 	coupon                   bool
 	discount                 int64
+
+	// 以下字段用于覆盖回调事务内的防御性错误分支与外层幂等/人工预校验的锁内竞争。
+	nilQueue                bool
+	queueDisabled           bool
+	emailEnqueueErr         error
+	nilNotification         bool
+	notificationErr         error
+	failRecoverySetting     bool
+	orderLockErr            error
+	orderLockNil            bool
+	orderLockAlreadyPaid    bool
+	orderUpdateErrForStatus string
+	orderUpdateErr          error
+	paymentLockErr          error
+	paymentLockNil          bool
+	paymentLockUnderpaid    bool
+	paymentUpdateErr        error
+	paymentExpireErr        error
+	paymentListErr          error
+	settleLockErr           error
+	settleLockNil           bool
+	resellerProfitErr       error
+	failWalletTransaction   bool
+	stalePaymentStatus      string
 }
 
 type lateFixture struct {
@@ -519,7 +552,11 @@ func newLateFixture(t *testing.T, opts lateFixtureOptions) *lateFixture {
 	}
 
 	settingsStore := settingsstore.New(db)
-	settingsService := settingsapp.NewService(settingsStore)
+	var settingsRepo settingscontract.Store = settingsStore
+	if opts.failRecoverySetting {
+		settingsRepo = &lateFailingRecoverySettingsStore{Store: settingsStore}
+	}
+	settingsService := settingsapp.NewService(settingsRepo)
 	if _, err := settingsStore.Upsert(constants.SettingKeyPaymentRecoveryConfig, jsonmap.JSON{
 		constants.SettingFieldLatePaymentAutoRecover: opts.enabled,
 	}); err != nil {
@@ -532,35 +569,100 @@ func newLateFixture(t *testing.T, opts lateFixtureOptions) *lateFixture {
 		t.Fatalf("upsert smtp setting failed: %v", err)
 	}
 
-	queue := &recordingLateQueue{}
-	alerts := &recordingNotificationEnqueuer{}
+	queue := &recordingLateQueue{
+		disabled: opts.queueDisabled,
+		emailErr: opts.emailEnqueueErr,
+	}
+	alerts := &recordingNotificationEnqueuer{enqueue: opts.notificationErr}
 	walletRepo := walletgormstore.New(db)
 	walletService := walletapp.NewService(walletapp.Options{
 		Repository:   walletRepo,
 		Transactions: walletRepo,
 	})
-	basePaymentStore := paymentgormstore.New(db, "test-guest-credential-secret-with-32-bytes")
-	var paymentStore paymentcontract.Store = basePaymentStore
-	if opts.inflateAmountAfterReopen {
-		paymentStore = &lateAmountChangedPaymentStore{
-			Store:  basePaymentStore,
-			db:     db,
-			secret: "test-guest-credential-secret-with-32-bytes",
+	if opts.failWalletTransaction {
+		// 强制钱包流水写入失败，用于覆盖欠付入账/失败退款的错误回滚分支。
+		if err := db.Exec(`
+			CREATE TRIGGER IF NOT EXISTS trg_late_wallet_tx_fail
+			BEFORE INSERT ON wallet_transactions
+			BEGIN
+				SELECT RAISE(ABORT, 'injected wallet transaction failure');
+			END;
+		`).Error; err != nil {
+			t.Fatalf("create failing wallet trigger failed: %v", err)
 		}
 	}
-	service := paymentapp.NewPaymentService(paymentapp.PaymentServiceOptions{
+	basePaymentStore := paymentgormstore.New(db, "test-guest-credential-secret-with-32-bytes")
+	var paymentStore paymentcontract.Store = basePaymentStore
+
+	var outerGetByID func(uint) (*paymentdomain.Payment, error)
+	if opts.stalePaymentStatus != "" {
+		staleStatus := opts.stalePaymentStatus
+		outerGetByID = func(id uint) (*paymentdomain.Payment, error) {
+			payment, err := basePaymentStore.GetByID(id)
+			if err == nil && payment != nil {
+				// 模拟锁前状态已被并发推进：外层预读仍是旧状态，锁内读到新状态。
+				payment.Status = staleStatus
+			}
+			return payment, err
+		}
+	}
+
+	needsFaultStore := opts.inflateAmountAfterReopen || outerGetByID != nil ||
+		opts.orderLockErr != nil || opts.orderLockNil || opts.orderLockAlreadyPaid ||
+		opts.orderUpdateErr != nil || opts.paymentLockErr != nil || opts.paymentLockNil ||
+		opts.paymentLockUnderpaid || opts.paymentUpdateErr != nil ||
+		opts.paymentExpireErr != nil || opts.paymentListErr != nil ||
+		opts.settleLockErr != nil || opts.settleLockNil
+	if needsFaultStore {
+		paymentStore = &lateAmountChangedPaymentStore{
+			Store:                   basePaymentStore,
+			db:                      db,
+			secret:                  "test-guest-credential-secret-with-32-bytes",
+			getByID:                 outerGetByID,
+			inflate:                 opts.inflateAmountAfterReopen,
+			orderLockErr:            opts.orderLockErr,
+			orderLockNil:            opts.orderLockNil,
+			orderLockAlreadyPaid:    opts.orderLockAlreadyPaid,
+			orderUpdateErrForStatus: opts.orderUpdateErrForStatus,
+			orderUpdateErr:          opts.orderUpdateErr,
+			paymentLockErr:          opts.paymentLockErr,
+			paymentLockNil:          opts.paymentLockNil,
+			paymentLockUnderpaid:    opts.paymentLockUnderpaid,
+			paymentUpdateErr:        opts.paymentUpdateErr,
+			paymentExpireErr:        opts.paymentExpireErr,
+			paymentListErr:          opts.paymentListErr,
+			settleLockErr:           opts.settleLockErr,
+			settleLockNil:           opts.settleLockNil,
+		}
+	}
+
+	var queueClient paymentcontract.Queue = queue
+	if opts.nilQueue {
+		queueClient = nil
+	}
+	var notificationClient notificationcontract.NotificationEnqueuer = alerts
+	if opts.nilNotification {
+		notificationClient = nil
+	}
+	serviceOptions := paymentapp.PaymentServiceOptions{
 		OrderStore:          ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes"),
 		ProductRepo:         productgormstore.NewProductStore(db),
 		ProductSKURepo:      productgormstore.NewSKUStore(db),
 		PaymentStore:        paymentStore,
 		ChannelStore:        paymentgormstore.NewChannelStore(db),
-		Queue:               queue,
+		Queue:               queueClient,
 		WalletRepo:          walletRepo,
 		WalletService:       walletService,
 		SettingService:      settingsService,
-		NotificationService: alerts,
+		NotificationService: notificationClient,
 		ExpireMinutes:       15,
-	})
+	}
+	if opts.resellerProfitErr != nil {
+		serviceOptions.ResellerAccounting = &failingLateResellerAccounting{
+			err: opts.resellerProfitErr,
+		}
+	}
+	service := paymentapp.NewPaymentService(serviceOptions)
 
 	return &lateFixture{
 		t:         t,
@@ -1384,44 +1486,186 @@ type lateAmountChangedPaymentStore struct {
 	*paymentgormstore.Store
 	db     *gorm.DB
 	secret string
+
+	getByID func(uint) (*paymentdomain.Payment, error)
+
+	inflate bool
+
+	orderLockErr            error
+	orderLockNil            bool
+	orderLockAlreadyPaid    bool
+	orderUpdateErrForStatus string
+	orderUpdateErr          error
+
+	paymentLockErr       error
+	paymentLockNil       bool
+	paymentLockUnderpaid bool
+	paymentUpdateErr     error
+	paymentExpireErr     error
+	paymentListErr       error
+	settleLockErr        error
+	settleLockNil        bool
+	txCount              int
+}
+
+func (s *lateAmountChangedPaymentStore) GetByID(id uint) (*paymentdomain.Payment, error) {
+	if s.getByID != nil {
+		return s.getByID(id)
+	}
+	return s.Store.GetByID(id)
 }
 
 func (s *lateAmountChangedPaymentStore) WithinTransaction(
 	fn func(paymentcontract.Transaction) error,
 ) error {
+	// 自动恢复/金额变更的首事务是 apply；特殊异常后的认领补记 settle 是第二个事务。
+	isSettle := s.txCount > 0
+	s.txCount++
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		baseTx := paymentgormstore.UseTransaction(tx, s.secret)
 		orderStore := &lateAmountChangedOrderStore{
-			Store:   baseTx.Orders(),
-			db:      tx,
-			current: nil,
+			Store:              baseTx.Orders(),
+			db:                 tx,
+			current:            nil,
+			inflate:            s.inflate,
+			lockErr:            s.orderLockErr,
+			lockNil:            s.orderLockNil,
+			lockAlreadyPaid:    s.orderLockAlreadyPaid,
+			updateErrForStatus: s.orderUpdateErrForStatus,
+			updateErr:          s.orderUpdateErr,
+		}
+		paymentStore := &lateFaultPaymentTxStore{
+			Store:         baseTx.Payments(),
+			isSettle:      isSettle,
+			lockErr:       s.paymentLockErr,
+			lockNil:       s.paymentLockNil,
+			lockUnderpaid: s.paymentLockUnderpaid,
+			updateErr:     s.paymentUpdateErr,
+			expireErr:     s.paymentExpireErr,
+			listErr:       s.paymentListErr,
+			settleLockErr: s.settleLockErr,
+			settleLockNil: s.settleLockNil,
 		}
 		return fn(&lateAmountChangedTransaction{
 			Transaction: baseTx,
 			orders:      orderStore,
+			payments:    paymentStore,
 		})
 	})
 }
 
 type lateAmountChangedTransaction struct {
 	paymentcontract.Transaction
-	orders ordercontract.Store
+	orders   ordercontract.Store
+	payments paymentcontract.Store
 }
 
 func (tx *lateAmountChangedTransaction) Orders() ordercontract.Store {
 	return tx.orders
 }
 
+func (tx *lateAmountChangedTransaction) Payments() paymentcontract.Store {
+	if tx.payments != nil {
+		return tx.payments
+	}
+	return tx.Transaction.Payments()
+}
+
+type lateFaultPaymentTxStore struct {
+	paymentcontract.Store
+	isSettle      bool
+	lockErr       error
+	lockNil       bool
+	lockUnderpaid bool
+	updateErr     error
+	expireErr     error
+	listErr       error
+	settleLockErr error
+	settleLockNil bool
+}
+
+func (p *lateFaultPaymentTxStore) GetByIDForUpdate(id uint) (*paymentdomain.Payment, error) {
+	if p.isSettle {
+		if p.settleLockErr != nil {
+			return nil, p.settleLockErr
+		}
+		if p.settleLockNil {
+			return nil, nil
+		}
+	}
+	if p.lockErr != nil {
+		return nil, p.lockErr
+	}
+	if p.lockNil {
+		return nil, nil
+	}
+	payment, err := p.Store.GetByIDForUpdate(id)
+	if err == nil && p.lockUnderpaid && payment != nil {
+		payment.ExceptionCode = constants.PaymentExceptionUnderpaidSucceeded
+	}
+	return payment, err
+}
+
+func (p *lateFaultPaymentTxStore) Update(payment *paymentdomain.Payment) error {
+	if p.updateErr != nil {
+		return p.updateErr
+	}
+	return p.Store.Update(payment)
+}
+
+func (p *lateFaultPaymentTxStore) ExpirePendingByOrderIDs(orderIDs []uint, now time.Time) (int64, error) {
+	if p.expireErr != nil {
+		return 0, p.expireErr
+	}
+	return p.Store.ExpirePendingByOrderIDs(orderIDs, now)
+}
+
+func (p *lateFaultPaymentTxStore) ListByOrderID(orderID uint) ([]paymentdomain.Payment, error) {
+	if p.listErr != nil {
+		return nil, p.listErr
+	}
+	return p.Store.ListByOrderID(orderID)
+}
+
+type lateFailingRecoverySettingsStore struct {
+	settingscontract.Store
+}
+
+func (s *lateFailingRecoverySettingsStore) GetByKey(key string) (jsonmap.JSON, bool, error) {
+	if key == constants.SettingKeyPaymentRecoveryConfig {
+		return nil, false, errors.New("injected recovery setting read failure")
+	}
+	return s.Store.GetByKey(key)
+}
+
 type lateAmountChangedOrderStore struct {
 	ordercontract.Store
 	db      *gorm.DB
 	current *orderdomain.Order
+	inflate bool
+
+	lockErr            error
+	lockNil            bool
+	lockAlreadyPaid    bool
+	updateErrForStatus string
+	updateErr          error
 }
 
 func (s *lateAmountChangedOrderStore) GetByIDForUpdateWithChildren(
 	id uint,
 ) (*orderdomain.Order, error) {
+	if s.lockErr != nil {
+		return nil, s.lockErr
+	}
+	if s.lockNil {
+		return nil, nil
+	}
 	order, err := s.Store.GetByIDForUpdateWithChildren(id)
+	if err == nil && s.lockAlreadyPaid && order != nil {
+		now := time.Now().UTC()
+		order.Status = constants.OrderStatusPaid
+		order.PaidAt = &now
+	}
 	if err == nil {
 		s.current = order
 	}
@@ -1433,10 +1677,14 @@ func (s *lateAmountChangedOrderStore) UpdateStatus(
 	status string,
 	updates map[string]interface{},
 ) error {
+	if s.updateErr != nil &&
+		(s.updateErrForStatus == "" || status == s.updateErrForStatus) {
+		return s.updateErr
+	}
 	if err := s.Store.UpdateStatus(id, status, updates); err != nil {
 		return err
 	}
-	if status == constants.OrderStatusPendingPayment &&
+	if s.inflate && status == constants.OrderStatusPendingPayment &&
 		s.current != nil && s.current.ID == id {
 		s.current.TotalAmount = money.FromDecimal(decimal.NewFromInt(100))
 		if err := s.db.Model(&orderdomain.Order{}).
@@ -1446,4 +1694,599 @@ func (s *lateAmountChangedOrderStore) UpdateStatus(
 		}
 	}
 	return nil
+}
+
+func TestApplyPaymentUpdateTransactionFaultBranches(t *testing.T) {
+	orderLockErr := errors.New("injected order lock failure")
+	paymentLockErr := errors.New("injected payment lock failure")
+	paymentUpdateErr := errors.New("injected payment update failure")
+	expirePendingErr := errors.New("injected expire pending failure")
+	orderPaidUpdateErr := errors.New("injected order paid update failure")
+
+	cases := []struct {
+		name    string
+		opts    lateFixtureOptions
+		wantErr error
+	}{
+		{
+			name:    "order lock read error",
+			opts:    lateFixtureOptions{enabled: true, orderLockErr: orderLockErr},
+			wantErr: orderapp.ErrOrderFetchFailed,
+		},
+		{
+			name:    "locked order missing",
+			opts:    lateFixtureOptions{enabled: true, orderLockNil: true},
+			wantErr: orderapp.ErrOrderNotFound,
+		},
+		{
+			name:    "payment lock read error",
+			opts:    lateFixtureOptions{enabled: true, paymentLockErr: paymentLockErr},
+			wantErr: paymentapp.ErrPaymentUpdateFailed,
+		},
+		{
+			name:    "locked payment missing",
+			opts:    lateFixtureOptions{enabled: true, paymentLockNil: true},
+			wantErr: paymentapp.ErrPaymentNotFound,
+		},
+		{
+			name: "final payment update error rolls back",
+			opts: lateFixtureOptions{
+				enabled:          true,
+				itemType:         constants.FulfillmentTypeManual,
+				manualStock:      1,
+				stockSet:         true,
+				paymentUpdateErr: paymentUpdateErr,
+			},
+			wantErr: paymentapp.ErrPaymentUpdateFailed,
+		},
+		{
+			name: "expire pending attempts error",
+			opts: lateFixtureOptions{
+				enabled:          true,
+				itemType:         constants.FulfillmentTypeManual,
+				manualStock:      1,
+				stockSet:         true,
+				paymentExpireErr: expirePendingErr,
+			},
+			wantErr: paymentapp.ErrPaymentUpdateFailed,
+		},
+		{
+			name: "mark order paid update error",
+			opts: lateFixtureOptions{
+				enabled:                 true,
+				itemType:                constants.FulfillmentTypeManual,
+				manualStock:             1,
+				stockSet:                true,
+				orderUpdateErrForStatus: constants.OrderStatusPaid,
+				orderUpdateErr:          orderPaidUpdateErr,
+			},
+			wantErr: orderapp.ErrOrderUpdateFailed,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newLateFixture(t, tc.opts)
+			_, err := fixture.callback(50)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("callback error = %v, want wrapping %v", err, tc.wantErr)
+			}
+			if payment := fixture.reloadPayment(); payment.Status != constants.PaymentStatusPending {
+				t.Fatalf("payment status after rolled-back fault = %q, want pending", payment.Status)
+			}
+		})
+	}
+}
+
+func TestApplyPaymentUpdateManualConfirmLockGuardBranches(t *testing.T) {
+	cases := []struct {
+		name    string
+		opts    lateFixtureOptions
+		wantErr error
+	}{
+		{
+			name: "order already paid inside lock",
+			opts: lateFixtureOptions{
+				status:               constants.OrderStatusCanceled,
+				orderLockAlreadyPaid: true,
+			},
+			wantErr: orderapp.ErrOrderStatusInvalid,
+		},
+		{
+			name: "underpaid exception inside lock",
+			opts: lateFixtureOptions{
+				status:               constants.OrderStatusCanceled,
+				paymentLockUnderpaid: true,
+			},
+			wantErr: paymentapp.ErrPaymentUnderpaidCredited,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newLateFixture(t, tc.opts)
+			_, err := fixture.service.ManualConfirmPayment(paymentapp.ManualConfirmPaymentInput{
+				OrderID:     fixture.order.ID,
+				PaymentID:   fixture.payment.ID,
+				AdminID:     1,
+				ProviderRef: "MANUAL-" + fixture.order.OrderNo,
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("manual confirm error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestApplyPaymentUpdateManualPendingUnderpaidAmountMismatch(t *testing.T) {
+	fixture := newLateFixture(t, lateFixtureOptions{
+		status:        constants.OrderStatusPendingPayment,
+		total:         50,
+		paymentAmount: 10,
+	})
+
+	_, err := fixture.service.ManualConfirmPayment(paymentapp.ManualConfirmPaymentInput{
+		OrderID:     fixture.order.ID,
+		PaymentID:   fixture.payment.ID,
+		AdminID:     1,
+		ProviderRef: "MANUAL-UNDERPAID",
+	})
+	if !errors.Is(err, paymentapp.ErrPaymentAmountMismatch) {
+		t.Fatalf("manual pending underpaid error = %v, want %v", err, paymentapp.ErrPaymentAmountMismatch)
+	}
+}
+
+func TestApplyPaymentUpdateExpiredStatusAndPaymentListFailure(t *testing.T) {
+	t.Run("expired callback records expiration", func(t *testing.T) {
+		fixture := newLateFixture(t, lateFixtureOptions{
+			status: constants.OrderStatusPendingPayment,
+		})
+		updated, err := fixture.service.HandleCallback(paymentapp.PaymentCallbackInput{
+			PaymentID:   fixture.payment.ID,
+			OrderNo:     fixture.order.OrderNo,
+			ChannelID:   fixture.channelID,
+			Status:      constants.PaymentStatusExpired,
+			ProviderRef: "TX-EXPIRED-CALLBACK",
+			Amount:      money.FromDecimal(decimal.NewFromInt(50)),
+			Currency:    "CNY",
+		})
+		if err != nil {
+			t.Fatalf("expired callback failed: %v", err)
+		}
+		if updated.Status != constants.PaymentStatusExpired || updated.ExpiredAt == nil {
+			t.Fatalf("updated payment = status %q expired_at %v, want expired with timestamp",
+				updated.Status, updated.ExpiredAt)
+		}
+	})
+
+	t.Run("list payments failure wraps update failure", func(t *testing.T) {
+		listErr := errors.New("injected list payments failure")
+		fixture := newLateFixture(t, lateFixtureOptions{
+			status:         constants.OrderStatusPendingPayment,
+			paymentListErr: listErr,
+		})
+		_, err := fixture.service.HandleCallback(paymentapp.PaymentCallbackInput{
+			PaymentID:   fixture.payment.ID,
+			OrderNo:     fixture.order.OrderNo,
+			ChannelID:   fixture.channelID,
+			Status:      constants.PaymentStatusExpired,
+			ProviderRef: "TX-EXPIRED-LIST-ERR",
+			Amount:      money.FromDecimal(decimal.NewFromInt(50)),
+			Currency:    "CNY",
+		})
+		if !errors.Is(err, paymentapp.ErrPaymentUpdateFailed) {
+			t.Fatalf("error = %v, want %v", err, paymentapp.ErrPaymentUpdateFailed)
+		}
+	})
+}
+
+func TestApplyPaymentUpdateLockedIdempotentMetaBranches(t *testing.T) {
+	metaUpdateErr := errors.New("injected callback meta update failure")
+
+	cases := []struct {
+		name          string
+		inputStatus   string
+		lockedStatus  string
+		paymentUpdate error
+		wantErr       error
+	}{
+		{
+			name:         "already success updates callback metadata",
+			inputStatus:  constants.PaymentStatusSuccess,
+			lockedStatus: constants.PaymentStatusSuccess,
+		},
+		{
+			name:          "already success metadata update failure",
+			inputStatus:   constants.PaymentStatusSuccess,
+			lockedStatus:  constants.PaymentStatusSuccess,
+			paymentUpdate: metaUpdateErr,
+			// updateCallbackMetaWithRepo 将仓储更新失败统一归类为 ErrPaymentUpdateFailed。
+			wantErr: paymentapp.ErrPaymentUpdateFailed,
+		},
+		{
+			name:         "same non-success status updates callback metadata",
+			inputStatus:  constants.PaymentStatusFailed,
+			lockedStatus: constants.PaymentStatusFailed,
+		},
+		{
+			name:          "same non-success metadata update failure",
+			inputStatus:   constants.PaymentStatusFailed,
+			lockedStatus:  constants.PaymentStatusFailed,
+			paymentUpdate: metaUpdateErr,
+			wantErr:       paymentapp.ErrPaymentUpdateFailed,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newLateFixture(t, lateFixtureOptions{
+				status:             constants.OrderStatusCanceled,
+				stalePaymentStatus: constants.PaymentStatusPending,
+				paymentUpdateErr:   tc.paymentUpdate,
+			})
+			if err := fixture.db.Model(&paymentdomain.Payment{}).
+				Where("id = ?", fixture.payment.ID).
+				Update("status", tc.lockedStatus).Error; err != nil {
+				t.Fatalf("set locked payment status failed: %v", err)
+			}
+
+			updated, err := fixture.service.HandleCallback(paymentapp.PaymentCallbackInput{
+				PaymentID:   fixture.payment.ID,
+				OrderNo:     fixture.order.OrderNo,
+				ChannelID:   fixture.channelID,
+				Status:      tc.inputStatus,
+				ProviderRef: "TX-IDEMPOTENT-META",
+				Amount:      money.FromDecimal(decimal.NewFromInt(50)),
+				Currency:    "CNY",
+			})
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("error = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("idempotent metadata callback failed: %v", err)
+			}
+			if updated.Status != tc.lockedStatus {
+				t.Fatalf("payment status = %q, want %q", updated.Status, tc.lockedStatus)
+			}
+		})
+	}
+}
+
+func TestLatePaymentRecoverySwitchReadFailureFailsClosed(t *testing.T) {
+	logs := installLateLogObserver(t)
+	fixture := newLateFixture(t, lateFixtureOptions{
+		enabled:             true,
+		failRecoverySetting: true,
+		itemType:            constants.FulfillmentTypeManual,
+		manualStock:         1,
+		stockSet:            true,
+	})
+
+	updated, err := fixture.callback(50)
+	if err != nil {
+		t.Fatalf("switch read failure must fail closed, callback error = %v", err)
+	}
+	if updated.Status != constants.PaymentStatusSuccess ||
+		updated.ExceptionCode != constants.PaymentExceptionClosedOrderSucceeded {
+		t.Fatalf("payment = status %q exception %q, want closed-order success",
+			updated.Status, updated.ExceptionCode)
+	}
+	order := fixture.reloadOrder()
+	if order.Status != constants.OrderStatusCanceled || order.PaidAt != nil {
+		t.Fatalf("order must stay canceled when recovery switch cannot be read: %+v", order)
+	}
+	if entries := logs.FilterMessage("late_payment_recover_switch_read_failed").All(); len(entries) != 1 {
+		t.Fatalf("switch failure log count = %d, want 1", len(entries))
+	}
+}
+
+func TestPaidStockShortageEmailQueueGuard(t *testing.T) {
+	cases := []struct {
+		name string
+		opts lateFixtureOptions
+	}{
+		{
+			name: "nil queue",
+			opts: lateFixtureOptions{
+				enabled:     true,
+				manualStock: 0,
+				stockSet:    true,
+				nilQueue:    true,
+			},
+		},
+		{
+			name: "disabled queue",
+			opts: lateFixtureOptions{
+				enabled:       true,
+				manualStock:   0,
+				stockSet:      true,
+				queueDisabled: true,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newLateFixture(t, tc.opts)
+			updated, err := fixture.callback(50)
+			if err != nil {
+				t.Fatalf("stock shortage callback must settle without error: %v", err)
+			}
+			if updated == nil ||
+				updated.ExceptionCode != constants.PaymentExceptionClosedOrderSucceeded {
+				t.Fatalf("settled payment = %+v, want closed-order exception", updated)
+			}
+			if order := fixture.reloadOrder(); order.Status != constants.OrderStatusCanceled {
+				t.Fatalf("order status = %q, want canceled", order.Status)
+			}
+		})
+	}
+}
+
+func TestPaidStockShortageEmailEnqueueFailureIsLogged(t *testing.T) {
+	logs := installLateLogObserver(t)
+	fixture := newLateFixture(t, lateFixtureOptions{
+		enabled:         true,
+		manualStock:     0,
+		stockSet:        true,
+		emailEnqueueErr: errors.New("email queue unavailable"),
+	})
+
+	updated, err := fixture.callback(50)
+	if err != nil {
+		t.Fatalf("email enqueue failure must not change callback result: %v", err)
+	}
+	if updated == nil || updated.ExceptionCode != constants.PaymentExceptionClosedOrderSucceeded {
+		t.Fatalf("settled payment = %+v", updated)
+	}
+	if entries := logs.FilterMessage("payment_paid_stock_shortage_email_enqueue_failed").All(); len(entries) != 1 {
+		t.Fatalf("email enqueue failure log count = %d, want 1", len(entries))
+	}
+}
+
+func TestClosedOrderPaymentAlertNilNotifierAndEnqueueFailure(t *testing.T) {
+	cases := []struct {
+		name string
+		opts lateFixtureOptions
+	}{
+		{
+			name: "nil notification service",
+			opts: lateFixtureOptions{
+				enabled:         true,
+				manualStock:     0,
+				stockSet:        true,
+				nilNotification: true,
+			},
+		},
+		{
+			name: "notification enqueue error",
+			opts: lateFixtureOptions{
+				enabled:         true,
+				manualStock:     0,
+				stockSet:        true,
+				notificationErr: errors.New("notification channel unavailable"),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := installLateLogObserver(t)
+			fixture := newLateFixture(t, tc.opts)
+			updated, err := fixture.callback(50)
+			if err != nil {
+				t.Fatalf("alert failure must be swallowed: %v", err)
+			}
+			if updated == nil ||
+				updated.ExceptionCode != constants.PaymentExceptionClosedOrderSucceeded {
+				t.Fatalf("settled payment = %+v", updated)
+			}
+			if tc.opts.notificationErr != nil {
+				if entries := logs.FilterMessage("payment_exception_alert_enqueue_failed").All(); len(entries) != 1 {
+					t.Fatalf("alert enqueue failure log count = %d, want 1", len(entries))
+				}
+			}
+		})
+	}
+}
+
+func TestSettleLateRecoverExceptionFillsPaidAtAndMergesPayload(t *testing.T) {
+	fixture := newLateFixture(t, lateFixtureOptions{
+		enabled:                  true,
+		itemType:                 constants.FulfillmentTypeManual,
+		manualStock:              1,
+		stockSet:                 true,
+		inflateAmountAfterReopen: true,
+	})
+
+	// 金额变更首事务在写入 PaidAt/Payload 前回滚；这里刻意不传 PaidAt，
+	// settle 必须以处理时间兜底，并合并网关节报文体。
+	updated, err := fixture.service.HandleCallback(paymentapp.PaymentCallbackInput{
+		PaymentID:   fixture.payment.ID,
+		OrderNo:     fixture.order.OrderNo,
+		ChannelID:   fixture.channelID,
+		Status:      constants.PaymentStatusSuccess,
+		ProviderRef: "TX-SETTLE-PAYLOAD",
+		Amount:      money.FromDecimal(decimal.NewFromInt(50)),
+		Currency:    "CNY",
+		Payload:     jsonmap.JSON{"settle_trace": "trace-1"},
+	})
+	if err != nil {
+		t.Fatalf("settle callback error = %v", err)
+	}
+	if updated == nil || updated.PaidAt == nil {
+		t.Fatalf("settled payment paid_at = %v, want fallback timestamp", updated)
+	}
+	if updated.ExceptionCode != constants.PaymentExceptionClosedOrderSucceeded {
+		t.Fatalf("settled exception = %q, want %q",
+			updated.ExceptionCode, constants.PaymentExceptionClosedOrderSucceeded)
+	}
+	if updated.ProviderPayload["settle_trace"] != "trace-1" {
+		t.Fatalf("merged payload = %#v, want settle_trace=trace-1", updated.ProviderPayload)
+	}
+
+	reloaded := fixture.reloadPayment()
+	if reloaded.PaidAt == nil {
+		t.Fatalf("persisted payment paid_at is nil after settle")
+	}
+	if reloaded.ProviderPayload["settle_trace"] != "trace-1" {
+		t.Fatalf("persisted payload = %#v, want settle_trace=trace-1", reloaded.ProviderPayload)
+	}
+}
+
+func TestSettleLateRecoverExceptionTransactionFailures(t *testing.T) {
+	settleUpdateErr := errors.New("injected settle payment update failure")
+	settleLockErr := errors.New("injected settle payment lock failure")
+
+	cases := []struct {
+		name    string
+		opts    lateFixtureOptions
+		wantErr error
+	}{
+		{
+			name: "second transaction lock read error",
+			opts: lateFixtureOptions{
+				enabled:                  true,
+				itemType:                 constants.FulfillmentTypeManual,
+				manualStock:              1,
+				stockSet:                 true,
+				inflateAmountAfterReopen: true,
+				settleLockErr:            settleLockErr,
+			},
+			wantErr: paymentapp.ErrPaymentUpdateFailed,
+		},
+		{
+			name: "second transaction locked payment missing",
+			opts: lateFixtureOptions{
+				enabled:                  true,
+				itemType:                 constants.FulfillmentTypeManual,
+				manualStock:              1,
+				stockSet:                 true,
+				inflateAmountAfterReopen: true,
+				settleLockNil:            true,
+			},
+			wantErr: paymentapp.ErrPaymentNotFound,
+		},
+		{
+			name: "settle payment update error is propagated",
+			opts: lateFixtureOptions{
+				enabled:                  true,
+				itemType:                 constants.FulfillmentTypeManual,
+				manualStock:              1,
+				stockSet:                 true,
+				inflateAmountAfterReopen: true,
+				// 首事务在金额变更处提前返回、尚未 Update 支付，因此该错误只会在 settle 提交时出现。
+				paymentUpdateErr: settleUpdateErr,
+			},
+			wantErr: settleUpdateErr,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newLateFixture(t, tc.opts)
+			_, err := fixture.service.HandleCallback(paymentapp.PaymentCallbackInput{
+				PaymentID:   fixture.payment.ID,
+				OrderNo:     fixture.order.OrderNo,
+				ChannelID:   fixture.channelID,
+				Status:      constants.PaymentStatusSuccess,
+				ProviderRef: "TX-SETTLE-FAULT",
+				Amount:      money.FromDecimal(decimal.NewFromInt(50)),
+				Currency:    "CNY",
+				PaidAt:      &time.Time{},
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("callback error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+type failingLateResellerAccounting struct {
+	err error
+}
+
+func (a *failingLateResellerAccounting) PostOrderProfit(
+	_ resellercontract.AccountingLedgerStore,
+	_ *orderdomain.Order,
+	_ *paymentdomain.Payment,
+) error {
+	return a.err
+}
+
+func TestApplyPaymentUpdateResellerProfitFailureRollsBack(t *testing.T) {
+	profitErr := errors.New("injected reseller profit failure")
+	fixture := newLateFixture(t, lateFixtureOptions{
+		enabled:           true,
+		itemType:          constants.FulfillmentTypeManual,
+		manualStock:       1,
+		stockSet:          true,
+		resellerProfitErr: profitErr,
+	})
+
+	_, err := fixture.callback(50)
+	if !errors.Is(err, profitErr) {
+		t.Fatalf("callback error = %v, want %v", err, profitErr)
+	}
+	if payment := fixture.reloadPayment(); payment.Status != constants.PaymentStatusPending {
+		t.Fatalf("payment status after profit failure = %q, want pending", payment.Status)
+	}
+	order := fixture.reloadOrder()
+	if order.Status != constants.OrderStatusCanceled || order.PaidAt != nil {
+		t.Fatalf("order after profit failure = %+v, want canceled and unpaid", order)
+	}
+}
+
+func TestApplyPaymentUpdateWalletCreditAndReleaseFailures(t *testing.T) {
+	t.Run("underpaid credit failure rolls back", func(t *testing.T) {
+		fixture := newLateFixture(t, lateFixtureOptions{
+			status:                constants.OrderStatusPendingPayment,
+			total:                 50,
+			paymentAmount:         10,
+			failWalletTransaction: true,
+		})
+
+		_, err := fixture.callback(10)
+		if err == nil {
+			t.Fatal("want wallet credit failure to propagate")
+		}
+		if payment := fixture.reloadPayment(); payment.Status != constants.PaymentStatusPending {
+			t.Fatalf("payment status = %q, want pending after wallet failure", payment.Status)
+		}
+		if order := fixture.reloadOrder(); order.Status != constants.OrderStatusPendingPayment {
+			t.Fatalf("order status = %q, want pending after rollback", order.Status)
+		}
+	})
+
+	t.Run("expired wallet release failure rolls back", func(t *testing.T) {
+		fixture := newLateFixture(t, lateFixtureOptions{
+			status:                constants.OrderStatusPendingPayment,
+			total:                 50,
+			wallet:                20,
+			paymentAmount:         30,
+			failWalletTransaction: true,
+		})
+
+		_, err := fixture.service.HandleCallback(paymentapp.PaymentCallbackInput{
+			PaymentID:   fixture.payment.ID,
+			OrderNo:     fixture.order.OrderNo,
+			ChannelID:   fixture.channelID,
+			Status:      constants.PaymentStatusExpired,
+			ProviderRef: "TX-EXPIRED-WALLET-FAIL",
+			Amount:      money.FromDecimal(decimal.NewFromInt(30)),
+			Currency:    "CNY",
+		})
+		if err == nil {
+			t.Fatal("want wallet release failure to propagate")
+		}
+		if payment := fixture.reloadPayment(); payment.Status != constants.PaymentStatusPending {
+			t.Fatalf("payment status = %q, want pending after wallet failure", payment.Status)
+		}
+		if order := fixture.reloadOrder(); order.Status != constants.OrderStatusPendingPayment {
+			t.Fatalf("order status = %q, want pending after rollback", order.Status)
+		}
+	})
 }

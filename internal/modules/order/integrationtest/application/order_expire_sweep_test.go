@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -672,4 +673,170 @@ func TestSweepExpiredPendingOrdersReportsFailures(t *testing.T) {
 	assertExpireSweepIntField(t, finishEntries[0], "failed", 1)
 	assertExpireSweepIntField(t, finishEntries[0], "scanned", 1)
 	assertExpireSweepIntField(t, finishEntries[0], "skipped", 0)
+}
+
+func TestSweepExpiredPendingOrdersContextCanceledBeforeFirstBatch(t *testing.T) {
+	db := setupExpireSweepFullDB(t)
+	store := newExpireSweepStore(db)
+	svc := newExpireSweepService(t, db, store)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	result, err := svc.SweepExpiredPendingOrders(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("sweep error = %v, want context.Canceled", err)
+	}
+	if result.Scanned != 0 || result.Batches != 0 || result.Canceled != 0 {
+		t.Fatalf("result = %+v, want zero scanned/batches/canceled", result)
+	}
+}
+
+func TestSweepExpiredPendingOrdersContextCanceledBetweenOrders(t *testing.T) {
+	db := setupExpireSweepFullDB(t)
+	store := newExpireSweepStore(db)
+	svc := newExpireSweepService(t, db, store)
+
+	now := time.Now()
+	expiresAt := now.Add(-time.Hour)
+	for i := 0; i < 2; i++ {
+		order := newPendingOrderForCancel(
+			fmt.Sprintf("EXPIRE-SWEEP-CTX-%d", i), uint(7100+i), nil, now)
+		order.ExpiresAt = &expiresAt
+		createExpireSweepOrder(t, db, order)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	firstRead := true
+	store.getByID = func(id uint) (*orderdomain.Order, error) {
+		order, err := store.Store.GetByID(id)
+		if err == nil && firstRead {
+			firstRead = false
+			// 第一单的真实取消不感知 ctx（仓储方法不接收 ctx），提交后
+			// 在下一单循环顶部的 ctx.Err 检查处提前结束本轮。
+			cancel()
+		}
+		return order, err
+	}
+
+	result, err := svc.SweepExpiredPendingOrders(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("sweep error = %v, want context.Canceled", err)
+	}
+	if result.Scanned != 1 || result.Canceled != 1 || result.Failed != 0 {
+		t.Fatalf("result = %+v, want scanned=1 canceled=1 failed=0", result)
+	}
+}
+
+func TestSweepExpiredPendingOrdersSkipsCancelNotAllowedAfterLockRace(t *testing.T) {
+	db := setupExpireSweepFullDB(t)
+	store := newExpireSweepStore(db)
+	svc := newExpireSweepService(t, db, store)
+
+	now := time.Now()
+	expiresAt := now.Add(-time.Hour)
+	parent := newPendingOrderForCancel("EXPIRE-SWEEP-NOT-ALLOWED", 7201, nil, now)
+	parent.ExpiresAt = &expiresAt
+	createExpireSweepOrder(t, db, parent)
+
+	// 外层 GetByID 仍返回待支付快照；锁内读发生前并发取消已提交，
+	// cancelOrderWithChildren 因此返回 ErrOrderCancelNotAllowed，
+	// Sweep 必须计入 Skipped 而不是 Failed。
+	store.getByID = func(id uint) (*orderdomain.Order, error) {
+		order, err := store.Store.GetByID(id)
+		if err == nil && id == parent.ID {
+			if updateErr := db.Model(&orderdomain.Order{}).
+				Where("id = ?", id).
+				Update("status", constants.OrderStatusCanceled).Error; updateErr != nil {
+				t.Fatalf("concurrent cancel update failed: %v", updateErr)
+			}
+		}
+		return order, err
+	}
+
+	result, err := svc.SweepExpiredPendingOrders(context.Background())
+	if err != nil {
+		t.Fatalf("sweep error = %v, want nil for idempotent cancel race", err)
+	}
+	if result.Scanned != 1 || result.Skipped != 1 || result.Canceled != 0 || result.Failed != 0 {
+		t.Fatalf("result = %+v, want scanned=1 skipped=1", result)
+	}
+	// 锁内状态复核失败后，Sweep 的取消更新随事务回滚：只保留注入的并发状态，
+	// 不能把 cancel_source 覆盖成 expired（真实并发取消的来源由其自身事务写入）。
+	var finalOrder orderdomain.Order
+	if err := db.Select("status", "cancel_source").First(&finalOrder, parent.ID).Error; err != nil {
+		t.Fatalf("reload raced order failed: %v", err)
+	}
+	if finalOrder.Status != constants.OrderStatusCanceled ||
+		finalOrder.CancelSource != "" {
+		t.Fatalf("raced order = status %q source %q, want canceled with untouched source",
+			finalOrder.Status, finalOrder.CancelSource)
+	}
+}
+
+func TestSweepExpiredPendingOrdersEmptyFirstPageBreaks(t *testing.T) {
+	db := setupExpireSweepFullDB(t)
+	store := newExpireSweepStore(db)
+	svc := newExpireSweepService(t, db, store)
+
+	result, err := svc.SweepExpiredPendingOrders(context.Background())
+	if err != nil {
+		t.Fatalf("sweep error = %v, want nil for empty page", err)
+	}
+	if result.Scanned != 0 || result.Canceled != 0 || result.Skipped != 0 ||
+		result.Failed != 0 || result.Batches != 1 || result.Truncated {
+		t.Fatalf("result = %+v, want one empty batch and no truncation", result)
+	}
+}
+
+func TestListExpiredPendingParentOrdersClampsUpperLimit(t *testing.T) {
+	db := setupExpireSweepDB(t)
+	store := ordergormstore.New(db, "test-expire-sweep-secret-with-32-bytes")
+
+	now := time.Now()
+	expiresAt := now.Add(-time.Hour)
+	const totalOrders = 501
+	orders := make([]orderdomain.Order, 0, totalOrders)
+	for i := 0; i < totalOrders; i++ {
+		order := newPendingOrderForCancel(
+			fmt.Sprintf("EXPIRE-SWEEP-LIMIT-%03d", i), uint(8000+i), nil, now)
+		order.ExpiresAt = &expiresAt
+		orders = append(orders, *order)
+	}
+	if err := db.CreateInBatches(&orders, 100).Error; err != nil {
+		t.Fatalf("create %d orders failed: %v", totalOrders, err)
+	}
+
+	ids, err := store.ListExpiredPendingParentOrders(0, 1000)
+	if err != nil {
+		t.Fatalf("list with oversized limit failed: %v", err)
+	}
+	if len(ids) != 500 {
+		t.Fatalf("returned ids = %d, want clamped page size 500", len(ids))
+	}
+	if ids[0] != orders[0].ID || ids[499] != orders[499].ID {
+		t.Fatalf("clamped page must be the first 500 by id ASC: first=%d want %d, last=%d want %d",
+			ids[0], orders[0].ID, ids[499], orders[499].ID)
+	}
+}
+
+func TestListExpiredPendingParentOrdersWrapsDatabaseError(t *testing.T) {
+	db := setupExpireSweepDB(t)
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("get underlying sql db failed: %v", err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatalf("close sql db failed: %v", err)
+	}
+	store := ordergormstore.New(db, "test-expire-sweep-secret-with-32-bytes")
+
+	_, err = store.ListExpiredPendingParentOrders(0, 100)
+	if err == nil {
+		t.Fatal("closed database query error = nil, want wrapped error")
+	}
+	if !strings.Contains(err.Error(), "list expired pending parent orders") {
+		t.Fatalf("error = %q, want wrapped prefix %q",
+			err.Error(), "list expired pending parent orders")
+	}
 }

@@ -457,3 +457,52 @@ func TestHandleOrderExpireSweepInfrastructureErrorReturnsError(t *testing.T) {
 		t.Fatal("failure log must carry non-empty error field")
 	}
 }
+
+func TestEnqueueOrderExpireSweepAlertNilEnqueuerDoesNotPanic(t *testing.T) {
+	// enqueuer 为 nil 时必须在构造通知输入前直接返回（具体指针判空，避免接口 nil 陷阱）。
+	enqueueOrderExpireSweepAlert(nil, orderapp.ExpireSweepResult{Failed: 1}, errors.New("sweep failed"))
+}
+
+func TestEnqueueOrderExpireSweepAlertEnqueueFailureIsSwallowed(t *testing.T) {
+	enqueuer := &fakeExpireSweepEnqueuer{enqueueErr: errors.New("notification channel unavailable")}
+	result := orderapp.ExpireSweepResult{
+		Scanned:   5,
+		Canceled:  3,
+		Skipped:   1,
+		Failed:    1,
+		Batches:   1,
+		Truncated: true,
+	}
+
+	// 入队失败只记录 warn，不向上抛出，避免覆盖原始扫单错误或触发额外重试语义。
+	enqueueOrderExpireSweepAlert(enqueuer, result, errors.New("sweep failed"))
+
+	if len(enqueuer.inputs) != 1 {
+		t.Fatalf("enqueue calls = %d, want 1", len(enqueuer.inputs))
+	}
+	input := enqueuer.inputs[0]
+	if input.EventType != constants.NotificationEventExceptionAlert {
+		t.Fatalf("EventType = %q, want %q", input.EventType, constants.NotificationEventExceptionAlert)
+	}
+	if input.BizType != constants.NotificationBizTypeDashboardAlert || input.BizID != 0 {
+		t.Fatalf("BizType=%q BizID=%d, want dashboard alert with BizID=0", input.BizType, input.BizID)
+	}
+	wantData := map[string]string{
+		"source":      "order_expire_sweep",
+		"alert_type":  "order_expire_sweep_failed",
+		"alert_level": "error",
+		"failed":      "1",
+		"scanned":     "5",
+		"canceled":    "3",
+		"skipped":     "1",
+		"batches":     "1",
+		"truncated":   "true",
+		"message":     orderExpireSweepAlertMessage,
+	}
+	for key, want := range wantData {
+		got, _ := input.Data[key].(string)
+		if got != want {
+			t.Fatalf("Data[%q] = %#v, want %q; full=%+v", key, input.Data[key], want, input.Data)
+		}
+	}
+}
