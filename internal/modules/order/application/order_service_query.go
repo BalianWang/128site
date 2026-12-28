@@ -102,7 +102,7 @@ func (s *OrderService) ensureOrderCanceledIfExpired(order *orderdomain.Order) er
 	if outcome == recheckInconclusive {
 		return nil
 	}
-	if err := s.cancelOrderWithChildren(order, true); err != nil {
+	if err := s.cancelOrderWithChildren(order, true, constants.OrderCancelSourceExpired); err != nil {
 		return err
 	}
 	return nil

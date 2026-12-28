@@ -17,8 +17,9 @@ import (
 	"github.com/dujiao-next/internal/logger"
 )
 
-// cancelOrderWithChildren 取消父订单并级联子订单
-func (s *OrderService) cancelOrderWithChildren(order *orderdomain.Order, rollbackCoupon bool) error {
+// cancelOrderWithChildren 取消父订单并级联子订单。source 记录取消来源（expired/buyer/admin/system），
+// 充值专用单在锁内转入 cancelRechargeOrderInTx，不写 cancel_source（P1 排除）。
+func (s *OrderService) cancelOrderWithChildren(order *orderdomain.Order, rollbackCoupon bool, source string) error {
 	if order == nil {
 		return ErrOrderNotFound
 	}
@@ -43,8 +44,9 @@ func (s *OrderService) cancelOrderWithChildren(order *orderdomain.Order, rollbac
 			return ErrOrderCancelNotAllowed
 		}
 		updates := map[string]interface{}{
-			"canceled_at": now,
-			"updated_at":  now,
+			"canceled_at":   now,
+			"updated_at":    now,
+			"cancel_source": source,
 		}
 		if err := orderStore.UpdateStatus(order.ID, constants.OrderStatusCanceled, updates); err != nil {
 			return ErrOrderUpdateFailed
@@ -129,6 +131,14 @@ func (s *OrderService) cancelOrderWithChildren(order *orderdomain.Order, rollbac
 		order.Children[i].Status = constants.OrderStatusCanceled
 		order.Children[i].CanceledAt = &now
 		order.Children[i].UpdatedAt = now
+	}
+	// 充值单在事务前部已转入 cancelRechargeOrderInTx 并提前返回，其 cancel_source 不写库；
+	// 公共尾部仅对普通订单同步内存来源，避免数据库空串与内存对象不一致。
+	if order.BizType != constants.FulfillmentTypeGPTRecharge {
+		order.CancelSource = source
+		for i := range order.Children {
+			order.Children[i].CancelSource = source
+		}
 	}
 	return nil
 }
@@ -299,7 +309,7 @@ func (s *OrderService) CancelOrder(orderID uint, userID uint) (*orderdomain.Orde
 		return nil, ErrOrderCancelNotAllowed
 	}
 	// 未支付订单取消时同步回滚优惠券用量
-	if err := s.cancelOrderWithChildren(order, true); err != nil {
+	if err := s.cancelOrderWithChildren(order, true, constants.OrderCancelSourceBuyer); err != nil {
 		if errors.Is(err, ErrOrderCancelNotAllowed) || errors.Is(err, ErrRechargeFrozen) {
 			return nil, err
 		}
@@ -354,7 +364,7 @@ func (s *OrderService) UpdateOrderStatus(orderID uint, targetStatus string) (*or
 			if order.Status != constants.OrderStatusPendingPayment {
 				return nil, ErrOrderStatusInvalid
 			}
-			if err := s.cancelOrderWithChildren(order, true); err != nil {
+			if err := s.cancelOrderWithChildren(order, true, constants.OrderCancelSourceAdmin); err != nil {
 				return nil, ErrOrderUpdateFailed
 			}
 			if s.affiliateSvc != nil {
@@ -462,6 +472,7 @@ func (s *OrderService) UpdateOrderStatus(orderID uint, targetStatus string) (*or
 	}
 	if target == constants.OrderStatusCanceled {
 		updates["canceled_at"] = now
+		updates["cancel_source"] = constants.OrderCancelSourceAdmin
 	}
 
 	if target == constants.OrderStatusCanceled {
@@ -488,6 +499,9 @@ func (s *OrderService) UpdateOrderStatus(orderID uint, targetStatus string) (*or
 		if t, ok := v.(time.Time); ok {
 			order.CanceledAt = &t
 		}
+	}
+	if source, ok := updates["cancel_source"].(string); ok {
+		order.CancelSource = source
 	}
 	if order.ParentID != nil {
 		parentStatus, syncErr := SyncParentStatus(s.orderStore, *order.ParentID, now)
@@ -683,7 +697,7 @@ func (s *OrderService) CancelExpiredOrder(ctx context.Context, orderID uint) (*o
 	if outcome == recheckPaid {
 		return refreshed, nil
 	}
-	if err := s.cancelOrderWithChildren(order, true); err != nil {
+	if err := s.cancelOrderWithChildren(order, true, constants.OrderCancelSourceExpired); err != nil {
 		return nil, err
 	}
 	if order.BizType == constants.FulfillmentTypeGPTRecharge {
@@ -747,13 +761,14 @@ func ReopenCanceledOrderInTx(tx ordercontract.Transaction, order *orderdomain.Or
 
 	orderStore := tx.Orders()
 	reopenUpdates := func() map[string]interface{} {
-		return map[string]interface{}{"canceled_at": nil, "updated_at": now}
+		return map[string]interface{}{"canceled_at": nil, "cancel_source": "", "updated_at": now}
 	}
 	if err := orderStore.UpdateStatus(order.ID, constants.OrderStatusPendingPayment, reopenUpdates()); err != nil {
 		return ErrOrderUpdateFailed
 	}
 	order.Status = constants.OrderStatusPendingPayment
 	order.CanceledAt = nil
+	order.CancelSource = ""
 	order.UpdatedAt = now
 
 	// 重新占用自动发货卡密与人工库存：取消时两者都已释放。
@@ -770,6 +785,7 @@ func ReopenCanceledOrderInTx(tx ordercontract.Transaction, order *orderdomain.Or
 			}
 			child.Status = constants.OrderStatusPendingPayment
 			child.CanceledAt = nil
+			child.CancelSource = ""
 			child.UpdatedAt = now
 			if err := reserveAutoSecretsByItems(secretRepo, child.ID, child.Items, now); err != nil {
 				return err

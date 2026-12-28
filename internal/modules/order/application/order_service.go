@@ -722,7 +722,7 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 				"error", err,
 			)
 			if full, fetchErr := s.orderStore.GetByID(parent.ID); fetchErr == nil && full != nil {
-				if cancelErr := s.cancelOrderWithChildren(full, false); cancelErr != nil {
+				if cancelErr := s.cancelOrderWithChildren(full, false, constants.OrderCancelSourceSystem); cancelErr != nil {
 					logger.Errorw("recharge_order_timeout_rollback_cancel_failed",
 						"order_id", parent.ID,
 						"error", cancelErr,
@@ -1311,7 +1311,7 @@ func (s *OrderService) createOrder(input orderCreateParams) (*orderdomain.Order,
 					"error", fetchErr,
 				)
 			} else if full != nil {
-				if cancelErr := s.cancelOrderWithChildren(full, true); cancelErr != nil {
+				if cancelErr := s.cancelOrderWithChildren(full, true, constants.OrderCancelSourceSystem); cancelErr != nil {
 					logger.Errorw("order_timeout_rollback_cancel_failed",
 						"order_id", order.ID,
 						"order_no", order.OrderNo,

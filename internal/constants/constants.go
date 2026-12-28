@@ -13,6 +13,14 @@ const (
 	OrderStatusRefunded           = "refunded"
 )
 
+// 订单取消来源常量：写入 orders.cancel_source，仅供后台排查与补偿统计，不向前台买家暴露。
+const (
+	OrderCancelSourceExpired = "expired"
+	OrderCancelSourceBuyer   = "buyer"
+	OrderCancelSourceAdmin   = "admin"
+	OrderCancelSourceSystem  = "system"
+)
+
 // 订单退款常量
 
 const (
