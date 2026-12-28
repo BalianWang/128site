@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
-import { sessionExpired } from '../src/utils/sessionCredential.ts'
+import { inspectSessionCredential, sessionExpired } from '../src/utils/sessionCredential.ts'
+import { SESSION_SAMPLE_JSON } from '../src/constants/sessionSample.ts'
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8')
 const readJson = (rel: string) => JSON.parse(read(rel))
@@ -36,9 +37,18 @@ const REMOVED_KEYS = [
 const b64url = (obj: unknown) =>
   Buffer.from(JSON.stringify(obj)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 
-/** 造一个三段式 accessToken；expOffsetSec 为正即未过期。 */
+/**
+ * 造一段"形状正确"的会话：与后端 ParseSessionJSON 同一套必填口径
+ * （user.email / account.id / accessToken / sessionToken）。
+ * expOffsetSec 为正即未过期。
+ */
 const sessionWithExp = (expOffsetSec: number) =>
-  JSON.stringify({ accessToken: `h.${b64url({ exp: 1_700_000_000 + expOffsetSec })}.s` })
+  JSON.stringify({
+    accessToken: `h.${b64url({ exp: 1_700_000_000 + expOffsetSec })}.s`,
+    sessionToken: 'fake-session-token',
+    user: { email: 'buyer@example.com' },
+    account: { id: 'acct-fake' },
+  })
 
 // 固定「现在」，让过期判定不随跑用例的时钟漂移。
 const NOW_MS = 1_700_000_000_000
@@ -47,6 +57,31 @@ test('有效会话：首尾换行空白不影响判定（复制时常见的行�
   const session = sessionWithExp(3600)
   assert.equal(sessionExpired(session.trim(), NOW_MS), false)
   assert.equal(sessionExpired(`\n  ${session}\n\n`.trim(), NOW_MS), false)
+})
+
+test('本地分类器：空/非 JSON/缺字段/缺 exp/已过期各给具体结论，不只是"无效"', () => {
+  const cases: Array<[string, string]> = [
+    ['', 'empty'],
+    ['   ', 'empty'],
+    ['not json at all', 'malformed'],
+    ['[]', 'malformed'],
+    ['null', 'malformed'],
+    ['"a string"', 'malformed'],
+    [JSON.stringify({ accessToken: '' }), 'incomplete'],
+    [JSON.stringify({ accessToken: 'no-dots' }), 'incomplete'],
+    // 必填齐全但 accessToken 不是三段式 / 中段没有数字 exp
+    [JSON.stringify({ accessToken: 'a.b', sessionToken: 't', user: { email: 'a@b.c' }, account: { id: 'x' } }), 'malformed'],
+    [JSON.stringify({ accessToken: `h.${b64url({})}.s`, sessionToken: 't', user: { email: 'a@b.c' }, account: { id: 'x' } }), 'malformed'],
+    [sessionWithExp(-60), 'expired'],
+  ]
+  for (const [raw, issue] of cases) {
+    const verdict = inspectSessionCredential(raw, NOW_MS)
+    assert.equal(verdict.kind, 'issue', `${JSON.stringify(raw)} 应被判为有问题的会话`)
+    assert.equal((verdict as { issue: string }).issue, issue, `${JSON.stringify(raw)} 的分类`)
+  }
+  // 同一段好会话：结论是 ok，并带上 exp
+  const good = inspectSessionCredential(sessionWithExp(3600), NOW_MS)
+  assert.equal(good.kind, 'ok')
 })
 
 test('提交前校验：不是有效会话一律判过期（空/非 JSON/缺字段/已过期）', () => {
@@ -70,10 +105,15 @@ test('提交前校验：不是有效会话一律判过期（空/非 JSON/缺字�
 })
 
 test('过期判定按 exp 严格比较，边界不放过', () => {
-  const atNow = JSON.stringify({ accessToken: `h.${b64url({ exp: NOW_MS / 1000 })}.s` })
-  assert.equal(sessionExpired(atNow, NOW_MS), true, '恰好到期的会话算过期')
-  const oneSecondLater = JSON.stringify({ accessToken: `h.${b64url({ exp: NOW_MS / 1000 + 1 })}.s` })
-  assert.equal(sessionExpired(oneSecondLater, NOW_MS), false)
+  const withExp = (exp: number) =>
+    JSON.stringify({
+      accessToken: `h.${b64url({ exp })}.s`,
+      sessionToken: 'fake-session-token',
+      user: { email: 'buyer@example.com' },
+      account: { id: 'acct-fake' },
+    })
+  assert.equal(sessionExpired(withExp(NOW_MS / 1000), NOW_MS), true, '恰好到期的会话算过期')
+  assert.equal(sessionExpired(withExp(NOW_MS / 1000 + 1), NOW_MS), false)
 })
 
 test('会话凭据与授权说明的文案三语齐备且非空', () => {
@@ -106,20 +146,24 @@ test('会话凭据与授权说明的文案三语齐备且非空', () => {
       `${loc} 第 2 步引用的按钮名与 openSessionButton 不一致`,
     )
     for (const combo of ['Ctrl+A', 'Ctrl+C']) {
-      assert.ok(block.sessionStep3.includes(combo), `${loc} 第 3 步缺快捷键 ${combo}`)
+      assert.ok(block.sessionStep3.includes(combo), `${loc} 第 3 步缺 Windows 快捷键 ${combo}`)
     }
-    for (const mac of ['⌘/Ctrl+A', '⌘+C']) {
+    for (const mac of ['⌘+A', '⌘+C']) {
       assert.ok(block.sessionStep3.includes(mac), `${loc} 第 3 步缺 Mac 快捷键 ${mac}`)
     }
+    assert.ok(!/\bCmd\b/.test(block.sessionStep3), `${loc} 第 3 步把 ⌘ 换成了 Cmd`)
+    assert.ok(/Windows/i.test(block.sessionStep3) && /Mac/i.test(block.sessionStep3), `${loc} 第 3 步没分别标出 Windows / Mac`)
     assert.ok(/复制|複製|copy/i.test(block.sessionStep3), `${loc} 第 3 步没讲复制`)
     assert.ok(/粘贴|貼上|paste/i.test(block.sessionStep4), `${loc} 第 4 步没讲粘贴`)
     assert.ok(/下方|下方|below/i.test(block.sessionStep4), `${loc} 第 4 步没指向下方输入框`)
-    for (const combo of ['Ctrl+V', '⌘/Ctrl+V']) {
+    for (const combo of ['Ctrl+V', '⌘+V']) {
       assert.ok(block.sessionStep4.includes(combo), `${loc} 第 4 步缺快捷键 ${combo}`)
     }
-    // 占位文案讲清"整页、完整"
-    assert.ok(/JSON/i.test(block.sessionPlaceholder), `${loc} 的 sessionPlaceholder 没提 JSON`)
-    assert.ok(/全部|整页|entire|full/i.test(block.sessionPlaceholder), `${loc} 的 sessionPlaceholder 没强调全部内容`)
+    assert.ok(!/\bCmd\b/.test(block.sessionStep4), `${loc} 第 4 步把 ⌘ 换成了 Cmd`)
+    // 占位引导语讲清"整页、完整"，并指向后面的示例（示例本体是跨语言共用的一份常量）
+    assert.ok(/全部|整頁|整页|entire|full/i.test(block.sessionPlaceholder), `${loc} 的 sessionPlaceholder 没强调全部内容`)
+    assert.ok(/示例|範例|Example/i.test(block.sessionPlaceholder), `${loc} 的 sessionPlaceholder 没引出示例`)
+    assert.ok(!block.sessionPlaceholder.includes('{'), `${loc} 的 sessionPlaceholder 里塞了 JSON（会把 vue-i18n 消息编译坏）`)
   }
 })
 
@@ -169,4 +213,21 @@ test('QQ 弹层链接块：三语标签/复制按钮名/已复制反馈齐备，
     // 复制按钮的无障碍名必须短且是动作短语，不能是"复制加好友链接"这种旧长文案
     assert.ok(!/加好友链接|加好友連結|add-friend link/i.test(block.copyLink), `${loc} 的 copyLink 仍是旧长文案`)
   }
+})
+
+test('示例会话是完整形态、但值全部假化：可直接读成一段 JSON', () => {
+  const sample = JSON.parse(SESSION_SAMPLE_JSON) as Record<string, any>
+  for (const key of ['WARNING_BANNER', 'accessToken', 'account', 'user', 'authProvider', 'expires', 'sessionToken']) {
+    assert.ok(key in sample, `示例缺字段 ${key}`)
+  }
+  assert.match(sample.account.id, /^0{8}-0{4}-4000-8000-0{12}$/)
+  assert.match(sample.user.email, /@example\.com$/)
+  // token 只剩 header 开头 + 省略号：解不出真实账号，也换不出任何凭据
+  assert.ok(sample.accessToken.endsWith('fake-signature'))
+  assert.equal(sample.sessionToken, 'eyJhbGciOiJkaXIi…')
+  // 结构性守卫：不出现真实邮箱域 / IP / 外链 / 可用长密文（这样也不必把真实值本身写进仓库）
+  assert.ok(!/@gmail\.com/.test(SESSION_SAMPLE_JSON))
+  assert.ok(!/\b\d{1,3}(\.\d{1,3}){3}\b/.test(SESSION_SAMPLE_JSON))
+  assert.ok(!/https?:\/\//.test(SESSION_SAMPLE_JSON))
+  assert.ok(!/[A-Za-z0-9_-]{40,}/.test(sample.sessionToken))
 })

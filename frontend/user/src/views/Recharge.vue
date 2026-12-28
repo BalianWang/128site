@@ -1,10 +1,9 @@
 <template>
   <div class="min-h-screen bg-background text-foreground pt-24 pb-16">
     <div class="container mx-auto px-4">
-      <div class="mb-8">
-        <h1 class="text-[28px] font-bold tracking-tight">{{ t('gptRecharge.title') }}</h1>
-        <p class="mt-1 text-sm text-muted-foreground">{{ t('gptRecharge.subtitle') }}</p>
-      </div>
+      <!-- 标题下面那行副标题已按需求撤掉；间距由 h1 自己的 mb-6 给出（原来是 mb-8 顶着一个
+           副标题，撤掉副标题后留着 mb-8 会在标题和「选择套餐」之间留一块空档）。 -->
+      <h1 class="mb-6 text-[28px] font-bold tracking-tight">{{ t('gptRecharge.title') }}</h1>
 
       <div v-if="loading" class="theme-skeleton h-40 rounded-[22px]"></div>
 
@@ -34,16 +33,23 @@
         </div>
 
         <section class="theme-float mt-6 rounded-[22px] bg-card p-5 md:p-6">
-          <label class="mb-2 block text-sm font-semibold">{{ t('gptRecharge.contactLabel') }}</label>
+          <label for="recharge-contact" class="mb-2 block text-sm font-semibold">
+            {{ t('gptRecharge.contactLabel') }}<span class="ml-0.5 text-[13px] font-normal text-destructive" aria-hidden="true">*</span>
+          </label>
           <Input
+            id="recharge-contact"
             v-model="contact"
             type="text"
             class="h-11"
+            required
+            aria-required="true"
             :placeholder="t('gptRecharge.contactPlaceholder')"
             :disabled="submitting"
           />
 
-          <label class="mb-2 mt-5 block text-sm font-semibold">{{ t('gptRecharge.sessionLabel') }}</label>
+          <label for="recharge-session" class="mb-2 mt-5 block text-sm font-semibold">
+            {{ t('gptRecharge.sessionLabel') }}<span class="ml-0.5 text-[13px] font-normal text-destructive" aria-hidden="true">*</span>
+          </label>
           <!--
             操作说明是四步有序流程，不是一个句子：`<ol>` 才有"先做 1 再做 2"的语义和语义化编号
             （读屏会念"第 1 项，共 4 项"）。排版 token 与下方授权说明那两条同源 ——
@@ -65,15 +71,57 @@
               {{ t('gptRecharge.openSessionButton') }}
             </Button>
           </div>
+          <!--
+            边框颜色只表达「这段 session 是否有效」，不表达「能不能付款」：
+            默认发丝线、聚焦蓝、核验失败红、核验成功绿。非 Free 的账号 session 有效 → 绿框 + 按钮禁用。
+            Tailwind 的 border-* 工具类会和 Textarea 自带的 border-input 打架（胜负看生成顺序），
+            所以这组状态色写在本文件的 scoped CSS 里，用 data-session-state 切。
+          -->
           <Textarea
+            id="recharge-session"
             v-model="sessionText"
-            class="min-h-[120px]"
+            class="session-credential min-h-[132px]"
             :class="accountInfo ? 'bg-muted/30' : ''"
+            :data-session-state="sessionFieldState"
             autocomplete="off"
             spellcheck="false"
-            :placeholder="t('gptRecharge.sessionPlaceholder')"
+            required
+            aria-required="true"
+            :aria-invalid="sessionErrorText ? 'true' : undefined"
+            :aria-describedby="sessionErrorText ? 'recharge-session-error' : undefined"
+            :placeholder="sessionPlaceholder"
             :disabled="submitting"
           />
+
+          <!-- 会话自己的错误只挂在框下面（与核验组件同处），不再占用页面顶部那条 red alert。 -->
+          <p
+            v-if="sessionErrorText"
+            id="recharge-session-error"
+            role="alert"
+            class="mt-2 text-[13px] leading-relaxed text-destructive"
+          >
+            {{ sessionErrorText }}
+          </p>
+
+          <!-- 完整示例：默认收起（placeholder 里已经给了开头），展开后是一整段只读的假会话 JSON。 -->
+          <div class="mt-2">
+            <Button
+              type="button"
+              variant="link"
+              class="h-auto p-0 text-[13px] font-normal text-muted-foreground hover:text-foreground"
+              :aria-expanded="sampleExpanded"
+              aria-controls="recharge-session-sample"
+              @click="sampleExpanded = !sampleExpanded"
+            >
+              {{ sampleExpanded ? t('gptRecharge.sessionSampleHide') : t('gptRecharge.sessionSampleShow') }}
+            </Button>
+            <pre
+              v-if="sampleExpanded"
+              id="recharge-session-sample"
+              tabindex="0"
+              class="mt-2 max-h-56 overflow-auto rounded-md bg-muted/40 p-3 text-[12px] leading-relaxed whitespace-pre-wrap break-all text-muted-foreground"
+            >{{ SESSION_SAMPLE_JSON }}</pre>
+          </div>
 
           <!-- 探测中轻量状态：不做骨架屏，也不禁用整个页面；卡片出来后这块自然消失。 -->
           <div
@@ -175,6 +223,9 @@
               </span>
               {{ submitting ? t('gptRecharge.buying') : t('gptRecharge.buyButton') }}
             </Button>
+            <!-- 按钮禁用要有原因：会话没通过核验时贴在按钮右侧（站点既有的一行 muted 提示位），
+                 非 Free / 读不到账号这类账户级原因由上方账号卡的结论带承担，不再重复一行。 -->
+            <span v-if="payHint" class="text-sm text-muted-foreground">{{ payHint }}</span>
             <span v-if="saleClosed && !selectedSoldOut" class="text-sm text-muted-foreground">{{ t('gptRecharge.saleClosed') }}</span>
           </div>
         </section>
@@ -196,7 +247,8 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { PLAN_SKU_CODES, parsePlanQuery, planAvailability, resolvePlanSelection } from '../constants/plans'
-import { sessionExpired } from '../utils/sessionCredential'
+import { SESSION_SAMPLE_JSON, SESSION_SAMPLE_PREVIEW } from '../constants/sessionSample'
+import { inspectSessionCredential } from '../utils/sessionCredential'
 import { usePageSeo } from '../composables/usePageSeo'
 import { gptRechargeAPI, parsePlanCatalog, type RechargePlanItem, type RechargeAccountSnapshot } from '../api'
 import {
@@ -279,6 +331,104 @@ let probeSeq = 0
 let inflightProbe: { text: string; task: Promise<boolean> } | null = null
 /** 会话输入防抖时长：粘贴/停顿后自动探测，不要求买家再点一次按钮。 */
 const PROBE_DEBOUNCE_MS = 400
+
+/**
+ * placeholder = 引导语 + 示例开头（末尾 `…`）。整段 JSON 在 375 宽下会占十几行、
+ * 被输入框裁成半截 token，所以完整示例放在框下「查看示例」里展开（同一个常量）。
+ */
+const sessionPlaceholder = computed(() => t('gptRecharge.sessionPlaceholder') + SESSION_SAMPLE_PREVIEW)
+
+/** 是否展开只读示例（默认收起，但 placeholder 里已经能看见示例开头）。 */
+const sampleExpanded = ref(false)
+
+/** 服务端探测失败的分类：rejected=这段会话被服务端拒（4xx），failed=核验服务/网络暂时不可用。 */
+const probeFailure = ref<'rejected' | 'failed' | null>(null)
+
+/**
+ * 会话结论：**付款按钮只在 `free` 时可用**。
+ * 这套状态机是「核验失败=不卖」的唯一落点：之前按钮只看"输入框非空"，随便粘点垃圾就点亮，
+ * 把资金安全的判断全推给了下单接口。
+ * 注意 `subscribed`（非 Free 但 session 有效）也是"session 有效"——边框给绿色，但按钮必须禁用。
+ */
+type SessionVerdict =
+  | 'empty'
+  | 'pending'
+  | 'invalid'
+  | 'incomplete'
+  | 'expired'
+  | 'rejected'
+  | 'failed'
+  | 'unreadable'
+  | 'unknown'
+  | 'subscribed'
+  | 'free'
+
+/** 这一段文本是否已经拿到服务端引用（改动文本会立刻把引用作废，所以两者必须同源）。 */
+const sessionVerified = computed(
+  () => !!sessionRef.value && probedText.value === sessionText.value.trim(),
+)
+
+const sessionVerdict = computed<SessionVerdict>(() => {
+  const inspection = inspectSessionCredential(sessionText.value)
+  if (inspection.kind === 'issue') {
+    switch (inspection.issue) {
+      case 'empty': return 'empty'
+      case 'incomplete': return 'incomplete'
+      case 'expired': return 'expired'
+      default: return 'invalid'
+    }
+  }
+  if (!sessionVerified.value) {
+    if (probeFailure.value === 'rejected') return 'rejected'
+    if (probeFailure.value === 'failed') return 'failed'
+    return 'pending'
+  }
+  const snapshot = accountInfo.value
+  // 没有快照（旧后端 / 回滚）：读不到账号就谈不上"确为 Free"，按未知处理，不放行。
+  if (!snapshot) return 'unknown'
+  if (snapshot.check_status !== 'ok') return 'unreadable'
+  if (snapshot.subscription_status === 'active') return 'subscribed'
+  if (snapshot.subscription_status === 'none' || snapshot.subscription_status === 'expired') return 'free'
+  return 'unknown'
+})
+
+/** 框下那句话：只有 session 自己的问题才写在这里（无效 / 不完整 / 已过期 / 被拒 / 不可读）。 */
+const sessionErrorText = computed(() => {
+  switch (sessionVerdict.value) {
+    case 'invalid': return t('gptRecharge.sessionErrors.malformed')
+    case 'incomplete': return t('gptRecharge.sessionErrors.incomplete')
+    case 'expired': return t('gptRecharge.sessionErrors.expired')
+    case 'rejected': return t('gptRecharge.sessionErrors.rejected')
+    case 'failed': return t('gptRecharge.sessionErrors.failed')
+    case 'unreadable': return t('gptRecharge.sessionErrors.unreadable')
+    default: return ''
+  }
+})
+
+/** 边框状态：只表达 session 有效性，不表达能否付款。 */
+const sessionFieldState = computed<'neutral' | 'invalid' | 'valid'>(() => {
+  if (sessionErrorText.value) return 'invalid'
+  if (sessionVerdict.value === 'free' || sessionVerdict.value === 'subscribed') return 'valid'
+  return 'neutral'
+})
+
+/**
+ * 按钮禁用原因：只补会话侧的三种（没贴 / 核验中 / 核验没过）。
+ * 非 Free、账号读不到这类账户级原因由上方账号卡的结论带承担，不在这里重复第二句。
+ */
+const payHint = computed(() => {
+  switch (sessionVerdict.value) {
+    case 'empty': return t('gptRecharge.payHints.needSession')
+    case 'pending': return t('gptRecharge.payHints.probing')
+    case 'invalid':
+    case 'incomplete':
+    case 'expired':
+    case 'rejected':
+    case 'failed':
+      return t('gptRecharge.payHints.notVerified')
+    default: return ''
+  }
+})
 
 const accountActive = computed(() => accountInfo.value?.subscription_status === 'active')
 
@@ -370,14 +520,20 @@ const accountDotClass = computed(() => {
   }
 })
 
+/**
+ * 付款按钮的放行条件（全部满足才可点）：
+ * 选中了档位 + 填了联系方式 + 勾了授权 + 档位有货 + **这段会话确实通过了核验且账号当前是 Free**。
+ * 会话侧只认 `sessionVerdict === 'free'`「同一个结论」：空 / 核验中 / 无效 / 不完整 / 已过期 / 被拒 /
+ * 核验不可用 / 读不到账号 / 已订阅，一律不放行。以前这里只判"输入框非空"，随便粘点东西就能点亮按钮，
+ * 属于把"能不能卖"的判定整个推给下单接口。
+ */
 const submitDisabled = computed(
   () =>
     submitting.value ||
     selectedId.value === null ||
     !contact.value.trim() ||
-    (!sessionRef.value && !sessionText.value.trim()) ||
     !consented.value ||
-    accountActive.value ||
+    sessionVerdict.value !== 'free' ||
     selectedSoldOut.value ||
     plans.value.every((p) => !isPlanInStock(p)),
 )
@@ -392,6 +548,17 @@ const resolveErrorMessage = (err: any): string => {
     return t('gptRecharge.errors.generic')
   }
   return err?.message || t('gptRecharge.errors.generic')
+}
+
+/**
+ * 探测失败的分类：4xx（限流除外）说明这段会话本身被服务端拒了 → rejected；
+ * 5xx / 网络 / 其它 → failed（核验服务暂时不可用，换一段会话也没用）。
+ * 限流按 failed 处理：那不是这段会话的问题，别引导买家反复重贴。
+ */
+const classifyProbeFailure = (err: any): 'rejected' | 'failed' => {
+  const status = err?.status ?? err?.statusCode
+  if (typeof status === 'number' && status >= 400 && status < 500 && status !== 429) return 'rejected'
+  return 'failed'
 }
 
 /**
@@ -491,20 +658,21 @@ const probeSession = async (text: string): Promise<boolean> => {
       sessionRef.value = ''
       accountInfo.value = null
       probedText.value = ''
-      error.value = t('gptRecharge.errors.generic')
+      probeFailure.value = 'failed'
       return false
     }
     sessionRef.value = ref
     probedText.value = text
-    error.value = ''
+    probeFailure.value = null
     return true
   } catch (err: any) {
     if (seq !== probeSeq) return false
-    // 失败：输入原样保留，错误照旧，引用与卡片清空，允许继续编辑重试。
+    // 失败：输入原样保留，引用与卡片清空，允许继续编辑重试。
+    // 会话类错误一律落到「输入框下方」，不再占用页面顶部那条 red alert（那里只留库存/网关这类全局错误）。
     sessionRef.value = ''
     accountInfo.value = null
     probedText.value = ''
-    error.value = resolveErrorMessage(err)
+    probeFailure.value = classifyProbeFailure(err)
     return false
   } finally {
     if (seq === probeSeq) {
@@ -529,6 +697,9 @@ const scheduleProbe = (text: string) => {
     probeTimer = null
   }
   if (!text || text === probedText.value) return
+  // 本地就能判死（不是 JSON / 缺必填字段 / 已过期）的不值得再打一次接口：
+  // 框下已经给出了具体原因，服务端只会得到同一个结论，白跑一次还多一次失败日志。
+  if (inspectSessionCredential(text).kind === 'issue') return
   probeTimer = setTimeout(() => {
     probeTimer = null
     // 定时器触发时再复核一次：这段内容已被探测过（或已被别的输入取代），不重复请求。
@@ -553,6 +724,7 @@ watch(sessionText, (newVal) => {
     // 不再发新探测、卡在"正在核验"。
     inflightProbe = null
     probing.value = false
+    probeFailure.value = null
     if (sessionRef.value) {
       void destroyRefBestEffort(sessionRef.value)
       sessionRef.value = ''
@@ -571,6 +743,7 @@ watch(sessionText, (newVal) => {
     accountInfo.value = null
   }
   probedText.value = ''
+  probeFailure.value = null
   probeSeq += 1
   scheduleProbe(text)
 })
@@ -607,11 +780,9 @@ const runPayFlow = async () => {
     error.value = t('gptRecharge.contactRequired')
     return
   }
-  // 已有本轮会话引用就直接复用；否则校验当前粘贴内容（空 / 本地预校验过期）。
-  if (!sessionRef.value && (!sessionText.value.trim() || sessionExpired(sessionText.value.trim()))) {
-    error.value = t('gptRecharge.sessionExpired')
-    return
-  }
+  // 会话闸：按钮已经按同一结论禁用，这里再兜一次（键盘 / 程序化触发）。
+  // 只有「这段会话核验通过 + 账号确为 Free」才继续，其余一律不发请求。
+  if (sessionVerdict.value !== 'free') return
   if (!consented.value) {
     error.value = t('gptRecharge.consentRequired')
     return
@@ -710,6 +881,9 @@ const runPayFlow = async () => {
     sessionRef.value = ''
     accountInfo.value = null
     probedText.value = ''
+    // 引用已销毁，这段文本不再"核验通过"：立刻重新排队核验，别让按钮停在
+    // 「正在核验账号…」却什么都没在跑（重验失败会如实落到框下的红字）。
+    scheduleProbe(sessionText.value.trim())
     error.value = resolveErrorMessage(err)
   } finally {
     submitting.value = false
@@ -724,3 +898,47 @@ onUnmounted(() => {
   }
 })
 </script>
+
+<style scoped>
+/*
+ * 会话框的边框只表达「这段 session 是否有效」：默认发丝线 / 聚焦蓝 / 核验失败红 / 核验成功绿。
+ * 不表达「能不能付款」——非 Free 账号 session 有效时是绿框 + 按钮禁用 + 原因文案。
+ * 用 scoped CSS 而不是叠 Tailwind 边框色：Textarea 自带 border-input，
+ * 多个 border-* 工具类谁赢取决于生成顺序，靠 class 顺序压不住。
+ */
+.session-credential {
+  border-color: var(--ui-border);
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.session-credential:hover:not(:disabled) {
+  border-color: var(--ui-border-strong);
+}
+
+/* 聚焦蓝：站点 token --ui-info（亮 #175cd3 / 暗 #84adff），不是浏览器默认蓝 */
+.session-credential:focus-visible {
+  border-color: var(--ui-info);
+  box-shadow: 0 0 0 3px var(--ui-info-soft);
+}
+
+/* 状态色写在聚焦规则之后：有效/无效比「正在输入」更该被看见 */
+.session-credential[data-session-state='invalid'],
+.session-credential[data-session-state='invalid']:focus-visible {
+  border-color: var(--ui-danger);
+  box-shadow: 0 0 0 3px var(--ui-danger-soft);
+}
+
+.session-credential[data-session-state='valid'],
+.session-credential[data-session-state='valid']:focus-visible {
+  border-color: var(--ui-success);
+  box-shadow: 0 0 0 3px var(--ui-success-soft);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-credential {
+    transition: none;
+  }
+}
+</style>

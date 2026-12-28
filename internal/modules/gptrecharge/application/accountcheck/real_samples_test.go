@@ -34,7 +34,7 @@ func (u upstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/backend-api/me":
 		// 线上 /me 的真实形状（顶层键 ads_segment_id…/email/name…），这里保留关键字段。
-		w.Write([]byte(`{"object":"user","id":"user-1","email":"balian.wang1997@gmail.com","name":"balian wang"}`))
+		w.Write([]byte(`{"object":"user","id":"user-1","email":"free.user@example.com","name":"Free User"}`))
 	case "/backend-api/accounts/check/v4-2023-04-27":
 		if u.accountsStatus != 0 && u.accountsStatus != http.StatusOK {
 			w.WriteHeader(u.accountsStatus)
@@ -256,7 +256,7 @@ func TestFreeAccountIsRechargeableEndToEnd(t *testing.T) {
 	if snap.CheckStatus != gptcontract.AccountCheckOK || snap.SubscriptionStatus != gptcontract.SubscriptionNone {
 		t.Fatalf("free 账号应判可充值: check=%q sub=%q", snap.CheckStatus, snap.SubscriptionStatus)
 	}
-	if snap.PlanLabel != "Free" || snap.Name != "balian wang" || snap.Email != "balian.wang1997@gmail.com" {
+	if snap.PlanLabel != "Free" || snap.Name != "Free User" || snap.Email != "free.user@example.com" {
 		t.Fatalf("卡片字段缺失: %+v", snap)
 	}
 	if snap.ActiveUntil != nil {

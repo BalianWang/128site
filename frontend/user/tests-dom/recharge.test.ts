@@ -1,8 +1,12 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import zhCN from '../src/i18n/locales/zh-CN.json'
+import zhTW from '../src/i18n/locales/zh-TW.json'
+import enUS from '../src/i18n/locales/en-US.json'
 
 /**
  * 挂载级用例：这些结论只有把组件真挂起来、真点按钮才能证明——
@@ -36,6 +40,7 @@ vi.mock('../src/api', () => ({
 vi.mock('../src/composables/usePageSeo', () => ({ usePageSeo: () => {} }))
 
 import Recharge from '../src/views/Recharge.vue'
+import { SESSION_SAMPLE_JSON, SESSION_SAMPLE_PREVIEW } from '../src/constants/sessionSample'
 
 const PLUS_ONLY = {
   data: {
@@ -73,12 +78,28 @@ const FOUR_TIERS = {
 // 目录响应按用例切换：首次加载与点击时的实时库存闸可分别返回不同结果。
 let plansResponse: any = PLUS_ONLY
 
-/** 造一个本地校验能通过的会话：accessToken 是带 exp 的三段式。 */
+/**
+ * 造一段本地预校验能通过的会话：形状对齐后端 `credential.ParseSessionJSON` 的必填口径
+ * （user.email / account.id / accessToken / sessionToken），token 是带 exp 的三段式。
+ * 少了任何一项都会被判 `incomplete`，付款按钮不会放行。
+ */
 const validSession = (expSecondsFromNow = 3600) => {
   const encode = (obj: unknown) =>
     Buffer.from(JSON.stringify(obj)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
   const payload = encode({ exp: Math.floor(Date.now() / 1000) + expSecondsFromNow })
-  return JSON.stringify({ accessToken: `h.${payload}.s`, user: { email: 'buyer@example.com' } })
+  return JSON.stringify({
+    accessToken: `h.${payload}.s`,
+    sessionToken: 'fake-session-token',
+    user: { email: 'buyer@example.com' },
+    account: { id: 'acct-fake' },
+  })
+}
+
+/** 只造 accessToken（内部复用），给「缺字段」用例拼不完整 JSON 用。 */
+const validSessionPayload = () => {
+  const encode = (obj: unknown) =>
+    Buffer.from(JSON.stringify(obj)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  return `h.${encode({ exp: Math.floor(Date.now() / 1000) + 3600 })}.s`
 }
 
 const buildRouter = async (url: string) => {
@@ -135,6 +156,29 @@ const buyButton = (wrapper: any) =>
 /** 第三态：选中档已售罄时的「联系客服补货」按钮。 */
 const restockButton = (wrapper: any) =>
   wrapper.findAll('button').find((b: any) => b.text().includes(zhCN.common.planRestock))
+
+const sessionField = (wrapper: any) => wrapper.find('textarea#recharge-session')
+
+/** 会话框正下方那条错误（不存在时返回空 wrapper）。 */
+const sessionErrorText = (wrapper: any) => {
+  const el = wrapper.find('#recharge-session-error')
+  return el.exists() ? el.text() : ''
+}
+
+/** 付款按钮右侧那行禁用原因（没有则空串）。 */
+const actionHint = (wrapper: any) => {
+  const known = [
+    zhCN.gptRecharge.payHints.needSession,
+    zhCN.gptRecharge.payHints.probing,
+    zhCN.gptRecharge.payHints.notVerified,
+  ]
+  const found = wrapper.findAll('span').find((s: any) => known.includes(s.text()))
+  return found ? found.text() : ''
+}
+
+/** 页面顶部那条红色全局报错（会话类错误不允许再出现在这里）。 */
+const topAlerts = (wrapper: any) =>
+  wrapper.findAll('[role="alert"]').filter((a: any) => a.attributes('id') !== 'recharge-session-error')
 
 /** 卡片底部状态带里的状态点（第一个 span）。 */
 const statusDot = (card: any) => card.find('[role="status"]').findAll('span')[0]
@@ -430,12 +474,20 @@ describe('充值页：会话凭据区块', () => {
       zhCN.gptRecharge.sessionStep4,
     ]
     expect(steps.map((s: any) => s.text())).toEqual(expected)
+    // 第 3、4 步逐字（快捷键写法不许被「统一」成 Cmd，也不许合写成 ⌘/Ctrl）
+    expect(zhCN.gptRecharge.sessionStep3).toBe(
+      '全选会话页整页内容并复制（Windows快捷键：Ctrl+A、Ctrl+C；Mac快捷键：⌘+A、⌘+C）',
+    )
+    expect(zhCN.gptRecharge.sessionStep4).toBe('粘贴至下方输入框（Windows快捷键：Ctrl+V；Mac快捷键：⌘+V）')
     // 快捷键串必须真的出现在页面上（不是只躺在语言包里）
-    expect(steps[2].text()).toContain('⌘/Ctrl+A')
-    expect(steps[2].text()).toContain('Ctrl+A')
-    expect(steps[2].text()).toContain('⌘+C')
-    expect(steps[3].text()).toContain('⌘/Ctrl+V')
-    expect(steps[3].text()).toContain('Ctrl+V')
+    for (const text of ['Ctrl+A', 'Ctrl+C', '⌘+A', '⌘+C', 'Windows快捷键', 'Mac快捷键']) {
+      expect(steps[2].text()).toContain(text)
+    }
+    for (const text of ['Ctrl+V', '⌘+V', 'Windows快捷键', 'Mac快捷键']) {
+      expect(steps[3].text()).toContain(text)
+    }
+    expect(steps[2].text()).not.toContain('Cmd')
+    expect(steps[3].text()).not.toContain('Cmd')
 
     const list = wrapper.get('ol')
     expect(list.classes()).toContain('list-decimal')
@@ -455,10 +507,87 @@ describe('充值页：会话凭据区块', () => {
     wrapper.unmount()
   })
 
-  it('输入框 placeholder 是「粘贴会话页全部内容（JSON），务必完整」', async () => {
+  it('输入框 placeholder 带完整形态的示例，且示例里只有假 token、绝不预填', async () => {
     const { wrapper } = await mountPage('/recharge?plan=plus')
-    expect(wrapper.get('textarea').attributes('placeholder')).toBe('粘贴会话页全部内容（JSON），务必完整')
-    expect(zhCN.gptRecharge.sessionPlaceholder).toBe('粘贴会话页全部内容（JSON），务必完整')
+    const textarea = sessionField(wrapper)
+    const placeholder = textarea.attributes('placeholder') ?? ''
+
+    // 一句引导 + 示例开头默认就能看见；整段 JSON 太长会被裁成半截 token，所以这里只放开头
+    expect(placeholder.startsWith('粘贴会话页全部内容，务必完整。示例：')).toBe(true)
+    expect(zhCN.gptRecharge.sessionPlaceholder).toBe('粘贴会话页全部内容，务必完整。示例：')
+    expect(placeholder).toBe(zhCN.gptRecharge.sessionPlaceholder + SESSION_SAMPLE_PREVIEW)
+    expect(SESSION_SAMPLE_PREVIEW.endsWith('…')).toBe(true)
+    // 开头必须是完整示例的前缀（同一份常量切出来的，不会各写一份漂移）
+    expect(SESSION_SAMPLE_JSON.startsWith(SESSION_SAMPLE_PREVIEW.slice(0, -1))).toBe(true)
+
+    // 完整示例：默认收起，点「查看示例」展开成只读的一段 JSON
+    const toggle = wrapper.findAll('button').find((b: any) => b.text() === zhCN.gptRecharge.sessionSampleShow)!
+    expect(toggle).toBeTruthy()
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('#recharge-session-sample').exists()).toBe(false)
+    await toggle.trigger('click')
+    await flushPromises()
+    const pre = wrapper.get('#recharge-session-sample')
+    expect(pre.text()).toBe(SESSION_SAMPLE_JSON)
+    expect(pre.attributes('tabindex')).toBe('0')
+    // 只读展示：不是输入框，改不了也不会被当成已填内容
+    expect(pre.element.tagName).toBe('PRE')
+    expect((textarea.element as HTMLTextAreaElement).value).toBe('')
+
+    // 示例是完整形态的会话 JSON：字段结构与真实会话页一致，但每一个值都是假化过的
+    const sample = JSON.parse(SESSION_SAMPLE_JSON) as Record<string, any>
+    expect(Object.keys(sample)).toEqual(
+      expect.arrayContaining([
+        'WARNING_BANNER',
+        'accessToken',
+        'account',
+        'user',
+        'authProvider',
+        'expires',
+        'sessionToken',
+      ]),
+    )
+    expect(sample.account).toEqual({
+      id: expect.stringMatching(/^0{8}-0{4}-4000-8000-0{12}$/),
+      planType: expect.any(String),
+      structure: expect.any(String),
+    })
+    expect(sample.user.email).toMatch(/@example\.com$/)
+    expect(sample.user.id).toMatch(/^user-/)
+    expect(sample.authProvider).toBe('openai')
+
+    // token 只留 header 开头 + 省略号：绝不是可用凭据，也不可能解码出真实账号
+    const [alg, payload] = sample.accessToken.split('.')
+    expect(JSON.parse(Buffer.from(alg, 'base64url').toString('utf8'))).toMatchObject({
+      alg: 'RS256',
+      kid: 'EXAMPLE',
+    })
+    expect(JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))).toEqual({ sub: 'example' })
+    expect(sample.accessToken).toContain('fake-signature')
+    // sessionToken 只留 JWE header 开头 + 省略号：后面没有可用的密文
+    expect(sample.sessionToken).toBe('eyJhbGciOiJkaXIi…')
+
+    // 三语共用同一串示例，只换前面的引导语（示例本身只有一份常量，不会各自漂移）
+    // 示例串只有一份常量，三语只各自提供引导语（拼在示例前面）
+    expect(zhTW.gptRecharge.sessionPlaceholder).toBe('貼上會話頁全部內容，務必完整。範例：')
+    expect(enUS.gptRecharge.sessionPlaceholder).toBe(
+      'Paste the entire session page content — it must be complete. Example: ',
+    )
+    // 展开/收起的按钮文案三语齐备
+    expect(zhTW.gptRecharge.sessionSampleShow).toBe('查看範例')
+    expect(enUS.gptRecharge.sessionSampleHide).toBe('Hide example')
+    // 结构性守卫（不写任何真实值，免得守卫生效的同时又把真实凭据写进仓库）：
+    // 全串只允许出现 example.com 系邮箱、user-example 这类明显假 id、全零 UUID、fake-* 与 `…` 截断。
+    expect(placeholder).not.toMatch(/@gmail\.com/)
+    expect(placeholder).not.toMatch(/\b\d{1,3}(\.\d{1,3}){3}\b/) // 不许出现任何 IP
+    expect(placeholder).not.toMatch(/https?:\/\//) // 不许出现任何头像 / 外链
+    expect(sample.sessionToken).not.toMatch(/[A-Za-z0-9_-]{40,}/) // 没有可用的长密文
+    expect(JSON.stringify(sample)).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?<!0{12})/)
+
+    // 只是占位：输入框本身是空的，聚焦/输入都不会被预填
+    expect((textarea.element as HTMLTextAreaElement).value).toBe('')
+    await textarea.trigger('focus')
+    expect((textarea.element as HTMLTextAreaElement).value).toBe('')
     wrapper.unmount()
   })
 
@@ -481,20 +610,28 @@ describe('充值页：会话凭据区块', () => {
     wrapper.unmount()
   })
 
-  it('探测进行中：输入框与勾选框保持可用，不冻结整个页面', async () => {
-    // 让第一次探测停在 pending：probing 一直是 true，但输入与勾选框不得被禁用。
+  it('探测进行中：按钮禁用且写明「正在核验账号…」，输入框与勾选框仍可用', async () => {
+    // 让探测停在 pending：submitSession 永不返回。
+    vi.useFakeTimers()
     hoisted.submitSession.mockReturnValue(new Promise(() => {}))
     const { wrapper } = await mountPage('/recharge?plan=plus')
     await wrapper.find('input[type="text"]').setValue('buyer@example.com')
     await wrapper.find('textarea').setValue(validSession())
     await flushPromises()
-    // 没有会话引用时点付款：直接进入探测，submitSession 挂起。
-    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    vi.advanceTimersByTime(400)
+    await flushPromises()
 
+    // 核验没回来之前一律不放行，但（与旧版不同）按钮上要写清"在核验"，不是默默点不动。
+    expect(buyButton(wrapper)?.attributes('disabled')).toBeDefined()
+    expect(actionHint(wrapper)).toBe(zhCN.gptRecharge.payHints.probing)
+    // 检测本身不冻结输入：用户可以继续改粘贴内容 / 取消勾选。
     expect(wrapper.find('textarea').attributes('disabled')).toBeUndefined()
     expect(wrapper.find('input[type="text"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.find('[role="checkbox"]').attributes('disabled')).toBeUndefined()
+    // 边框也不是红色：核验中不是失败。
+    expect(sessionField(wrapper).attributes('data-session-state')).toBe('neutral')
     wrapper.unmount()
+    vi.useRealTimers()
   })
 
   it('全程不落 localStorage / sessionStorage，页面不出现凭据留存或有效期字样', async () => {
@@ -578,17 +715,22 @@ describe('充值页：授权说明与操作行', () => {
     await wrapper.find('input[type="text"]').setValue('buyer@example.com')
     await wrapper.find('textarea').setValue(validSession())
     await flushPromises()
+    // 先让核验通过：此时按钮本来是可点的（否则下面"取消勾选才禁用"就没有因果）。
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    expect(buyButton(wrapper)?.attributes('disabled')).toBeUndefined()
+
     await checkbox.trigger('click')
     await flushPromises()
     expect(checkbox.attributes('data-state')).toBe('unchecked')
 
-    // 授权未勾选：付款按钮直接置灰，点不到；会话探测与下单都不得发生。
+    // 授权未勾选：付款按钮直接置灰，点不到，也不发下单与支付请求。
     const buy = buyButton(wrapper)
     expect(buy?.attributes('disabled')).toBeDefined()
     await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
     await flushPromises()
     expect(hoisted.createOrder).not.toHaveBeenCalled()
-    expect(hoisted.submitSession).not.toHaveBeenCalled()
+    expect(hoisted.pay).not.toHaveBeenCalled()
     wrapper.unmount()
     vi.useRealTimers()
   })
@@ -664,7 +806,7 @@ describe('充值页：自动探测', () => {
     vi.useRealTimers()
   })
 
-  it('探测失败：输入原样保留、错误可见、不发下单请求', async () => {
+  it('服务端拒掉这段会话（4xx）：输入原样保留、红框 + 框下文案，顶部不出红条', async () => {
     vi.useFakeTimers()
     hoisted.submitSession.mockRejectedValue(Object.assign(new Error('bad session'), { status: 400, statusCode: 400 }))
     const { wrapper } = await mountPage('/recharge?plan=plus')
@@ -675,9 +817,33 @@ describe('充值页：自动探测', () => {
     await flushPromises()
 
     expect(wrapper.find('textarea').element.value).toBe(session)
-    const alerts = wrapper.findAll('[role="alert"]')
-    expect(alerts.some((a: any) => a.text().includes('bad session'))).toBe(true)
+    // 错误落在会话框正下方，用买家能看懂的话，不露服务端原文、也不露内部状态词。
+    expect(sessionErrorText(wrapper)).toBe(zhCN.gptRecharge.sessionErrors.rejected)
+    expect(sessionErrorText(wrapper)).not.toContain('bad session')
+    expect(sessionField(wrapper).attributes('data-session-state')).toBe('invalid')
+    expect(sessionField(wrapper).attributes('aria-invalid')).toBe('true')
+    expect(sessionField(wrapper).attributes('aria-describedby')).toBe('recharge-session-error')
+    // 顶部不再出现任何会话类红条
+    expect(topAlerts(wrapper)).toHaveLength(0)
+    expect(buyButton(wrapper)?.attributes('disabled')).toBeDefined()
+    expect(actionHint(wrapper)).toBe(zhCN.gptRecharge.payHints.notVerified)
     expect(hoisted.createOrder).not.toHaveBeenCalled()
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('核验服务 5xx / 网络失败：框下换成"稍后重试"口径，不误导买家重贴会话', async () => {
+    vi.useFakeTimers()
+    hoisted.submitSession.mockRejectedValue(Object.assign(new Error('upstream down'), { status: 502, statusCode: 502 }))
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await wrapper.find('textarea').setValue(validSession())
+    await flushPromises()
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+
+    expect(sessionErrorText(wrapper)).toBe(zhCN.gptRecharge.sessionErrors.failed)
+    expect(sessionField(wrapper).attributes('data-session-state')).toBe('invalid')
+    expect(topAlerts(wrapper)).toHaveLength(0)
     wrapper.unmount()
     vi.useRealTimers()
   })
@@ -704,7 +870,7 @@ describe('充值页：自动探测', () => {
     vi.useRealTimers()
   })
 
-  it('探测在途时点付款：复用同一次请求，不重复提交会话', async () => {
+  it('探测在途时点付款：按钮禁用点不动；核验回来后复用同一次请求，不重复提交会话', async () => {
     vi.useFakeTimers()
     let release!: (value: unknown) => void
     hoisted.submitSession.mockReturnValue(new Promise((resolve) => { release = resolve }))
@@ -719,14 +885,21 @@ describe('充值页：自动探测', () => {
     await flushPromises()
     expect(hoisted.submitSession).toHaveBeenCalledTimes(1)
 
-    // 此时点付款：必须复用那次在途请求，不得再发一次提交会话。
+    // 此时按钮必须点不动：核验没回来就不许下单（旧版这里会复用请求直接放行）。
+    expect(buyButton(wrapper)?.attributes('disabled')).toBeDefined()
     await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
     await flushPromises()
+    expect(hoisted.createOrder).not.toHaveBeenCalled()
     expect(hoisted.submitSession).toHaveBeenCalledTimes(1)
 
+    // 核验通过 → 按钮自动放行，点一次只用这一个 ref 下单。
     release(sessionResponse(rechargeableAccount()))
     await flushPromises()
+    expect(buyButton(wrapper)?.attributes('disabled')).toBeUndefined()
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
     expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
+    expect(hoisted.createOrder.mock.calls[0][0].session_ref).toBe('sess-1')
     expect(hoisted.submitSession).toHaveBeenCalledTimes(1)
     wrapper.unmount()
     vi.useRealTimers()
@@ -853,14 +1026,20 @@ describe('充值页：自动探测', () => {
     await flushPromises()
     expect(hoisted.submitSession).toHaveBeenCalledTimes(1)
 
-    // 文本换掉，不等防抖、不等新探测回来就点付款。
+    // 文本换掉，不等防抖、不等新探测回来就点付款：这一下必须点不动（旧结论已随文本作废）。
     await wrapper.find('textarea').setValue(validSession(7200))
+    await flushPromises()
+    expect(hoisted.destroySession).toHaveBeenCalledWith('sess-1')
+    expect(buyButton(wrapper)?.attributes('disabled')).toBeDefined()
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+    expect(hoisted.createOrder).not.toHaveBeenCalled()
+
+    // 新一段核验回来（sess-2）后才放行：下单携带的必须是 sess-2，绝不能是旧 sess-1。
+    vi.advanceTimersByTime(400)
     await flushPromises()
     await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
     await flushPromises()
-
-    // 旧引用已尽力销毁；下单请求携带的必须是新探测返回的 sess-2，绝不能是旧 sess-1。
-    expect(hoisted.destroySession).toHaveBeenCalledWith('sess-1')
     expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
     expect(hoisted.createOrder.mock.calls[0][0].session_ref).toBe('sess-2')
     for (const call of hoisted.createOrder.mock.calls) {
@@ -893,13 +1072,20 @@ describe('充值页：自动探测', () => {
 })
 
 describe('充值页：账号确认卡', () => {
-  /** 填联系方式与会话；授权默认勾选。点付款时无会话引用，先探测一次再下单。 */
+  /**
+   * 填联系方式与会话 → 推进 400ms 让防抖自动探测跑完 → 再点付款。
+   * 新版按钮只认「核验通过 + Free」，所以顺序不能反：粘贴后立刻点是点不动的。
+   */
   const fillAndSubmit = async (wrapper: any, account: Record<string, unknown> | null) => {
     hoisted.submitSession.mockResolvedValue(sessionResponse(account))
     hoisted.createOrder.mockResolvedValue({ data: { data: {} } })
+    vi.useFakeTimers()
     await wrapper.find('input[type="text"]').setValue('buyer@example.com')
     await wrapper.find('textarea').setValue(validSession())
     await flushPromises()
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    vi.useRealTimers()
     await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
     await flushPromises()
   }
@@ -1013,8 +1199,8 @@ describe('充值页：账号确认卡', () => {
   it('Free 账号读不到订阅但核验成功（none）：绿点「可以充值」，套餐胶囊为 Free', async () => {
     const { wrapper } = await mountPage('/recharge?plan=plus')
     await fillAndSubmit(wrapper, {
-      email: 'balian.wang1997@gmail.com',
-      name: 'balian wang',
+      email: 'free.owner@example.com',
+      name: 'Free Owner',
       plan_type: 'free',
       plan_label: 'Free',
       active_until: '',
@@ -1023,7 +1209,7 @@ describe('充值页：账号确认卡', () => {
     })
     const card = wrapper.find('div[aria-label]')
     expect(card.exists()).toBe(true)
-    expect(card.text()).toContain('balian wang')
+    expect(card.text()).toContain('Free Owner')
     expect(card.text()).toContain('Free')
     expect(card.text()).toContain(zhCN.gptRecharge.accountCard.canRecharge)
     expect(statusDot(card).classes()).toContain('bg-success')
@@ -1094,24 +1280,21 @@ describe('充值页：账号确认卡', () => {
     wrapper.unmount()
   })
 
-  it('下单遇到核验不可用（HTTP 503）：页面显示后端本地化文案，不是"网络错误"或通用兜底', async () => {
+  it('下单时后端回 503（核验不可用）：顶部照原样显示后端本地化文案，不是"网络错误"或通用兜底', async () => {
     const { wrapper } = await mountPage('/recharge?plan=plus')
     const backendMsg = '暂时无法核验账号订阅状态，请稍后重试。'
-    hoisted.submitSession.mockResolvedValue({
-      data: {
-        data: {
-          session_ref: 'sess-1',
-          expires_at: '',
-          account: { subscription_status: 'unknown', check_status: 'unavailable', checked_at: '' },
-        },
-      },
-    })
+    // 页面侧核验已通过（Free），到下单那一步后端才拒：这类全局失败仍走顶部红条。
+    hoisted.submitSession.mockResolvedValue(sessionResponse(rechargeableAccount()))
     // 真实传输层（src/api/client.ts）对非 2xx + JSON body 的产出：Error 带 status/statusCode 与后端 msg。
     hoisted.createOrder.mockRejectedValue(Object.assign(new Error(backendMsg), { status: 503, statusCode: 503 }))
 
+    vi.useFakeTimers()
     await wrapper.find('input[type="text"]').setValue('buyer@example.com')
     await wrapper.find('textarea').setValue(validSession())
     await flushPromises()
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    vi.useRealTimers()
     await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
     await flushPromises()
 
@@ -1120,20 +1303,33 @@ describe('充值页：账号确认卡', () => {
     expect(shown, '必须原样展示后端文案').toBeTruthy()
     expect(wrapper.text()).not.toContain(zhCN.gptRecharge.errors.network)
     expect(wrapper.text()).not.toContain(zhCN.gptRecharge.errors.generic)
-    // 会话引用仍在，买家可以点重试（不跳走、不清空联系方式）。
+    // 不跳走、不清空联系方式；会话按新口径重新排队核验（按钮此时禁用，核验回来才再次放行）。
     expect(wrapper.find('input[type="text"]').element.value).toBe('buyer@example.com')
+    expect(wrapper.find('textarea').element.value).not.toBe('')
     wrapper.unmount()
   })
 
-  it('响应没有 account 对象（旧后端）：不渲染卡片、不抛异常', async () => {
+  it('响应没有 account 对象（旧后端）：不渲染卡片、不抛异常，且不放行付款', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const { wrapper } = await mountPage('/recharge?plan=plus')
-    await fillAndSubmit(wrapper, null)
+    vi.useFakeTimers()
+    hoisted.submitSession.mockResolvedValue(sessionResponse(null))
+    await wrapper.find('input[type="text"]').setValue('buyer@example.com')
+    await wrapper.find('textarea').setValue(validSession())
+    await flushPromises()
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    vi.useRealTimers()
+
     expect(wrapper.find('div[aria-label]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain(zhCN.gptRecharge.accountCard.canRecharge)
     expect(wrapper.text()).not.toContain(zhCN.gptRecharge.accountCard.unavailableHint)
     expect(errorSpy).not.toHaveBeenCalled()
-    errorSpy.mockRestore()
+    // 读不到账号就等于不知道是不是 Free：按钮禁用于是不卖（不是"读不到就默认能卖"）。
+    expect(buyButton(wrapper)?.attributes('disabled')).toBeDefined()
+    // 读不到账号快照 = 没有结论：边框保持中性，也不写红字（禁止付款 ≠ session 无效）。
+    expect(sessionField(wrapper).attributes('data-session-state')).toBe('neutral')
+    expect(sessionErrorText(wrapper)).toBe('')
     wrapper.unmount()
   })
 })
@@ -1177,9 +1373,13 @@ describe('充值页：付款按钮的支付宝标记', () => {
     )
     // 下单永不返回：停在 loading 态，检查图标仍在原位
     hoisted.createOrder.mockReturnValue(new Promise(() => {}))
+    vi.useFakeTimers()
     await wrapper.find('input[type="text"]').setValue('buyer@example.com')
     await wrapper.find('textarea').setValue(validSession())
     await flushPromises()
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    vi.useRealTimers()
 
     const before = buyButton(wrapper)!.find('svg')
     expect(before.attributes('viewBox')).toBe('0 0 24 24')
@@ -1390,5 +1590,211 @@ describe('充值页：一条直线（库存闸 → 建单 → 直跳收银台）
     expect(hoisted.pay).toHaveBeenCalledTimes(1)
     wrapper.unmount()
     vi.useRealTimers()
+  })
+})
+
+/**
+ * 付款闸的六条验收。
+ *
+ * 守的是「核验失败=不卖」这条资金安全口径：按钮只在「这段 session 有效 + check_status=ok +
+ * 账号确为 Free」时可用，其它一切状态都禁用，并且禁用原因要写在站点既有的 notice 位（按钮右侧那行），
+ * 不是新造浮层。另外守 session 框的边框语义（只表达有效性，不表达能否付款）、必填星号、
+ * 具体化的错误文案，以及 placeholder 里的假示例。
+ */
+describe('充值页：付款闸与 session 状态', () => {
+  /** 贴一段会话并推进防抖，让自动探测跑完。 */
+  const paste = async (wrapper: any, session: string) => {
+    vi.useFakeTimers()
+    await wrapper.find('input[type="text"]').setValue('buyer@example.com')
+    await wrapper.find('textarea').setValue(session)
+    await flushPromises()
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    vi.useRealTimers()
+  }
+
+  const isDisabled = (wrapper: any) => buyButton(wrapper)?.attributes('disabled') !== undefined
+
+  it('空会话：按钮禁用，原因是「粘贴后自动核验」，一个请求都不发', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    expect(isDisabled(wrapper)).toBe(true)
+    expect(actionHint(wrapper)).toBe(zhCN.gptRecharge.payHints.needSession)
+    expect(sessionErrorText(wrapper)).toBe('')
+    expect(sessionField(wrapper).attributes('data-session-state')).toBe('neutral')
+    expect(hoisted.submitSession).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('核验通过且账号 Free：唯一放行的组合——按钮可点，框是绿的，无红字', async () => {
+    hoisted.submitSession.mockResolvedValue(sessionResponse(rechargeableAccount()))
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await paste(wrapper, validSession())
+
+    expect(isDisabled(wrapper)).toBe(false)
+    expect(actionHint(wrapper)).toBe('')
+    expect(sessionField(wrapper).attributes('data-session-state')).toBe('valid')
+    expect(sessionErrorText(wrapper)).toBe('')
+    expect(sessionField(wrapper).attributes('aria-invalid')).toBeUndefined()
+    expect(sessionField(wrapper).attributes('aria-describedby')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('本地就能判死的三种：各给一条具体文案、红框、禁用，且不去打接口', async () => {
+    const cases: Array<[string, string, string]> = [
+      ['不是 JSON', '这不是 JSON，只是一段话：', zhCN.gptRecharge.sessionErrors.malformed],
+      ['缺必填字段', JSON.stringify({ accessToken: validSessionPayload(), user: { email: 'a@b.com' } }), zhCN.gptRecharge.sessionErrors.incomplete],
+      ['令牌已过期', validSession(-60), zhCN.gptRecharge.sessionErrors.expired],
+    ]
+    for (const [label, session, expected] of cases) {
+      const { wrapper } = await mountPage('/recharge?plan=plus')
+      await paste(wrapper, session)
+      expect(sessionErrorText(wrapper), label).toBe(expected)
+      expect(sessionField(wrapper).attributes('data-session-state'), label).toBe('invalid')
+      expect(isDisabled(wrapper), label).toBe(true)
+      expect(actionHint(wrapper), label).toBe(zhCN.gptRecharge.payHints.notVerified)
+      // 本地判死的文本不值得再打一次接口
+      expect(hoisted.submitSession, label).not.toHaveBeenCalled()
+      // 三种文案必须彼此不同（不许一律「会话信息无效」）
+      expect(sessionErrorText(wrapper), label).not.toBe(zhCN.gptRecharge.sessionErrors.rejected)
+      wrapper.unmount()
+    }
+    // 三条文案确实互不相同
+    const texts = [
+      zhCN.gptRecharge.sessionErrors.malformed,
+      zhCN.gptRecharge.sessionErrors.incomplete,
+      zhCN.gptRecharge.sessionErrors.expired,
+      zhCN.gptRecharge.sessionErrors.rejected,
+      zhCN.gptRecharge.sessionErrors.failed,
+      zhCN.gptRecharge.sessionErrors.unreadable,
+    ]
+    expect(new Set(texts).size).toBe(texts.length)
+  })
+
+  it('核验不可用（check_status≠ok）：框下说"读不到"，按钮禁用，但框不是红的', async () => {
+    hoisted.submitSession.mockResolvedValue(
+      sessionResponse(rechargeableAccount({ check_status: 'unavailable', subscription_status: 'unknown' })),
+    )
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await paste(wrapper, validSession())
+
+    expect(sessionErrorText(wrapper)).toBe(zhCN.gptRecharge.sessionErrors.unreadable)
+    expect(sessionField(wrapper).attributes('data-session-state')).toBe('invalid')
+    expect(isDisabled(wrapper)).toBe(true)
+    // 内部词一个都不许露给买家
+    expect(wrapper.text()).not.toContain('check_status')
+    expect(wrapper.text()).not.toContain('unavailable')
+    expect(wrapper.text()).not.toContain('subscription_status')
+    wrapper.unmount()
+  })
+
+  it('交叉用例：非 Free（已订阅）→ session 有效所以绿框，但按钮必须禁用、原因在卡片里', async () => {
+    hoisted.submitSession.mockResolvedValue(
+      sessionResponse({
+        email: 'active@example.com',
+        name: 'Li Si',
+        plan_type: 'plus',
+        plan_label: 'Plus',
+        active_until: '2026-01-26T00:00:00Z',
+        subscription_status: 'active',
+        check_status: 'ok',
+      }),
+    )
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await paste(wrapper, validSession())
+
+    // 颜色只表达 session 有效性：有效 → 绿框，且没有红色错误文案
+    expect(sessionField(wrapper).attributes('data-session-state')).toBe('valid')
+    expect(sessionErrorText(wrapper)).toBe('')
+    // 但能不能充值由订阅状态决定：按钮禁用，原因由账号卡的状态带给出
+    expect(isDisabled(wrapper)).toBe(true)
+    expect(actionHint(wrapper)).toBe('')
+    const card = wrapper.find('div[aria-label]')
+    expect(card.text()).toContain(zhCN.gptRecharge.accountCard.activeBlocked.replace('{plan}', 'Plus'))
+    wrapper.unmount()
+  })
+
+  it('未知（后端没给 account 快照）：禁用，且不报"会话无效"', async () => {
+    hoisted.submitSession.mockResolvedValue(sessionResponse(null))
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await paste(wrapper, validSession())
+    expect(isDisabled(wrapper)).toBe(true)
+    expect(sessionErrorText(wrapper)).toBe('')
+    expect(wrapper.find('div[aria-label]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('改回空文本：旧结论与红字一起清掉，重新回到"请粘贴会话"', async () => {
+    hoisted.submitSession.mockRejectedValue(Object.assign(new Error('bad'), { status: 400 }))
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await paste(wrapper, validSession())
+    expect(sessionErrorText(wrapper)).toBe(zhCN.gptRecharge.sessionErrors.rejected)
+
+    await wrapper.find('textarea').setValue('')
+    await flushPromises()
+    expect(sessionErrorText(wrapper)).toBe('')
+    expect(sessionField(wrapper).attributes('data-session-state')).toBe('neutral')
+    expect(actionHint(wrapper)).toBe(zhCN.gptRecharge.payHints.needSession)
+    wrapper.unmount()
+  })
+
+  it('两个必填标签前有装饰性小星号：aria-hidden、站点红系 token，语义侧 required + aria-required', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    for (const id of ['recharge-contact', 'recharge-session']) {
+      const label = wrapper.get(`label[for="${id}"]`)
+      const star = label.find('span')
+      expect(star.exists(), `${id} 缺少星号`).toBe(true)
+      expect(star.text()).toBe('*')
+      // 纯装饰：不念给读屏，也不进无障碍名
+      expect(star.attributes('aria-hidden')).toBe('true')
+      // 不许刺眼纯红：走站点 destructive token，字号 13px、常规字重
+      const classes = star.classes()
+      expect(classes).toContain('text-destructive')
+      expect(classes).toContain('text-[13px]')
+      expect(classes).toContain('font-normal')
+      expect(classes.join(' ')).not.toMatch(/#(f00|ff0000|e00|d00)\b/i)
+      expect(label.attributes('style')).toBeUndefined()
+    }
+    // 语义同步：两个控件都是原生 required + aria-required
+    const contact = wrapper.get('#recharge-contact')
+    const session = sessionField(wrapper)
+    for (const field of [contact, session]) {
+      expect(field.attributes('required')).toBeDefined()
+      expect(field.attributes('aria-required')).toBe('true')
+    }
+    wrapper.unmount()
+  })
+
+  it('边框三态：默认发丝线 / 聚焦蓝 / 失败红 / 成功绿，全部走站点 token，150ms 过渡 + reduced-motion 关闭', async () => {
+    const source = readFileSync(join(process.cwd(), 'src/views/Recharge.vue'), 'utf8')
+
+    // 三条状态规则都在，且用的是 token 而不是浏览器默认色
+    expect(source).toMatch(/\.session-credential\s*\{[^}]*border-color:\s*var\(--ui-border\)/)
+    expect(source).toMatch(/\.session-credential:hover:not\(:disabled\)\s*\{[^}]*--ui-border-strong/)
+    expect(source).toMatch(/\.session-credential:focus-visible\s*\{[^}]*border-color:\s*var\(--ui-info\)/)
+    expect(source).toMatch(/\[data-session-state='invalid'\][\s\S]{0,80}border-color:\s*var\(--ui-danger\)/)
+    expect(source).toMatch(/\[data-session-state='valid'\][\s\S]{0,80}border-color:\s*var\(--ui-success\)/)
+    // 状态色写在聚焦规则之后：有效/无效比"正在输入"更该被看见
+    expect(source.indexOf("[data-session-state='invalid']")).toBeGreaterThan(
+      source.indexOf('.session-credential:focus-visible'),
+    )
+    // 不发光：只有 3px 的 ring，且没有 transition 之外的花哨效果
+    expect(source).toMatch(/box-shadow:\s*0 0 0 3px var\(--ui-info-soft\)/)
+    expect(source).not.toMatch(/box-shadow:[^;]*blur/)
+    // 过渡 150ms，并在 reduced-motion 下取消
+    expect(source).toMatch(/transition:\s*\n?\s*border-color 150ms ease/)
+    expect(source).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*transition:\s*none/)
+
+    // 运行态：同一段文本在三种结论下切 data-session-state，CSS 按它换色
+    hoisted.submitSession.mockResolvedValue(sessionResponse(rechargeableAccount()))
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    expect(sessionField(wrapper).attributes('data-session-state')).toBe('neutral')
+    await paste(wrapper, validSession())
+    expect(sessionField(wrapper).attributes('data-session-state')).toBe('valid')
+    // 聚焦不会把绿框顶掉（CSS 里 valid 的规则也覆盖 :focus-visible）
+    ;(sessionField(wrapper).element as HTMLTextAreaElement).focus()
+    await flushPromises()
+    expect(sessionField(wrapper).attributes('data-session-state')).toBe('valid')
+    expect(source).toMatch(/\[data-session-state='valid'\],\s*\n?\s*\.session-credential\[data-session-state='valid'\]:focus-visible/)
+    wrapper.unmount()
   })
 })

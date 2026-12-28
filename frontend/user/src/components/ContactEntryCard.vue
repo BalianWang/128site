@@ -29,7 +29,7 @@ defineProps<{
   channel: 'qq' | 'xhs'
   /** 主标题（14px）：QQ 客服 / 小红书 */
   title: string
-  /** 可选副标题（12px 极淡）：扫码添加好友 / 关注获取优惠 */
+  /** 可选副标题（12px 极淡）：扫码添加好友 / 关注反馈问题 */
   subtitle?: string
 }>()
 

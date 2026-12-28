@@ -168,7 +168,7 @@ func TestRechargeOrderGateWithRealProbe(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/backend-api/me":
-					w.Write([]byte(`{"email":"balian.wang1997@gmail.com","name":"balian wang"}`))
+					w.Write([]byte(`{"email":"free.user@example.com","name":"Free User"}`))
 				case "/backend-api/accounts/check/v4-2023-04-27":
 					w.Write([]byte(`{"accounts":{"acc-1":{"is_default":true,"account":{"account_id":"acc-1","plan_type":"` + tc.plan + `"}}},"account_ordering":["acc-1"]}`))
 				case "/backend-api/subscriptions":
