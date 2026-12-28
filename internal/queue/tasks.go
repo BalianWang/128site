@@ -22,6 +22,8 @@ const (
 	TaskOrderAutoFulfill = constants.TaskOrderAutoFulfill
 	// TaskOrderTimeoutCancel 超时取消任务
 	TaskOrderTimeoutCancel = constants.TaskOrderTimeoutCancel
+	// TaskOrderExpireSweep 过期订单周期扫单任务（无载荷）
+	TaskOrderExpireSweep = constants.TaskOrderExpireSweep
 	// TaskWalletRechargeExpire 钱包充值超时过期任务
 	TaskWalletRechargeExpire = constants.TaskWalletRechargeExpire
 	// TaskNotificationDispatch 通知中心分发任务
@@ -137,6 +139,11 @@ func NewOrderTimeoutCancelTask(payload OrderTimeoutCancelPayload) (*asynq.Task, 
 		return nil, err
 	}
 	return asynq.NewTask(TaskOrderTimeoutCancel, body), nil
+}
+
+// NewOrderExpireSweepTask 创建过期订单周期扫单任务；不携带业务凭证，每轮从游标 0 重扫。
+func NewOrderExpireSweepTask() *asynq.Task {
+	return asynq.NewTask(TaskOrderExpireSweep, nil)
 }
 
 // NewWalletRechargeExpireTask 创建钱包充值超时过期任务

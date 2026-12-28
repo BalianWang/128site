@@ -403,6 +403,7 @@ const (
 	TaskWalletRechargeRefundEmail   = "wallet:recharge_refund_email"
 	TaskOrderAutoFulfill            = "order:auto_fulfill"
 	TaskOrderTimeoutCancel          = "order:timeout_cancel"
+	TaskOrderExpireSweep            = "order:expire_sweep"
 	TaskWalletRechargeExpire        = "wallet_recharge:timeout_expire"
 	TaskNotificationDispatch        = "notification:dispatch"
 	TaskAffiliateConfirmCommissions = "affiliate:confirm_commissions"

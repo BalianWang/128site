@@ -23,6 +23,8 @@ func TestWorkerConsumerIsSplitByJobDomain(t *testing.T) {
 		"handleOrderStatusEmail":            "consumer_order.go",
 		"handleOrderAutoFulfill":            "consumer_order.go",
 		"handleOrderTimeoutCancel":          "consumer_order.go",
+		"handleOrderExpireSweep":            "consumer_order.go",
+		"enqueueOrderExpireSweepAlert":      "consumer_order.go",
 		"handleWalletRechargeExpire":        "consumer_order.go",
 		"buildOrderInstructionsEmailText":   "consumer_order.go",
 		"localizedInstructionsText":         "consumer_order.go",

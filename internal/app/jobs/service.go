@@ -52,6 +52,19 @@ func registerPeriodicTasks(scheduler *asynq.Scheduler, consumer *jobconsumer.Con
 	if scheduler == nil || consumer == nil {
 		return
 	}
+	if consumer.OrderService != nil {
+		task := queue.NewOrderExpireSweepTask()
+		// 分钟级周期任务叠加有限重试，避免与默认约 25 次指数退避叠加放大重复扫描。
+		entryID, err := scheduler.Register("@every 1m", task,
+			asynq.Queue(queue.DefaultQueue),
+			asynq.MaxRetry(3),
+		)
+		if err != nil {
+			logger.Warnw("scheduler_register_order_expire_sweep_failed", "error", err)
+		} else {
+			logger.Infow("scheduler_register_order_expire_sweep_ok", "entry_id", entryID)
+		}
+	}
 	if consumer.AffiliateService != nil {
 		task := queue.NewAffiliateConfirmCommissionsTask()
 		entryID, err := scheduler.Register("@every 1m", task, asynq.Queue(queue.DefaultQueue))

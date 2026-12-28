@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/htmltext"
@@ -390,6 +392,87 @@ func (c *Consumer) handleOrderTimeoutCancel(ctx context.Context, task *asynq.Tas
 		}
 	}
 	return nil
+}
+
+// handleOrderExpireSweep 处理过期待支付父单的周期扫单任务。
+// 单条取消失败属于部分失败：本轮计数与告警已落库，下一分钟会自然重扫失败单，
+// 因此不向 asynq 返回错误，避免整轮从 afterID=0 重跑并与通知去重窗口耦合；
+// 查询失败、上下文取消等基础设施错误仍返回给队列重试。
+func (c *Consumer) handleOrderExpireSweep(ctx context.Context, task *asynq.Task) error {
+	if c == nil || c.Container == nil || c.OrderService == nil {
+		logger.Debugw("worker_order_expire_sweep_skip_nil")
+		return nil
+	}
+
+	result, err := c.OrderService.SweepExpiredPendingOrders(ctx)
+	if err != nil {
+		logger.Warnw("worker_order_expire_sweep_failed",
+			"error", err,
+			"scanned", result.Scanned,
+			"canceled", result.Canceled,
+			"skipped", result.Skipped,
+			"failed", result.Failed,
+			"batches", result.Batches,
+			"truncated", result.Truncated,
+		)
+		if c.NotificationService == nil {
+			// 具体指针为 nil 时不能直接作为接口传入后依赖 enqueuer == nil 判断，
+			// 必须在调用前按具体字段判空。
+			logger.Warnw("worker_order_expire_sweep_alert_skip_notification_nil", "error", err)
+		} else {
+			enqueueOrderExpireSweepAlert(c.NotificationService, result, err)
+		}
+		if errors.Is(err, orderapp.ErrExpireSweepPartialFailure) {
+			return nil
+		}
+		return err
+	}
+
+	logger.Debugw("worker_order_expire_sweep_done",
+		"scanned", result.Scanned,
+		"canceled", result.Canceled,
+		"skipped", result.Skipped,
+		"failed", result.Failed,
+		"batches", result.Batches,
+		"truncated", result.Truncated,
+	)
+	return nil
+}
+
+// orderExpireSweepAlertMessage 是扫单失败告警的稳定文案。计数与错误原文放在独立
+// 结构化字段/日志中，文案不拼接订单 ID、错误文本等动态内容，避免通知去重 hash 漂移。
+const orderExpireSweepAlertMessage = "订单过期周期扫单执行失败，请检查订单取消链路与订单服务日志。"
+
+// enqueueOrderExpireSweepAlert 入队过期扫单失败告警。enqueuer 为 nil 时直接返回；
+// 通知入队失败只记录 warn，不覆盖调用方持有的原始扫单错误。
+func enqueueOrderExpireSweepAlert(enqueuer notificationcontract.NotificationEnqueuer, result orderapp.ExpireSweepResult, sweepErr error) {
+	if enqueuer == nil {
+		return
+	}
+	data := jsonmap.JSON{
+		"source":      "order_expire_sweep",
+		"alert_type":  "order_expire_sweep_failed",
+		"alert_level": "error",
+		"failed":      strconv.Itoa(result.Failed),
+		"scanned":     strconv.Itoa(result.Scanned),
+		"canceled":    strconv.Itoa(result.Canceled),
+		"skipped":     strconv.Itoa(result.Skipped),
+		"batches":     strconv.Itoa(result.Batches),
+		"truncated":   strconv.FormatBool(result.Truncated),
+		"message":     orderExpireSweepAlertMessage,
+		"occurred_at": time.Now().Format("2006-01-02 15:04:05"),
+	}
+	if err := enqueuer.Enqueue(notificationcontract.EnqueueInput{
+		EventType: constants.NotificationEventExceptionAlert,
+		BizType:   constants.NotificationBizTypeDashboardAlert,
+		BizID:     0,
+		Data:      data,
+	}); err != nil {
+		logger.Warnw("worker_order_expire_sweep_alert_enqueue_failed",
+			"error", err,
+			"sweep_error", sweepErr,
+		)
+	}
 }
 
 // handleWalletRechargeExpire 处理钱包充值订单过期任务。
