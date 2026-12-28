@@ -9,8 +9,8 @@ import (
 // 验证码有效期只有一个默认值（10 分钟）：发信、落库、公开配置都走 ResolveVerifyCodeExpireMinutes，
 // 任何一处在别的地方再写一个 `10` 都会让页面提示和后端实际到期时间分叉。
 func TestResolveVerifyCodeExpireMinutes(t *testing.T) {
-	if DefaultVerifyCodeExpireMinutes != 10 {
-		t.Fatalf("兜底有效期被改动：want 10, got %d", DefaultVerifyCodeExpireMinutes)
+	if config.DefaultVerifyCodeExpireMinutes != 10 {
+		t.Fatalf("兜底有效期被改动：want 10, got %d", config.DefaultVerifyCodeExpireMinutes)
 	}
 	tests := []struct {
 		name string

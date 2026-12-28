@@ -281,6 +281,7 @@ func TestBuildVerifyCodeContentRendersExpireMinutesPerLocale(t *testing.T) {
 		{name: "zh-cn", locale: i18n.LocaleZH, minutes: 15, wantSubstr: "15 分钟内有效"},
 		{name: "zh-tw", locale: i18n.LocaleTW, minutes: 15, wantSubstr: "15 分鐘內有效"},
 		{name: "en-us", locale: i18n.LocaleEN, minutes: 15, wantSubstr: "It expires in 15 minutes."},
+		{name: "en-us one minute is singular", locale: i18n.LocaleEN, minutes: 1, wantSubstr: "It expires in 1 minute."},
 		{name: "zh-cn one minute", locale: i18n.LocaleZH, minutes: 1, wantSubstr: "1 分钟内有效"},
 	}
 	for _, test := range tests {
@@ -296,6 +297,11 @@ func TestBuildVerifyCodeContentRendersExpireMinutesPerLocale(t *testing.T) {
 				}
 			}
 		}
+	}
+
+	// 英文 1 分钟必须单数，不能出现 "1 minutes"
+	if _, body := buildVerifyCodeContent("123456", "register", i18n.LocaleEN, 1); strings.Contains(body, "1 minutes") {
+		t.Fatalf("english body must not say \"1 minutes\": %s", body)
 	}
 
 	// 同一封邮件里"请勿泄露/Do not share"只应出现一次（有效期并入原句，而不是另起一句重复提醒）

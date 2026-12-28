@@ -252,6 +252,12 @@ type EmailConfig struct {
 	VerifyCode VerifyCodeConfig `mapstructure:"verify_code"`
 }
 
+// DefaultVerifyCodeExpireMinutes 邮箱验证码有效期兜底值（分钟）。
+//
+// 这是全站唯一的一个 10：发送落库、邮件正文、/public/config 与后台设置归一化都引用它，
+// 任何一处需要兜底都必须用这个常量，不许再写字面量。
+const DefaultVerifyCodeExpireMinutes = 10
+
 // VerifyCodeConfig 邮箱验证码配置
 type VerifyCodeConfig struct {
 	ExpireMinutes       int `mapstructure:"expire_minutes"`

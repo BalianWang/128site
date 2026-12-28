@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { createI18n } from 'vue-i18n'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import zhCN from '../src/i18n/locales/zh-CN.json'
+import enUS from '../src/i18n/locales/en-US.json'
 import { useAppStore } from '../src/stores/app'
 import EmailChangeForm from '../src/components/security/EmailChangeForm.vue'
 import AtelierRegister from '../src/templates/atelier/auth/Register.vue'
@@ -62,7 +63,10 @@ const siteConfig = (extra: Record<string, unknown> = {}) => ({
   },
 })
 
-const buildI18n = () => createI18n({ legacy: false, locale: 'zh-CN', messages: { 'zh-CN': zhCN } })
+const buildI18n = (locale = 'zh-CN') =>
+  locale === 'en-US'
+    ? createI18n({ legacy: false, locale, messages: { 'en-US': enUS } })
+    : createI18n({ legacy: false, locale: 'zh-CN', messages: { 'zh-CN': zhCN } })
 
 const buildRouter = async () => {
   const router = createRouter({
@@ -81,13 +85,13 @@ const buildRouter = async () => {
   return router
 }
 
-const mountPage = async (component: unknown, path = '/auth/register') => {
+const mountPage = async (component: unknown, path = '/auth/register', locale = 'zh-CN') => {
   const router = await buildRouter()
   await router.push(path)
   const pinia = createPinia()
   setActivePinia(pinia)
   const wrapper = mount(component as never, {
-    global: { plugins: [pinia, buildI18n(), router] },
+    global: { plugins: [pinia, buildI18n(locale), router] },
     attachTo: document.body,
   })
   await flushPromises()
@@ -158,7 +162,7 @@ describe('验证码有效期提示：注册/找回密码页', () => {
 })
 
 describe('验证码有效期提示：换邮箱表单', () => {
-  const mountForm = async (config: Record<string, unknown>) => {
+  const mountForm = async (config: Record<string, unknown>, locale = 'zh-CN') => {
     const pinia = createPinia()
     setActivePinia(pinia)
     const appStore = useAppStore()
@@ -175,7 +179,7 @@ describe('验证码有效期提示：换邮箱表单', () => {
         newCodeCooldown: 0,
         changingEmail: false,
       },
-      global: { plugins: [pinia, buildI18n()] },
+      global: { plugins: [pinia, buildI18n(locale)] },
       attachTo: document.body,
     })
     await flushPromises()
@@ -194,5 +198,24 @@ describe('验证码有效期提示：换邮箱表单', () => {
     expect(hintText(wrapper)).toBe('')
     expect(wrapper.text()).not.toContain('undefined')
     wrapper.unmount()
+  })
+
+  it('配置 1 → 英文用单数「1 minute」，不出现「1 minutes」；中文仍是「1 分钟」', async () => {
+    const en = await mountForm({ verify_code_ttl_minutes: 1 }, 'en-US')
+    expect(en.text()).toContain('This code is valid for 1 minute. Use it soon.')
+    expect(en.text()).not.toContain('1 minutes')
+    en.unmount()
+
+    const zh = await mountForm({ verify_code_ttl_minutes: 1 })
+    expect(zh.text()).toContain('验证码 1 分钟内有效，请及时使用')
+    zh.unmount()
+  })
+
+  it('配置是非整数（10.5）→ 不渲染：不能把小数悄悄取整成 10', async () => {
+    for (const bad of [10.5, '10.5']) {
+      const wrapper = await mountForm({ verify_code_ttl_minutes: bad })
+      expect(hintText(wrapper), `配置=${String(bad)} 时不该有提示`).toBe('')
+      wrapper.unmount()
+    }
   })
 })

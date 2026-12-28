@@ -95,7 +95,8 @@ func NormalizeSMTPSetting(setting SMTPSetting) SMTPSetting {
 	}
 
 	if setting.VerifyCode.ExpireMinutes <= 0 {
-		setting.VerifyCode.ExpireMinutes = 10
+		// 与发送链路共用同一个兜底常量，避免这里另写一个 10 后两边漂移
+		setting.VerifyCode.ExpireMinutes = config.DefaultVerifyCodeExpireMinutes
 	}
 	if setting.VerifyCode.SendIntervalSeconds <= 0 {
 		setting.VerifyCode.SendIntervalSeconds = 60

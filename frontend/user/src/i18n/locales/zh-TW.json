@@ -1111,7 +1111,8 @@
       "captchaCodePlaceholder": "請輸入圖片驗證碼",
       "showPassword": "顯示密碼",
       "hidePassword": "隱藏密碼",
-      "codeTtlHint": "驗證碼 {minutes} 分鐘內有效，請及時使用"
+      "codeTtlHint": "驗證碼 {minutes} 分鐘內有效，請及時使用",
+      "codeTtlHintOne": "驗證碼 {minutes} 分鐘內有效，請及時使用"
     },
     "login": {
       "title": "用戶登入",

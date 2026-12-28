@@ -663,17 +663,13 @@ func resolveNicknameFromEmail(email string) string {
 	return userdomain.SanitizeDisplayName(email)
 }
 
-// DefaultVerifyCodeExpireMinutes 验证码有效期兜底值（分钟）。
-// 配置缺失 / 非正数时用它——这是全站唯一的那个 10。
-const DefaultVerifyCodeExpireMinutes = 10
-
-// ResolveVerifyCodeExpireMinutes 验证码有效期（分钟），≤0 一律兜底为 DefaultVerifyCodeExpireMinutes。
+// ResolveVerifyCodeExpireMinutes 验证码有效期（分钟），≤0 一律兜底为 config.DefaultVerifyCodeExpireMinutes。
 //
-// 公开配置（/public/config 的 verify_code_ttl_minutes）与发信正文都走这一个函数，
+// 公开配置（/public/config 的 verify_code_ttl_minutes）、发信正文与发送落库都走这一个函数，
 // 页面上写的"N 分钟"因此永远等于后端真正执行的到期时间，不存在第二份默认值。
 func ResolveVerifyCodeExpireMinutes(cfg config.VerifyCodeConfig) int {
 	if cfg.ExpireMinutes <= 0 {
-		return DefaultVerifyCodeExpireMinutes
+		return config.DefaultVerifyCodeExpireMinutes
 	}
 	return cfg.ExpireMinutes
 }

@@ -276,6 +276,14 @@ func buildEmailMessageWithAttachment(from, to, subject, body, attachName, attach
 	return buf.String()
 }
 
+// formatMinutesEn 英文正文里的分钟数：1 分钟写 "1 minute"，不能出现 "1 minutes"。
+func formatMinutesEn(minutes int) string {
+	if minutes == 1 {
+		return "1 minute"
+	}
+	return fmt.Sprintf("%d minutes", minutes)
+}
+
 func buildVerifyCodeContent(code, purpose, locale string, expireMinutes int, brands ...mailbrand.Brand) (string, string) {
 	normalized := normalizeLocale(locale)
 	purposeKey := strings.ToLower(strings.TrimSpace(purpose))
@@ -317,7 +325,7 @@ func buildVerifyCodeContent(code, purpose, locale string, expireMinutes int, bra
 			subject = "Change Email Code"
 			purposeText = "change email"
 		}
-		body := fmt.Sprintf("Your verification code is: %s\n\nThis code is for %s. It expires in %d minutes. Do not share it.", code, purposeText, expireMinutes)
+		body := fmt.Sprintf("Your verification code is: %s\n\nThis code is for %s. It expires in %s. Do not share it.", code, purposeText, formatMinutesEn(expireMinutes))
 		return applyVerifyCodeBrand(normalized, subject, body, brand)
 	default:
 		subject := "邮箱验证码"
