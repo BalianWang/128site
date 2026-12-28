@@ -119,10 +119,10 @@
                 @open="openDialog('qq')"
               />
               <ContactEntryCard
-                channel="xhs"
-                :title="t('contactQr.xhs')"
-                :subtitle="t('contactQr.xhsSubtitle')"
-                @open="openDialog('xhs')"
+                channel="wechat"
+                :title="t('contactQr.wechat')"
+                :subtitle="t('contactQr.wechatSubtitle')"
+                @open="openDialog('wechat')"
               />
             </div>
             <div class="mt-3 flex flex-wrap items-center gap-3">
@@ -262,10 +262,10 @@
                 @open="openDialog('qq')"
               />
               <ContactEntryCard
-                channel="xhs"
-                :title="t('contactQr.xhs')"
-                :subtitle="t('contactQr.xhsSubtitle')"
-                @open="openDialog('xhs')"
+                channel="wechat"
+                :title="t('contactQr.wechat')"
+                :subtitle="t('contactQr.wechatSubtitle')"
+                @open="openDialog('wechat')"
               />
             </div>
             <div class="mt-3 flex flex-wrap items-center gap-3">
@@ -438,14 +438,14 @@ const onCopyOrderNo = async () => {
   orderCopied.value = true
 }
 
-// 联系入口：配置项（邮箱 / 在线客服）可选；QQ / 小红书卡片与站内联系页兜底，不依赖配置一定有值。
+// 联系入口：配置项（邮箱 / 在线客服）可选；QQ / 微信卡片与站内联系页兜底，不依赖配置一定有值。
 const { contact } = useFooterConfig()
 const contactEmail = computed(() => contact.value?.email ?? '')
 const contactSupportUrl = computed(() => contact.value?.support_url ?? '')
 
 const dialogOpen = ref(false)
-const dialogChannel = ref<'qq' | 'xhs'>('qq')
-const openDialog = (channel: 'qq' | 'xhs') => {
+const dialogChannel = ref<'qq' | 'wechat'>('qq')
+const openDialog = (channel: 'qq' | 'wechat') => {
   dialogChannel.value = channel
   dialogOpen.value = true
 }

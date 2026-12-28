@@ -17,7 +17,7 @@ const i18n = createI18n({
   messages: { 'zh-CN': zhCN },
 })
 
-const buildWrapper = (channel: 'qq' | 'xhs' = 'qq') => {
+const buildWrapper = (channel: 'qq' | 'wechat' = 'qq') => {
   const Entry = {
     components: { ContactQrDialog },
     data: () => ({ open: false, channel }),
@@ -126,7 +126,7 @@ describe('ContactQrDialog 联系渠道二维码弹层', () => {
   })
 
   it('二维码图片带 alt 且懒加载，原图整张展示不裁剪', async () => {
-    const wrapper = buildWrapper('xhs')
+    const wrapper = buildWrapper('wechat')
     await wrapper.get('button').trigger('click')
     await flushPromises()
 
@@ -260,8 +260,8 @@ it('QQ 弹层底部：一行式「加好友：可点链接 + 复制图标」，�
     await wrapper.unmount()
   })
 
-  it('小红书弹层没有可点链接：不渲染复制按钮，也不硬加一行链接块', async () => {
-    const wrapper = buildWrapper('xhs')
+  it('微信弹层没有可点链接：不渲染复制按钮，也不硬加一行链接块', async () => {
+    const wrapper = buildWrapper('wechat')
     await wrapper.get('button').trigger('click')
     await flushPromises()
 

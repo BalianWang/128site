@@ -1,8 +1,8 @@
 import { h, type FunctionalComponent } from 'vue'
 
 import qqSvg from '@/assets/icons/qq.svg?raw'
-import xhsSvg from '@/assets/icons/xiaohongshu.svg?raw'
-import xhsDarkSvg from '@/assets/icons/xiaohongshu-dark.svg?raw'
+import wechatSvg from '@/assets/icons/wechat.svg?raw'
+import wechatDarkSvg from '@/assets/icons/wechat-dark.svg?raw'
 import alipayDarkSvg from '@/assets/icons/alipay-dark.svg?raw'
 
 /**
@@ -13,7 +13,7 @@ import alipayDarkSvg from '@/assets/icons/alipay-dark.svg?raw'
  *
  * - 上游 `qq.svg` 的根节点带着 `width="1200" height="800"`，与 viewBox（157.3×215.835，
  *   比例 ≈0.729）完全不符，原样内联会被按 20px 渲染成一只被压扁的企鹅；
- * - 品牌色是挂在根节点 `fill` 上的（`#FF2442` / `#FFFFFF`），不搬过来图形就变成默认黑。
+ * - 品牌色是挂在根节点 `fill` 上的（`#00C70A` / `#FFFFFF`），不搬过来图形就变成默认黑。
  *
  * `<title>` 一并剥掉：图标在这里是纯装饰（`aria-hidden="true"`），标题节点既读不出来也翻不了。
  *
@@ -37,8 +37,8 @@ const readGlyph = (raw: string): Glyph => {
 }
 
 const qq = readGlyph(qqSvg)
-const xhs = readGlyph(xhsSvg)
-const xhsDark = readGlyph(xhsDarkSvg)
+const wechat = readGlyph(wechatSvg)
+const wechatDark = readGlyph(wechatDarkSvg)
 const alipayDark = readGlyph(alipayDarkSvg)
 
 const renderGlyph = (glyph: Glyph, props: GlyphProps) =>
@@ -55,11 +55,11 @@ const renderGlyph = (glyph: Glyph, props: GlyphProps) =>
 /** QQ：多彩企鹅原色（#faab07 / #fff / #eb1923，颜色逐条写在 path 上），长构图，比例 ≈0.729。 */
 export const QqGlyph: FunctionalComponent<GlyphProps> = (props) => renderGlyph(qq, props)
 
-/** 小红书：品牌红 #FF2442，浅色背景用。 */
-export const XhsGlyph: FunctionalComponent<GlyphProps> = (props) => renderGlyph(xhs, props)
+/** 微信：品牌绿 #00C70A，浅色背景用。 */
+export const WechatGlyph: FunctionalComponent<GlyphProps> = (props) => renderGlyph(wechat, props)
 
-/** 小红书：纯白 #FFFFFF，暗色主题用（品牌红在近黑底上会糊成一团）。 */
-export const XhsGlyphDark: FunctionalComponent<GlyphProps> = (props) => renderGlyph(xhsDark, props)
+/** 微信：纯白 #FFFFFF，暗色主题用（品牌绿在近黑底上对比度不足）。 */
+export const WechatGlyphDark: FunctionalComponent<GlyphProps> = (props) => renderGlyph(wechatDark, props)
 
 /** 支付宝：纯白 #FFFFFF，专供墨色胶囊里使用（浅色主题按钮是墨色，暗色主题按钮是浅色）。 */
 export const AlipayGlyph: FunctionalComponent<GlyphProps> = (props) => renderGlyph(alipayDark, props)

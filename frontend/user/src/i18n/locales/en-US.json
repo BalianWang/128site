@@ -128,17 +128,17 @@
   "contactQr": {
     "qq": "QQ Support",
     "qqSubtitle": "Scan to add friend",
-    "xhs": "Xiaohongshu",
-    "xhsSubtitle": "Follow us to send feedback",
+    "wechat": "WeChat Support",
+    "wechatSubtitle": "Scan to add friend",
     "qqTitle": "QQ Support",
     "qqHint": "Scan the QR code with mobile QQ, or click the link to add me.",
     "qqLinkLabel": "Add friend:",
     "copyLink": "Copy link",
     "qqCopied": "Copied",
-    "xhsTitle": "Xiaohongshu",
-    "xhsHint": "Open the Xiaohongshu app to scan and follow.",
+    "wechatTitle": "WeChat Support",
+    "wechatHint": "Scan the QR code with WeChat to add me as a friend.",
     "qqAlt": "QQ support QR code",
-    "xhsAlt": "Xiaohongshu QR code",
+    "wechatAlt": "WeChat support QR code",
     "close": "Close"
   },
   "footer": {

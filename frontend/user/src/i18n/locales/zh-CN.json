@@ -128,17 +128,17 @@
   "contactQr": {
     "qq": "QQ 客服",
     "qqSubtitle": "扫码添加好友",
-    "xhs": "小红书",
-    "xhsSubtitle": "关注反馈问题",
+    "wechat": "微信客服",
+    "wechatSubtitle": "扫码添加好友",
     "qqTitle": "QQ 客服",
     "qqHint": "打开手机 QQ 扫一扫，或点击链接添加好友。",
     "qqLinkLabel": "加好友：",
     "copyLink": "复制链接",
     "qqCopied": "已复制",
-    "xhsTitle": "小红书",
-    "xhsHint": "打开小红书 App 扫描二维码关注。",
+    "wechatTitle": "微信客服",
+    "wechatHint": "打开微信扫一扫，扫描二维码添加好友。",
     "qqAlt": "QQ 客服二维码",
-    "xhsAlt": "小红书二维码",
+    "wechatAlt": "微信客服二维码",
     "close": "关闭"
   },
   "footer": {

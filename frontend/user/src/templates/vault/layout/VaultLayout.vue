@@ -117,7 +117,7 @@
           -->
           <div class="mt-2 space-y-1">
             <button type="button" class="flex w-full items-center gap-2.5 py-1 text-left text-[14.5px] text-muted-foreground hover:text-primary" @click="openDialog('qq')"><ContactGlyph channel="qq" /> {{ t('contactQr.qq') }}</button>
-            <button type="button" class="flex w-full items-center gap-2.5 py-1 text-left text-[14.5px] text-muted-foreground hover:text-primary" @click="openDialog('xhs')"><ContactGlyph channel="xhs" /> {{ t('contactQr.xhs') }}</button>
+            <button type="button" class="flex w-full items-center gap-2.5 py-1 text-left text-[14.5px] text-muted-foreground hover:text-primary" @click="openDialog('wechat')"><ContactGlyph channel="wechat" /> {{ t('contactQr.wechat') }}</button>
           </div>
           <a v-if="contact?.email" :href="`mailto:${contact.email}`" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary"><Mail class="h-4 w-4" /> {{ t('footer.email') }}</a>
           <a v-if="contact?.support_url" :href="contact.support_url" :target="contact.support_url.startsWith('https://') ? '_blank' : undefined" rel="noopener noreferrer" class="flex items-center gap-[7px] py-[5px] text-[14.5px] text-muted-foreground hover:text-primary"><Headphones class="h-4 w-4" /> {{ t('footer.supportUrl') }}</a>
@@ -229,8 +229,8 @@ const contact = computed(() => appStore.config?.contact as { email?: string; sup
 const cartCount = computed(() => cartStore.totalItems)
 
 const dialogOpen = ref(false)
-const dialogChannel = ref<'qq' | 'xhs'>('qq')
-const openDialog = (channel: 'qq' | 'xhs') => {
+const dialogChannel = ref<'qq' | 'wechat'>('qq')
+const openDialog = (channel: 'qq' | 'wechat') => {
   dialogChannel.value = channel
   dialogOpen.value = true
 }

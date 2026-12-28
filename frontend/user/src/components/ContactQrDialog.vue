@@ -22,8 +22,8 @@
           <div class="flex min-w-0 items-center gap-2">
             <QqGlyph v-if="channel === 'qq'" class="h-6 w-auto shrink-0" />
             <template v-else>
-              <XhsGlyph class="h-6 w-6 shrink-0 dark:hidden" />
-              <XhsGlyphDark class="hidden h-6 w-6 shrink-0 dark:block" />
+              <WechatGlyph class="h-6 w-6 shrink-0 dark:hidden" />
+              <WechatGlyphDark class="hidden h-6 w-6 shrink-0 dark:block" />
             </template>
             <h2 :id="titleId" class="text-base font-semibold text-foreground">
               {{ titleText }}
@@ -70,14 +70,14 @@
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { X } from 'lucide-vue-next'
-import { QqGlyph, XhsGlyph, XhsGlyphDark } from './BrandIcons'
+import { QqGlyph, WechatGlyph, WechatGlyphDark } from './BrandIcons'
 import LinkCopyRow from './LinkCopyRow.vue'
 import qqQr from '@/assets/contact/qq-service.webp'
-import xhsQr from '@/assets/contact/xiaohongshu.jpg'
+import wechatQr from '@/assets/contact/wechat-service.jpg'
 
 const props = defineProps<{
   modelValue: boolean
-  channel: 'qq' | 'xhs'
+  channel: 'qq' | 'wechat'
 }>()
 
 const emit = defineEmits<{
@@ -95,10 +95,10 @@ const closeBtnRef = ref<HTMLButtonElement | null>(null)
 let triggerEl: HTMLElement | null = null
 let prevOverflow = ''
 
-const qrSrc = computed(() => (props.channel === 'qq' ? qqQr : xhsQr))
-const titleText = computed(() => t(props.channel === 'qq' ? 'contactQr.qqTitle' : 'contactQr.xhsTitle'))
-const hintText = computed(() => t(props.channel === 'qq' ? 'contactQr.qqHint' : 'contactQr.xhsHint'))
-const altText = computed(() => t(props.channel === 'qq' ? 'contactQr.qqAlt' : 'contactQr.xhsAlt'))
+const qrSrc = computed(() => (props.channel === 'qq' ? qqQr : wechatQr))
+const titleText = computed(() => t(props.channel === 'qq' ? 'contactQr.qqTitle' : 'contactQr.wechatTitle'))
+const hintText = computed(() => t(props.channel === 'qq' ? 'contactQr.qqHint' : 'contactQr.wechatHint'))
+const altText = computed(() => t(props.channel === 'qq' ? 'contactQr.qqAlt' : 'contactQr.wechatAlt'))
 
 const close = () => {
   emit('update:modelValue', false)

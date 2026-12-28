@@ -68,10 +68,10 @@
                 @open="openDialog('qq')"
               />
               <ContactEntryCard
-                channel="xhs"
-                :title="t('contactQr.xhs')"
-                :subtitle="t('contactQr.xhsSubtitle')"
-                @open="openDialog('xhs')"
+                channel="wechat"
+                :title="t('contactQr.wechat')"
+                :subtitle="t('contactQr.wechatSubtitle')"
+                @open="openDialog('wechat')"
               />
             </div>
             <a v-if="config?.contact?.email" :href="`mailto:${config.contact.email}`"
@@ -156,8 +156,8 @@ const {
 } = useFooterConfig()
 
 const dialogOpen = ref(false)
-const dialogChannel = ref<'qq' | 'xhs'>('qq')
-const openDialog = (channel: 'qq' | 'xhs') => {
+const dialogChannel = ref<'qq' | 'wechat'>('qq')
+const openDialog = (channel: 'qq' | 'wechat') => {
   dialogChannel.value = channel
   dialogOpen.value = true
 }

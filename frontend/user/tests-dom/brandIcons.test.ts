@@ -4,7 +4,7 @@ import { createI18n } from 'vue-i18n'
 import zhCN from '../src/i18n/locales/zh-CN.json'
 import ContactGlyph from '../src/components/ContactGlyph.vue'
 import ContactQrDialog from '../src/components/ContactQrDialog.vue'
-import { AlipayGlyph, QqGlyph, XhsGlyph } from '../src/components/BrandIcons'
+import { AlipayGlyph, QqGlyph, WechatGlyph } from '../src/components/BrandIcons'
 
 /**
  * 品牌图标守卫（视觉规范的可执行部分）。
@@ -13,7 +13,7 @@ import { AlipayGlyph, QqGlyph, XhsGlyph } from '../src/components/BrandIcons'
  * 1) QQ 企鹅的 viewBox 比例 ≈0.729 且 svg 上不许出现 width/height
  *    —— 上游 qq.svg 根节点自带 width="1200" height="800"，谁把它内联回来，企鹅就会被压扁；
  * 2) 联系入口是 36/40px 圆角方形（rounded-xl），不是 rounded-full（圆形容器会切掉长构图企鹅）；
- * 3) 小红书在暗色主题切白图、支付宝图标恒为白色官方图形。
+ * 3) 微信在暗色主题切白图、支付宝图标恒为白色官方图形。
  *
  * 说明：jsdom 没有布局引擎，算不出「渲染出来的像素宽高」，所以「宽高比」在用例里落成
  * viewBox 比例 + 无 width/height 属性 + 宽度交给 `w-auto`（由高度和 viewBox 推出宽度）三者同时成立。
@@ -38,14 +38,14 @@ describe('品牌图标：官方图形未被篡改', () => {
     wrapper.unmount()
   })
 
-  it('三个品牌图标都是官方 24×24 viewBox，且不带宽高属性', () => {
-    for (const [name, comp] of [
-      ['xiaohongshu', XhsGlyph],
-      ['alipay-dark', AlipayGlyph],
+  it('微信 512×512、支付宝 24×24 官方 viewBox，且不带宽高属性', () => {
+    for (const [name, comp, viewBox] of [
+      ['wechat', WechatGlyph, '0 0 512 512'],
+      ['alipay-dark', AlipayGlyph, '0 0 24 24'],
     ] as const) {
       const wrapper = mount(comp as never)
       const svg = wrapper.get('svg')
-      expect(svg.attributes('viewBox'), `${name} 应为 24×24`).toBe('0 0 24 24')
+      expect(svg.attributes('viewBox'), `${name} 应为 ${viewBox}`).toBe(viewBox)
       expect(svg.attributes('width'), `${name} 不许带 width`).toBeUndefined()
       expect(svg.attributes('height'), `${name} 不许带 height`).toBeUndefined()
       expect(svg.attributes('aria-hidden')).toBe('true')
@@ -77,19 +77,19 @@ describe('ContactGlyph 联系渠道图标容器', () => {
   })
 
   it('40px 容器用于 About 网格按钮', () => {
-    const wrapper = mountGlyph({ channel: 'xhs', size: 'md' })
+    const wrapper = mountGlyph({ channel: 'wechat', size: 'md' })
     const box = wrapper.get('span')
     expect(box.classes()).toEqual(expect.arrayContaining(['h-10', 'w-10', 'rounded-xl']))
     expect(box.findAll('svg')[0].classes()).toEqual(expect.arrayContaining(['h-6', 'w-6']))
     wrapper.unmount()
   })
 
-  it('小红书双图：浅色品牌红 / 暗色纯白，靠 dark: 类切换而不是 JS', () => {
-    const wrapper = mountGlyph({ channel: 'xhs' })
+  it('微信双图：浅色品牌绿 / 暗色纯白，靠 dark: 类切换而不是 JS', () => {
+    const wrapper = mountGlyph({ channel: 'wechat' })
     const svgs = wrapper.findAll('svg')
     expect(svgs).toHaveLength(2)
     expect(svgs[0].classes()).toEqual(expect.arrayContaining(['dark:hidden']))
-    expect(svgs[0].attributes('fill')).toBe('#FF2442')
+    expect(svgs[0].attributes('fill')).toBe('#00C70A')
     expect(svgs[1].classes()).toEqual(expect.arrayContaining(['hidden', 'dark:block']))
     expect(svgs[1].attributes('fill')).toBe('#FFFFFF')
     wrapper.unmount()
@@ -106,7 +106,7 @@ describe('ContactGlyph 联系渠道图标容器', () => {
 })
 
 describe('ContactQrDialog 弹层标题图标', () => {
-  const buildWrapper = (channel: 'qq' | 'xhs') => {
+  const buildWrapper = (channel: 'qq' | 'wechat') => {
     const Entry = {
       components: { ContactQrDialog },
       data: () => ({ open: true, channel }),
@@ -130,12 +130,12 @@ describe('ContactQrDialog 弹层标题图标', () => {
     wrapper.unmount()
   })
 
-  it('小红书弹层：标题左侧是双图（浅色品牌红 / 暗色白）', () => {
-    const wrapper = buildWrapper('xhs')
+  it('微信弹层：标题左侧是双图（浅色品牌绿 / 暗色白）', () => {
+    const wrapper = buildWrapper('wechat')
     const title = document.getElementById('contact-qr-dialog-title')
     const svgs = Array.from(title!.parentElement!.querySelectorAll('svg'))
     expect(svgs).toHaveLength(2)
-    expect(svgs[0].getAttribute('viewBox')).toBe('0 0 24 24')
+    expect(svgs[0].getAttribute('viewBox')).toBe('0 0 512 512')
     expect(svgs[0].classList.contains('dark:hidden')).toBe(true)
     expect(svgs[1].classList.contains('dark:block')).toBe(true)
     wrapper.unmount()

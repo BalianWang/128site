@@ -49,9 +49,9 @@
             </button>
             <button type="button"
               class="flex items-center justify-center gap-3 rounded-2xl bg-secondary px-6 py-4 text-foreground transition-colors hover:bg-foreground hover:text-background"
-              @click="openDialog('xhs')">
-              <ContactGlyph channel="xhs" size="md" />
-              <span class="font-semibold">{{ t('contactQr.xhs') }}</span>
+              @click="openDialog('wechat')">
+              <ContactGlyph channel="wechat" size="md" />
+              <span class="font-semibold">{{ t('contactQr.wechat') }}</span>
             </button>
             <a v-if="contactConfig?.email" :href="`mailto:${contactConfig.email}`"
               class="flex items-center justify-center gap-3 rounded-2xl bg-secondary px-6 py-4 text-foreground transition-colors hover:bg-foreground hover:text-background">
@@ -88,8 +88,8 @@ const {
 } = useAbout()
 
 const dialogOpen = ref(false)
-const dialogChannel = ref<'qq' | 'xhs'>('qq')
-const openDialog = (channel: 'qq' | 'xhs') => {
+const dialogChannel = ref<'qq' | 'wechat'>('qq')
+const openDialog = (channel: 'qq' | 'wechat') => {
   dialogChannel.value = channel
   dialogOpen.value = true
 }
