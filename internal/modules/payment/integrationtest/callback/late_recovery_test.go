@@ -897,6 +897,28 @@ func TestHandleCallbackLatePaymentRecoversCanceledExpiredOrderWithStock(t *testi
 	if order.CancelSource != "" {
 		t.Fatalf("CancelSource = %q, want empty after reopen", order.CancelSource)
 	}
+	if order.WalletPaidAmount.String() != "0.00" {
+		t.Fatalf("WalletPaidAmount = %s, want 0.00 for fully online payment", order.WalletPaidAmount)
+	}
+	if order.OnlinePaidAmount.String() != order.TotalAmount.String() {
+		t.Fatalf("OnlinePaidAmount = %s, want total amount %s", order.OnlinePaidAmount, order.TotalAmount)
+	}
+	if order.RefundedAmount.String() != "0.00" {
+		t.Fatalf("RefundedAmount = %s, want 0.00", order.RefundedAmount)
+	}
+	payment := fixture.reloadPayment()
+	if payment.Amount.String() != order.TotalAmount.String() {
+		t.Fatalf("persisted payment amount = %s, want order total %s", payment.Amount, order.TotalAmount)
+	}
+	if payment.Currency != order.Currency {
+		t.Fatalf("payment currency = %q, want order currency %q", payment.Currency, order.Currency)
+	}
+	if got := fixture.walletTransactionCount(); got != 0 {
+		t.Fatalf("wallet transactions = %d, want 0 for fully online payment", got)
+	}
+	if balance := fixture.walletBalance(); !balance.IsZero() {
+		t.Fatalf("wallet balance = %s, want zero", balance.String())
+	}
 	if updated.SupersededAt != nil {
 		t.Fatalf("SupersededAt = %v, want nil", updated.SupersededAt)
 	}
