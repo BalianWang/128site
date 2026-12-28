@@ -21,6 +21,9 @@ const (
 	OrderCancelSourceSystem  = "system"
 )
 
+// OrderEmailStatusPaidStockShortage 表示已取消订单迟到支付成功但库存不足时的买家邮件状态。
+const OrderEmailStatusPaidStockShortage = "paid_stock_shortage"
+
 // 订单退款常量
 
 const (

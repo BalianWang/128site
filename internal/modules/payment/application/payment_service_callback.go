@@ -1,6 +1,7 @@
 package application
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -138,8 +139,75 @@ func (s *PaymentService) HandleCallback(input PaymentCallbackInput) (*paymentdom
 
 	previousStatus := payment.Status
 	now := time.Now()
-	applyResult, err := s.applyPaymentUpdate(payment, order, status, input, now)
+	autoRecover := false
+	if status == constants.PaymentStatusSuccess &&
+		!input.manualConfirm &&
+		order.Status == constants.OrderStatusCanceled {
+		autoRecover = s.latePaymentRecoveryEnabled(log)
+	}
+
+	applyResult, err := s.applyPaymentUpdate(payment, order, status, input, now, autoRecover)
 	if err != nil {
+		if errors.Is(err, errLateRecoverStockInsufficient) {
+			settled, claimed, settleErr := s.settleLateRecoverException(input.PaymentID, input, now)
+			if settleErr != nil {
+				log.Errorw("payment_late_recover_settle_failed",
+					"payment_id", payment.ID,
+					"order_id", order.ID,
+					"order_no", order.OrderNo,
+					"error", settleErr,
+				)
+				return nil, settleErr
+			}
+			if claimed {
+				log.Warnw("payment_late_recover_insufficient_stock",
+					"payment_id", payment.ID,
+					"order_id", order.ID,
+					"order_no", order.OrderNo,
+					"provider_ref", input.ProviderRef,
+					"error", err,
+				)
+				s.enqueueClosedOrderPaymentAlert(
+					settled,
+					order,
+					"late_payment_recover_insufficient_stock",
+					"迟到支付已到账，但自动恢复时库存不足，已转为异常单待人工处理",
+					log,
+				)
+				s.enqueuePaidStockShortageEmail(order, log)
+			}
+			return settled, nil
+		}
+		if errors.Is(err, errLateRecoverAmountChanged) {
+			settled, claimed, settleErr := s.settleLateRecoverException(input.PaymentID, input, now)
+			if settleErr != nil {
+				log.Errorw("payment_late_recover_settle_failed",
+					"payment_id", payment.ID,
+					"order_id", order.ID,
+					"order_no", order.OrderNo,
+					"error", settleErr,
+				)
+				return nil, settleErr
+			}
+			if claimed {
+				log.Warnw("payment_late_recover_amount_changed",
+					"payment_id", payment.ID,
+					"order_id", order.ID,
+					"order_no", order.OrderNo,
+					"provider_ref", input.ProviderRef,
+					"error", err,
+				)
+				s.enqueueClosedOrderPaymentAlert(
+					settled,
+					order,
+					"late_payment_recover_amount_changed",
+					"迟到支付已到账，但恢复时订单金额与支付金额不一致，已转为异常单待人工处理",
+					log,
+				)
+			}
+			return settled, nil
+		}
+
 		log.Errorw("payment_callback_apply_failed",
 			"order_id", order.ID,
 			"order_no", order.OrderNo,
@@ -148,6 +216,24 @@ func (s *PaymentService) HandleCallback(input PaymentCallbackInput) (*paymentdom
 		)
 		return nil, err
 	}
+	if applyResult.lateRecoverSkipReason != "" {
+		log.Infow("payment_late_recover_skipped",
+			"payment_id", applyResult.payment.ID,
+			"order_id", applyResult.order.ID,
+			"order_no", applyResult.order.OrderNo,
+			"reason", applyResult.lateRecoverSkipReason,
+		)
+	}
+	if applyResult.lateRecovered {
+		log.Infow("payment_late_recovered",
+			"payment_id", applyResult.payment.ID,
+			"order_id", applyResult.order.ID,
+			"order_no", applyResult.order.OrderNo,
+			"amount", applyResult.payment.Amount.Decimal.String(),
+			"currency", applyResult.payment.Currency,
+		)
+	}
+
 	if applyResult.orderPaid {
 		s.enqueueOrderPaidAsync(applyResult.order, applyResult.payment, log)
 	}
@@ -275,18 +361,27 @@ func updateCallbackMetaWithRepo(repo paymentcontract.Store, payment *paymentdoma
 }
 
 type paymentApplyResult struct {
-	payment          *paymentdomain.Payment
-	order            *orderdomain.Order
-	orderPaid        bool
-	exceptionChanged bool
+	payment               *paymentdomain.Payment
+	order                 *orderdomain.Order
+	orderPaid             bool
+	exceptionChanged      bool
+	lateRecovered         bool
+	lateRecoverSkipReason string
 }
 
-func (s *PaymentService) applyPaymentUpdate(payment *paymentdomain.Payment, order *orderdomain.Order, status string, input PaymentCallbackInput, now time.Time) (*paymentApplyResult, error) {
+var (
+	errLateRecoverStockInsufficient = errors.New("late payment recover insufficient stock")
+	errLateRecoverAmountChanged     = errors.New("late payment recover amount changed")
+)
+
+func (s *PaymentService) applyPaymentUpdate(payment *paymentdomain.Payment, order *orderdomain.Order, status string, input PaymentCallbackInput, now time.Time, autoRecover bool) (*paymentApplyResult, error) {
 	result := &paymentApplyResult{
 		payment: payment,
 		order:   order,
 	}
 	orderPaid := false
+	lateRecovered := false
+	lateRecoverSkipReason := ""
 
 	err := s.paymentRepo.WithinTransaction(func(tx paymentcontract.Transaction) error {
 		paymentRepo := tx.Payments()
@@ -372,6 +467,46 @@ func (s *PaymentService) applyPaymentUpdate(payment *paymentdomain.Payment, orde
 			return ErrPaymentAmountMismatch
 		}
 
+		if status == constants.PaymentStatusSuccess &&
+			!input.manualConfirm &&
+			autoRecover &&
+			lockedOrder.Status == constants.OrderStatusCanceled {
+			skipReason := latePaymentRecoverSkipReason(
+				lockedOrder,
+				lockedPayment,
+				input.payerIPMismatch,
+				coveredOnlineAmount,
+				requiredOnlineAmount,
+			)
+			if skipReason != "" {
+				lateRecoverSkipReason = skipReason
+			} else {
+				if err := orderapp.ReopenCanceledOrderInTx(tx, lockedOrder, now); err != nil {
+					if errors.Is(err, orderapp.ErrCardSecretInsufficient) ||
+						errors.Is(err, orderapp.ErrManualStockInsufficient) {
+						return fmt.Errorf("%w: %v", errLateRecoverStockInsufficient, err)
+					}
+					return err
+				}
+				lateRecovered = true
+
+				orderOpen = lockedOrder.Status == constants.OrderStatusPendingPayment && lockedOrder.PaidAt == nil
+				requiredOnlineAmount = normalizeOrderAmount(
+					lockedOrder.TotalAmount.Decimal.Sub(lockedOrder.WalletPaidAmount.Decimal),
+				)
+				coveredOnlineAmount = paymentCoveredOrderAmount(lockedPayment, input.Amount.Decimal)
+				underpaid = orderOpen && coveredOnlineAmount.LessThan(requiredOnlineAmount)
+				if coveredOnlineAmount.LessThan(requiredOnlineAmount) {
+					return fmt.Errorf(
+						"%w: covered=%s required=%s",
+						errLateRecoverAmountChanged,
+						coveredOnlineAmount.String(),
+						requiredOnlineAmount.String(),
+					)
+				}
+			}
+		}
+
 		ipMismatch := status == constants.PaymentStatusSuccess && input.payerIPMismatch && !manualRecover
 		canFulfillOrder := status == constants.PaymentStatusSuccess && orderOpen && !underpaid && !ipMismatch
 		if manualRecover && !canFulfillOrder {
@@ -383,8 +518,9 @@ func (s *PaymentService) applyPaymentUpdate(payment *paymentdomain.Payment, orde
 			if input.PaidAt != nil {
 				paidAt = *input.PaidAt
 			}
-			// 迟到回调已记录网关侧真实支付时间，人工恢复订单时不要覆盖它。
-			if !(manualRecover && lockedPayment.PaidAt != nil) {
+			// 迟到回调已记录网关侧真实支付时间，人工恢复或自动恢复订单时不要覆盖它。
+			if !(manualRecover && lockedPayment.PaidAt != nil) &&
+				!(lateRecovered && lockedPayment.PaidAt != nil) {
 				lockedPayment.PaidAt = &paidAt
 			}
 			switch {
@@ -405,8 +541,8 @@ func (s *PaymentService) applyPaymentUpdate(payment *paymentdomain.Payment, orde
 			lockedPayment.ExpiredAt = &now
 		}
 
-		if manualRecover && canFulfillOrder {
-			// 订单已被人工恢复履约，之前"迟到/关闭订单成功"的待处理异常标记随之解除。
+		if (manualRecover || lateRecovered) && canFulfillOrder {
+			// 订单已被人工或自动恢复履约，之前"迟到/关闭订单成功"的待处理异常标记随之解除。
 			lockedPayment.ExceptionCode = ""
 		}
 		result.exceptionChanged = lockedPayment.ExceptionCode != originalExceptionCode
@@ -465,7 +601,126 @@ func (s *PaymentService) applyPaymentUpdate(payment *paymentdomain.Payment, orde
 		return nil, err
 	}
 	result.orderPaid = orderPaid
+	result.lateRecovered = lateRecovered
+	result.lateRecoverSkipReason = lateRecoverSkipReason
 	return result, nil
+}
+
+func latePaymentRecoverSkipReason(
+	order *orderdomain.Order,
+	payment *paymentdomain.Payment,
+	payerIPMismatch bool,
+	coveredAmount decimal.Decimal,
+	requiredAmount decimal.Decimal,
+) string {
+	if order.PaidAt != nil {
+		return "duplicate"
+	}
+	if order.BizType == constants.FulfillmentTypeGPTRecharge {
+		return "recharge_order"
+	}
+	if payment.SupersededAt != nil {
+		return "superseded"
+	}
+	if payerIPMismatch {
+		return "payer_ip_mismatch"
+	}
+	if order.CancelSource != constants.OrderCancelSourceExpired {
+		return "cancel_source_not_allowed"
+	}
+	if order.WalletPaidAmount.Decimal.IsPositive() {
+		return "wallet_not_released"
+	}
+	if coveredAmount.LessThan(requiredAmount) {
+		return "underpaid"
+	}
+	return ""
+}
+
+func (s *PaymentService) latePaymentRecoveryEnabled(log *zap.SugaredLogger) bool {
+	if s.settingService == nil {
+		return false
+	}
+	enabled, err := s.settingService.GetLatePaymentAutoRecoverEnabled()
+	if err != nil {
+		log.Warnw("late_payment_recover_switch_read_failed", "error", err)
+		return false
+	}
+	return enabled
+}
+
+func (s *PaymentService) settleLateRecoverException(
+	paymentID uint,
+	input PaymentCallbackInput,
+	now time.Time,
+) (*paymentdomain.Payment, bool, error) {
+	var settled *paymentdomain.Payment
+	claimed := false
+
+	err := s.paymentRepo.WithinTransaction(func(tx paymentcontract.Transaction) error {
+		lockedPayment, err := tx.Payments().GetByIDForUpdate(paymentID)
+		if err != nil {
+			return ErrPaymentUpdateFailed
+		}
+		if lockedPayment == nil {
+			return ErrPaymentNotFound
+		}
+		settled = lockedPayment
+
+		if lockedPayment.Status == constants.PaymentStatusSuccess {
+			return nil
+		}
+
+		claimed = true
+		lockedPayment.Status = constants.PaymentStatusSuccess
+		lockedPayment.ExceptionCode = constants.PaymentExceptionClosedOrderSucceeded
+		if lockedPayment.PaidAt == nil {
+			if input.PaidAt != nil {
+				lockedPayment.PaidAt = input.PaidAt
+			} else {
+				lockedPayment.PaidAt = &now
+			}
+		}
+		lockedPayment.CallbackAt = &now
+		lockedPayment.UpdatedAt = now
+		if strings.TrimSpace(input.ProviderRef) != "" {
+			lockedPayment.ProviderRef = input.ProviderRef
+		}
+		if input.Payload != nil {
+			lockedPayment.ProviderPayload = mergeProviderPayload(
+				lockedPayment.ProviderPayload,
+				input.Payload,
+			)
+		}
+		return tx.Payments().Update(lockedPayment)
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return settled, claimed, nil
+}
+
+func (s *PaymentService) enqueuePaidStockShortageEmail(
+	order *orderdomain.Order,
+	log *zap.SugaredLogger,
+) {
+	if order == nil || s.queue == nil || !s.queue.Enabled() {
+		return
+	}
+	if _, err := orderapp.EnqueueStatusEmailTaskIfEligible(
+		s.orderRepo,
+		s.queue,
+		s.settingService,
+		s.defaultEmailConfig,
+		order.ID,
+		constants.OrderEmailStatusPaidStockShortage,
+	); err != nil {
+		log.Warnw("payment_paid_stock_shortage_email_enqueue_failed",
+			"order_id", order.ID,
+			"order_no", order.OrderNo,
+			"error", err,
+		)
+	}
 }
 
 func (s *PaymentService) enqueueClosedOrderPaymentAlert(

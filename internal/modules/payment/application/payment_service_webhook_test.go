@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/dujiao-next/internal/constants"
 	userdomain "github.com/dujiao-next/internal/modules/identity/user/domain"
@@ -802,4 +803,140 @@ func TestHandleSyncCallbackEpayPayerIPCheck(t *testing.T) {
 			t.Fatalf("expected 1 outbound query call, got %d", queryCalls.Load())
 		}
 	})
+}
+
+func TestLatePaymentRecoverSkipReason(t *testing.T) {
+	now := time.Now().UTC()
+	newOrder := func() *orderdomain.Order {
+		return &orderdomain.Order{
+			Status:       constants.OrderStatusCanceled,
+			CancelSource: constants.OrderCancelSourceExpired,
+		}
+	}
+	newPayment := func() *paymentdomain.Payment {
+		return &paymentdomain.Payment{}
+	}
+	required := decimal.NewFromInt(100)
+	covered := decimal.NewFromInt(100)
+
+	tests := []struct {
+		name            string
+		order           *orderdomain.Order
+		payment         *paymentdomain.Payment
+		payerIPMismatch bool
+		covered         decimal.Decimal
+		required        decimal.Decimal
+		want            string
+	}{
+		{
+			name: "duplicate has highest priority",
+			order: func() *orderdomain.Order {
+				o := newOrder()
+				o.PaidAt = &now
+				return o
+			}(),
+			payment: func() *paymentdomain.Payment {
+				p := newPayment()
+				p.SupersededAt = &now
+				return p
+			}(),
+			covered:  decimal.NewFromInt(80),
+			required: required,
+			want:     "duplicate",
+		},
+		{
+			name: "recharge order",
+			order: func() *orderdomain.Order {
+				o := newOrder()
+				o.BizType = constants.FulfillmentTypeGPTRecharge
+				return o
+			}(),
+			payment:  newPayment(),
+			covered:  covered,
+			required: required,
+			want:     "recharge_order",
+		},
+		{
+			name:  "superseded before payer ip mismatch",
+			order: newOrder(),
+			payment: func() *paymentdomain.Payment {
+				p := newPayment()
+				p.SupersededAt = &now
+				return p
+			}(),
+			payerIPMismatch: true,
+			covered:         covered,
+			required:        required,
+			want:            "superseded",
+		},
+		{
+			name: "payer ip mismatch before cancel source",
+			order: func() *orderdomain.Order {
+				o := newOrder()
+				o.CancelSource = constants.OrderCancelSourceBuyer
+				return o
+			}(),
+			payment:         newPayment(),
+			payerIPMismatch: true,
+			covered:         covered,
+			required:        required,
+			want:            "payer_ip_mismatch",
+		},
+		{
+			name: "cancel source not allowed before wallet",
+			order: func() *orderdomain.Order {
+				o := newOrder()
+				o.CancelSource = constants.OrderCancelSourceAdmin
+				o.WalletPaidAmount = money.FromDecimal(decimal.NewFromInt(10))
+				return o
+			}(),
+			payment:  newPayment(),
+			covered:  covered,
+			required: required,
+			want:     "cancel_source_not_allowed",
+		},
+		{
+			name: "wallet not released before underpaid",
+			order: func() *orderdomain.Order {
+				o := newOrder()
+				o.WalletPaidAmount = money.FromDecimal(decimal.NewFromInt(10))
+				return o
+			}(),
+			payment:  newPayment(),
+			covered:  decimal.NewFromInt(80),
+			required: required,
+			want:     "wallet_not_released",
+		},
+		{
+			name:     "underpaid",
+			order:    newOrder(),
+			payment:  newPayment(),
+			covered:  decimal.NewFromInt(80),
+			required: required,
+			want:     "underpaid",
+		},
+		{
+			name:     "eligible recovery",
+			order:    newOrder(),
+			payment:  newPayment(),
+			covered:  covered,
+			required: required,
+			want:     "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := latePaymentRecoverSkipReason(
+				tt.order,
+				tt.payment,
+				tt.payerIPMismatch,
+				tt.covered,
+				tt.required,
+			)
+			if got != tt.want {
+				t.Fatalf("latePaymentRecoverSkipReason() = %q, want %q", got, tt.want)
+			}
+		})
+	}
 }
