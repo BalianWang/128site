@@ -168,7 +168,6 @@ const sessionErrorText = (wrapper: any) => {
 /** 付款按钮右侧那行禁用原因（没有则空串）。 */
 const actionHint = (wrapper: any) => {
   const known = [
-    zhCN.gptRecharge.payHints.needSession,
     zhCN.gptRecharge.payHints.probing,
     zhCN.gptRecharge.payHints.notVerified,
   ]
@@ -1445,7 +1444,7 @@ describe('充值页：一条直线（库存闸 → 建单 → 直跳收银台）
     await option.trigger('click')
     await flushPromises()
 
-    // 选中后不再给「支付宝付款」入口，改成与首页同一套三态里的第三态
+    // 选中后不再给「付款」入口，改成与首页同一套三态里的第三态
     expect(buyButton(wrapper)).toBeUndefined()
     const restock = restockButton(wrapper)
     expect(restock).toBeTruthy()
@@ -1476,7 +1475,7 @@ describe('充值页：一条直线（库存闸 → 建单 → 直跳收银台）
     wrapper.unmount()
   })
 
-  it('库存未知（available 缺失）：按钮仍是可点的「支付宝付款」，由点击时的实时闸兜住', async () => {
+  it('库存未知（available 缺失）：按钮仍是可点的「付款」，由点击时的实时闸兜住', async () => {
     // 旧后端 / 目录未给 available：不许当成售罄去拦，退回"可点"，闸在看得到实时库存的那一侧
     plansResponse = {
       data: {
@@ -1642,10 +1641,11 @@ describe('充值页：付款闸与 session 状态', () => {
 
   const isDisabled = (wrapper: any) => buyButton(wrapper)?.attributes('disabled') !== undefined
 
-  it('空会话：按钮禁用，原因是「粘贴后自动核验」，一个请求都不发', async () => {
+  it('空会话：按钮禁用，右侧不再提示文案，一个请求都不发', async () => {
     const { wrapper } = await mountPage('/recharge?plan=plus')
     expect(isDisabled(wrapper)).toBe(true)
-    expect(actionHint(wrapper)).toBe(zhCN.gptRecharge.payHints.needSession)
+    expect(actionHint(wrapper)).toBe('')
+    expect(wrapper.text()).not.toContain('粘贴会话后自动核验')
     expect(sessionErrorText(wrapper)).toBe('')
     expect(sessionField(wrapper).attributes('data-session-state')).toBe('neutral')
     expect(hoisted.submitSession).not.toHaveBeenCalled()
@@ -1760,7 +1760,7 @@ describe('充值页：付款闸与 session 状态', () => {
     await flushPromises()
     expect(sessionErrorText(wrapper)).toBe('')
     expect(sessionField(wrapper).attributes('data-session-state')).toBe('neutral')
-    expect(actionHint(wrapper)).toBe(zhCN.gptRecharge.payHints.needSession)
+    expect(actionHint(wrapper)).toBe('')
     wrapper.unmount()
   })
 
@@ -1830,7 +1830,7 @@ describe('充值页：付款闸与 session 状态', () => {
  * 收银台开在哪个标签页。
  *
  * 守三件事：
- * 1) 桌面点「支付宝付款」不能把充值页整个顶掉 —— 收银台进新标签页，原页留一张「本单已创建」的轻面板；
+ * 1) 桌面点「付款」不能把充值页整个顶掉 —— 收银台进新标签页，原页留一张「本单已创建」的轻面板；
  * 2) window.open 必须在 click 的同步阶段发出（一旦先 await 建单 / 库存闸，就会被弹窗拦截），
  *    而且句柄要等 pay_url 到手后再 replace 过去；
  * 3) 新窗口被拦截时不静默失败：面板切「继续付款」形态，订单已落地、绝不重复建单；
@@ -2076,7 +2076,7 @@ describe('充值页：收银台新标签页与原地面板', () => {
     vi.useFakeTimers()
     setPointerEnv(1440)
     const { wrapper } = await mountPage('/recharge?plan=plus')
-    // 会话还没核验：按钮禁用，提示位留给「粘贴会话后自动核验」
+    // 会话还没核验：按钮禁用，不显示新标签页提示
     expect(wrapper.find('#recharge-pay-newtab-hint').exists()).toBe(false)
     await fillReady(wrapper)
     const buy = buyButton(wrapper)!

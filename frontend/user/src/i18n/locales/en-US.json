@@ -1864,7 +1864,7 @@
     "contactPlaceholder": "Used for order recovery and after-sales contact",
     "contactRequired": "Please enter a phone number or email",
     "selectPlan": "Please choose a plan first",
-    "buyButton": "Pay with Alipay",
+    "buyButton": "Pay",
     "buying": "Creating order…",
     "sessionLabel": "Session credentials",
     "sessionStep1": "Make sure you are signed in to ChatGPT in your browser",
@@ -1881,7 +1881,6 @@
       "unreadable": "Account verification could not read this account. Please try again later."
     },
     "payHints": {
-      "needSession": "The account is verified automatically after you paste a session; payment unlocks only when verification passes",
       "probing": "Verifying the account…",
       "notVerified": "Account verification did not pass, payment is unavailable"
     },

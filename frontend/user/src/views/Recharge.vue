@@ -473,12 +473,12 @@ const sessionFieldState = computed<'neutral' | 'invalid' | 'valid'>(() => {
 })
 
 /**
- * 按钮禁用原因：只补会话侧的三种（没贴 / 核验中 / 核验没过）。
- * 非 Free、账号读不到这类账户级原因由上方账号卡的结论带承担，不在这里重复第二句。
+ * 按钮禁用原因：只补会话侧的两种（核验中 / 核验没过）。
+ * 没贴会话时按钮禁用但不再额外提示文案；非 Free、账号读不到这类账户级原因由上方账号卡的结论带承担。
  */
 const payHint = computed(() => {
   switch (sessionVerdict.value) {
-    case 'empty': return t('gptRecharge.payHints.needSession')
+    case 'empty': return ''
     case 'pending': return t('gptRecharge.payHints.probing')
     case 'invalid':
     case 'incomplete':

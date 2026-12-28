@@ -1864,7 +1864,7 @@
     "contactPlaceholder": "用于订单找回与售后联系",
     "contactRequired": "请填写手机号或邮箱",
     "selectPlan": "请先选择套餐",
-    "buyButton": "支付宝付款",
+    "buyButton": "付款",
     "buying": "正在创建订单…",
     "sessionLabel": "会话凭据",
     "sessionStep1": "务必保证 ChatGPT 网页端处于正常登录状态",
@@ -1881,7 +1881,6 @@
       "unreadable": "核验服务暂时读不到该账号信息，请稍后重试"
     },
     "payHints": {
-      "needSession": "粘贴会话后自动核验，核验通过才能付款",
       "probing": "正在核验账号…",
       "notVerified": "账号核验未通过，暂不可付款"
     },

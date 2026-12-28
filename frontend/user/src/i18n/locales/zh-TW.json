@@ -1864,7 +1864,7 @@
     "contactPlaceholder": "用於訂單找回與售後聯繫",
     "contactRequired": "請填寫手機號或郵箱",
     "selectPlan": "請先選擇套餐",
-    "buyButton": "支付寶付款",
+    "buyButton": "付款",
     "buying": "正在創建訂單…",
     "sessionLabel": "會話憑據",
     "sessionStep1": "務必確認 ChatGPT 網頁端處於正常登入狀態",
@@ -1881,7 +1881,6 @@
       "unreadable": "核驗服務暫時讀不到該帳號資訊，請稍後重試"
     },
     "payHints": {
-      "needSession": "貼上會話後自動核驗，核驗通過才能付款",
       "probing": "正在核驗帳號…",
       "notVerified": "帳號核驗未通過，暫不可付款"
     },
