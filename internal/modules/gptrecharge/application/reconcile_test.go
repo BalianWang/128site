@@ -1382,7 +1382,11 @@ func (f *fakeBreakerStore) GetByKey(_ string) (jsonmap.JSON, error) {
 }
 
 func (f *fakeBreakerStore) Mutate(_ string, fn func(current jsonmap.JSON, found bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	// 调用计数也在锁内：并发用例下这段替身本身必须无数据竞争，
+	// 否则 `go test -race` 会把「替身没锁」误报成生产熔断有竞态。
+	f.mu.Lock()
 	f.mutateCalls++
+	f.mu.Unlock()
 	if f.mutateGate != nil && !f.gateConsumed {
 		f.gateConsumed = true
 		if f.mutateEntered != nil {
@@ -1882,12 +1886,14 @@ type readBarrierBreakerStore struct {
 	fakeBreakerStore
 	readEntered chan struct{}
 	resumeRead  chan struct{}
+	// once 保证只关一次 readEntered；不再把字段置 nil，避免与主 goroutine 读该字段
+	// 形成数据竞争（`go test -race` 会把它报成熔断有竞态，实际是替身问题）。
+	once sync.Once
 }
 
 func (f *readBarrierBreakerStore) GetByKey(key string) (jsonmap.JSON, error) {
 	if f.readEntered != nil {
-		close(f.readEntered)
-		f.readEntered = nil
+		f.once.Do(func() { close(f.readEntered) })
 		<-f.resumeRead
 	}
 	return f.fakeBreakerStore.GetByKey(key)
