@@ -556,18 +556,9 @@ describe('充值页：会话凭据区块', () => {
     // 开头必须是完整示例的前缀（同一份常量切出来的，不会各写一份漂移）
     expect(SESSION_SAMPLE_JSON.startsWith(SESSION_SAMPLE_PREVIEW.slice(0, -1))).toBe(true)
 
-    // 完整示例：默认收起，点「查看示例」展开成只读的一段 JSON
-    const toggle = wrapper.findAll('button').find((b: any) => b.text() === zhCN.gptRecharge.sessionSampleShow)!
-    expect(toggle).toBeTruthy()
-    expect(toggle.attributes('aria-expanded')).toBe('false')
+    // 输入框下方不再提供「查看示例」展开区
     expect(wrapper.find('#recharge-session-sample').exists()).toBe(false)
-    await toggle.trigger('click')
-    await flushPromises()
-    const pre = wrapper.get('#recharge-session-sample')
-    expect(pre.text()).toBe(SESSION_SAMPLE_JSON)
-    expect(pre.attributes('tabindex')).toBe('0')
-    // 只读展示：不是输入框，改不了也不会被当成已填内容
-    expect(pre.element.tagName).toBe('PRE')
+    expect(wrapper.text()).not.toContain('查看示例')
     expect((textarea.element as HTMLTextAreaElement).value).toBe('')
 
     // 示例是完整形态的会话 JSON：字段结构与真实会话页一致，但每一个值都是假化过的
@@ -609,9 +600,6 @@ describe('充值页：会话凭据区块', () => {
     expect(enUS.gptRecharge.sessionPlaceholder).toBe(
       'Paste the entire session page content — it must be complete. Example: ',
     )
-    // 展开/收起的按钮文案三语齐备
-    expect(zhTW.gptRecharge.sessionSampleShow).toBe('查看範例')
-    expect(enUS.gptRecharge.sessionSampleHide).toBe('Hide example')
     // 结构性守卫（不写任何真实值，免得守卫生效的同时又把真实凭据写进仓库）：
     // 全串只允许出现 example.com 系邮箱、user-example 这类明显假 id、全零 UUID、fake-* 与 `…` 截断。
     expect(placeholder).not.toMatch(/@gmail\.com/)

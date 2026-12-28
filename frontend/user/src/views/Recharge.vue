@@ -104,26 +104,6 @@
             {{ sessionErrorText }}
           </p>
 
-          <!-- 完整示例：默认收起（placeholder 里已经给了开头），展开后是一整段只读的假会话 JSON。 -->
-          <div class="mt-2">
-            <Button
-              type="button"
-              variant="link"
-              class="h-auto p-0 text-[13px] font-normal text-muted-foreground hover:text-foreground"
-              :aria-expanded="sampleExpanded"
-              aria-controls="recharge-session-sample"
-              @click="sampleExpanded = !sampleExpanded"
-            >
-              {{ sampleExpanded ? t('gptRecharge.sessionSampleHide') : t('gptRecharge.sessionSampleShow') }}
-            </Button>
-            <pre
-              v-if="sampleExpanded"
-              id="recharge-session-sample"
-              tabindex="0"
-              class="mt-2 max-h-56 overflow-auto rounded-md bg-muted/40 p-3 text-[12px] leading-relaxed whitespace-pre-wrap break-all text-muted-foreground"
-            >{{ SESSION_SAMPLE_JSON }}</pre>
-          </div>
-
           <!-- 探测中轻量状态：不做骨架屏，也不禁用整个页面；卡片出来后这块自然消失。 -->
           <div
             v-if="probing && !accountInfo"
@@ -300,7 +280,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { PLAN_SKU_CODES, parsePlanQuery, planAvailability, resolvePlanSelection } from '../constants/plans'
-import { SESSION_SAMPLE_JSON, SESSION_SAMPLE_PREVIEW } from '../constants/sessionSample'
+import { SESSION_SAMPLE_PREVIEW } from '../constants/sessionSample'
 import { inspectSessionCredential } from '../utils/sessionCredential'
 import { usePageSeo } from '../composables/usePageSeo'
 import { gptRechargeAPI, parsePlanCatalog, type RechargePlanItem, type RechargeAccountSnapshot } from '../api'
@@ -415,12 +395,11 @@ const PROBE_DEBOUNCE_MS = 400
 
 /**
  * placeholder = 引导语 + 示例开头（末尾 `…`）。整段 JSON 在 375 宽下会占十几行、
- * 被输入框裁成半截 token，所以完整示例放在框下「查看示例」里展开（同一个常量）。
+ * 被输入框裁成半截 token，所以 placeholder 只放示例开头（与完整示例常量同源）。
  */
 const sessionPlaceholder = computed(() => t('gptRecharge.sessionPlaceholder') + SESSION_SAMPLE_PREVIEW)
 
 /** 是否展开只读示例（默认收起，但 placeholder 里已经能看见示例开头）。 */
-const sampleExpanded = ref(false)
 
 /** 服务端探测失败的分类：rejected=这段会话被服务端拒（4xx），failed=核验服务/网络暂时不可用。 */
 const probeFailure = ref<'rejected' | 'failed' | null>(null)

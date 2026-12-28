@@ -1872,8 +1872,6 @@
     "sessionStep3": "全選會話頁整頁內容並複製（Windows快捷鍵：Ctrl+A、Ctrl+C；Mac快捷鍵：⌘+A、⌘+C）",
     "sessionStep4": "貼上至下方輸入框（Windows快捷鍵：Ctrl+V；Mac快捷鍵：⌘+V）",
     "sessionPlaceholder": "貼上會話頁全部內容，務必完整。範例：",
-    "sessionSampleShow": "查看範例",
-    "sessionSampleHide": "收合範例",
     "sessionErrors": {
       "malformed": "這段內容不是完整的會話 JSON，請回到會話頁全選整頁後再複製貼上",
       "incomplete": "會話內容不完整（缺少 accessToken、sessionToken、信箱等欄位之一），請整頁複製後再貼上",
@@ -1902,7 +1900,7 @@
     "sessionRequired": "請貼上會話頁全部內容（JSON）",
     "sessionExpired": "會話已過期，請重新複製",
     "consentCheck": "我已閱讀並同意下面說明",
-    "consentPoint1": "憑據僅用於本次充值，不保存不洩露，安全可靠",
+    "consentPoint1": "會話內容僅用於本次充值，不保存不洩露。會話易過期，請於貼上後的3分鐘內完成付款",
     "consentPoint2": "質保30天。如果中途出現掉訂閱（帳號正常但訂閱失效）情況，按照使用天數進行質保（自身濫用帳號導致的封號不在質保範圍內）",
     "consentRequired": "請先閱讀並勾選下面說明",
     "saleClosed": "當前暫停售賣，暫不可下單",

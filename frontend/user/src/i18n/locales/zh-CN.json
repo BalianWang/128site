@@ -1872,8 +1872,6 @@
     "sessionStep3": "全选会话页整页内容并复制（Windows快捷键：Ctrl+A、Ctrl+C；Mac快捷键：⌘+A、⌘+C）",
     "sessionStep4": "粘贴至下方输入框（Windows快捷键：Ctrl+V；Mac快捷键：⌘+V）",
     "sessionPlaceholder": "粘贴会话页全部内容，务必完整。示例：",
-    "sessionSampleShow": "查看示例",
-    "sessionSampleHide": "收起示例",
     "sessionErrors": {
       "malformed": "这段内容不是完整的会话 JSON，请回到会话页全选整页后再复制粘贴",
       "incomplete": "会话内容不完整（缺少 accessToken、sessionToken、邮箱等字段之一），请整页复制后再粘贴",
@@ -1902,7 +1900,7 @@
     "sessionRequired": "请粘贴会话页全部内容（JSON）",
     "sessionExpired": "会话已过期，请重新复制",
     "consentCheck": "我已阅读并同意下面说明",
-    "consentPoint1": "凭据仅用于本次充值，不保存不泄露，安全可靠",
+    "consentPoint1": "会话内容仅用于本次充值，不保存不泄露。会话易过期，请于粘贴后的3分钟内完成付款",
     "consentPoint2": "质保30天。如果中途出现掉订阅（账号正常但订阅失效）情况，按照使用天数进行质保（自身滥用账号导致的封号不在质保范围内）",
     "consentRequired": "请先阅读并勾选下面说明",
     "saleClosed": "当前暂停售卖，暂不可下单",

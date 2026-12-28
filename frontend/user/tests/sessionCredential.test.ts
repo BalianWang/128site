@@ -32,6 +32,7 @@ const REMOVED_CONTACT_KEYS = ['qqCopy']
 const REMOVED_KEYS = [
   'pasteButton', 'pasteSuccess', 'pasteEmpty', 'pasteDenied', 'pasteInvalid',
   'consentPoint3', 'consentPoint4', 'sessionHint',
+  'sessionSampleShow', 'sessionSampleHide',
 ]
 
 const b64url = (obj: unknown) =>

@@ -15,6 +15,6 @@ export const SESSION_SAMPLE_JSON =
 /**
  * placeholder 里能直接看见的那一截：整段 JSON 在 375 宽下要十几行，塞进 placeholder 会被裁成
  * 半截 token（读起来像乱码）。所以 placeholder 只放「示例开头」，末尾用 `…` 收口，
- * 完整形态由输入框下面那个「查看示例」展开显示（同一个常量，不另写一份）。
+ * 不再提供「查看示例」展开区（同一份常量，不另写一份）。
  */
 export const SESSION_SAMPLE_PREVIEW = `${SESSION_SAMPLE_JSON.slice(0, 96)}…`

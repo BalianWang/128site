@@ -1872,8 +1872,6 @@
     "sessionStep3": "Select and copy the whole session page (Windows: Ctrl+A, Ctrl+C; Mac: ⌘+A, ⌘+C)",
     "sessionStep4": "Paste it into the box below (Windows: Ctrl+V; Mac: ⌘+V)",
     "sessionPlaceholder": "Paste the entire session page content — it must be complete. Example: ",
-    "sessionSampleShow": "View example",
-    "sessionSampleHide": "Hide example",
     "sessionErrors": {
       "malformed": "This is not a complete session JSON. Go back to the session page, select the whole page and copy it again.",
       "incomplete": "The session is incomplete (one of accessToken, sessionToken or the email is missing). Copy the whole page again.",
@@ -1902,7 +1900,7 @@
     "sessionRequired": "Please paste the entire session page content (JSON)",
     "sessionExpired": "Session expired, please copy again",
     "consentCheck": "I have read and agree to the notes below",
-    "consentPoint1": "Credentials are used only for this recharge — not stored, not disclosed, safe and reliable",
+    "consentPoint1": "Session content is used only for this recharge — not stored, not disclosed. Sessions expire easily; please complete payment within 3 minutes of pasting",
     "consentPoint2": "30-day guarantee. If the subscription drops mid-term (the account is fine but the subscription stops working), the guarantee is pro-rated by unused days; accounts banned for abuse are not covered",
     "consentRequired": "Please read and check the notes below first",
     "saleClosed": "Sales are paused right now; ordering is unavailable",
