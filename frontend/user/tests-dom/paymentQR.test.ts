@@ -136,6 +136,8 @@ const setChannels = (channels: any[]) => {
   hoisted.appConfig.payment_channels = channels
 }
 
+const mountedWrappers: VueWrapper<any>[] = []
+
 const findButtonByText = (wrapper: VueWrapper<any>, text: string) =>
   wrapper.findAll('button').find((button) => button.text().includes(text))
 
@@ -175,6 +177,7 @@ async function mountPayment(options: { guest?: boolean } = {}) {
   await vi.advanceTimersByTimeAsync(300)
   await flushPromises()
 
+  mountedWrappers.push(wrapper)
   return { wrapper, router }
 }
 
@@ -216,7 +219,10 @@ beforeEach(() => {
   })
 })
 
-afterEach(() => {
+afterEach(async () => {
+  for (const wrapper of mountedWrappers.splice(0)) {
+    await wrapper.unmount()
+  }
   clearGuestOrderAuth()
   sessionStorage.clear()
   document.body.innerHTML = ''
@@ -314,15 +320,26 @@ describe('支付二维码窗口与订单过期', () => {
     expect(wrapper.text()).toContain('02:00')
   })
 
-  it('二维码渠道被关闭后，刷新自动回落到可用跳转渠道', async () => {
+  it.each([
+    ['login', false],
+    ['guest', true],
+  ] as const)('$name 场景：二维码渠道被关闭后，刷新自动回落到可用跳转渠道', async (_name, guest) => {
+    if (guest) {
+      sessionStorage.setItem(
+        'guest_order_auth',
+        JSON.stringify({ email: 'buyer@example.com', order_password: 'secret' }),
+      )
+    }
+
     setChannels([redirectChannel()])
-    const { wrapper } = await mountPayment()
+    const { wrapper } = await mountPayment({ guest })
 
     expect(wrapper.text()).toContain('二维码仅展示 3 分钟')
     await vi.advanceTimersByTimeAsync(3 * 60_000)
     await flushPromises()
 
-    hoisted.loginCreate.mockResolvedValueOnce({
+    const createMock = guest ? hoisted.guestCreate : hoisted.loginCreate
+    createMock.mockResolvedValueOnce({
       data: {
         data: makePayment({
           channel_id: 22,
@@ -338,12 +355,18 @@ describe('支付二维码窗口与订单过期', () => {
     await vi.advanceTimersByTimeAsync(0)
     await flushPromises()
 
-    expect(hoisted.loginCreate).toHaveBeenCalledWith(
-      expect.objectContaining({
-        channel_id: 22,
-        force_new: true,
-      }),
-    )
+    expect(createMock).toHaveBeenCalledTimes(1)
+    expect(createMock.mock.calls[0][0]).toMatchObject({
+      order_no: ORDER_NO,
+      channel_id: 22,
+      force_new: true,
+      ...(guest
+        ? {
+            email: 'buyer@example.com',
+            order_password: 'secret',
+          }
+        : {}),
+    })
     expect(wrapper.text()).not.toContain('请选择支付方式')
     expect(findButtonByText(wrapper, '打开支付链接')?.exists()).toBe(true)
   })
@@ -375,6 +398,74 @@ describe('支付二维码窗口与订单过期', () => {
 
     expect(wrapper.text()).toContain('请选择支付方式')
     expect(hoisted.loginCreate).not.toHaveBeenCalled()
+  })
+
+  it('订单到期时间缺失但支付创建时间有效时，二维码倒计时到期且轮询继续', async () => {
+    hoisted.userDetail.mockImplementation(async () => ({
+      data: { data: makeOrder({ expires_at: null }) },
+    }))
+    hoisted.loginLatest.mockResolvedValue({
+      data: { data: makePayment({ expires_at: null }) },
+    })
+
+    const { wrapper } = await mountPayment()
+
+    expect(wrapper.vm.showCountdown).toBe(false)
+    expect(wrapper.text()).toContain('03:00')
+
+    await vi.advanceTimersByTimeAsync(3 * 60_000)
+    await flushPromises()
+
+    expect(wrapper.find('img[alt="QR Code"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('二维码已过期')
+    expect(wrapper.text()).not.toContain('订单已过期，请勿继续扫码支付')
+
+    const detailCallsAtQrExpiry = hoisted.userDetail.mock.calls.length
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flushPromises()
+
+    expect(hoisted.userDetail.mock.calls.length).toBeGreaterThan(detailCallsAtQrExpiry)
+    expect(wrapper.text()).not.toContain('订单已过期，请勿继续扫码支付')
+  })
+
+  it('二维码过期后订单在非轮询网格时间到期时立即响应并停止详情轮询', async () => {
+    const orderExpiresAt = T0 + 4 * 60_000 + 58_000
+    hoisted.userDetail.mockResolvedValue({
+      data: { data: makeOrder({ expires_at: new Date(orderExpiresAt).toISOString() }) },
+    })
+
+    const { wrapper } = await mountPayment()
+    expect(wrapper.find('img[alt="QR Code"]').exists()).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(4 * 60_000 + 57_000)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('订单已过期，请勿继续扫码支付')
+
+    const detailCallsBeforeExpiry = hoisted.userDetail.mock.calls.length
+
+    await vi.advanceTimersByTimeAsync(2_000)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('订单已过期，请勿继续扫码支付')
+    expect(wrapper.find('img[alt="QR Code"]').exists()).toBe(false)
+    expect(hoisted.userDetail.mock.calls.length).toBe(detailCallsBeforeExpiry)
+
+    await vi.advanceTimersByTimeAsync(6_000)
+    await flushPromises()
+    expect(hoisted.userDetail.mock.calls.length).toBe(detailCallsBeforeExpiry)
+  })
+
+  it('卸载支付页时清理轮询和倒计时定时器', async () => {
+    const { wrapper } = await mountPayment()
+    expect(vi.getTimerCount()).toBeGreaterThan(0)
+
+    const trackedIndex = mountedWrappers.indexOf(wrapper)
+    if (trackedIndex >= 0) {
+      mountedWrappers.splice(trackedIndex, 1)
+    }
+    await wrapper.unmount()
+
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('订单到期后停止轮询并展示重新下单入口', async () => {

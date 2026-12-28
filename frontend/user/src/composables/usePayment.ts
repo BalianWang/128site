@@ -368,7 +368,7 @@ export function usePayment() {
     if (!order.value?.expires_at) return false
     const ts = new Date(order.value.expires_at).getTime()
     if (Number.isNaN(ts)) return false
-    return ts <= appStore.getServerTime()
+    return ts <= now.value
   })
   const orderCanceled = computed(() => order.value?.status === 'canceled')
 
@@ -733,8 +733,12 @@ export function usePayment() {
 
   const debouncedLoadOrder = debounceAsync(loadOrder, 250)
 
+  const hasCountdownDeadline = computed(() => Boolean(
+    expiresAtMs.value || qrDisplayDeadlineMs.value,
+  ))
+
   const startCountdown = () => {
-    if (!expiresAtMs.value || countdownTimer.value) return
+    if (!hasCountdownDeadline.value || countdownTimer.value) return
     if (order.value?.status !== 'pending_payment') return
     now.value = appStore.getServerTime()
     countdownTimer.value = window.setInterval(() => {
@@ -1490,12 +1494,15 @@ export function usePayment() {
     { deep: true }
   )
 
-  watch(expiresAtMs, (value) => {
-    stopCountdown()
-    if (!value) return
-    if (order.value?.status !== 'pending_payment') return
+  const syncCountdown = () => {
+    if (order.value?.status !== 'pending_payment' || !hasCountdownDeadline.value) {
+      stopCountdown()
+      return
+    }
     startCountdown()
-  })
+  }
+
+  watch([expiresAtMs, qrDisplayDeadlineMs], syncCountdown)
 
   watch(remainingMs, (value) => {
     if (value === null) return
