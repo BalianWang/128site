@@ -601,7 +601,7 @@ func Load(path string) (*Config, error) {
 	viper.SetDefault("email.from_name", "")
 	viper.SetDefault("email.use_tls", true)
 	viper.SetDefault("email.use_ssl", false)
-	viper.SetDefault("email.verify_code.expire_minutes", 10)
+	viper.SetDefault("email.verify_code.expire_minutes", DefaultVerifyCodeExpireMinutes)
 	viper.SetDefault("email.verify_code.send_interval_seconds", 60)
 	viper.SetDefault("email.verify_code.max_attempts", 5)
 	viper.SetDefault("email.verify_code.length", 6)

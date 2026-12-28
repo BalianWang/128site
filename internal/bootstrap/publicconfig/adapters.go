@@ -73,7 +73,7 @@ func (a publicConfigSettingsAdapter) GetAffiliateSettingMap() (map[string]interf
 }
 
 // GetVerifyCodeTTLMinutes 验证码有效期（分钟）。
-// 与发信/落库共用 userauthapp.ResolveVerifyCodeExpireMinutes（≤0 → 10），
+// 与发信/落库共用 userauthapp.ResolveVerifyCodeExpireMinutes（≤0 → config.DefaultVerifyCodeExpireMinutes），
 // 页面提示因此不可能和后端实际到期时间对不上。
 func (a publicConfigSettingsAdapter) GetVerifyCodeTTLMinutes() int {
 	var emailCfg config.EmailConfig
