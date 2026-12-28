@@ -6,6 +6,10 @@ import {
   filterChannelsForDevice,
   reportPaymentChannelFallback,
 } from '../src/utils/paymentChannelSelection.ts'
+import {
+  findFirstSelectableChannelId,
+  resolveCheckoutChannel,
+} from '../src/utils/checkoutChannel.ts'
 
 interface TestChannel {
   id: number
@@ -154,4 +158,76 @@ test('reportPaymentChannelFallback logs the structured warning', () => {
     '[payment_channel_fallback]',
     { device: 'desktop', context: 'checkout' },
   ])
+})
+
+test('desktop falls back to redirect when the qr channel is closed (not delivered)', () => {
+  // 后端关闭/下架 qr 渠道后，过滤结果只剩 redirect 族，fallbackUsed=true。
+  const channels = [
+    channel(2, 'redirect'),
+    channel(3, 'balance'),
+  ]
+
+  const result = filterChannelsForDevice(channels, 'desktop')
+
+  assert.equal(result.fallbackUsed, true)
+  assert.deepEqual(result.channels.map(c => c.id), [2, 3])
+})
+
+test('neutral balance and missing interaction_mode survive every device fallback', () => {
+  const channels = [
+    channel(1, 'qr'),
+    channel(2, 'balance'),
+    channel(3),
+  ]
+
+  const desktop = filterChannelsForDevice(channels, 'desktop')
+  assert.equal(desktop.fallbackUsed, false)
+  assert.deepEqual(desktop.channels.map(c => c.id), [1, 2, 3])
+
+  const mobile = filterChannelsForDevice(channels, 'mobile')
+  // 移动主族（redirect）为空，qr 作为次族被整体回退；中性渠道仍保留。
+  assert.equal(mobile.fallbackUsed, true)
+  assert.deepEqual(mobile.channels.map(c => c.id), [1, 2, 3])
+})
+
+test('device-filtered list plus amount-disabled first channel resolves to the second via fallbackId', () => {
+  const source = [
+    { id: 1, interaction_mode: 'qr' },
+    { id: 2, interaction_mode: 'qr' },
+  ]
+  const filtered = filterChannelsForDevice(source, 'desktop').channels
+  const disabled = (c: { id: number }) => c.id === 1
+
+  const firstSelectable = findFirstSelectableChannelId(filtered, disabled)
+  assert.equal(firstSelectable, 2)
+
+  const resolved = resolveCheckoutChannel({
+    channels: filtered,
+    current: null,
+    manual: false,
+    defaultId: 1,
+    fallbackId: firstSelectable,
+    online: true,
+    disabled,
+  })
+  assert.equal(resolved, 2)
+})
+
+test('a manually chosen qr channel removed by device filtering is never replaced', () => {
+  const filtered = filterChannelsForDevice(
+    [channel(1, 'qr'), channel(2, 'redirect')],
+    'mobile',
+  ).channels
+
+  const resolved = resolveCheckoutChannel({
+    channels: filtered,
+    current: 1,
+    manual: true,
+    defaultId: 2,
+    fallbackId: 2,
+    online: true,
+    disabled: () => false,
+  })
+
+  assert.equal(resolved, null)
 })

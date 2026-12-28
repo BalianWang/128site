@@ -6,7 +6,12 @@ import { useBuyNowStore } from '../stores/buyNow'
 import { useAppStore } from '../stores/app'
 import { useUserAuthStore } from '../stores/userAuth'
 import { guestOrderAPI, userOrderAPI, walletAPI, type CaptchaPayload } from '../api'
-import { resolveCheckoutChannel } from '../utils/checkoutChannel'
+import { findFirstSelectableChannelId, resolveCheckoutChannel } from '../utils/checkoutChannel'
+import {
+  filterChannelsForDevice,
+  reportPaymentChannelFallback,
+} from '../utils/paymentChannelSelection'
+import { resolvePaymentDeviceKind } from '../utils/paymentDevice'
 import { debounceAsync } from '../utils/debounce'
 import { type PageAlert } from '../utils/alerts'
 import { amountToCents, basisPointsToPercent, centsToAmount, parseInteger, rateToBasisPoints } from '../utils/money'
@@ -86,8 +91,10 @@ export function useCheckout() {
   const walletLoading = ref(false)
   const walletBalance = ref('0')
 
-  // Payment channels
-  const paymentChannels = computed(() => {
+  // Payment channels. 顺序：provider 白名单 → 商品渠道交集 → 金额隐藏，
+  // 最后再按当前设备过滤；设备过滤结果是 { channels, fallbackUsed }，
+  // 对外的 paymentChannels 必须是数组。
+  const rawPaymentChannels = computed(() => {
     const list = userAuthStore.isAuthenticated
       ? orderPaymentChannels.value
       : appStore.config?.payment_channels
@@ -123,6 +130,17 @@ export function useCheckout() {
     }
     return filtered.filter((ch: any) => !isChannelHiddenForAmount(ch))
   })
+
+  const deviceKind = computed(() => resolvePaymentDeviceKind())
+  const deviceFilterResult = computed(() =>
+    filterChannelsForDevice(rawPaymentChannels.value, deviceKind.value),
+  )
+  const paymentChannels = computed(() => deviceFilterResult.value.channels)
+  // 金额超范围但未配置“超出隐藏”的渠道仍在列表中（置灰），不能直接取第 0 个，
+  // 必须跳过被禁用的渠道取第一个可选项。
+  const firstSelectableChannelId = computed(() =>
+    findFirstSelectableChannelId(paymentChannels.value, isChannelDisabledForAmount),
+  )
 
   const walletOnlyPayment = computed(() => !!appStore.config?.wallet_only_payment)
   // 分销白标店内后端会清零优惠券/促销/会员/批发等所有折扣（reseller 定价为固定加价），
@@ -209,10 +227,20 @@ export function useCheckout() {
     return ''
   }
 
-  const handleSelectChannel = (channel?: any) => {
+  // 供支付渠道选择器以 @update:model-value="selectChannel($event)" 绑定；
+  // 兼容选择器回传渠道对象或直接回传渠道 ID。金额禁用的渠道不允许手动选中。
+  const selectChannel = (value: any) => {
+    const channelId = typeof value === 'object' && value !== null
+      ? Number(value?.id)
+      : Number(value)
+    if (!Number.isFinite(channelId)) return
+    const channel = paymentChannels.value.find((item: any) => Number(item?.id) === channelId)
     if (!channel || isChannelDisabledForAmount(channel)) return
     manuallySelected.value = true
-    selectedChannelId.value = Number(channel.id) || null
+    selectedChannelId.value = channelId
+  }
+  const handleSelectChannel = (channel?: any) => {
+    selectChannel(channel)
   }
 
   const selectedChannelAmountHint = computed(() => {
@@ -907,10 +935,32 @@ export function useCheckout() {
     }
   )
 
+  // 设备回落打点不能放在 computed 里（每次重算都会触发）：仅在设备类型或过滤后
+  // 渠道 ID 签名变化、且本次确实发生回落时上报一次。
+  let lastReportedDeviceFallbackSignature: string | null = null
+  watch(
+    () => [
+      deviceKind.value,
+      paymentChannels.value.map((channel: any) => Number(channel?.id)).join(','),
+    ] as const,
+    ([kind, channelIds]) => {
+      const signature = `${kind}|${channelIds}`
+      if (
+        deviceFilterResult.value.fallbackUsed &&
+        signature !== lastReportedDeviceFallbackSignature
+      ) {
+        lastReportedDeviceFallbackSignature = signature
+        reportPaymentChannelFallback(kind, 'checkout')
+      }
+    },
+    { immediate: true },
+  )
+
   watch(
     () => [
       paymentChannels.value, expectedOnlinePayCents.value, requiresOnlineChannel.value,
       walletOnlyPayment.value, appStore.config?.default_payment_channel_id,
+      firstSelectableChannelId.value,
     ],
     () => {
       selectedChannelId.value = resolveCheckoutChannel({
@@ -918,6 +968,7 @@ export function useCheckout() {
         current: selectedChannelId.value,
         manual: manuallySelected.value,
         defaultId: appStore.config?.default_payment_channel_id,
+        fallbackId: firstSelectableChannelId.value,
         online: requiresOnlineChannel.value && !walletOnlyPayment.value && expectedOnlinePayCents.value > 0,
         disabled: isChannelDisabledForAmount,
       })
@@ -1194,10 +1245,13 @@ export function useCheckout() {
     // payment channels
     requiresOnlineChannel,
     paymentChannels,
+    firstSelectableChannelId,
     selectedChannelId,
+    manuallySelected,
     isChannelDisabledForAmount,
     channelAmountLimitHint,
     handleSelectChannel,
+    selectChannel,
     formatChannelFeeRate,
     formatChannelFixedFee,
     // submit

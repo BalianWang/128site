@@ -25,6 +25,12 @@ import QRCode from 'qrcode'
 import { type PageAlert } from '../utils/alerts'
 import { loadGuestOrderAuth, saveGuestOrderAuth } from '../utils/guestOrderAuth'
 import { GPT_RECHARGE_BIZ_TYPE } from '../utils/rechargeStage'
+import { findFirstSelectableChannelId, resolveCheckoutChannel } from '../utils/checkoutChannel'
+import {
+  filterChannelsForDevice,
+  reportPaymentChannelFallback,
+} from '../utils/paymentChannelSelection'
+import { resolvePaymentDeviceKind } from '../utils/paymentDevice'
 
 /**
  * 支付页共享逻辑（classic + vault 双模板共用）。
@@ -43,6 +49,8 @@ export function usePayment() {
   const paymentResult = ref<any>(null)
   const error = ref('')
   const selectedChannelId = ref<number | null>(null)
+  // 用户是否手动选择过渠道；手动选择被设备/金额过滤后不静默自动替换。
+  const manuallySelectedChannel = ref(false)
   const copied = ref(false)
   const walletAddressCopied = ref(false)
   const capturing = ref(false)
@@ -152,13 +160,20 @@ export function usePayment() {
   }
 
   const configReady = computed(() => !appStore.loading && (!!appStore.config || (!isGuest.value && orderPaymentChannelsLoaded.value)))
-  const channels = computed(() => {
+  // 保留 provider 白名单、订单 allowed_payment_channel_ids、金额隐藏的过滤顺序，
+  // 最后再按设备过滤；filterChannelsForDevice 返回对象，channels 只暴露数组。
+  const deviceKind = computed(() => resolvePaymentDeviceKind())
+  const orderFilteredChannels = computed(() => {
     if (!isGuest.value && orderPaymentChannelsLoaded.value) {
       return filterChannelsByOrder(orderPaymentChannels.value)
     }
     const fallback = appStore.config?.payment_channels
     return filterChannelsByOrder(Array.isArray(fallback) ? fallback : [])
   })
+  const deviceFilterResult = computed(() =>
+    filterChannelsForDevice(orderFilteredChannels.value, deviceKind.value),
+  )
+  const channels = computed(() => deviceFilterResult.value.channels)
 
   const normalizeID = (value: unknown) => String(value ?? '').trim()
 
@@ -479,6 +494,10 @@ export function usePayment() {
 
     return !meta.hideAmountOutRange
   }
+  // 第一个未被金额禁用的渠道（金额超范围但未隐藏的渠道仍在列表中、只是置灰）。
+  const firstSelectableChannelId = computed(() =>
+    findFirstSelectableChannelId(channels.value, isChannelDisabledForAmount),
+  )
   const channelAmountLimitHint = (channel?: any) => {
     const meta = channelLimitMeta(channel)
     if (meta.hasMin && meta.hasMax && meta.minCents !== null && meta.maxCents !== null) {
@@ -505,6 +524,13 @@ export function usePayment() {
     if (!isChannelDisabledForAmount(channel)) return ''
     return channelAmountLimitHint(channel)
   })
+
+  // 模板 @update:model-value 绑定：一旦用户手动选择，后续设备/金额变化时
+  // 不再静默自动替换；手动选择失效时清空并由提交校验给出 selectChannelError。
+  const selectChannel = (channelId: number | null) => {
+    manuallySelectedChannel.value = true
+    selectedChannelId.value = channelId
+  }
   const canSubmitPayment = computed(() => {
     if (submitting.value) return false
     if (walletOnlyPayment.value && expectedOnlinePayCents.value > 0) return false
@@ -805,6 +831,7 @@ export function usePayment() {
         cachedPayment.value = data
         paymentResult.value = data
         selectedChannelId.value = data.channel_id || null
+        manuallySelectedChannel.value = false
         startPolling()
         void captureCurrentPayment({ silent: true })
         startCountdown()
@@ -959,6 +986,23 @@ export function usePayment() {
       error.value = t('payment.orderNotFound')
       return
     }
+    if (requiresOnlineChannel.value && !manuallySelectedChannel.value) {
+      // 非手动选择且当前渠道无效（设备过滤/金额禁用/订单白名单移除）时，提交前
+      // 再做一次自动回落；手动选择失效时保留 selectChannelError 语义。
+      const currentChannel = findChannelByID(selectedChannelId.value)
+      const currentUsable = Boolean(currentChannel) && !isChannelDisabledForAmount(currentChannel)
+      if (!currentUsable) {
+        selectedChannelId.value = resolveCheckoutChannel({
+          channels: channels.value,
+          current: selectedChannelId.value,
+          manual: false,
+          defaultId: appStore.config?.default_payment_channel_id,
+          fallbackId: firstSelectableChannelId.value,
+          online: requiresOnlineChannel.value && !walletOnlyPayment.value,
+          disabled: isChannelDisabledForAmount,
+        })
+      }
+    }
     if (requiresOnlineChannel.value && !selectedChannelId.value) {
       error.value = t('payment.selectChannelError')
       return
@@ -998,6 +1042,10 @@ export function usePayment() {
           channel_id: selectedChannelId.value,
         })
         paymentResult.value = response.data.data
+        if (paymentResult.value?.channel_id !== undefined && paymentResult.value?.channel_id !== null) {
+          selectedChannelId.value = paymentResult.value.channel_id
+          manuallySelectedChannel.value = false
+        }
         if (paymentResult.value?.pay_url || paymentResult.value?.qr_code) {
           cachedPayment.value = paymentResult.value
         }
@@ -1018,6 +1066,7 @@ export function usePayment() {
           paymentResult.value = null
           cachedPayment.value = null
           selectedChannelId.value = null
+          manuallySelectedChannel.value = false
           useBalance.value = false
           stopPolling()
           stopCountdown()
@@ -1029,6 +1078,10 @@ export function usePayment() {
           return
         }
         paymentResult.value = created
+        if (created.channel_id !== undefined && created.channel_id !== null) {
+          selectedChannelId.value = created.channel_id
+          manuallySelectedChannel.value = false
+        }
         if (paymentResult.value?.pay_url || paymentResult.value?.qr_code) {
           cachedPayment.value = paymentResult.value
         }
@@ -1118,6 +1171,7 @@ export function usePayment() {
     latestLoaded.value = !resetPolicy.resumeLatestPayment
     if (resetPolicy.clearSelectedChannel) {
       selectedChannelId.value = null
+      manuallySelectedChannel.value = false
     }
   }
 
@@ -1127,6 +1181,7 @@ export function usePayment() {
     resetPayment('route_change')
     cachedPayment.value = null
     selectedChannelId.value = null
+    manuallySelectedChannel.value = false
     order.value = null
     orderPaymentChannels.value = []
     orderPaymentChannelsLoaded.value = false
@@ -1137,6 +1192,7 @@ export function usePayment() {
     const restorePolicy = getCachedPaymentRestorePolicy()
     paymentResult.value = cachedPayment.value
     selectedChannelId.value = cachedPayment.value.channel_id || null
+    manuallySelectedChannel.value = false
     openedPayWindow.value = false
     if (restorePolicy.startActivePaymentWatch) {
       startPolling()
@@ -1291,14 +1347,60 @@ export function usePayment() {
     { immediate: true }
   )
 
+  // 设备回落打点只在签名（设备 + 过滤后渠道 ID）变化且确实发生回落时上报，
+  // 不能放进 channels computed（每次重算都会重复打点）。
+  let lastReportedPaymentFallbackSignature: string | null = null
   watch(
-    () => [channels.value, expectedOnlinePayCents.value, requiresOnlineChannel.value],
-    () => {
-      if (!selectedChannelId.value) return
-      const selected = findChannelByID(selectedChannelId.value)
-      if (!selected || isChannelDisabledForAmount(selected)) {
-        selectedChannelId.value = null
+    () => [
+      deviceKind.value,
+      channels.value.map((channel: any) => Number(channel?.id)).join(','),
+    ] as const,
+    ([kind, channelIds]) => {
+      const signature = `${kind}|${channelIds}`
+      if (
+        deviceFilterResult.value.fallbackUsed &&
+        signature !== lastReportedPaymentFallbackSignature
+      ) {
+        lastReportedPaymentFallbackSignature = signature
+        reportPaymentChannelFallback(kind, 'payment')
       }
+    },
+    { immediate: true },
+  )
+
+  watch(
+    () => [
+      channels.value,
+      expectedOnlinePayCents.value,
+      requiresOnlineChannel.value,
+      walletOnlyPayment.value,
+      appStore.config?.default_payment_channel_id,
+      firstSelectableChannelId.value,
+    ],
+    () => {
+      const currentId = selectedChannelId.value
+      if (currentId !== null) {
+        const current = findChannelByID(currentId)
+        // 当前选择仍在过滤后列表且未被金额禁用：保留，不被默认渠道覆盖。
+        if (current && !isChannelDisabledForAmount(current)) return
+      }
+
+      if (manuallySelectedChannel.value) {
+        // 用户手动选过的渠道失效时不静默替换，清空后走 selectChannelError。
+        selectedChannelId.value = null
+        return
+      }
+
+      // 非手动：默认渠道无效时回落到第一个可选渠道。
+      selectedChannelId.value = resolveCheckoutChannel({
+        channels: channels.value,
+        current: currentId,
+        manual: false,
+        defaultId: appStore.config?.default_payment_channel_id,
+        fallbackId: firstSelectableChannelId.value,
+        online: requiresOnlineChannel.value && !walletOnlyPayment.value,
+        disabled: isChannelDisabledForAmount,
+      })
     },
     { deep: true }
   )
@@ -1365,6 +1467,7 @@ export function usePayment() {
     order,
     paymentResult,
     selectedChannelId,
+    manuallySelectedChannel,
     copied,
     walletAddressCopied,
     openedPayWindow,
@@ -1381,6 +1484,7 @@ export function usePayment() {
     showBalanceOption,
     configReady,
     channels,
+    firstSelectableChannelId,
     // channel resolution
     selectedChannel,
     selectedChannelName,
@@ -1440,6 +1544,7 @@ export function usePayment() {
     handleOpenPayLink,
     restoreCachedPayment,
     handleChangePaymentMethod,
+    selectChannel,
     handlePayment,
     handleGuestAuthSubmit,
     handleRefresh,
