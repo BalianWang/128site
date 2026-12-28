@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -16,6 +17,112 @@ import (
 	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/logger"
 )
+
+// ExpireSweepResult 是一轮过期待支付父单扫描的计数与容量信号。
+// Scanned 是 SQL 粗筛返回并进入应用层处理的候选数，不代表其中所有订单都已过期。
+type ExpireSweepResult struct {
+	Scanned   int
+	Canceled  int
+	Skipped   int
+	Failed    int
+	Batches   int
+	Truncated bool
+}
+
+const (
+	expireSweepBatchSize  = 100
+	expireSweepMaxBatches = 10
+)
+
+// SweepExpiredPendingOrders 分批处理 SQL 粗筛出的待支付父单。
+//
+// 容量边界：每轮都从 afterID=0 重新开始，游标只在本轮内存中推进、不跨轮持久化；
+// ListExpiredPendingParentOrders 也不按 expires_at 过滤，未来到期的 pending 父单同样占额度。
+// 若长期未到期的 pending 父单超过单轮 1000 笔，低 ID 的未来到期单可能占满全部批次，
+// 高 ID 的真实过期单会长期无法在这一轮被处理。Truncated=true 只表示达到 10 批上限且
+// 最后一批仍有 100 条，是单轮触达容量上限的信号；恰好 1000 条且没有剩余数据时也会为 true，
+// 因此不能据此证明仍有未处理数据，更不能理解为下一轮会自动跳过前缀继续扫描。
+// 后续需要评估增加时间段粗筛（并同步修订 Task 2 测试与“未来到期单计入 Skipped”的断言）、
+// 增加 (status, parent_id, expires_at, id) 复合索引，或持久化扫描游标。
+//
+// 并发取消竞争中，CancelExpiredOrder 返回 ErrOrderCancelNotAllowed 表示订单已被延迟任务、
+// 支付回调或另一轮扫描处理，属于幂等竞争，计入 Skipped 而非 Failed，也不触发部分失败哨兵。
+// 其他单条错误只记录该订单并继续处理同批剩余订单；批次查询错误和上下文取消会提前结束本轮。
+func (s *OrderService) SweepExpiredPendingOrders(ctx context.Context) (ExpireSweepResult, error) {
+	result := ExpireSweepResult{}
+	logger.Infow("order_expire_sweep_start",
+		"batch_size", expireSweepBatchSize,
+		"max_batches", expireSweepMaxBatches,
+	)
+	defer func() {
+		logger.Infow("order_expire_sweep_finish",
+			"scanned", result.Scanned,
+			"canceled", result.Canceled,
+			"skipped", result.Skipped,
+			"failed", result.Failed,
+			"batches", result.Batches,
+			"truncated", result.Truncated,
+		)
+	}()
+
+	var cursor uint
+	lastBatchFull := false
+	for batch := 0; batch < expireSweepMaxBatches; batch++ {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+
+		ids, err := s.orderStore.ListExpiredPendingParentOrders(cursor, expireSweepBatchSize)
+		if err != nil {
+			logger.Errorw("order_expire_sweep_list_failed", "error", err)
+			return result, err
+		}
+		result.Batches++
+		lastBatchFull = len(ids) == expireSweepBatchSize
+
+		for _, orderID := range ids {
+			if err := ctx.Err(); err != nil {
+				return result, err
+			}
+			result.Scanned++
+
+			order, cancelErr := s.CancelExpiredOrder(ctx, orderID)
+			switch {
+			case cancelErr == nil && order != nil && order.Status == constants.OrderStatusCanceled:
+				result.Canceled++
+			case cancelErr == nil:
+				// 未到期、非待支付或充值单等场景下，CancelExpiredOrder 返回原订单且无错误。
+				result.Skipped++
+			case errors.Is(cancelErr, ErrOrderCancelNotAllowed):
+				result.Skipped++
+			default:
+				result.Failed++
+				logger.Errorw("order_expire_sweep_cancel_failed",
+					"order_id", orderID,
+					"error", cancelErr,
+				)
+			}
+		}
+
+		if len(ids) == 0 {
+			lastBatchFull = false
+			break
+		}
+		cursor = ids[len(ids)-1]
+		if len(ids) < expireSweepBatchSize {
+			break
+		}
+	}
+
+	if result.Batches == expireSweepMaxBatches && lastBatchFull {
+		result.Truncated = true
+	}
+
+	if result.Failed > 0 {
+		return result, fmt.Errorf("%w: %d order(s) failed", ErrExpireSweepPartialFailure, result.Failed)
+	}
+	return result, nil
+}
 
 // cancelOrderWithChildren 取消父订单并级联子订单。source 记录取消来源（expired/buyer/admin/system），
 // 充值专用单在锁内转入 cancelRechargeOrderInTx，不写 cancel_source（P1 排除）。
