@@ -11,7 +11,9 @@ import (
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	productgormstore "github.com/dujiao-next/internal/modules/catalog/product/store/gormstore"
 	coupondomain "github.com/dujiao-next/internal/modules/coupon/domain"
+	fulfillmentapp "github.com/dujiao-next/internal/modules/fulfillment/application"
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
+	fulfillmentgormstore "github.com/dujiao-next/internal/modules/fulfillment/infrastructure/gormstore"
 	userdomain "github.com/dujiao-next/internal/modules/identity/user/domain"
 	notificationcontract "github.com/dujiao-next/internal/modules/notification/contract"
 	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
@@ -23,7 +25,9 @@ import (
 	paymentgormstore "github.com/dujiao-next/internal/modules/payment/infrastructure/gormstore"
 	settingsapp "github.com/dujiao-next/internal/modules/settings/application"
 	settingsstore "github.com/dujiao-next/internal/modules/settings/infrastructure/gormstore"
+	walletapp "github.com/dujiao-next/internal/modules/wallet/application"
 	walletdomain "github.com/dujiao-next/internal/modules/wallet/domain"
+	walletgormstore "github.com/dujiao-next/internal/modules/wallet/infrastructure/gormstore"
 
 	"github.com/dujiao-next/internal/constants"
 	applogger "github.com/dujiao-next/internal/logger"
@@ -224,6 +228,12 @@ func (q *recordingLateQueue) countEmail(status string) int {
 	return count
 }
 
+func (q *recordingLateQueue) countAutoFulfills() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.autoFulfills)
+}
+
 type lateFixtureOptions struct {
 	status                   string
 	cancelSource             string
@@ -241,6 +251,8 @@ type lateFixtureOptions struct {
 	enabled                  bool
 	cancelSourceSet          bool
 	inflateAmountAfterReopen bool
+	coupon                   bool
+	discount                 int64
 }
 
 type lateFixture struct {
@@ -252,6 +264,7 @@ type lateFixture struct {
 	settings  *settingsapp.Service
 	order     *orderdomain.Order
 	payment   *paymentdomain.Payment
+	coupon    *coupondomain.Coupon
 	channelID uint
 }
 
@@ -267,6 +280,10 @@ func newLateFixture(t *testing.T, opts lateFixtureOptions) *lateFixture {
 	if opts.total == 0 {
 		opts.total = 50
 	}
+	if opts.coupon && opts.discount == 0 {
+		opts.discount = 10
+	}
+	payableAmount := opts.total - opts.discount
 	if opts.itemType == "" {
 		opts.itemType = constants.FulfillmentTypeManual
 	}
@@ -280,7 +297,7 @@ func newLateFixture(t *testing.T, opts lateFixtureOptions) *lateFixture {
 		opts.cardCount = 1
 	}
 	if opts.paymentAmount == 0 {
-		opts.paymentAmount = opts.total
+		opts.paymentAmount = payableAmount
 	}
 
 	dsn := fmt.Sprintf(
@@ -320,15 +337,63 @@ func newLateFixture(t *testing.T, opts lateFixtureOptions) *lateFixture {
 
 	now := time.Now().UTC().Truncate(time.Second)
 	orderNo := fmt.Sprintf("LATE-%d", now.UnixNano())
+	user := &userdomain.User{
+		Email:        fmt.Sprintf("late-buyer-%d@example.com", now.UnixNano()),
+		PasswordHash: "test-password-hash",
+		DisplayName:  "Late Buyer",
+		Status:       constants.UserStatusActive,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create late recovery user failed: %v", err)
+	}
+	if err := db.Create(&walletdomain.Account{
+		UserID:    user.ID,
+		Balance:   money.FromDecimal(decimal.Zero),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("create wallet account failed: %v", err)
+	}
+
+	var coupon *coupondomain.Coupon
+	var couponID *uint
+	if opts.coupon {
+		coupon = &coupondomain.Coupon{
+			Code:         fmt.Sprintf("LATE-COUPON-%d", now.UnixNano()),
+			Type:         constants.CouponTypeFixed,
+			Value:        money.FromDecimal(decimal.NewFromInt(opts.discount)),
+			MinAmount:    money.FromDecimal(decimal.Zero),
+			MaxDiscount:  money.FromDecimal(decimal.NewFromInt(opts.discount)),
+			UsageLimit:   0,
+			UsedCount:    0,
+			PerUserLimit: 1,
+			ScopeType:    constants.ScopeTypeProduct,
+			ScopeRefIDs:  "[11]",
+			ScopeSKUIDs:  "[21]",
+			IsActive:     true,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		if err := db.Create(coupon).Error; err != nil {
+			t.Fatalf("create coupon failed: %v", err)
+		}
+		couponID = &coupon.ID
+	}
+
 	order := &orderdomain.Order{
 		OrderNo:          orderNo,
+		UserID:           user.ID,
 		GuestEmail:       "buyer@example.com",
+		CouponID:         couponID,
 		Status:           opts.status,
 		Currency:         "CNY",
 		OriginalAmount:   money.FromDecimal(decimal.NewFromInt(opts.total)),
-		TotalAmount:      money.FromDecimal(decimal.NewFromInt(opts.total)),
+		DiscountAmount:   money.FromDecimal(decimal.NewFromInt(opts.discount)),
+		TotalAmount:      money.FromDecimal(decimal.NewFromInt(payableAmount)),
 		WalletPaidAmount: money.FromDecimal(decimal.NewFromInt(opts.wallet)),
-		OnlinePaidAmount: money.FromDecimal(decimal.NewFromInt(opts.total - opts.wallet)),
+		OnlinePaidAmount: money.FromDecimal(decimal.NewFromInt(payableAmount - opts.wallet)),
 		CreatedAt:        now,
 		UpdatedAt:        now,
 	}
@@ -344,8 +409,25 @@ func newLateFixture(t *testing.T, opts lateFixtureOptions) *lateFixture {
 	if err := db.Create(order).Error; err != nil {
 		t.Fatalf("create late order failed: %v", err)
 	}
+	if coupon != nil {
+		canceledUsage := &coupondomain.CouponUsage{
+			CouponID:       coupon.ID,
+			UserID:         user.ID,
+			OrderID:        order.ID,
+			DiscountAmount: money.FromDecimal(decimal.NewFromInt(opts.discount)),
+			CreatedAt:      now,
+		}
+		if err := db.Create(canceledUsage).Error; err != nil {
+			t.Fatalf("create canceled coupon usage failed: %v", err)
+		}
+		if err := db.Model(&coupondomain.CouponUsage{}).
+			Where("id = ?", canceledUsage.ID).
+			Update("deleted_at", now).Error; err != nil {
+			t.Fatalf("mark coupon usage canceled failed: %v", err)
+		}
+	}
 
-	unitPrice := opts.total / int64(opts.quantity)
+	unitPrice := payableAmount / int64(opts.quantity)
 	item := &orderdomain.OrderItem{
 		OrderID:         order.ID,
 		ProductID:       11,
@@ -353,7 +435,7 @@ func newLateFixture(t *testing.T, opts lateFixtureOptions) *lateFixture {
 		TitleJSON:       jsonmap.JSON{"zh-CN": "迟到支付商品"},
 		Quantity:        opts.quantity,
 		UnitPrice:       money.FromDecimal(decimal.NewFromInt(unitPrice)),
-		TotalPrice:      money.FromDecimal(decimal.NewFromInt(opts.total)),
+		TotalPrice:      money.FromDecimal(decimal.NewFromInt(payableAmount)),
 		FulfillmentType: opts.itemType,
 		CreatedAt:       now,
 		UpdatedAt:       now,
@@ -452,6 +534,11 @@ func newLateFixture(t *testing.T, opts lateFixtureOptions) *lateFixture {
 
 	queue := &recordingLateQueue{}
 	alerts := &recordingNotificationEnqueuer{}
+	walletRepo := walletgormstore.New(db)
+	walletService := walletapp.NewService(walletapp.Options{
+		Repository:   walletRepo,
+		Transactions: walletRepo,
+	})
 	basePaymentStore := paymentgormstore.New(db, "test-guest-credential-secret-with-32-bytes")
 	var paymentStore paymentcontract.Store = basePaymentStore
 	if opts.inflateAmountAfterReopen {
@@ -468,6 +555,8 @@ func newLateFixture(t *testing.T, opts lateFixtureOptions) *lateFixture {
 		PaymentStore:        paymentStore,
 		ChannelStore:        paymentgormstore.NewChannelStore(db),
 		Queue:               queue,
+		WalletRepo:          walletRepo,
+		WalletService:       walletService,
 		SettingService:      settingsService,
 		NotificationService: alerts,
 		ExpireMinutes:       15,
@@ -482,6 +571,7 @@ func newLateFixture(t *testing.T, opts lateFixtureOptions) *lateFixture {
 		settings:  settingsService,
 		order:     order,
 		payment:   payment,
+		coupon:    coupon,
 		channelID: channel.ID,
 	}
 }
@@ -551,6 +641,53 @@ func (f *lateFixture) walletTransactionCount() int64 {
 		f.t.Fatalf("count wallet transactions failed: %v", err)
 	}
 	return count
+}
+
+func (f *lateFixture) walletBalance() money.Amount {
+	f.t.Helper()
+	var account walletdomain.Account
+	if err := f.db.Where("user_id = ?", f.order.UserID).First(&account).Error; err != nil {
+		f.t.Fatalf("load wallet account failed: %v", err)
+	}
+	return account.Balance
+}
+
+func (f *lateFixture) couponUsageCount(includeDeleted bool) int64 {
+	f.t.Helper()
+	query := f.db.Model(&coupondomain.CouponUsage{}).Where("order_id = ?", f.order.ID)
+	if includeDeleted {
+		query = query.Unscoped()
+	} else {
+		query = query.Where("deleted_at IS NULL")
+	}
+	var count int64
+	if err := query.Count(&count).Error; err != nil {
+		f.t.Fatalf("count coupon usages failed: %v", err)
+	}
+	return count
+}
+
+func (f *lateFixture) reloadCoupon() coupondomain.Coupon {
+	f.t.Helper()
+	var coupon coupondomain.Coupon
+	if err := f.db.First(&coupon, f.coupon.ID).Error; err != nil {
+		f.t.Fatalf("reload coupon failed: %v", err)
+	}
+	return coupon
+}
+
+func (f *lateFixture) fulfillAuto() *fulfillmentdomain.Fulfillment {
+	f.t.Helper()
+	orderStore := ordergormstore.New(f.db, "test-guest-credential-secret-with-32-bytes")
+	fulfillmentService := fulfillmentapp.New(fulfillmentapp.Options{
+		OrderStore:       orderStore,
+		FulfillmentStore: fulfillmentgormstore.New(f.db),
+	})
+	result, err := fulfillmentService.CreateAuto(f.order.ID)
+	if err != nil {
+		f.t.Fatalf("create auto fulfillment failed: %v", err)
+	}
+	return result
 }
 
 func (f *lateFixture) alertTypes() []string {
@@ -640,10 +777,11 @@ func TestHandleCallbackLatePaymentRecoversCanceledExpiredOrderWithStock(t *testi
 		itemType:    constants.FulfillmentTypeManual,
 		manualStock: 1,
 		quantity:    1,
+		coupon:      true,
 	})
 	logs := installLateLogObserver(t)
 
-	updated, err := fixture.callback(50)
+	updated, err := fixture.callback(40)
 	if err != nil {
 		t.Fatalf("HandleCallback failed: %v", err)
 	}
@@ -663,6 +801,15 @@ func TestHandleCallbackLatePaymentRecoversCanceledExpiredOrderWithStock(t *testi
 	if _, locked, sold := fixture.manualStock(); locked != 0 || sold != 1 {
 		t.Fatalf("manual stock total/locked/sold = %d/%d/%d, want 1/0/1", 1, locked, sold)
 	}
+	if got := fixture.couponUsageCount(false); got != 1 {
+		t.Fatalf("active coupon usage count = %d, want 1", got)
+	}
+	if got := fixture.couponUsageCount(true); got != 2 {
+		t.Fatalf("coupon usage rows including canceled record = %d, want 2", got)
+	}
+	if coupon := fixture.reloadCoupon(); coupon.UsedCount != 1 {
+		t.Fatalf("coupon used count = %d, want 1", coupon.UsedCount)
+	}
 	if got := fixture.queue.countEmail(constants.OrderStatusPaid); got != 1 {
 		t.Fatalf("paid status email count = %d, want 1; all=%v", got, fixture.queue.emailStatuses())
 	}
@@ -673,9 +820,49 @@ func TestHandleCallbackLatePaymentRecoversCanceledExpiredOrderWithStock(t *testi
 		"payment_id": fmt.Sprint(fixture.payment.ID),
 		"order_id":   fmt.Sprint(fixture.order.ID),
 		"order_no":   fixture.order.OrderNo,
-		"amount":     "50",
+		"amount":     "40",
 		"currency":   "CNY",
 	})
+}
+
+func TestHandleCallbackLatePaymentAutoCardReachesUsedAfterFulfillment(t *testing.T) {
+	fixture := newLateFixture(t, lateFixtureOptions{
+		enabled:   true,
+		itemType:  constants.FulfillmentTypeAuto,
+		cardCount: 1,
+		cardSet:   true,
+	})
+
+	updated, err := fixture.callback(50)
+	if err != nil {
+		t.Fatalf("HandleCallback failed: %v", err)
+	}
+	if updated.Status != constants.PaymentStatusSuccess || updated.ExceptionCode != "" {
+		t.Fatalf("payment state = %+v", updated)
+	}
+	if order := fixture.reloadOrder(); order.Status != constants.OrderStatusPaid || order.PaidAt == nil {
+		t.Fatalf("recovered order = %+v", order)
+	}
+	if got := fixture.countSecrets(cardsecretdomain.StatusReserved); got != 1 {
+		t.Fatalf("reserved cards = %d, want 1 before fulfillment worker", got)
+	}
+	if got := fixture.queue.countAutoFulfills(); got != 1 {
+		t.Fatalf("auto fulfillment enqueues = %d, want 1", got)
+	}
+
+	fulfillment := fixture.fulfillAuto()
+	if fulfillment == nil || fulfillment.Status != constants.FulfillmentStatusDelivered {
+		t.Fatalf("fulfillment = %+v, want delivered", fulfillment)
+	}
+	if got := fixture.countSecrets(cardsecretdomain.StatusUsed); got != 1 {
+		t.Fatalf("used cards = %d, want 1 after fulfillment", got)
+	}
+	if got := fixture.countSecrets(cardsecretdomain.StatusReserved); got != 0 {
+		t.Fatalf("reserved cards after fulfillment = %d, want 0", got)
+	}
+	if order := fixture.reloadOrder(); order.Status != constants.OrderStatusCompleted {
+		t.Fatalf("order status after fulfillment = %s, want completed", order.Status)
+	}
 }
 
 func TestHandleCallbackLatePaymentInsufficientStockKeepsPaymentSuccessAndException(t *testing.T) {
@@ -783,6 +970,9 @@ func TestHandleCallbackLatePaymentSkipsRefundedOrderStatuses(t *testing.T) {
 			}
 			if updated.Status != constants.PaymentStatusSuccess {
 				t.Fatalf("payment status = %s, want success", updated.Status)
+			}
+			if updated.ExceptionCode != constants.PaymentExceptionDuplicateSucceeded {
+				t.Fatalf("exception code = %q, want %q", updated.ExceptionCode, constants.PaymentExceptionDuplicateSucceeded)
 			}
 			order := fixture.reloadOrder()
 			if order.Status != status || order.PaidAt == nil {
@@ -927,6 +1117,10 @@ func TestHandleCallbackLatePaymentUnderpaidDoesNotReopenOrder(t *testing.T) {
 	if got := fixture.walletTransactionCount(); got != 0 {
 		t.Fatalf("wallet transactions = %d, want 0", got)
 	}
+	if balance := fixture.walletBalance(); !balance.IsZero() {
+		t.Fatalf("wallet balance = %s, want zero", balance.String())
+	}
+	assertNoLateLog(t, logs, "payment_callback_underpaid_credited_to_wallet")
 	assertLateLogContains(t, logs, "payment_late_recover_skipped", map[string]string{"reason": "underpaid"})
 }
 
@@ -1132,7 +1326,14 @@ func TestHandleCallbackLatePaymentInfrastructureErrorReturnsErrorForRetry(t *tes
 		t.Fatalf("retry did not recover order: %+v", order)
 	}
 	if got := fixture.countSecrets(cardsecretdomain.StatusReserved); got != 1 {
-		t.Fatalf("reserved cards after retry = %d, want 1 (async fulfillment marks used later)", got)
+		t.Fatalf("reserved cards after retry = %d, want 1 before fulfillment", got)
+	}
+	if got := fixture.queue.countAutoFulfills(); got != 1 {
+		t.Fatalf("auto fulfillment enqueues = %d, want 1", got)
+	}
+	fixture.fulfillAuto()
+	if got := fixture.countSecrets(cardsecretdomain.StatusUsed); got != 1 {
+		t.Fatalf("used cards after fulfillment = %d, want 1", got)
 	}
 }
 

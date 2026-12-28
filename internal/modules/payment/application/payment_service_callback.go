@@ -484,7 +484,7 @@ func (s *PaymentService) applyPaymentUpdate(payment *paymentdomain.Payment, orde
 				if err := orderapp.ReopenCanceledOrderInTx(tx, lockedOrder, now); err != nil {
 					if errors.Is(err, orderapp.ErrCardSecretInsufficient) ||
 						errors.Is(err, orderapp.ErrManualStockInsufficient) {
-						return fmt.Errorf("%w: %v", errLateRecoverStockInsufficient, err)
+						return fmt.Errorf("%w: %w", errLateRecoverStockInsufficient, err)
 					}
 					return err
 				}
