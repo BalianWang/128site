@@ -52,24 +52,54 @@
       <div class="mt-5 grid gap-6 lg:grid-cols-[1.4fr_1fr]">
         <div>
           <!-- QR -->
-          <div v-if="showQRCode" class="flex flex-col items-center rounded-xl border bg-secondary p-[22px] text-center">
-            <div class="mb-3 text-[13px] text-muted-foreground">{{ paymentGuideTitle }}</div>
-            <div class="aspect-square w-full max-w-[240px] overflow-hidden rounded-md bg-white p-2"><img :src="qrImageUrl" alt="QR Code" class="h-full w-full object-contain" /></div>
-            <div v-if="qrUsingPayLinkFallback" class="mt-2.5 text-xs text-muted-foreground">{{ t('payment.qrFallbackHint') }}</div>
-            <div v-if="hasCryptoPaymentDetails" class="mt-4 grid w-full gap-2 rounded-md border p-3 text-left">
-              <div v-for="item in cryptoPaymentDetails" :key="item.key" class="flex justify-between gap-3 border-b pb-1.5 last:border-b-0 last:pb-0">
-                <span class="flex-none text-xs text-muted-foreground">{{ item.label }}</span>
-                <span class="break-all text-right text-[13px] font-semibold text-foreground">{{ item.value }}<span v-if="item.detail" class="text-muted-foreground"> ({{ item.detail }})</span></span>
+          <div v-if="showQRCode || showQRExpired" class="relative flex flex-col items-center rounded-xl border bg-secondary p-[22px] text-center">
+            <div v-if="showQRCode" class="contents">
+              <div class="mb-3 text-[13px] text-muted-foreground">{{ paymentGuideTitle }}</div>
+              <div class="aspect-square w-full max-w-[240px] overflow-hidden rounded-md bg-white p-2"><img :src="qrImageUrl" alt="QR Code" class="h-full w-full object-contain" /></div>
+              <div v-if="qrUsingPayLinkFallback" class="mt-2.5 text-xs text-muted-foreground">{{ t('payment.qrFallbackHint') }}</div>
+              <div v-if="showQrWindowCountdown" class="mt-2.5 text-xs text-muted-foreground">
+                {{ t('payment.qrWindowHint', { minutes: qrWindowMinutes }) }}
+                <span class="ml-1 font-bold tabular-nums text-foreground">{{ qrCountdownText }}</span>
               </div>
-              <div v-if="cryptoWalletAddress" class="flex items-center justify-end gap-2 pt-1.5">
-                <Button variant="outline" size="sm" class="rounded-full" @click="handleCopyWalletAddress">{{ t('payment.copyWalletAddress') }}</Button>
-                <span v-if="walletAddressCopied" class="text-xs text-[color:var(--teal-strong)]">{{ t('payment.copied') }}</span>
+              <button
+                v-if="payLink && paymentPresentationMode === 'qr'"
+                type="button"
+                class="mt-2.5 text-xs font-bold text-[color:var(--teal-strong)] underline-offset-2 hover:underline"
+                @click="handleOpenPayLink"
+              >
+                {{ t('payment.qrFallbackLink') }}
+              </button>
+              <div v-if="hasCryptoPaymentDetails" class="mt-4 grid w-full gap-2 rounded-md border p-3 text-left">
+                <div v-for="item in cryptoPaymentDetails" :key="item.key" class="flex justify-between gap-3 border-b pb-1.5 last:border-b-0 last:pb-0">
+                  <span class="flex-none text-xs text-muted-foreground">{{ item.label }}</span>
+                  <span class="break-all text-right text-[13px] font-semibold text-foreground">{{ item.value }}<span v-if="item.detail" class="text-muted-foreground"> ({{ item.detail }})</span></span>
+                </div>
+                <div v-if="cryptoWalletAddress" class="flex items-center justify-end gap-2 pt-1.5">
+                  <Button variant="outline" size="sm" class="rounded-full" @click="handleCopyWalletAddress">{{ t('payment.copyWalletAddress') }}</Button>
+                  <span v-if="walletAddressCopied" class="text-xs text-[color:var(--teal-strong)]">{{ t('payment.copied') }}</span>
+                </div>
               </div>
+            </div>
+
+            <div
+              v-if="showQRExpired"
+              class="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 rounded-xl bg-secondary/95 p-6 text-center"
+            >
+              <h3 class="text-lg font-extrabold text-foreground">{{ t('payment.qrRefreshTitle') }}</h3>
+              <p class="max-w-sm text-[13px] text-muted-foreground">{{ t('payment.qrRefreshDesc') }}</p>
+              <Button
+                size="sm"
+                class="rounded-full"
+                :disabled="submitting"
+                @click="refreshQRCode"
+              >
+                {{ t('payment.qrRefreshAction') }}
+              </Button>
             </div>
           </div>
 
           <!-- 跳转链接 -->
-          <div v-else class="rounded-xl border bg-secondary p-[22px]">
+          <div v-else-if="showPayLink" class="rounded-xl border bg-secondary p-[22px]">
             <div class="mb-2.5 text-[13px] text-muted-foreground">{{ t('payment.openPayLink') }}</div>
             <Button size="sm" class="rounded-full" @click="handleOpenPayLink">{{ t('payment.openPayLink') }}</Button>
             <div v-if="openedPayWindow" class="mt-2.5 text-xs text-[color:var(--teal-strong)]">{{ payLinkOpenedTip }}</div>
@@ -114,10 +144,14 @@
     <div v-else-if="orderExpired || orderCanceled" class="mb-[18px] rounded-xl border bg-card p-[22px]">
       <div class="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h2 class="text-lg font-bold">{{ orderCanceled ? t('payment.orderCanceled') : t('payment.orderExpired') }}</h2>
+          <h2 class="text-lg font-bold">{{ orderCanceled ? t('payment.orderCanceled') : t('payment.qrExpiredTitle') }}</h2>
+          <p v-if="!orderCanceled" class="mt-1 text-[13px] text-muted-foreground">{{ t('payment.qrExpiredDesc') }}</p>
           <p class="mt-1 text-[13px] text-muted-foreground">{{ order.order_no }}</p>
         </div>
-        <Button as-child variant="outline" size="sm" class="rounded-full"><RouterLink :to="backLink">{{ t('payment.backToOrders') }}</RouterLink></Button>
+        <div class="flex flex-wrap items-center gap-2">
+          <Button as-child size="sm" class="rounded-full"><RouterLink :to="reorderLink">{{ t('payment.reorder') }}</RouterLink></Button>
+          <Button as-child variant="outline" size="sm" class="rounded-full"><RouterLink :to="backLink">{{ t('payment.backToOrders') }}</RouterLink></Button>
+        </div>
       </div>
       <div class="mt-[18px] grid gap-3 sm:grid-cols-3">
         <div class="rounded-md border bg-secondary p-3.5"><div class="text-xs text-muted-foreground">{{ t('payment.orderNo') }}</div><div class="mt-1 font-semibold text-foreground">{{ order.order_no }}</div></div>
@@ -209,7 +243,7 @@
               :show-balance-option="showBalanceOption"
               :is-channel-disabled-for-amount="isChannelDisabledForAmount"
               :channel-amount-limit-hint="channelAmountLimitHint"
-              @update:model-value="selectedChannelId = $event"
+              @update:model-value="selectChannel($event)"
             />
           </template>
         </section>
@@ -265,10 +299,13 @@ const {
   loading, submitting, order, paymentResult, selectedChannelId, copied, walletAddressCopied,
   openedPayWindow, cachedPayment, guestAuth, guestAuthError, walletLoading, useBalance,
   backLink, showGuestAuthForm, walletOnlyPayment, showBalanceOption, configReady, channels,
-  selectedChannel, selectedChannelName, cachedChannelName, resultChannelName, interactionLabel,
-  paymentResultTitle, paymentGuideTitle, paymentGuideTip, showPayLink, showTelegramPayHint, payLinkOpenedTip,
+  selectedChannel, selectedChannelName, selectChannel, cachedChannelName, resultChannelName, interactionLabel,
+  paymentResultTitle, paymentGuideTitle, paymentGuideTip, payLink, paymentPresentationMode, showPayLink,
+  showTelegramPayHint, payLinkOpenedTip,
   cryptoWalletAddress, cryptoPaymentDetails, hasCryptoPaymentDetails, qrUsingPayLinkFallback, showQRCode, qrImageUrl,
+  showQRExpired, showQrWindowCountdown, qrCountdownText, qrWindowMinutes, refreshQRCode,
   orderExpired, orderCanceled, paymentAlert, countdownExpired, countdownText, showCountdown, showResultView, pollingActive, orderItems,
+  reorderLink,
   customerFeeApplied, customerFeeAmountDisplay, payableAmountDisplay, walletBalanceDisplay,
   expectedWalletPaidDisplay, expectedOnlinePayDisplay, expectedOnlinePayCents, requiresOnlineChannel,
   paymentWalletPaidDisplay, paymentOnlinePayDisplay, isChannelDisabledForAmount, channelAmountLimitHint, canSubmitPayment,
