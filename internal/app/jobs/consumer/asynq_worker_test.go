@@ -420,3 +420,93 @@ func TestBuildOrderFulfillmentEmailPayloadFromChildren(t *testing.T) {
 		t.Fatalf("unexpected payload, want %q, got %q", want, got)
 	}
 }
+
+func TestHandleOrderStatusEmailPaidStockShortageUsesNewScene(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		enabled         bool
+		notifyEnabled   bool
+		wantSenderCalls int
+	}{
+		{name: "enabled", enabled: true, notifyEnabled: true, wantSenderCalls: 1},
+		{name: "smtp_disabled_skips", enabled: false, notifyEnabled: true, wantSenderCalls: 0},
+		{name: "order_notifications_disabled_skips", enabled: true, notifyEnabled: false, wantSenderCalls: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:paid_stock_shortage_%d?mode=memory&cache=shared", time.Now().UnixNano())), &gorm.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.AutoMigrate(&userdomain.User{}, &settingsstore.SettingRecord{}); err != nil {
+				t.Fatal(err)
+			}
+			rawDB, err := db.DB()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawDB.SetMaxOpenConns(1)
+			t.Cleanup(func() { _ = rawDB.Close() })
+
+			user := userdomain.User{ID: 1, Email: "buyer@example.com", Locale: "en-US", Status: constants.UserStatusActive}
+			if err := db.Create(&user).Error; err != nil {
+				t.Fatal(err)
+			}
+
+			settingStore := settingsstore.New(db)
+			if _, err := settingStore.Upsert(constants.SettingKeySMTPConfig, jsonmap.JSON{
+				"enabled":                    tc.enabled,
+				"order_notification_enabled": tc.notifyEnabled,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			order := &orderdomain.Order{ID: 1, OrderNo: "ORD-1", UserID: 1, Currency: "USD"}
+			sender := &orderStatusEmailSenderStub{}
+			worker := &Consumer{
+				Container: &container.Container{
+					Config:         &config.Config{Email: config.EmailConfig{Enabled: true}},
+					SettingService: settingsapp.NewService(settingStore),
+					UserStore:      userstore.New(db),
+				},
+				orderReader: orderStatusEmailWorkerOrderRepoStub{order: order},
+				emailSender: sender,
+			}
+
+			task, err := queue.NewOrderStatusEmailTask(queue.OrderStatusEmailPayload{
+				OrderID: 1,
+				Status:  constants.OrderEmailStatusPaidStockShortage,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := worker.handleOrderStatusEmail(context.Background(), task); err != nil {
+				t.Fatalf("unexpected handler error: %v", err)
+			}
+			if sender.calls != tc.wantSenderCalls {
+				t.Fatalf("sender calls = %d, want %d", sender.calls, tc.wantSenderCalls)
+			}
+			if sender.calls == 0 {
+				return
+			}
+
+			if sender.to != "buyer@example.com" || sender.locale != "en-US" {
+				t.Fatalf("unexpected receiver/locale: to=%q locale=%q", sender.to, sender.locale)
+			}
+			if sender.input.OrderNo != "ORD-1" || sender.input.Status != constants.OrderEmailStatusPaidStockShortage {
+				t.Fatalf("unexpected email input: %+v", sender.input)
+			}
+			if sender.template == nil {
+				t.Fatalf("expected non-nil order email template setting")
+			}
+			scene := sender.template.Templates.PaidStockShortage
+			if scene.ENUS.Subject != "Payment received — your order is being reviewed" {
+				t.Fatalf("en-US subject not wired through new scene: %q", scene.ENUS.Subject)
+			}
+			if scene.ZHCN.Subject == "" || scene.ZHTW.Subject == "" ||
+				scene.ZHCN.Body == "" || scene.ZHTW.Body == "" || scene.ENUS.Body == "" {
+				t.Fatalf("all three locales must have non-empty paid_stock_shortage templates: %+v", scene)
+			}
+		})
+	}
+}

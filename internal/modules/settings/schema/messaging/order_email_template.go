@@ -42,6 +42,7 @@ type OrderEmailFulfillmentAttachmentTip struct {
 type OrderEmailTemplatesSetting struct {
 	Default              OrderEmailSceneTemplate `json:"default"`
 	Paid                 OrderEmailSceneTemplate `json:"paid"`
+	PaidStockShortage    OrderEmailSceneTemplate `json:"paid_stock_shortage"`
 	Delivered            OrderEmailSceneTemplate `json:"delivered"`
 	DeliveredWithContent OrderEmailSceneTemplate `json:"delivered_with_content"`
 	Refunded             OrderEmailSceneTemplate `json:"refunded"`
@@ -88,6 +89,7 @@ type OrderEmailFulfillmentAttachmentTipPatch struct {
 type OrderEmailTemplatesPatch struct {
 	Default              *OrderEmailSceneTemplatePatch `json:"default"`
 	Paid                 *OrderEmailSceneTemplatePatch `json:"paid"`
+	PaidStockShortage    *OrderEmailSceneTemplatePatch `json:"paid_stock_shortage"`
 	Delivered            *OrderEmailSceneTemplatePatch `json:"delivered"`
 	DeliveredWithContent *OrderEmailSceneTemplatePatch `json:"delivered_with_content"`
 	Refunded             *OrderEmailSceneTemplatePatch `json:"refunded"`
@@ -133,6 +135,20 @@ func DefaultOrderEmailTemplateSetting() OrderEmailTemplateSetting {
 				ENUS: OrderEmailLocalizedTemplate{
 					Subject: "Order status updated: {{status}}",
 					Body:    "Order No: {{order_no}}\nStatus: {{status}}\nAmount: {{amount}} {{currency}}\n\nWe have received your payment and will deliver soon.\n\n{{site_name}}'s Site URL: {{site_url}}",
+				},
+			},
+			PaidStockShortage: OrderEmailSceneTemplate{
+				ZHCN: OrderEmailLocalizedTemplate{
+					Subject: "已收到付款，订单正在人工处理",
+					Body:    "我们已收到订单 {{order_no}} 的付款，但当前商品库存不足，暂时无法自动发货。请勿重复付款。已转人工处理，处理结果将通过邮件通知您。\n\n{{site_name}} 的网址：{{site_url}}",
+				},
+				ZHTW: OrderEmailLocalizedTemplate{
+					Subject: "已收到付款，訂單正在人工處理",
+					Body:    "我們已收到訂單 {{order_no}} 的付款，但當前商品庫存不足，暫時無法自動發貨。請勿重複付款。已轉人工處理，處理結果將透過郵件通知您。\n\n{{site_name}} 的網址：{{site_url}}",
+				},
+				ENUS: OrderEmailLocalizedTemplate{
+					Subject: "Payment received — your order is being reviewed",
+					Body:    "We received your payment for order {{order_no}}, but this item is currently out of stock, so it cannot be fulfilled automatically. Please do not pay again. Our team is handling it manually and will email you with the result.\n\n{{site_name}}'s Site URL: {{site_url}}",
 				},
 			},
 			Delivered: OrderEmailSceneTemplate{
@@ -211,6 +227,7 @@ func DefaultOrderEmailTemplateSetting() OrderEmailTemplateSetting {
 func NormalizeOrderEmailTemplateSetting(setting OrderEmailTemplateSetting) OrderEmailTemplateSetting {
 	setting.Templates.Default = normalizeOrderEmailSceneTemplate(setting.Templates.Default)
 	setting.Templates.Paid = normalizeOrderEmailSceneTemplate(setting.Templates.Paid)
+	setting.Templates.PaidStockShortage = normalizeOrderEmailSceneTemplate(setting.Templates.PaidStockShortage)
 	setting.Templates.Delivered = normalizeOrderEmailSceneTemplate(setting.Templates.Delivered)
 	setting.Templates.DeliveredWithContent = normalizeOrderEmailSceneTemplate(setting.Templates.DeliveredWithContent)
 	setting.Templates.Refunded = normalizeOrderEmailSceneTemplate(setting.Templates.Refunded)
@@ -239,6 +256,7 @@ func ValidateOrderEmailTemplateSetting(setting OrderEmailTemplateSetting) error 
 	scenes := []OrderEmailSceneTemplate{
 		setting.Templates.Default,
 		setting.Templates.Paid,
+		setting.Templates.PaidStockShortage,
 		setting.Templates.Delivered,
 		setting.Templates.DeliveredWithContent,
 		setting.Templates.Refunded,
@@ -264,6 +282,7 @@ func EncodeOrderEmailTemplateSetting(setting OrderEmailTemplateSetting) jsonmap.
 		"templates": map[string]interface{}{
 			"default":                orderEmailSceneTemplateToMap(normalized.Templates.Default),
 			"paid":                   orderEmailSceneTemplateToMap(normalized.Templates.Paid),
+			"paid_stock_shortage":    orderEmailSceneTemplateToMap(normalized.Templates.PaidStockShortage),
 			"delivered":              orderEmailSceneTemplateToMap(normalized.Templates.Delivered),
 			"delivered_with_content": orderEmailSceneTemplateToMap(normalized.Templates.DeliveredWithContent),
 			"refunded":               orderEmailSceneTemplateToMap(normalized.Templates.Refunded),
@@ -313,6 +332,9 @@ func ApplyOrderEmailTemplateSettingPatch(current OrderEmailTemplateSetting, patc
 		}
 		if patch.Templates.Paid != nil {
 			applyOrderEmailSceneTemplatePatch(&next.Templates.Paid, patch.Templates.Paid)
+		}
+		if patch.Templates.PaidStockShortage != nil {
+			applyOrderEmailSceneTemplatePatch(&next.Templates.PaidStockShortage, patch.Templates.PaidStockShortage)
 		}
 		if patch.Templates.Delivered != nil {
 			applyOrderEmailSceneTemplatePatch(&next.Templates.Delivered, patch.Templates.Delivered)
@@ -408,6 +430,9 @@ func DecodeOrderEmailTemplateSetting(raw jsonmap.JSON, fallback OrderEmailTempla
 		}
 		if sceneMap := settingsvalue.ToStringAnyMap(templatesMap["paid"]); sceneMap != nil {
 			next.Templates.Paid = orderEmailSceneTemplateFromMap(sceneMap, next.Templates.Paid)
+		}
+		if sceneMap := settingsvalue.ToStringAnyMap(templatesMap["paid_stock_shortage"]); sceneMap != nil {
+			next.Templates.PaidStockShortage = orderEmailSceneTemplateFromMap(sceneMap, next.Templates.PaidStockShortage)
 		}
 		if sceneMap := settingsvalue.ToStringAnyMap(templatesMap["delivered"]); sceneMap != nil {
 			next.Templates.Delivered = orderEmailSceneTemplateFromMap(sceneMap, next.Templates.Delivered)

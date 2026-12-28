@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/dujiao-next/internal/config"
+	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/i18n"
 	notificationcontract "github.com/dujiao-next/internal/modules/notification/contract"
 	settingsmessaging "github.com/dujiao-next/internal/modules/settings/schema/messaging"
@@ -584,6 +585,124 @@ func TestIsSMTPAlreadyClosedError(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := isSMTPAlreadyClosedError(tt.err); got != tt.want {
 				t.Fatalf("isSMTPAlreadyClosedError() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildOrderStatusContentFromTemplatePaidStockShortage(t *testing.T) {
+	tests := []struct {
+		name        string
+		locale      string
+		wantSubject string
+		wantBody    string
+	}{
+		{
+			name:        "zh_cn",
+			locale:      i18n.LocaleZH,
+			wantSubject: "已收到付款，订单正在人工处理",
+			wantBody:    "我们已收到订单 ORD-1 的付款，但当前商品库存不足，暂时无法自动发货。请勿重复付款。已转人工处理，处理结果将通过邮件通知您。\n\n128Plus 的网址：https://128plus.com",
+		},
+		{
+			name:        "zh_tw",
+			locale:      i18n.LocaleTW,
+			wantSubject: "已收到付款，訂單正在人工處理",
+			wantBody:    "我們已收到訂單 ORD-1 的付款，但當前商品庫存不足，暫時無法自動發貨。請勿重複付款。已轉人工處理，處理結果將透過郵件通知您。\n\n128Plus 的網址：https://128plus.com",
+		},
+		{
+			name:        "en_us",
+			locale:      i18n.LocaleEN,
+			wantSubject: "Payment received — your order is being reviewed",
+			wantBody:    "We received your payment for order ORD-1, but this item is currently out of stock, so it cannot be fulfilled automatically. Please do not pay again. Our team is handling it manually and will email you with the result.\n\n128Plus's Site URL: https://128plus.com",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := notificationcontract.OrderStatusEmailInput{
+				OrderNo:  "ORD-1",
+				Status:   constants.OrderEmailStatusPaidStockShortage,
+				SiteName: "128Plus",
+				SiteURL:  "https://128plus.com",
+				Currency: "USD",
+				Amount:   money.FromDecimal(decimal.NewFromFloat(19.8)),
+			}
+
+			subject, body := buildOrderStatusContentFromTemplate(input, tt.locale, settingsmessaging.DefaultOrderEmailTemplateSetting())
+			if subject != tt.wantSubject {
+				t.Fatalf("subject mismatch:\nwant=%q\ngot =%q", tt.wantSubject, subject)
+			}
+			if body != tt.wantBody {
+				t.Fatalf("body mismatch:\nwant=%q\ngot =%q", tt.wantBody, body)
+			}
+			for _, unresolved := range []string{"{{", "}}", "%s", "%!", "%("} {
+				if strings.Contains(body, unresolved) || strings.Contains(subject, unresolved) {
+					t.Fatalf("rendered email contains unresolved marker %q: subject=%q body=%q", unresolved, subject, body)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildOrderStatusContentPaidStockShortageFallback(t *testing.T) {
+	tests := []struct {
+		name             string
+		locale           string
+		wantSubject      string
+		wantDedicated    []string
+		forbiddenGeneric string
+	}{
+		{
+			name:             "zh_cn",
+			locale:           i18n.LocaleZH,
+			wantSubject:      "订单状态更新：已收款待人工处理",
+			wantDedicated:    []string{"当前商品库存不足", "请勿重复付款", "已转人工处理"},
+			forbiddenGeneric: "感谢您的购买",
+		},
+		{
+			name:             "zh_tw",
+			locale:           i18n.LocaleTW,
+			wantSubject:      "訂單狀態更新：已收款待人工處理",
+			wantDedicated:    []string{"當前商品庫存不足", "請勿重複付款", "已轉人工處理"},
+			forbiddenGeneric: "感謝您的購買",
+		},
+		{
+			name:             "en_us",
+			locale:           i18n.LocaleEN,
+			wantSubject:      "Order status updated: Payment received — manual review",
+			wantDedicated:    []string{"currently out of stock", "Please do not pay again", "handling it manually"},
+			forbiddenGeneric: "Thank you for your purchase",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := notificationcontract.OrderStatusEmailInput{
+				OrderNo:  "ORD-1",
+				Status:   constants.OrderEmailStatusPaidStockShortage,
+				Amount:   money.FromDecimal(decimal.NewFromFloat(19.8)),
+				Currency: "USD",
+				SiteName: "128Plus",
+				SiteURL:  "https://128plus.com",
+			}
+
+			subject, body := buildOrderStatusContent(input, tt.locale)
+			if subject != tt.wantSubject {
+				t.Fatalf("fallback subject mismatch:\nwant=%q\ngot =%q", tt.wantSubject, subject)
+			}
+			wantContains := append([]string{"ORD-1", "128Plus", "https://128plus.com"}, tt.wantDedicated...)
+			for _, want := range wantContains {
+				if !strings.Contains(body, want) {
+					t.Fatalf("fallback body missing %q:\n%s", want, body)
+				}
+			}
+			if strings.Contains(body, tt.forbiddenGeneric) {
+				t.Fatalf("fallback body used generic thank-you copy %q:\n%s", tt.forbiddenGeneric, body)
+			}
+			for _, unresolved := range []string{"%s", "%!", "%(", "{{", "}}"} {
+				if strings.Contains(body, unresolved) || strings.Contains(subject, unresolved) {
+					t.Fatalf("fallback email contains unresolved marker %q: subject=%q body=%q", unresolved, subject, body)
+				}
 			}
 		})
 	}

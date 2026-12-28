@@ -106,6 +106,8 @@ func buildOrderStatusContentFromTemplate(input notificationcontract.OrderStatusE
 	switch status {
 	case constants.OrderStatusPaid:
 		sceneTmpl = tmplSetting.Templates.Paid
+	case constants.OrderEmailStatusPaidStockShortage:
+		sceneTmpl = tmplSetting.Templates.PaidStockShortage
 	case constants.OrderStatusDelivered, constants.OrderStatusCompleted:
 		if strings.TrimSpace(input.FulfillmentInfo) != "" {
 			sceneTmpl = tmplSetting.Templates.DeliveredWithContent
@@ -417,6 +419,9 @@ func buildOrderStatusContent(input notificationcontract.OrderStatusEmailInput, l
 		return subject, appendGuestTip(normalized, input, appendFulfillmentAttachmentTip(normalized, input, body))
 	case constants.OrderStatusPaid:
 		body := i18n.Sprintf(normalized, "email.order_status.body_paid", input.OrderNo, statusLabel, amount, currency, siteName, siteURL)
+		return subject, appendGuestTip(normalized, input, appendFulfillmentAttachmentTip(normalized, input, body))
+	case constants.OrderEmailStatusPaidStockShortage:
+		body := i18n.Sprintf(normalized, "email.order_status.body_paid_stock_shortage", input.OrderNo, statusLabel, amount, currency, siteName, siteURL)
 		return subject, appendGuestTip(normalized, input, appendFulfillmentAttachmentTip(normalized, input, body))
 	case constants.OrderStatusRefunded:
 		body := i18n.Sprintf(normalized, "email.order_status.body_refunded", input.OrderNo, statusLabel, refundAmount, currency, refundReason, siteName, siteURL)
