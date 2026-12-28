@@ -45,6 +45,12 @@ type Store interface {
 	GetByOrderNoAndGuestScoped(orderNo, email, password string, scope TenantScope) (*orderdomain.Order, error)
 	GetAnyByOrderNoAndGuestScoped(orderNo, email, password string, scope TenantScope) (*orderdomain.Order, error)
 	ListChildren(parentID uint) ([]orderdomain.Order, error)
+	// ListExpiredPendingParentOrders 以游标分页列出待支付父单候选 ID。
+	// 粗过滤条件为：id > afterID、parent_id IS NULL、status='pending_payment'、
+	// expires_at IS NOT NULL、biz_type <> 'gpt_recharge'、deleted_at IS NULL，按 id ASC 排序。
+	// 注意：SQL 不比较 expires_at 与当前时间，“是否真正过期”由应用层判定；
+	// limit<=0 时取默认值 100，超过 500 时钳制为 500。
+	ListExpiredPendingParentOrders(afterID uint, limit int) ([]uint, error)
 	ListByUser(filter ListFilter) ([]orderdomain.Order, int64, error)
 	StatsByUser(filter ListFilter) (map[string]int64, error)
 	ListByUserScoped(filter ListFilter, scope TenantScope) ([]orderdomain.Order, int64, error)

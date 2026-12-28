@@ -473,6 +473,30 @@ func (r *Store) ListChildren(parentID uint) ([]orderdomain.Order, error) {
 	return orders, nil
 }
 
+// ListExpiredPendingParentOrders 游标分页查询待支付父单候选 ID。
+// SQL 只做粗过滤（到期时间非空，不与当前时间比较），真正的过期判定由应用层完成；
+// 同时排除子单、已取消等非待支付状态、充值专用业务类型及已软删除订单。
+// limit<=0 使用默认页大小 100，超过 500 钳制为 500，避免 GORM Limit(0) 生成 LIMIT 0。
+func (r *Store) ListExpiredPendingParentOrders(afterID uint, limit int) ([]uint, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+
+	var ids []uint
+	if err := r.db.Model(&orderdomain.Order{}).
+		Where("id > ? AND parent_id IS NULL AND status = ? AND expires_at IS NOT NULL AND biz_type <> ? AND deleted_at IS NULL",
+			afterID, constants.OrderStatusPendingPayment, constants.FulfillmentTypeGPTRecharge).
+		Order("id ASC").
+		Limit(limit).
+		Pluck("id", &ids).Error; err != nil {
+		return nil, fmt.Errorf("list expired pending parent orders: %w", err)
+	}
+	return ids, nil
+}
+
 // ListItemsByOrderID 在同一事务连接上重新加载订单订单项，供锁后复核使用。
 func (r *Store) ListItemsByOrderID(orderID uint) ([]orderdomain.OrderItem, error) {
 	var items []orderdomain.OrderItem
