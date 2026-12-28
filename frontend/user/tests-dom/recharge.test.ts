@@ -16,6 +16,7 @@ const hoisted = vi.hoisted(() => ({
   plans: vi.fn(),
   submitSession: vi.fn(),
   createOrder: vi.fn(),
+  pay: vi.fn(),
   destroySession: vi.fn(),
 }))
 
@@ -25,6 +26,7 @@ vi.mock('../src/api', () => ({
     plans: hoisted.plans,
     submitSession: hoisted.submitSession,
     createOrder: hoisted.createOrder,
+    pay: hoisted.pay,
     destroySession: hoisted.destroySession,
   },
   parsePlanCatalog: (raw: unknown) => ((raw as { plans?: unknown })?.plans ?? []) as unknown[],
@@ -38,10 +40,21 @@ import Recharge from '../src/views/Recharge.vue'
 const PLUS_ONLY = {
   data: {
     data: {
-      plans: [{ sku_id: '3', sku_code: 'PLUS', name: 'PLUS', price: '128.00', currency: 'CNY', saleable: true }],
+      plans: [{ sku_id: '3', sku_code: 'PLUS', name: 'PLUS', price: '128.00', currency: 'CNY', saleable: true, available: 5 }],
     },
   },
 }
+
+const SOLD_OUT = {
+  data: {
+    data: {
+      plans: [{ sku_id: '3', sku_code: 'PLUS', name: 'PLUS', price: '128.00', currency: 'CNY', saleable: false, available: 0 }],
+    },
+  },
+}
+
+// 目录响应按用例切换：首次加载与点击时的实时库存闸可分别返回不同结果。
+let plansResponse: any = PLUS_ONLY
 
 /** 造一个本地校验能通过的会话：accessToken 是带 exp 的三段式。 */
 const validSession = (expSecondsFromNow = 3600) => {
@@ -114,11 +127,16 @@ let storageSpy: ReturnType<typeof vi.spyOn>
 
 beforeEach(() => {
   hoisted.establishBrowser.mockResolvedValue({ data: { data: { csrf_token: 'csrf' } } })
-  hoisted.plans.mockResolvedValue(PLUS_ONLY)
+  plansResponse = PLUS_ONLY
+  hoisted.plans.mockReset()
+  // 每次返回深拷贝：页面在库存闸里会把本地条目就地标成售罄，不能污染共享夹具。
+  hoisted.plans.mockImplementation(() => Promise.resolve(structuredClone(plansResponse)))
   hoisted.submitSession.mockReset()
   hoisted.createOrder.mockReset()
+  hoisted.pay.mockReset()
   hoisted.destroySession.mockReset()
-  hoisted.plans.mockClear()
+  // 默认支付响应：无 pay_url / 二维码 / processing，落到订单页兜底路径。
+  hoisted.pay.mockResolvedValue({ data: { data: {} } })
   storageSpy = vi.spyOn(Storage.prototype, 'setItem')
 })
 
@@ -900,5 +918,123 @@ describe('充值页：付款按钮的支付宝标记', () => {
     expect(after.exists(), 'loading 态图标不能消失').toBe(true)
     expect(after.attributes('viewBox')).toBe('0 0 24 24')
     wrapper.unmount()
+  })
+})
+
+describe('充值页：一条直线（库存闸 → 建单 → 直跳收银台）', () => {
+  const fillContactAndSession = async (
+    wrapper: any,
+    account: Record<string, unknown> | null = rechargeableAccount(),
+  ) => {
+    hoisted.submitSession.mockResolvedValue(sessionResponse(account))
+    await wrapper.find('input[type="text"]').setValue('buyer@example.com')
+    await wrapper.find('textarea').setValue(validSession())
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+  }
+
+  it('目录售罄条目：整卡置灰、带「暂时无库存」徽标，点击不选中', async () => {
+    plansResponse = SOLD_OUT
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    const card = planButtons(wrapper)[0]
+    expect(card.attributes('disabled')).toBeDefined()
+    expect(card.text()).toContain(zhCN.gptRecharge.stockUnavailable)
+    await card.trigger('click')
+    await flushPromises()
+    expect(selectedPlanButtons(wrapper)).toHaveLength(0)
+    expect(buyButton(wrapper)?.attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('点击时实时库存为 0：不建单、不发支付，就地提示且按钮禁用', async () => {
+    vi.useFakeTimers()
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillContactAndSession(wrapper)
+    // 点击前实时再拉一次目录：套餐已售罄。
+    plansResponse = SOLD_OUT
+
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    expect(hoisted.plans).toHaveBeenCalledTimes(2)
+    expect(hoisted.createOrder).not.toHaveBeenCalled()
+    expect(hoisted.pay).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain(zhCN.gptRecharge.stockUnavailable)
+    expect(planButtons(wrapper)[0].attributes('disabled')).toBeDefined()
+    expect(buyButton(wrapper)?.attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('正路径：建单后同次点击发起支付，同标签页 assign 收银台，不开新标签', async () => {
+    vi.useFakeTimers()
+    hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026001' } } })
+    hoisted.pay.mockResolvedValue({ data: { data: { pay_url: 'https://cashier.alipay.example/pay?order=R1' } } })
+    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null)
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+
+    const { wrapper, router } = await mountPage('/recharge?plan=plus')
+    await fillContactAndSession(wrapper)
+
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
+    expect(hoisted.pay).toHaveBeenCalledTimes(1)
+    expect(hoisted.pay.mock.calls[0][0]).toBe('R2026001')
+    expect(assignSpy).toHaveBeenCalledTimes(1)
+    expect(assignSpy).toHaveBeenCalledWith('https://cashier.alipay.example/pay?order=R1')
+    expect(openSpy).not.toHaveBeenCalled()
+    // 同标签直跳收银台：不经过订单页路由。
+    expect(router.currentRoute.value.path).toBe('/recharge')
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('支付发起失败：落订单页带 pay_failed=1，会话引用保留不销毁', async () => {
+    vi.useFakeTimers()
+    hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026002' } } })
+    hoisted.pay.mockRejectedValue(Object.assign(new Error('upstream down'), { status: 502, statusCode: 502 }))
+    const { wrapper, router } = await mountPage('/recharge?plan=plus')
+    await fillContactAndSession(wrapper)
+
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
+    expect(hoisted.pay).toHaveBeenCalledTimes(1)
+    expect(router.currentRoute.value.path).toBe('/recharge/orders/R2026002')
+    expect(router.currentRoute.value.query.pay_failed).toBe('1')
+    // 已绑单的会话引用不得销毁：不调 destroySession，会话文本与联系方式保留。
+    expect(hoisted.destroySession).not.toHaveBeenCalled()
+    expect(wrapper.find('textarea').element.value).not.toBe('')
+    expect(wrapper.find('input[type="text"]').element.value).toBe('buyer@example.com')
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('连点两次：submitting 锁保证只建一单、支付只发一次', async () => {
+    vi.useFakeTimers()
+    // 建单挂起：第一次点击在途期间 submitting=true，第二次点击必须被锁挡下。
+    let resolveOrder: ((v: any) => void) | undefined
+    hoisted.createOrder.mockImplementation(() => new Promise((res) => { resolveOrder = res }))
+    hoisted.pay.mockResolvedValue({ data: { data: {} } })
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillContactAndSession(wrapper)
+
+    const buy = buyButton(wrapper)
+    await buy!.trigger('click')
+    await flushPromises()
+    // 第一次建单仍在途：第二次点击被 submitting 锁挡下，不重复建单。
+    await buy!.trigger('click')
+    await flushPromises()
+    expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
+
+    resolveOrder!({ data: { data: { order_no: 'R2026003' } } })
+    await flushPromises()
+    expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
+    expect(hoisted.pay).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    vi.useRealTimers()
   })
 })

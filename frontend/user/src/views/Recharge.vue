@@ -24,10 +24,18 @@
             type="button"
             class="theme-float rounded-[22px] bg-card p-5 text-left transition-opacity disabled:opacity-50"
             :class="selectedId === plan.sku_id ? 'ring-2 ring-foreground' : ''"
-            :disabled="!plan.saleable"
+            :disabled="!isPlanInStock(plan)"
             @click="selectPlan(plan)"
           >
-            <div class="text-base font-bold">{{ plan.name || plan.sku_code }}</div>
+            <div class="flex items-center justify-between gap-2">
+              <div class="text-base font-bold">{{ plan.name || plan.sku_code }}</div>
+              <span
+                v-if="!isPlanInStock(plan)"
+                class="inline-flex items-center rounded-full border border-border px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
+              >
+                {{ t('gptRecharge.stockUnavailable') }}
+              </span>
+            </div>
             <div class="mt-2 text-lg font-bold">
               {{ plan.price }} <span class="text-sm font-normal text-muted-foreground">{{ plan.currency }}</span>
             </div>
@@ -201,8 +209,11 @@ const requestKey = ref<RechargeCheckoutKey | null>(null)
 // 「所选套餐不可售」是唯一一条会跟着档位走的提示：买家自己改选可售档后必须消失，
 // 所以它单独记一个标志，避免和提交过程中的其它 notice 混在一个字符串里互相踩。
 const planUnavailable = ref(false)
+/** 库存闸：saleable 与 available>0 同时成立才算可售；available 缺失（旧后端）时退回 saleable。 */
+const isPlanInStock = (plan: RechargePlanItem): boolean =>
+  plan.saleable && (plan.available === undefined || plan.available > 0)
 const saleClosed = computed(
-  () => plans.value.length > 0 && plans.value.every((plan) => !plan.saleable),
+  () => plans.value.length > 0 && plans.value.every((plan) => !isPlanInStock(plan)),
 )
 
 // 账号快照：只取自提交会话的同一响应，不另发核验请求；旧后端缺省时为 null，卡片整块不渲染。
@@ -320,7 +331,7 @@ const submitDisabled = computed(
     (!sessionRef.value && !sessionText.value.trim()) ||
     !consented.value ||
     accountActive.value ||
-    plans.value.every((p) => !p.saleable),
+    plans.value.every((p) => !isPlanInStock(p)),
 )
 
 const resolveErrorMessage = (err: any): string => {
@@ -375,6 +386,8 @@ watch(
 )
 
 const selectPlan = (plan: RechargePlanItem) => {
+  // 售罄卡点击不选中（按钮 disabled 已挡住，这里再兜底一层）。
+  if (!isPlanInStock(plan)) return
   selectedId.value = plan.sku_id
   // 买家自己改选了一个可售档：那条「所选套餐暂时不可售」说的已经不是他现在要买的档，随手指一起消失。
   if (planUnavailable.value) {
@@ -515,6 +528,8 @@ watch(sessionText, (newVal) => {
 })
 
 const handlePay = async () => {
+  // 防连点：建单 + 支付整段在途时再次点击直接返回，同一意图复用同一幂等键。
+  if (submitting.value) return
   error.value = ''
   notice.value = ''
   const planId = selectedId.value
@@ -538,7 +553,32 @@ const handlePay = async () => {
   }
 
   let ref = sessionRef.value
+  let orderBound = false
+  let orderNo = ''
   try {
+    // 下单前最后一道库存闸：实时拉一次目录（禁缓存），确认当前套餐仍有库存。
+    // 闸本身不可用（网络 / 500）同样不放行：不建单、不占卡。
+    let livePlan: RechargePlanItem | undefined
+    try {
+      const liveResponse = await gptRechargeAPI.plans({
+        credentials: 'same-origin',
+        headers: { 'Cache-Control': 'no-store' },
+      })
+      livePlan = parsePlanCatalog(liveResponse.data?.data).find((p) => p.sku_id === planId)
+    } catch (err: any) {
+      error.value = resolveErrorMessage(err)
+      return
+    }
+    if (!livePlan || !isPlanInStock(livePlan)) {
+      // 就地标售罄：本地目录条目置灰禁用、清空选择；不建单、不发支付。
+      const idx = plans.value.findIndex((p) => p.sku_id === planId)
+      const entry = plans.value[idx]
+      if (entry) plans.value[idx] = { ...entry, saleable: false, available: 0 }
+      if (selectedId.value === planId) selectedId.value = null
+      error.value = t('gptRecharge.stockUnavailable')
+      return
+    }
+
     // 防御：手上的引用必须对应输入框当前文本；文本已被改动就立即作废旧引用，
     // 回到"无 ref 先探测"路径，绝不拿旧 ref 配新文本下单。
     if (ref && probedText.value !== sessionText.value.trim()) {
@@ -560,7 +600,7 @@ const handlePay = async () => {
     // 状态带承担，不写进顶部 destructive 报错条——那不是错误，是业务规则。
     if (accountActive.value) return
 
-    // 只有下单段冻结输入与勾选框；探测段不冻结。
+    // 只有下单 + 支付段冻结输入与勾选框；探测段不冻结。
     submitting.value = true
     // 意图（套餐 + 联系方式）未变才复用键：双击 / 网络重试只占一次卡；换了任一项就换新键。
     const intent = rechargeIntentFingerprint(planId, contactTrimmed)
@@ -570,16 +610,34 @@ const handlePay = async () => {
       requestKey.value.requestKey,
     )
     const data = response.data.data || {}
-    const orderNo = data.order_no
-    if (orderNo) {
-      // 单已落地：旧键完成使命，再买一单（同套餐同联系方式）必须走新意图而不是回放旧单。
-      requestKey.value = null
-      await router.push(`/recharge/orders/${encodeURIComponent(orderNo)}`)
-    } else {
+    orderNo = typeof data.order_no === 'string' ? data.order_no.trim() : ''
+    if (!orderNo) {
       error.value = t('gptRecharge.errors.generic')
+      return
     }
+    // 单已落地：旧键完成使命，再买一单（同套餐同联系方式）必须走新意图而不是回放旧单。
+    requestKey.value = null
+    orderBound = true
+
+    // 同一次点击内立即发起支付：有 pay_url 就同标签页直跳收银台，
+    // 移动端 wap / PC 都交给支付宝页面渲染，不自造收银台、不开新标签。
+    const payResponse = await gptRechargeAPI.pay(orderNo)
+    const payData = payResponse.data.data || {}
+    const payUrl = String(payData.pay_url || payData.pay_link || '')
+    if (payUrl) {
+      window.location.assign(payUrl)
+      return
+    }
+    // 只有二维码 / 处理中：落订单页渲染，不在本页自造收银台。
+    await router.push(`/recharge/orders/${encodeURIComponent(orderNo)}`)
   } catch (err: any) {
-    // 下单失败：清空页面提示；未绑单的会话引用主动销毁，不留可复用凭据。
+    if (orderBound) {
+      // 支付发起失败：订单已生成，会话引用不得销毁（买家在订单页可直接重试支付），
+      // 落到订单页带参提示，不在这里清会话与联系方式。
+      await router.push(`/recharge/orders/${encodeURIComponent(orderNo)}?pay_failed=1`)
+      return
+    }
+    // 建单前失败：未绑单的会话引用主动销毁，不留可复用凭据。
     notice.value = ''
     if (ref) {
       await destroyRefBestEffort(ref)

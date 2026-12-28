@@ -28,7 +28,7 @@ vi.mock('../src/api', () => ({
   gptRechargeAPI: {
     getOrder: hoisted.getOrder,
     establishBrowser: vi.fn().mockResolvedValue({ data: { data: { csrf_token: 'csrf' } } }),
-    startPay: hoisted.pay,
+    pay: hoisted.pay,
     recheck: hoisted.recheck,
     attachSession: hoisted.attachSession,
     destroySession: hoisted.destroySession,
@@ -59,7 +59,7 @@ const pendingOrder = {
   allowed_actions: ['pay'],
 }
 
-const mountOrderPage = async () => {
+const mountOrderPage = async (url: string = `/recharge/orders/${ORDER_NO}`) => {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -68,7 +68,7 @@ const mountOrderPage = async () => {
       { path: '/recharge/orders/:order_no', component: { template: '<div />' } },
     ],
   })
-  await router.push(`/recharge/orders/${ORDER_NO}`)
+  await router.push(url)
   await router.isReady()
   const i18n = createI18n({ legacy: false, locale: 'zh-CN', messages: { 'zh-CN': zhCN } })
   const wrapper = mount(RechargeOrder, {
@@ -81,6 +81,7 @@ const mountOrderPage = async () => {
 
 beforeEach(() => {
   hoisted.getOrder.mockReset()
+  hoisted.pay.mockReset()
 })
 
 afterEach(() => {
@@ -103,6 +104,23 @@ describe('充值订单页：轮询定时器', () => {
     // 卸载时定时器必须被清理，且清理调用同样以 window 为主调
     wrapper.unmount()
     expect(timers.cleared).toContain(1)
+  })
+})
+
+describe('充值订单页：支付发起失败回落', () => {
+  it('带 pay_failed=1 落地：展示提示，去支付按钮可用，不自动重发支付', async () => {
+    stubHostTimers()
+    hoisted.getOrder.mockResolvedValue({ data: { data: pendingOrder } })
+
+    const wrapper = await mountOrderPage(`/recharge/orders/${ORDER_NO}?pay_failed=1`)
+
+    expect(wrapper.text()).toContain(zhCN.gptRecharge.payFailedNotice)
+    const payBtn = wrapper.findAll('button').find((b: any) => b.text().includes(zhCN.gptRecharge.payButton))
+    expect(payBtn, '去支付按钮必须保留').toBeTruthy()
+    expect(payBtn!.attributes('disabled')).toBeUndefined()
+    // 回落只提示：不自动重发支付，订单摘要也只拉了一次。
+    expect(hoisted.pay).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 })
 

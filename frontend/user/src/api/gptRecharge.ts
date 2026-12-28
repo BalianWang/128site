@@ -17,6 +17,8 @@ export interface RechargePlanItem {
     currency: string
     /** 服务端是否可售（闸门关闭 / 无库存时为 false） */
     saleable: boolean
+    /** 剩余库存张数（后端整数字段；0 即售罄，缺失时由调用方退回 saleable 判定） */
+    available: number
 }
 
 export interface RechargeOrderSummary {
@@ -180,7 +182,7 @@ export function createGptRechargeAPI(http: RechargeHttp) {
 
     return {
         /** 启用套餐与可售标记；同时建立安全 Cookie。响应 data = { plans: RechargePlanItem[] }。 */
-        plans: () => http.get('/gpt-recharge/plans', SAME_ORIGIN),
+        plans: (options?: RechargeHttpOptions) => http.get('/gpt-recharge/plans', options ?? SAME_ORIGIN),
 
         /**
          * 建立或复用浏览器安全凭证 Cookie，并缓存绑定的 CSRF 令牌。

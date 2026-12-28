@@ -87,6 +87,11 @@
           </div>
         </div>
 
+        <!-- 主链路支付发起失败回落：订单已生成，提示可点「去支付」重试；不自动重发支付。 -->
+        <Alert v-if="payFailedNotice" class="mt-6">
+          <AlertDescription>{{ payFailedNotice }}</AlertDescription>
+        </Alert>
+
         <Alert v-if="isClosed" class="mt-6">
           <AlertDescription>{{ t('gptRecharge.orderClosed') }}</AlertDescription>
         </Alert>
@@ -246,6 +251,7 @@ const {
   canDestroy,
   payQRCode,
   payNotice,
+  payFailedNotice,
   isClosed,
   stageKey,
   stageVariant,
@@ -268,6 +274,10 @@ const {
   query: route.query as Record<string, unknown>,
   params: route.params as Record<string, unknown>,
   locale: appStore.locale,
+  // 支付跳转与主链路一致：同标签页交给支付宝页面渲染，不开新标签。
+  openUrl: (url: string) => {
+    window.location.assign(url)
+  },
   // 找回成功后换到正式详情地址（不换的话刷新会退回找回表单，而码已消费）。
   replaceUrl: (orderNo: string) => {
     void router.replace(`/recharge/orders/${encodeURIComponent(orderNo)}`)

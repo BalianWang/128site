@@ -801,6 +801,16 @@ for (const name of rechargeViewNames) {
   })
 }
 
+test('主链路同标签跳转：Recharge.vue 用 location.assign，不开新标签；订单页渲染 pay_failed 提示', () => {
+  const rechargeSrc = readFileSync(join(srcRoot, 'views/Recharge.vue'), 'utf8')
+  assert.match(rechargeSrc, /window\.location\.assign\(payUrl\)/)
+  assert.doesNotMatch(rechargeSrc, /window\.open\(/, '充值主链路不得 window.open 新标签')
+
+  const orderSrc = readFileSync(join(srcRoot, 'views/RechargeOrder.vue'), 'utf8')
+  assert.match(orderSrc, /v-if="payFailedNotice"/)
+  assert.match(orderSrc, /window\.location\.assign\(url\)/)
+})
+
 // ---------------------------------------------------------------------------
 // 三语完整性：gptRecharge 命名空间三套语言包键集合一致
 // ---------------------------------------------------------------------------
@@ -937,6 +947,24 @@ test('缺陷10：所有受保护写端点都带令牌（下单/支付/查单/找
   assert.equal(calls[calls.length - 1].headers['X-CSRF-Token'], undefined)
   await api.getOrder('R1')
   assert.equal(calls[calls.length - 1].headers['X-CSRF-Token'], undefined)
+})
+
+test('支付发起失败回落：?pay_failed=1 展示提示文案，不带参不展示；不自动重发支付', async () => {
+  const failed = makeOrderStore({
+    query: { biz_type: 'gpt_recharge', order_no: 'R2026001', pay_failed: '1' },
+    orderData: SUMMARY,
+  })
+  failed.store.init()
+  await tick()
+  assert.equal(failed.store.payFailedNotice.value, 'gptRecharge.payFailedNotice')
+
+  const plain = makeOrderStore({
+    query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
+    orderData: SUMMARY,
+  })
+  plain.store.init()
+  await tick()
+  assert.equal(plain.store.payFailedNotice.value, '')
 })
 
 test('缺陷 N17：找回成功后地址换成正式详情地址，刷新不会退回找回表单', async () => {

@@ -103,6 +103,13 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   const payQRCode = ref('')
   /** 发起支付后的中性提示（如"处理中"）。与订单级 error 分离：刷新订单会清 error。 */
   const payNotice = ref('')
+  /**
+   * 主链路支付发起失败回落标记：带 ?pay_failed=1 落地时展示一条可重试提示，
+   * 只展示不自动重发支付；「去支付」按钮仍由后端动作词表放行。
+   */
+  const payFailedNotice = computed(() =>
+    String(query.pay_failed ?? '') === '1' ? t('gptRecharge.payFailedNotice') : '',
+  )
   /** 二维码 / 支付提示只在同一张待支付订单上有效，换单或不再待支付时立即失效。 */
   const resetPayEntry = () => {
     payQRCode.value = ''
@@ -427,6 +434,7 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     canDestroy,
     payQRCode,
     payNotice,
+    payFailedNotice,
     isPaid,
     isClosed,
     stageKey,

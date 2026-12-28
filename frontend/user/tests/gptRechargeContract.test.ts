@@ -17,7 +17,7 @@ import { useRechargeOrder, RECHARGE_ACTIONS } from '../src/composables/useRechar
 // 夹具：字段名与 Ruling 逐条对齐
 // ---------------------------------------------------------------------------
 
-/** GET /gpt-recharge/plans → data = { plans: [ { sku_id, sku_code, name, price, currency, saleable } ] } */
+/** GET /gpt-recharge/plans → data = { plans: [ { sku_id, sku_code, name, price, currency, saleable, available } ] } */
 const PLANS_FIXTURE = {
   data: {
     plans: [
@@ -28,6 +28,7 @@ const PLANS_FIXTURE = {
         price: '30.00',
         currency: 'CNY',
         saleable: true,
+        available: 5,
       },
       {
         sku_id: 102,
@@ -36,6 +37,7 @@ const PLANS_FIXTURE = {
         price: '288.00',
         currency: 'CNY',
         saleable: false,
+        available: 0,
       },
     ],
   },
@@ -70,8 +72,10 @@ test('plans: data.data.plans 数组被逐字解析，字段名与 Ruling 一致'
     price: '30.00',
     currency: 'CNY',
     saleable: true,
+    available: 5,
   })
   assert.equal(plans[1]?.saleable, false)
+  assert.equal(plans[1]?.available, 0)
 })
 
 test('plans: 缺失 / 空 / 非数组目录归为空数组，不抛错', () => {
