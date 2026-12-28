@@ -1882,6 +1882,8 @@
     "saleClosed": "Sales are paused right now; ordering is unavailable",
     "planUnavailable": "The selected plan is currently unavailable or sold out. Please choose another plan.",
     "stockUnavailable": "This plan is temporarily out of stock.",
+    "stockUnknown": "Stock to be confirmed",
+    "stockSoldOut": "Sold out",
     "payButton": "Pay now",
     "paying": "Starting payment…",
     "payProcessingTip": "Payment is still processing. Please recheck in a moment; no need to create another order.",

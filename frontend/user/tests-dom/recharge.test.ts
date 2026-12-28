@@ -53,6 +53,23 @@ const SOLD_OUT = {
   },
 }
 
+/**
+ * 线上真实形状的目录：PRO50/PRO20/PRO5 三档售罄（available=0、saleable=false），
+ * 只有 PLUS 有货。顺序即面板里的顺序。
+ */
+const FOUR_TIERS = {
+  data: {
+    data: {
+      plans: [
+        { sku_id: '6', sku_code: 'PRO50', name: 'PRO50', price: '3128.00', currency: 'CNY', saleable: false, available: 0 },
+        { sku_id: '5', sku_code: 'PRO20', name: 'PRO20', price: '1128.00', currency: 'CNY', saleable: false, available: 0 },
+        { sku_id: '4', sku_code: 'PRO5', name: 'PRO5', price: '658.00', currency: 'CNY', saleable: false, available: 0 },
+        { sku_id: '3', sku_code: 'PLUS', name: 'PLUS', price: '128.00', currency: 'CNY', saleable: true, available: 1 },
+      ],
+    },
+  },
+}
+
 // 目录响应按用例切换：首次加载与点击时的实时库存闸可分别返回不同结果。
 let plansResponse: any = PLUS_ONLY
 
@@ -89,8 +106,22 @@ const mountPage = async (url: string) => {
   return { wrapper, router }
 }
 
-const planButtons = (wrapper: any) => wrapper.findAll('button.theme-float')
-const selectedPlanButtons = (wrapper: any) => planButtons(wrapper).filter((b: any) => b.classes().includes('ring-2'))
+/** 套餐选择器：触发器（combobox）+ 展开后的选项（option）。 */
+const planTrigger = (wrapper: any) => wrapper.find('button[role="combobox"]')
+const planOptions = (wrapper: any) => wrapper.findAll('[role="option"]')
+const openPlanPanel = async (wrapper: any) => {
+  await planTrigger(wrapper).trigger('click')
+  await flushPromises()
+}
+const triggerText = (wrapper: any) => planTrigger(wrapper).text()
+const selectedOption = (wrapper: any) => wrapper.find('[role="option"][aria-selected="true"]')
+const choosePlanByText = async (wrapper: any, text: string) => {
+  if (planTrigger(wrapper).attributes('aria-expanded') !== 'true') await openPlanPanel(wrapper)
+  const target = planOptions(wrapper).find((o: any) => o.text().includes(text))
+  expect(target, `面板里找不到档位：${text}`).toBeTruthy()
+  await target!.trigger('click')
+  await flushPromises()
+}
 const clickButtonByText = async (wrapper: any, text: string) => {
   const target = wrapper.findAll('button').find((b: any) => b.text().includes(text))
   expect(target, `找不到按钮：${text}`).toBeTruthy()
@@ -151,10 +182,10 @@ afterEach(() => {
 describe('充值页：档位预选与提示', () => {
   it('带 ?plan=pro100 但目录只有 PLUS 时：不预选任何档，且给出不可售提示', async () => {
     const { wrapper } = await mountPage('/recharge?plan=pro100')
-    expect(planButtons(wrapper)).toHaveLength(1)
-    expect(selectedPlanButtons(wrapper)).toHaveLength(0)
+    // 不预选 → 触发器退回占位文案，按钮禁用，买不了「不是自己选的那一档」
+    expect(triggerText(wrapper)).toContain(zhCN.gptRecharge.selectPlan)
+    expect(triggerText(wrapper)).not.toContain('PLUS')
     expect(wrapper.text()).toContain(zhCN.gptRecharge.planUnavailable)
-    // 不预选 → 按钮禁用，买不了「不是自己选的那一档」
     const buy = wrapper.findAll('button').find((b: any) => b.text().includes(zhCN.gptRecharge.buyButton))
     expect(buy?.attributes('disabled')).toBeDefined()
     wrapper.unmount()
@@ -162,9 +193,8 @@ describe('充值页：档位预选与提示', () => {
 
   it('带 ?plan=plus 时预选 PLUS', async () => {
     const { wrapper } = await mountPage('/recharge?plan=plus')
-    const selected = selectedPlanButtons(wrapper)
-    expect(selected).toHaveLength(1)
-    expect(selected[0].text()).toContain('PLUS')
+    expect(triggerText(wrapper)).toContain('PLUS')
+    expect(triggerText(wrapper)).toContain('128.00')
     expect(wrapper.text()).not.toContain(zhCN.gptRecharge.planUnavailable)
     wrapper.unmount()
   })
@@ -172,23 +202,216 @@ describe('充值页：档位预选与提示', () => {
   it('买家改选可售档后，不可售提示立刻消失（M2）', async () => {
     const { wrapper } = await mountPage('/recharge?plan=pro100')
     expect(wrapper.text()).toContain(zhCN.gptRecharge.planUnavailable)
-    await planButtons(wrapper)[0].trigger('click')
-    await flushPromises()
+    await choosePlanByText(wrapper, 'PLUS')
     expect(wrapper.text()).not.toContain(zhCN.gptRecharge.planUnavailable)
-    expect(selectedPlanButtons(wrapper)).toHaveLength(1)
+    expect(triggerText(wrapper)).toContain('PLUS')
     wrapper.unmount()
   })
 
   it('同一路由只换 ?plan= 时就地重算，不重取目录、不闪骨架（M3）', async () => {
     const { wrapper, router } = await mountPage('/recharge?plan=pro100')
     expect(hoisted.plans).toHaveBeenCalledTimes(1)
-    expect(selectedPlanButtons(wrapper)).toHaveLength(0)
+    expect(triggerText(wrapper)).toContain(zhCN.gptRecharge.selectPlan)
 
     await router.push('/recharge?plan=plus')
     await flushPromises()
     expect(hoisted.plans).toHaveBeenCalledTimes(1)
-    expect(selectedPlanButtons(wrapper)).toHaveLength(1)
+    expect(triggerText(wrapper)).toContain('PLUS')
     expect(wrapper.text()).not.toContain(zhCN.gptRecharge.planUnavailable)
+    wrapper.unmount()
+  })
+})
+
+describe('充值页：套餐下拉选择器', () => {
+  it('直接打开（无 ?plan=）：默认选中第一个可售档，跳过前面售罄的档', async () => {
+    plansResponse = FOUR_TIERS
+    const { wrapper } = await mountPage('/recharge')
+    const trigger = planTrigger(wrapper)
+    expect(trigger.attributes('role')).toBe('combobox')
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    expect(trigger.attributes('aria-haspopup')).toBe('listbox')
+    // 收起态不渲染 listbox，就不留悬空的 aria-controls（展开后再指向面板，见下方展开用例）
+    expect(trigger.attributes('aria-controls')).toBeUndefined()
+    // 前三档都售罄 → 落 PLUS（第一个能买的），不是 PRO50
+    expect(trigger.text()).toContain('PLUS')
+    expect(trigger.text()).toContain('128.00')
+    expect(trigger.text()).not.toContain(zhCN.gptRecharge.stockSoldOut)
+    wrapper.unmount()
+  })
+
+  it('?plan= 是认不出来的值（SKU 编码 / 乱码）时，退回第一个可售档', async () => {
+    plansResponse = FOUR_TIERS
+    for (const bad of ['PRO20', 'pro20', 'plus9', '%%%']) {
+      const { wrapper } = await mountPage(`/recharge?plan=${encodeURIComponent(bad)}`)
+      expect(triggerText(wrapper), `?plan=${bad} 应落到第一个可售档`).toContain('PLUS')
+      expect(wrapper.text()).not.toContain(zhCN.gptRecharge.planUnavailable)
+      wrapper.unmount()
+    }
+  })
+
+  it('展开面板：四档齐列，售罄档带库存徽标，当前档是唯一 aria-selected=true', async () => {
+    plansResponse = FOUR_TIERS
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await openPlanPanel(wrapper)
+
+    expect(planTrigger(wrapper).attributes('aria-expanded')).toBe('true')
+    expect(planTrigger(wrapper).attributes('aria-controls')).toBe('recharge-plan-listbox')
+    const options = planOptions(wrapper)
+    expect(options).toHaveLength(4)
+    expect(options.map((o: any) => o.text().replace(/\s+/g, ' ').trim())).toEqual([
+      expect.stringContaining('PRO50'),
+      expect.stringContaining('PRO20'),
+      expect.stringContaining('PRO5'),
+      expect.stringContaining('PLUS'),
+    ])
+    // 三档售罄各带一次徽标，PLUS 不带
+    const badges = planOptions(wrapper).filter((o: any) => o.text().includes(zhCN.gptRecharge.stockSoldOut))
+    expect(badges).toHaveLength(3)
+    expect(options[3].text()).not.toContain(zhCN.gptRecharge.stockSoldOut)
+    // 价格右对齐 + 等宽数字
+    for (const o of options) {
+      const price = o.findAll('span').find((sp: any) => sp.classes().includes('tabular-nums'))
+      expect(price, '每档价格必须用等宽数字').toBeTruthy()
+    }
+    // 选中标记唯一
+    const selected = planOptions(wrapper).filter((o: any) => o.attributes('aria-selected') === 'true')
+    expect(selected).toHaveLength(1)
+    expect(selected[0].text()).toContain('PLUS')
+    wrapper.unmount()
+  })
+
+  it('点某档：选中、收起、焦点回到触发器', async () => {
+    plansResponse = FOUR_TIERS
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await openPlanPanel(wrapper)
+    const target = planOptions(wrapper)[1]
+    await target.trigger('click')
+    await flushPromises()
+
+    expect(planTrigger(wrapper).attributes('aria-expanded')).toBe('false')
+    expect(planOptions(wrapper)).toHaveLength(0)
+    expect(triggerText(wrapper)).toContain('PRO20')
+    expect(triggerText(wrapper)).toContain('1128.00')
+    expect(triggerText(wrapper)).toContain(zhCN.gptRecharge.stockSoldOut)
+    expect(document.activeElement).toBe(planTrigger(wrapper).element)
+    wrapper.unmount()
+  })
+
+  it('Esc 关闭面板且不改变选择', async () => {
+    plansResponse = FOUR_TIERS
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await openPlanPanel(wrapper)
+    await planTrigger(wrapper).trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+
+    expect(planTrigger(wrapper).attributes('aria-expanded')).toBe('false')
+    expect(planOptions(wrapper)).toHaveLength(0)
+    expect(triggerText(wrapper)).toContain('PLUS')
+    expect(restockButton(wrapper)).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('点面板外关闭且不改变选择', async () => {
+    plansResponse = FOUR_TIERS
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await openPlanPanel(wrapper)
+    document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+    await flushPromises()
+
+    expect(planTrigger(wrapper).attributes('aria-expanded')).toBe('false')
+    expect(triggerText(wrapper)).toContain('PLUS')
+    wrapper.unmount()
+  })
+
+  it('键盘：方向键打开并移动 aria-activedescendant，Enter 选中', async () => {
+    plansResponse = FOUR_TIERS
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    const trigger = planTrigger(wrapper)
+
+    // 关闭态按 ↓ 展开，高亮停在当前档（PLUS = 第 4 项）
+    await trigger.trigger('keydown', { key: 'ArrowDown' })
+    await flushPromises()
+    expect(trigger.attributes('aria-expanded')).toBe('true')
+    expect(trigger.attributes('aria-activedescendant')).toBe('recharge-plan-option-3')
+
+    // 连按两次 ↑ 移到 PRO20（第 2 项），Enter 选中
+    await trigger.trigger('keydown', { key: 'ArrowUp' })
+    await trigger.trigger('keydown', { key: 'ArrowUp' })
+    await flushPromises()
+    // option id 用 sku_id 收尾：PRO20 是 sku_id=5
+    expect(trigger.attributes('aria-activedescendant')).toBe('recharge-plan-option-5')
+
+    await trigger.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    expect(triggerText(wrapper)).toContain('PRO20')
+    wrapper.unmount()
+  })
+
+  it('键盘：Home / End 跳到首尾，Tab 收起但不动选择', async () => {
+    plansResponse = FOUR_TIERS
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    const trigger = planTrigger(wrapper)
+
+    await trigger.trigger('keydown', { key: 'ArrowDown' })
+    await trigger.trigger('keydown', { key: 'Home' })
+    // 首项 PRO50 的 sku_id=6
+    expect(trigger.attributes('aria-activedescendant')).toBe('recharge-plan-option-6')
+    await trigger.trigger('keydown', { key: 'End' })
+    expect(trigger.attributes('aria-activedescendant')).toBe('recharge-plan-option-3')
+
+    await trigger.trigger('keydown', { key: 'Tab' })
+    await flushPromises()
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    expect(triggerText(wrapper)).toContain('PLUS')
+    wrapper.unmount()
+  })
+
+  it('切换档位不清空已填的联系方式与会话内容', async () => {
+    plansResponse = FOUR_TIERS
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await wrapper.find('input[type="text"]').setValue('buyer@example.com')
+    await wrapper.find('textarea').setValue(validSession())
+
+    await choosePlanByText(wrapper, 'PRO20')
+    await flushPromises()
+
+    expect((wrapper.find('input[type="text"]').element as HTMLInputElement).value).toBe('buyer@example.com')
+    expect((wrapper.find('textarea').element as HTMLTextAreaElement).value).toBe(validSession())
+    expect(triggerText(wrapper)).toContain('PRO20')
+    wrapper.unmount()
+  })
+
+  it('库存未知（available 缺失）：触发器与面板都标「库存待确认」，仍可选', async () => {
+    plansResponse = {
+      data: {
+        data: {
+          plans: [{ sku_id: '3', sku_code: 'PLUS', name: 'PLUS', price: '128.00', currency: 'CNY', saleable: true }],
+        },
+      },
+    }
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    expect(triggerText(wrapper)).toContain(zhCN.gptRecharge.stockUnknown)
+    await openPlanPanel(wrapper)
+    expect(planOptions(wrapper)[0].text()).toContain(zhCN.gptRecharge.stockUnknown)
+    expect(restockButton(wrapper)).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('全部档都买不了：不预选、触发器给占位、付款禁用', async () => {
+    plansResponse = {
+      data: {
+        data: {
+          plans: [
+            { sku_id: '6', sku_code: 'PRO50', name: 'PRO50', price: '3128.00', currency: 'CNY', saleable: true, available: 0 },
+            { sku_id: '3', sku_code: 'PLUS', name: 'PLUS', price: '128.00', currency: 'CNY', saleable: false, available: 9 },
+          ],
+        },
+      },
+    }
+    const { wrapper } = await mountPage('/recharge')
+    expect(triggerText(wrapper)).toContain(zhCN.gptRecharge.selectPlan)
+    expect(buyButton(wrapper)?.attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })
 })
@@ -988,14 +1211,15 @@ describe('充值页：一条直线（库存闸 → 建单 → 直跳收银台）
   it('目录售罄条目：可以选中、带「暂时无库存」徽标，选中后按钮换成不可点的「联系客服补货」', async () => {
     plansResponse = SOLD_OUT
     const { wrapper } = await mountPage('/recharge?plan=plus')
-    // ?plan=plus 指向的档售罄：不预选（沿用「不猜别的档」的规则），但卡片本身点得动
-    const card = planButtons(wrapper)[0]
-    expect(card.attributes('disabled')).toBeUndefined()
-    expect(card.text()).toContain(zhCN.gptRecharge.stockUnavailable)
+    // ?plan=plus 指向的档售罄：不预选（沿用「不猜别的档」的规则），但面板里的条目点得中
+    await openPlanPanel(wrapper)
+    const option = planOptions(wrapper)[0]
+    expect(option.attributes('aria-disabled')).toBeUndefined()
+    expect(option.attributes('aria-selected')).toBe('false')
+    expect(option.text()).toContain(zhCN.gptRecharge.stockSoldOut)
 
-    await card.trigger('click')
+    await option.trigger('click')
     await flushPromises()
-    expect(selectedPlanButtons(wrapper)).toHaveLength(1)
 
     // 选中后不再给「支付宝付款」入口，改成与首页同一套三态里的第三态
     expect(buyButton(wrapper)).toBeUndefined()
@@ -1012,8 +1236,7 @@ describe('充值页：一条直线（库存闸 → 建单 → 直跳收银台）
   it('售罄档选中后点「联系客服补货」：零请求、零跳转', async () => {
     plansResponse = SOLD_OUT
     const { wrapper, router } = await mountPage('/recharge?plan=plus')
-    await planButtons(wrapper)[0].trigger('click')
-    await flushPromises()
+    await choosePlanByText(wrapper, 'PLUS')
     const before = { plans: hoisted.plans.mock.calls.length, path: router.currentRoute.value.fullPath }
 
     const restock = restockButton(wrapper)!
@@ -1039,7 +1262,7 @@ describe('充值页：一条直线（库存闸 → 建单 → 直跳收银台）
       },
     }
     const { wrapper } = await mountPage('/recharge?plan=plus')
-    expect(selectedPlanButtons(wrapper)).toHaveLength(1)
+    expect(triggerText(wrapper)).toContain('PLUS')
     expect(restockButton(wrapper)).toBeUndefined()
     const buy = buyButton(wrapper)!
     expect(buy.text()).toContain(zhCN.gptRecharge.buyButton)
@@ -1062,8 +1285,9 @@ describe('充值页：一条直线（库存闸 → 建单 → 直跳收银台）
     expect(hoisted.createOrder).not.toHaveBeenCalled()
     expect(hoisted.pay).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain(zhCN.gptRecharge.stockUnavailable)
-    // 卡片不再做成点不动的：售罄是可选中状态，闸只是把选择清掉、把付款挡住
-    expect(planButtons(wrapper)[0].attributes('disabled')).toBeUndefined()
+    // 选择器不再做成点不动的：售罄是可选中状态，闸只是把选择清掉、把付款挡住
+    expect(planTrigger(wrapper).attributes('disabled')).toBeUndefined()
+    expect(triggerText(wrapper)).toContain(zhCN.gptRecharge.selectPlan)
     expect(buyButton(wrapper)?.attributes('disabled')).toBeDefined()
     wrapper.unmount()
     vi.useRealTimers()

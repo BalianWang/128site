@@ -68,8 +68,8 @@ export const planSubscribeTarget = (planKey: PlanKey) => ({
   query: { plan: planKey },
 })
 
-/** 预选决策只看这两个字段：目录条目身份与是否可售。 */
-export type PlanCatalogEntry = { sku_id: string; sku_code: string; saleable: boolean }
+/** 预选决策只看这三类字段：目录条目身份、是否可售、库存计数。 */
+export type PlanCatalogEntry = { sku_id: string; sku_code: string; saleable: boolean; available?: unknown }
 
 export type PlanSelection = {
   /** 命中的可售档；null 表示不预选，交给买家自己点。 */
@@ -82,7 +82,8 @@ export type PlanSelection = {
  * 充值页的预选决策（唯一实现，组件只负责把它写进 UI 状态）：
  * - 指定了档位且该档可售 → 选中它；
  * - 指定了档位但缺货/不在目录 → 不预选，并标记需要提示（绝不退而选别的档）；
- * - 没指定档位 → 仅当目录只有一档时才选它，否则不预选，不猜。
+ * - 没指定档位（直接打开 /recharge，或 ?plan= 是认不出来的垃圾值）→ 选**第一个可售档**；
+ *   全都不可售时返回 null，由页面按现有口径提示 + 禁用，不猜一个买不了的档。
  * SKU 编码大小写不敏感（后端 NormalizeSKUCode 下发大写）。
  */
 export const resolvePlanSelection = (
@@ -95,11 +96,11 @@ export const resolvePlanSelection = (
     if (target && target.saleable) return { selectedId: target.sku_id, requestedUnavailable: false }
     return { selectedId: null, requestedUnavailable: true }
   }
-  const onlyPlan = plans.length === 1 ? plans[0] : undefined
-  return {
-    selectedId: onlyPlan && onlyPlan.saleable ? onlyPlan.sku_id : null,
-    requestedUnavailable: false,
-  }
+  // 可售 = 开售闸放行 + 有货；available 读不到按"还能买"处理（与全站口径一致：读不到不拦人）
+  const firstOnSale = plans.find(
+    (plan) => plan.saleable && planAvailability(plan.available) !== 'out',
+  )
+  return { selectedId: firstOnSale?.sku_id ?? null, requestedUnavailable: false }
 }
 
 /**

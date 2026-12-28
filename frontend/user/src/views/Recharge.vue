@@ -16,34 +16,21 @@
           <AlertDescription>{{ notice }}</AlertDescription>
         </Alert>
 
-        <p class="mb-4 text-sm font-semibold">{{ t('gptRecharge.plansTitle') }}</p>
         <!--
-          售罄档照样可以选中（仍然带「该套餐暂时无库存」徽标）：不选中就永远到不了
-          下面那个「联系客服补货」的态。以前这里是 disabled + 半透明，把售罄档做成
-          "点不动"，与首页套餐卡的三态口径打架，改齐成同一条：能选、选完告诉你补货。
+          档位用一个下拉选择器而不是四张平铺卡：一次只买一档，单选语义更诚实，
+          375 上也不会先滚三屏才看到联系方式。首页四张方案卡保持平铺（那是"挑档位"）。
+          售罄档照样可以选中（面板与触发器带「售罄」短标）：不选中就永远到不了
+          下面那个「联系客服补货」的态。
         -->
-        <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <button
-            v-for="plan in plans"
-            :key="plan.sku_id"
-            type="button"
-            class="theme-float rounded-[22px] bg-card p-5 text-left transition-colors"
-            :class="selectedId === plan.sku_id ? 'ring-2 ring-foreground' : ''"
-            @click="selectPlan(plan)"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <div class="text-base font-bold">{{ plan.name || plan.sku_code }}</div>
-              <span
-                v-if="!isPlanInStock(plan)"
-                class="inline-flex items-center rounded-full border border-border px-2 py-0.5 text-[11px] font-medium text-muted-foreground"
-              >
-                {{ t('gptRecharge.stockUnavailable') }}
-              </span>
-            </div>
-            <div class="mt-2 text-lg font-bold">
-              {{ plan.price }} <span class="text-sm font-normal text-muted-foreground">{{ plan.currency }}</span>
-            </div>
-          </button>
+        <div v-if="plans.length" class="mb-6">
+          <p :id="planLabelId" class="mb-2 text-sm font-semibold">{{ t('gptRecharge.plansTitle') }}</p>
+          <RechargePlanSelect
+            :plans="plans"
+            :selected-id="selectedId"
+            :label-id="planLabelId"
+            :disabled="submitting"
+            @select="selectPlan"
+          />
         </div>
 
         <section class="theme-float mt-6 rounded-[22px] bg-card p-5 md:p-6">
@@ -204,6 +191,7 @@ import { ExternalLink } from 'lucide-vue-next'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { AlipayGlyph } from '@/components/BrandIcons'
+import RechargePlanSelect from '@/components/RechargePlanSelect.vue'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
@@ -229,6 +217,8 @@ usePageSeo({
 const plans = ref<RechargePlanItem[]>([])
 const loading = ref(true)
 const submitting = ref(false)
+/** 套餐选择器的标题 id：触发器的可访问名由它提供（读屏念「选择套餐」而不是把四档全念一遍）。 */
+const planLabelId = 'recharge-plan-label'
 // 套餐身份线上契约固定为字符串（后端 sku_id 以 JSON 字符串下发），这里不再宽化类型，
 // 避免下单时把 string | number 混着传给 createOrder。
 const selectedId = ref<string | null>(null)

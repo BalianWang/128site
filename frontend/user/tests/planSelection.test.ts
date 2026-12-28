@@ -170,6 +170,26 @@ test('plan card subscribes into the recharge entry, never the product mall', () 
   assert.ok(recharge.includes('resolvePlanSelection'), 'Recharge 必须走统一的预选决策')
 })
 
+/**
+ * 布局归属守卫：充值页把四档平铺改成一个下拉选择器，首页四张方案卡必须保持平铺。
+ * 这条只钉"谁用哪种形态"，具体行为由 tests-dom/recharge.test.ts 的挂载级用例证明。
+ */
+test('the recharge page uses the plan selector while the home page keeps four flat cards', () => {
+  const recharge = read('../src/views/Recharge.vue')
+  const selector = read('../src/components/RechargePlanSelect.vue')
+  assert.ok(recharge.includes('RechargePlanSelect'), '充值页必须挂套餐选择器')
+  assert.ok(
+    !/grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4/.test(recharge),
+    '充值页不得再平铺四张套餐卡',
+  )
+  assert.ok(selector.includes('role="listbox"'), '选择器面板必须是 listbox')
+  assert.ok(selector.includes('aria-activedescendant'), '选择器必须用 aria-activedescendant 表达键盘高亮')
+  const card = read('../src/components/PlanCard.vue')
+  assert.ok(card.includes('benefits'), '首页方案卡仍保留平铺卡片形态')
+  const home = read('../src/views/Home.vue')
+  assert.ok(home.includes('PlanCard'), '首页必须继续用四张方案卡')
+})
+
 test('every plan key maps onto exactly one backend SKU code', () => {
   assert.deepEqual({ ...PLAN_SKU_CODES }, { plus: 'PLUS', pro100: 'PRO5', pro200: 'PRO20', pro500: 'PRO50' })
   const codes = PLAN_KEYS.map((key) => PLAN_SKU_CODES[key])
@@ -228,18 +248,55 @@ test('the tier carried in the URL is preselected only when that exact tier is on
   const absent = resolvePlanSelection(plusOnly, 'PRO20')
   assert.deepEqual(absent, { selectedId: null, requestedUnavailable: true })
 
-  // /recharge 直接打开（没有 ?plan=）
+  // /recharge 直接打开（没有 ?plan=）：落在第一个可售档，而不是"什么都不选"
   assert.deepEqual(resolvePlanSelection(plusOnly, ''), { selectedId: '3', requestedUnavailable: false }, '目录仅一档时选它')
   const twoTiers = [
-    { sku_id: '3', sku_code: 'PLUS', saleable: true },
-    { sku_id: '4', sku_code: 'PRO5', saleable: true },
+    { sku_id: '3', sku_code: 'PLUS', saleable: true, available: 1 },
+    { sku_id: '4', sku_code: 'PRO5', saleable: true, available: 3 },
   ]
-  assert.deepEqual(resolvePlanSelection(twoTiers, ''), { selectedId: null, requestedUnavailable: false }, '多档且未指定时不预选、不提示')
+  assert.deepEqual(
+    resolvePlanSelection(twoTiers, ''),
+    { selectedId: '3', requestedUnavailable: false },
+    '多档且未指定时选第一个可售档',
+  )
+  // 第一档售罄：跳过它选下一个能买的，绝不默认选中一个买不了的档
+  const firstSoldOut = [
+    { sku_id: '9', sku_code: 'PRO5', saleable: true, available: 0 },
+    { sku_id: '3', sku_code: 'PLUS', saleable: true, available: 2 },
+  ]
+  assert.deepEqual(
+    resolvePlanSelection(firstSoldOut, ''),
+    { selectedId: '3', requestedUnavailable: false },
+    '第一个可售档要跳过 available=0 的档',
+  )
+  // available 读不到（旧后端）按"还能买"处理，不拦人，也不因此跳到别的档
+  assert.deepEqual(
+    resolvePlanSelection(
+      [
+        { sku_id: '9', sku_code: 'PRO5', saleable: true },
+        { sku_id: '3', sku_code: 'PLUS', saleable: true, available: 4 },
+      ],
+      '',
+    ),
+    { selectedId: '9', requestedUnavailable: false },
+    'available 缺失时按可售处理（与全站口径一致）',
+  )
   assert.deepEqual(resolvePlanSelection([], ''), { selectedId: null, requestedUnavailable: false })
   assert.deepEqual(
     resolvePlanSelection([{ sku_id: '7', sku_code: 'PLUS', saleable: false }], ''),
     { selectedId: null, requestedUnavailable: false },
     '唯一一档也不可售时不预选',
+  )
+  assert.deepEqual(
+    resolvePlanSelection(
+      [
+        { sku_id: '7', sku_code: 'PLUS', saleable: true, available: 0 },
+        { sku_id: '8', sku_code: 'PRO5', saleable: false, available: 5 },
+      ],
+      '',
+    ),
+    { selectedId: null, requestedUnavailable: false },
+    '全部档都买不了时不预选（页面据此保持禁用与提示）',
   )
   // 空白 SKU 编码按「未指定」处理，不会匹配到任何档
   assert.deepEqual(resolvePlanSelection(plusOnly, '   '), { selectedId: '3', requestedUnavailable: false })
