@@ -1,5 +1,11 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { NavigationFailureType, isNavigationFailure, useRoute, useRouter } from 'vue-router'
+import {
+  NavigationFailureType,
+  isNavigationFailure,
+  useRoute,
+  useRouter,
+  type RouteLocationRaw,
+} from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { guestOrderAPI, paymentAPI, userOrderAPI, walletAPI } from '../api'
 import { useAppStore } from '../stores/app'
@@ -31,6 +37,11 @@ import {
   reportPaymentChannelFallback,
 } from '../utils/paymentChannelSelection'
 import { resolvePaymentDeviceKind } from '../utils/paymentDevice'
+import {
+  QR_DISPLAY_WINDOW_MS,
+  formatQRCountdown,
+  resolveQRDisplayDeadline,
+} from '../utils/paymentQRWindow'
 
 /**
  * 支付页共享逻辑（classic + vault 双模板共用）。
@@ -298,7 +309,6 @@ export function usePayment() {
   })
   const qrDisplayContent = computed(() => qrCodeContent.value || qrFallbackContent.value)
   const qrUsingPayLinkFallback = computed(() => Boolean(!qrCodeContent.value && qrFallbackContent.value))
-  const showQRCode = computed(() => paymentPresentationMode.value === 'qr' && Boolean(qrDisplayContent.value))
 
   const qrImageUrl = ref('')
   const qrRenderVersion = ref(0)
@@ -361,6 +371,38 @@ export function usePayment() {
     return ts <= appStore.getServerTime()
   })
   const orderCanceled = computed(() => order.value?.status === 'canceled')
+
+  const qrDisplayDeadlineMs = computed(() =>
+    resolveQRDisplayDeadline(paymentResult.value?.created_at, order.value?.expires_at),
+  )
+  const qrRemainingMs = computed(() =>
+    qrDisplayDeadlineMs.value === null ? null : qrDisplayDeadlineMs.value - now.value,
+  )
+  const qrDisplayExpired = computed(() => (
+    paymentPresentationMode.value === 'qr'
+    && Boolean(qrDisplayContent.value)
+    && qrRemainingMs.value !== null
+    && qrRemainingMs.value <= 0
+  ))
+  const qrCountdownText = computed(() => formatQRCountdown(qrRemainingMs.value))
+  const qrWindowMinutes = computed(() => Math.round(QR_DISPLAY_WINDOW_MS / 60_000))
+  const showQRCode = computed(() => (
+    paymentPresentationMode.value === 'qr'
+    && Boolean(qrDisplayContent.value)
+    && !qrDisplayExpired.value
+    && !orderExpired.value
+    && !orderCanceled.value
+  ))
+  const showQRExpired = computed(() => (
+    paymentPresentationMode.value === 'qr'
+    && qrDisplayExpired.value
+    && !orderExpired.value
+    && !orderCanceled.value
+    && Boolean(paymentResult.value)
+    && Boolean(qrDisplayContent.value)
+  ))
+  const showQrWindowCountdown = computed(() => qrDisplayDeadlineMs.value !== null)
+
   const paymentAlert = computed<PageAlert | null>(() => {
     if (redirecting.value) {
       return {
@@ -408,6 +450,14 @@ export function usePayment() {
   const showResultView = computed(() => Boolean(paymentResult.value && order.value && order.value.status === 'pending_payment' && !orderExpired.value && !orderCanceled.value))
   const pollingActive = computed(() => pollTimer.value !== null)
   const orderItems = computed(() => (Array.isArray(order.value?.items) ? order.value.items : []))
+  const reorderLink = computed<RouteLocationRaw>(() => {
+    const firstItem = orderItems.value[0]
+    const slug = firstItem?.slug || firstItem?.product_slug
+    if (slug) {
+      return { name: 'product-detail', params: { slug } }
+    }
+    return { name: 'products' }
+  })
   const customerFeeApplied = computed(() => isCustomerSurchargePayment(paymentResult.value) && (amountToCents(paymentResult.value?.fee_amount) || 0) > 0)
   // payable_amount/amount/online_pay_amount 均为 payment.Amount 或其派生值——换汇渠道
   // （如 Stripe 配置了 target_currency+exchange_rate）下这是结算币种数值（如 GBP），
@@ -980,7 +1030,7 @@ export function usePayment() {
     }
   }
 
-  const performPayment = async () => {
+  const performPayment = async (options: { forceNew?: boolean } = {}) => {
     error.value = ''
     if (!orderNoResolved.value) {
       error.value = t('payment.orderNotFound')
@@ -1019,7 +1069,13 @@ export function usePayment() {
       error.value = t('payment.orderExpired')
       return
     }
-    if (requiresOnlineChannel.value && cachedPayment.value && selectedChannelId.value && selectedChannelId.value === cachedPayment.value.channel_id) {
+    if (
+      !options.forceNew
+      && requiresOnlineChannel.value
+      && cachedPayment.value
+      && selectedChannelId.value
+      && selectedChannelId.value === cachedPayment.value.channel_id
+    ) {
       paymentResult.value = cachedPayment.value
       openedPayWindow.value = false
       startPolling()
@@ -1040,7 +1096,14 @@ export function usePayment() {
           order_password: guestAuth.value.order_password,
           order_no: orderNoResolved.value,
           channel_id: selectedChannelId.value,
+          force_new: options.forceNew === true,
         })
+        if (orderExpired.value || orderCanceled.value) {
+          stopPolling()
+          stopCountdown()
+          debouncedLoadOrder.cancel()
+          return
+        }
         paymentResult.value = response.data.data
         if (paymentResult.value?.channel_id !== undefined && paymentResult.value?.channel_id !== null) {
           selectedChannelId.value = paymentResult.value.channel_id
@@ -1056,6 +1119,7 @@ export function usePayment() {
         const payload: any = {
           order_no: orderNoResolved.value,
           use_balance: useBalance.value,
+          force_new: options.forceNew === true,
         }
         if (requiresOnlineChannel.value && selectedChannelId.value) {
           payload.channel_id = selectedChannelId.value
@@ -1075,6 +1139,12 @@ export function usePayment() {
             loadWallet(),
           ])
           redirectToOrderDetail()
+          return
+        }
+        if (orderExpired.value || orderCanceled.value) {
+          stopPolling()
+          stopCountdown()
+          debouncedLoadOrder.cancel()
           return
         }
         paymentResult.value = created
@@ -1101,7 +1171,15 @@ export function usePayment() {
     }
   }
 
-  const handlePayment = debounceAsync(performPayment, 200)
+  const handlePayment = debounceAsync(() => performPayment(), 200)
+
+  const refreshQRCode = async () => {
+    if (orderExpired.value || orderCanceled.value || submitting.value) return
+    handlePayment.cancel()
+    cachedPayment.value = null
+    error.value = ''
+    await performPayment({ forceNew: true })
+  }
 
   const shouldRedirect = (status?: string) => {
     if (!status) return false
@@ -1318,6 +1396,13 @@ export function usePayment() {
     }
   )
 
+  watch(orderExpired, (expired) => {
+    if (!expired) return
+    stopPolling()
+    stopCountdown()
+    debouncedLoadOrder.cancel()
+  })
+
   watch(
     () => [isGuest.value, orderNoQuery.value],
     async ([, orderNo], [, previousOrderNo]) => {
@@ -1494,6 +1579,8 @@ export function usePayment() {
     paymentResultTitle,
     paymentGuideTitle,
     paymentGuideTip,
+    payLink,
+    paymentPresentationMode,
     showPayLink,
     showTelegramPayHint,
     payLinkOpenedTip,
@@ -1503,6 +1590,13 @@ export function usePayment() {
     hasCryptoPaymentDetails,
     qrUsingPayLinkFallback,
     showQRCode,
+    showQRExpired,
+    showQrWindowCountdown,
+    qrDisplayDeadlineMs,
+    qrRemainingMs,
+    qrDisplayExpired,
+    qrCountdownText,
+    qrWindowMinutes,
     qrImageUrl,
     // status
     orderExpired,
@@ -1514,6 +1608,7 @@ export function usePayment() {
     showResultView,
     pollingActive,
     orderItems,
+    reorderLink,
     // amounts
     customerFeeApplied,
     customerFeeAmountDisplay,
@@ -1546,6 +1641,7 @@ export function usePayment() {
     handleChangePaymentMethod,
     selectChannel,
     handlePayment,
+    refreshQRCode,
     handleGuestAuthSubmit,
     handleRefresh,
   }

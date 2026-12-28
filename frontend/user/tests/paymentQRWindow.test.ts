@@ -91,3 +91,22 @@ test('formatQRCountdown renders null, zero, negative and floored second boundari
   assert.equal(formatQRCountdown(180_000), '03:00')
   assert.equal(formatQRCountdown(180_500), '03:00')
 })
+
+test('refresh uses the new payment created_at and still respects order expiry', () => {
+  const initialCreatedAt = '2026-12-28T10:00:00Z'
+  const refreshedCreatedAt = '2026-12-28T10:03:00Z'
+  const orderExpiresAt = '2026-12-28T10:10:00Z'
+
+  assert.equal(
+    resolveQRDisplayDeadline(initialCreatedAt, orderExpiresAt),
+    at('2026-12-28T10:03:00Z'),
+  )
+  assert.equal(
+    resolveQRDisplayDeadline(refreshedCreatedAt, orderExpiresAt),
+    at('2026-12-28T10:06:00Z'),
+  )
+  assert.equal(
+    resolveQRDisplayDeadline(refreshedCreatedAt, '2026-12-28T10:04:00Z'),
+    at('2026-12-28T10:04:00Z'),
+  )
+})

@@ -479,9 +479,11 @@ export interface CreatePaymentPayload {
     order_no: string
     channel_id?: number
     use_balance?: boolean
+    force_new?: boolean
 }
 
 export interface PaymentCreateResult {
+    created_at?: string
     order_paid?: boolean
     wallet_paid_amount?: string
     online_pay_amount?: string
