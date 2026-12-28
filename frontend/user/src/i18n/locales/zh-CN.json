@@ -1887,6 +1887,17 @@
       "probing": "正在核验账号…",
       "notVerified": "账号核验未通过，暂不可付款"
     },
+    "checkoutPanel": {
+      "openedTitle": "订单已创建",
+      "blockedTitle": "订单已创建（收银台待打开）",
+      "orderNoLabel": "订单号",
+      "openedHint": "已在新标签页打开支付宝收银台，付款完成可在此查看进度",
+      "blockedHint": "浏览器拦截了新窗口，点下方「继续付款」在当前页面打开收银台（不会重复下单）",
+      "viewProgress": "查看订单进度",
+      "reopen": "重新打开收银台",
+      "continuePay": "继续付款",
+      "newTabHint": "将在新标签页打开支付宝收银台"
+    },
     "openSessionButton": "进入 ChatGPT 会话页",
     "sessionRequired": "请粘贴会话页全部内容（JSON）",
     "sessionExpired": "会话已过期，请重新复制",

@@ -1887,6 +1887,17 @@
       "probing": "Verifying the account…",
       "notVerified": "Account verification did not pass, payment is unavailable"
     },
+    "checkoutPanel": {
+      "openedTitle": "Order created",
+      "blockedTitle": "Order created (checkout not opened)",
+      "orderNoLabel": "Order no.",
+      "openedHint": "The Alipay checkout is open in a new tab. Come back here to check the progress after you pay.",
+      "blockedHint": "Your browser blocked the new window. Tap “Continue payment” below to open the checkout in this page — it will not create another order.",
+      "viewProgress": "View order progress",
+      "reopen": "Reopen checkout",
+      "continuePay": "Continue payment",
+      "newTabHint": "The Alipay checkout will open in a new tab"
+    },
     "openSessionButton": "Go to ChatGPT session page",
     "sessionRequired": "Please paste the entire session page content (JSON)",
     "sessionExpired": "Session expired, please copy again",

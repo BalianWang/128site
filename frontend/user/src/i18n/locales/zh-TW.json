@@ -1887,6 +1887,17 @@
       "probing": "正在核驗帳號…",
       "notVerified": "帳號核驗未通過，暫不可付款"
     },
+    "checkoutPanel": {
+      "openedTitle": "訂單已建立",
+      "blockedTitle": "訂單已建立（收銀台待開啟）",
+      "orderNoLabel": "訂單號",
+      "openedHint": "已在新分頁開啟支付寶收銀台，付款完成可在此查看進度",
+      "blockedHint": "瀏覽器攔截了新視窗，點下方「繼續付款」在目前頁面開啟收銀台（不會重複下單）",
+      "viewProgress": "查看訂單進度",
+      "reopen": "重新開啟收銀台",
+      "continuePay": "繼續付款",
+      "newTabHint": "將在新分頁開啟支付寶收銀台"
+    },
     "openSessionButton": "進入 ChatGPT 會話頁",
     "sessionRequired": "請貼上會話頁全部內容（JSON）",
     "sessionExpired": "會話已過期，請重新複製",

@@ -185,7 +185,52 @@
             </span>
           </label>
 
-          <div class="mt-5 flex flex-wrap items-center gap-3">
+          <!--
+            本单已创建后的原地回执：把付款按钮区整段换成这块轻面板，主付款按钮不再可点
+            （连点造不出第二张单）。联系方式 / 会话文本 / 勾选一律保留，买家从收银台回来
+            还能看到订单号、直接进订单页看进度。
+            opened=true：收银台已在另一个标签页打开；opened=false：新窗口被拦截，等「继续付款」。
+          -->
+          <div
+            v-if="createdCheckout"
+            class="mt-5 rounded-xl border border-hairline bg-muted/40 px-4 py-4"
+            role="group"
+            aria-labelledby="recharge-checkout-title"
+          >
+            <div class="flex items-center gap-2">
+              <span
+                class="h-1.5 w-1.5 rounded-full"
+                :class="createdCheckout.opened ? 'bg-success' : 'bg-muted-foreground'"
+                aria-hidden="true"
+              />
+              <span id="recharge-checkout-title" class="text-sm font-semibold">
+                {{ createdCheckout.opened ? t('gptRecharge.checkoutPanel.openedTitle') : t('gptRecharge.checkoutPanel.blockedTitle') }}
+              </span>
+            </div>
+            <p class="mt-2 flex flex-wrap items-baseline gap-x-2 text-sm text-muted-foreground">
+              <span>{{ t('gptRecharge.checkoutPanel.orderNoLabel') }}</span>
+              <span class="tabular-nums text-foreground">{{ createdCheckout.orderNo }}</span>
+            </p>
+            <p id="recharge-checkout-hint" class="mt-1 text-sm text-muted-foreground">
+              {{ createdCheckout.opened ? t('gptRecharge.checkoutPanel.openedHint') : t('gptRecharge.checkoutPanel.blockedHint') }}
+            </p>
+            <div class="mt-4 flex flex-wrap items-center gap-3">
+              <Button v-if="createdCheckout.opened" class="font-bold" @click="viewOrderProgress">
+                {{ t('gptRecharge.checkoutPanel.viewProgress') }}
+              </Button>
+              <Button v-else class="font-bold" @click="continueCheckout">
+                {{ t('gptRecharge.checkoutPanel.continuePay') }}
+              </Button>
+              <Button v-if="createdCheckout.opened" variant="outline" @click="reopenCheckout">
+                {{ t('gptRecharge.checkoutPanel.reopen') }}
+              </Button>
+              <Button v-else variant="outline" @click="viewOrderProgress">
+                {{ t('gptRecharge.checkoutPanel.viewProgress') }}
+              </Button>
+            </div>
+          </div>
+
+          <div v-else class="mt-5 flex flex-wrap items-center gap-3">
             <!--
               选中档已知售罄（目录里 available === 0）：不给付款入口，改成"联系客服补货"。
               与首页套餐卡同一套三态语义，禁用方式也一致：disabled + aria-disabled，
@@ -207,6 +252,7 @@
               v-else
               class="font-bold"
               :disabled="submitDisabled"
+              :aria-describedby="showNewTabHint ? 'recharge-pay-newtab-hint' : undefined"
               @click="handlePay"
             >
               <!--
@@ -226,6 +272,12 @@
             <!-- 按钮禁用要有原因：会话没通过核验时贴在按钮右侧（站点既有的一行 muted 提示位），
                  非 Free / 读不到账号这类账户级原因由上方账号卡的结论带承担，不再重复一行。 -->
             <span v-if="payHint" class="text-sm text-muted-foreground">{{ payHint }}</span>
+            <!-- 桌面会在新标签页打开收银台：按钮可用时就先说清，别让买家以为点了没反应。 -->
+            <span
+              v-if="showNewTabHint"
+              id="recharge-pay-newtab-hint"
+              class="text-sm text-muted-foreground"
+            >{{ t('gptRecharge.checkoutPanel.newTabHint') }}</span>
             <span v-if="saleClosed && !selectedSoldOut" class="text-sm text-muted-foreground">{{ t('gptRecharge.saleClosed') }}</span>
           </div>
         </section>
@@ -260,6 +312,34 @@ import {
 const { t } = useI18n()
 const router = useRouter()
 const route = useRoute()
+
+/**
+ * 收银台开在哪一页 —— 全站只在这里判一次，别在调用点散落魔法值：
+ * - 桌面（非粗指针且宽度 >= 768）：新开标签页进支付宝收银台，充值页保留，买家付完能回来查进度；
+ * - 粗指针（手机 / 平板触屏）或宽度 < 768：维持当前标签页跳转（旧行为）。手机支付宝要走
+ *   App 深链 / 页内收银台，另开一个标签页反而更难回到店铺。
+ */
+const NEW_TAB_MIN_WIDTH = 768
+const viewportWidth = ref(typeof window === 'undefined' ? NEW_TAB_MIN_WIDTH : window.innerWidth)
+const coarsePointer = ref(false)
+const syncPointerEnv = () => {
+  if (typeof window === 'undefined') return
+  viewportWidth.value = window.innerWidth
+  coarsePointer.value =
+    typeof window.matchMedia === 'function' ? window.matchMedia('(pointer: coarse)').matches : false
+}
+syncPointerEnv()
+const opensCheckoutInNewTab = computed(
+  () => !coarsePointer.value && viewportWidth.value >= NEW_TAB_MIN_WIDTH,
+)
+
+/**
+ * 建单成功后的原地回执：订单号 + **同一张单**的收银台地址。
+ * `opened` 为 true 表示收银台已在另一个标签页打开；false 表示新窗口被拦截，
+ * 等买家点面板上的「继续付款」——两条路都只有这一张单，点几次都不会新建订单。
+ */
+type CreatedCheckout = { orderNo: string; payUrl: string; opened: boolean }
+const createdCheckout = ref<CreatedCheckout | null>(null)
 
 usePageSeo({
   title: () => t('gptRecharge.title'),
@@ -530,12 +610,21 @@ const accountDotClass = computed(() => {
 const submitDisabled = computed(
   () =>
     submitting.value ||
+    createdCheckout.value !== null ||
     selectedId.value === null ||
     !contact.value.trim() ||
     !consented.value ||
     sessionVerdict.value !== 'free' ||
     selectedSoldOut.value ||
     plans.value.every((p) => !isPlanInStock(p)),
+)
+
+/**
+ * 按钮右侧那行提示要提前说清「会开新标签页」，别让买家以为点了没反应。
+ * 只在桌面且这段会话已经核验通过（按钮即将可用）时出现；移动端不开新标签，不提示。
+ */
+const showNewTabHint = computed(
+  () => opensCheckoutInNewTab.value && sessionVerdict.value === 'free' && createdCheckout.value === null,
 )
 
 const resolveErrorMessage = (err: any): string => {
@@ -759,39 +848,57 @@ const payFlowLock = ref(false)
 
 const handlePay = async () => {
   if (payFlowLock.value) return
+  // 面板已经出现（本单已创建）：主按钮本该禁用，这里再兜一次，绝不第二次建单。
+  if (createdCheckout.value) return
   payFlowLock.value = true
+  // 关键：新标签必须在 click 的**同步**阶段打开。浏览器只认「用户手势期间」的 window.open，
+  // 一旦先 await 过实时库存 / 建单 / 支付，再开窗就会被当成弹窗拦截。
+  // 先拿 about:blank 句柄，等 pay_url 到手后再 replace 过去。
+  // 移动端（粗指针或 < 768）不走这条路，维持当前标签页跳转。
+  const blankWindow = opensCheckoutInNewTab.value ? window.open('about:blank', '_blank') : null
   try {
-    await runPayFlow()
+    await runPayFlow(blankWindow)
   } finally {
     payFlowLock.value = false
   }
 }
 
-const runPayFlow = async () => {
-  error.value = ''
-  notice.value = ''
-  const planId = selectedId.value
-  if (planId === null) {
-    error.value = t('gptRecharge.selectPlan')
-    return
+const runPayFlow = async (blankWindow: Window | null) => {
+  let win = blankWindow
+  // 预开的空白页在任一中止路径上都要关掉，别给买家留一个白板标签页；
+  // 已被 replace 成收银台（win 置空）或压根没开（null）时这里是空操作。
+  const dropWindow = () => {
+    if (!win) return
+    try {
+      win.close()
+    } catch {
+      /* 关不掉就算了：绝不能因为收尾失败把结果覆盖成报错 */
+    }
+    win = null
   }
-  const contactTrimmed = contact.value.trim()
-  if (!contactTrimmed) {
-    error.value = t('gptRecharge.contactRequired')
-    return
-  }
-  // 会话闸：按钮已经按同一结论禁用，这里再兜一次（键盘 / 程序化触发）。
-  // 只有「这段会话核验通过 + 账号确为 Free」才继续，其余一律不发请求。
-  if (sessionVerdict.value !== 'free') return
-  if (!consented.value) {
-    error.value = t('gptRecharge.consentRequired')
-    return
-  }
-
   let ref = sessionRef.value
   let orderBound = false
   let orderNo = ''
   try {
+    error.value = ''
+    notice.value = ''
+    const planId = selectedId.value
+    if (planId === null) {
+      error.value = t('gptRecharge.selectPlan')
+      return
+    }
+    const contactTrimmed = contact.value.trim()
+    if (!contactTrimmed) {
+      error.value = t('gptRecharge.contactRequired')
+      return
+    }
+    // 会话闸：按钮已经按同一结论禁用，这里再兜一次（键盘 / 程序化触发）。
+    // 只有「这段会话核验通过 + 账号确为 Free」才继续，其余一律不发请求。
+    if (sessionVerdict.value !== 'free') return
+    if (!consented.value) {
+      error.value = t('gptRecharge.consentRequired')
+      return
+    }
     // 下单前最后一道库存闸：实时拉一次目录（禁缓存），确认当前套餐仍有库存。
     // 闸本身不可用（网络 / 500）同样不放行：不建单、不占卡。
     let livePlan: RechargePlanItem | undefined
@@ -855,18 +962,33 @@ const runPayFlow = async () => {
     requestKey.value = null
     orderBound = true
 
-    // 同一次点击内立即发起支付：有 pay_url 就同标签页直跳收银台，
-    // 移动端 wap / PC 都交给支付宝页面渲染，不自造收银台、不开新标签。
+    // 同一次点击内立即发起支付。拿到的收银台地址分三种落法：
+    // 1) 预开的空白页还在 → replace 过去（跨域只能这样，replace 是为了别让 about:blank 留在历史里）；
+    // 2) 桌面但新窗口被拦截 → 不顶掉当前页，交给面板上的「继续付款」，订单已落地不会重复建单；
+    // 3) 移动端 → 维持旧行为，当前标签页直跳收银台。
     const payResponse = await gptRechargeAPI.pay(orderNo)
     const payData = payResponse.data.data || {}
     const payUrl = String(payData.pay_url || payData.pay_link || '')
     if (payUrl) {
+      if (win) {
+        const opened = win
+        win = null
+        opened.location.replace(payUrl)
+        createdCheckout.value = { orderNo, payUrl, opened: true }
+        return
+      }
+      if (opensCheckoutInNewTab.value) {
+        createdCheckout.value = { orderNo, payUrl, opened: false }
+        return
+      }
       window.location.assign(payUrl)
       return
     }
-    // 只有二维码 / 处理中：落订单页渲染，不在本页自造收银台。
+    // 只有二维码 / 处理中：落订单页渲染，不在本页自造收银台（预开的空白页随之关掉）。
+    dropWindow()
     await router.push(`/recharge/orders/${encodeURIComponent(orderNo)}`)
   } catch (err: any) {
+    dropWindow()
     if (orderBound) {
       // 支付发起失败：订单已生成，会话引用不得销毁（买家在订单页可直接重试支付），
       // 落到订单页带参提示，不在这里清会话与联系方式。
@@ -887,11 +1009,45 @@ const runPayFlow = async () => {
     error.value = resolveErrorMessage(err)
   } finally {
     submitting.value = false
+    dropWindow()
   }
 }
 
-onMounted(loadPlans)
+/** 主操作：回订单页看进度（面板与非面板两条路都走这里）。 */
+const viewOrderProgress = () => {
+  const checkout = createdCheckout.value
+  if (!checkout) return
+  void router.push(`/recharge/orders/${encodeURIComponent(checkout.orderNo)}`)
+}
+
+/**
+ * 被拦截时的兜底：订单已经建好，用**同一张单**的收银台地址在当前标签页继续付。
+ * 绝不在这里调 createOrder —— 重复点多少次都只有这一张单。
+ */
+const continueCheckout = () => {
+  const checkout = createdCheckout.value
+  if (!checkout) return
+  window.location.assign(checkout.payUrl)
+}
+
+/**
+ * 「重新打开收银台」只复用面板里存着的 pay_url，绝不新建订单。
+ * 再被拦截一次就把面板切回「继续付款」形态（同样的地址，同样的单）。
+ */
+const reopenCheckout = () => {
+  const checkout = createdCheckout.value
+  if (!checkout) return
+  const win = window.open(checkout.payUrl, '_blank')
+  if (!win) createdCheckout.value = { ...checkout, opened: false }
+}
+
+onMounted(() => {
+  syncPointerEnv()
+  window.addEventListener('resize', syncPointerEnv)
+  void loadPlans()
+})
 onUnmounted(() => {
+  window.removeEventListener('resize', syncPointerEnv)
   if (probeTimer) {
     clearTimeout(probeTimer)
     probeTimer = null

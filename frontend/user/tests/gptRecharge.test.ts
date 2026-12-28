@@ -801,10 +801,19 @@ for (const name of rechargeViewNames) {
   })
 }
 
-test('主链路同标签跳转：Recharge.vue 用 location.assign，不开新标签；订单页渲染 pay_failed 提示', () => {
+test('主链路开窗：桌面同步开 about:blank 再 replace 成收银台，手机维持 location.assign；订单页渲染 pay_failed 提示', () => {
   const rechargeSrc = readFileSync(join(srcRoot, 'views/Recharge.vue'), 'utf8')
+  // 手机 / 触屏：维持旧行为，当前标签页跳转
   assert.match(rechargeSrc, /window\.location\.assign\(payUrl\)/)
-  assert.doesNotMatch(rechargeSrc, /window\.open\(/, '充值主链路不得 window.open 新标签')
+  // 桌面：先在 click 同步阶段拿 about:blank 句柄，pay_url 到手后再 replace（跨域只能这样，
+  // 且 replace 是为了不让 about:blank 留在历史里）
+  assert.match(rechargeSrc, /window\.open\('about:blank', '_blank'\)/)
+  assert.match(rechargeSrc, /opened\.location\.replace\(payUrl\)/)
+  // 不许把收银台地址直接交给 window.open：那要等 await 之后才调用，必被弹窗拦截
+  assert.doesNotMatch(rechargeSrc, /window\.open\(payUrl/)
+  // 新标签页 vs 当前标签页的判定收在一处，别在调用点散落魔法值
+  assert.match(rechargeSrc, /const NEW_TAB_MIN_WIDTH = 768/)
+  assert.match(rechargeSrc, /matchMedia\('\(pointer: coarse\)'\)/)
 
   const orderSrc = readFileSync(join(srcRoot, 'views/RechargeOrder.vue'), 'utf8')
   assert.match(orderSrc, /v-if="payFailedNotice"/)

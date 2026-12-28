@@ -203,6 +203,35 @@ const rechargeableAccount = (overrides: Record<string, unknown> = {}) => ({
 })
 
 let storageSpy: ReturnType<typeof vi.spyOn>
+let openSpy: ReturnType<typeof vi.spyOn>
+
+/**
+ * 模拟视口 / 指针环境。组件在 setup 时读一次，之后靠 resize 事件同步，
+ * 所以必须在 mountPage 之前调用。
+ */
+const setPointerEnv = (width: number, coarse = false) => {
+  Object.defineProperty(window, 'innerWidth', { value: width, configurable: true, writable: true })
+  vi.spyOn(window, 'matchMedia').mockImplementation(
+    (query: string) =>
+      ({
+        matches: coarse && query.includes('coarse'),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      }) as any,
+  )
+}
+
+/** 假的 about:blank 句柄：只记录 replace / close 调用，不真的导航。 */
+const fakeBlankWindow = () => {
+  const replace = vi.fn()
+  const close = vi.fn()
+  return { replace, close, handle: { location: { replace }, close } as unknown as Window }
+}
 
 beforeEach(() => {
   hoisted.establishBrowser.mockResolvedValue({ data: { data: { csrf_token: 'csrf' } } })
@@ -217,10 +246,16 @@ beforeEach(() => {
   // 默认支付响应：无 pay_url / 二维码 / processing，落到订单页兜底路径。
   hoisted.pay.mockResolvedValue({ data: { data: {} } })
   storageSpy = vi.spyOn(Storage.prototype, 'setItem')
+  // window.open 默认返回 null（等价于「新窗口被拦截」）；要真句柄的用例自己覆盖。
+  openSpy = vi.spyOn(window, 'open').mockImplementation(() => null)
 })
 
 afterEach(() => {
   storageSpy.mockRestore()
+  openSpy.mockRestore()
+  // 视口与指针是全局状态：每个用例后回到 happy-dom 默认（桌面、1024 宽），别串到下一个用例。
+  Object.defineProperty(window, 'innerWidth', { value: 1024, configurable: true, writable: true })
+  vi.restoreAllMocks()
 })
 
 describe('充值页：档位预选与提示', () => {
@@ -1493,11 +1528,12 @@ describe('充值页：一条直线（库存闸 → 建单 → 直跳收银台）
     vi.useRealTimers()
   })
 
-  it('正路径：建单后同次点击发起支付，同标签页 assign 收银台，不开新标签', async () => {
+  it('正路径（手机端）：建单后同次点击发起支付，当前标签页 assign 收银台，不开新标签', async () => {
     vi.useFakeTimers()
+    // 375 宽 → 走「当前标签页跳转」旧行为（手机收银台靠 App 深链 / 页内渲染）。
+    setPointerEnv(375)
     hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026001' } } })
     hoisted.pay.mockResolvedValue({ data: { data: { pay_url: 'https://cashier.alipay.example/pay?order=R1' } } })
-    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null)
     const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
 
     const { wrapper, router } = await mountPage('/recharge?plan=plus')
@@ -1512,6 +1548,8 @@ describe('充值页：一条直线（库存闸 → 建单 → 直跳收银台）
     expect(assignSpy).toHaveBeenCalledTimes(1)
     expect(assignSpy).toHaveBeenCalledWith('https://cashier.alipay.example/pay?order=R1')
     expect(openSpy).not.toHaveBeenCalled()
+    // 手机端不出现原地回执面板（页面已经被收银台接走）。
+    expect(wrapper.find('#recharge-checkout-title').exists()).toBe(false)
     // 同标签直跳收银台：不经过订单页路由。
     expect(router.currentRoute.value.path).toBe('/recharge')
     wrapper.unmount()
@@ -1796,5 +1834,305 @@ describe('充值页：付款闸与 session 状态', () => {
     expect(sessionField(wrapper).attributes('data-session-state')).toBe('valid')
     expect(source).toMatch(/\[data-session-state='valid'\],\s*\n?\s*\.session-credential\[data-session-state='valid'\]:focus-visible/)
     wrapper.unmount()
+  })
+})
+
+/**
+ * 收银台开在哪个标签页。
+ *
+ * 守三件事：
+ * 1) 桌面点「支付宝付款」不能把充值页整个顶掉 —— 收银台进新标签页，原页留一张「本单已创建」的轻面板；
+ * 2) window.open 必须在 click 的同步阶段发出（一旦先 await 建单 / 库存闸，就会被弹窗拦截），
+ *    而且句柄要等 pay_url 到手后再 replace 过去；
+ * 3) 新窗口被拦截时不静默失败：面板切「继续付款」形态，订单已落地、绝不重复建单；
+ *    「重新打开收银台」只复用同一张单的 pay_url；
+ * 4) 手机（粗指针或 < 768）维持旧行为：当前标签页跳转，不开新标签、不出面板。
+ */
+describe('充值页：收银台新标签页与原地面板', () => {
+  const PAY_URL = 'https://cashier.alipay.example/pay?order=R2026001'
+
+  /** 贴会话 + 填联系方式，把按钮推到可用。 */
+  const fillReady = async (wrapper: any) => {
+    hoisted.submitSession.mockResolvedValue(sessionResponse(rechargeableAccount()))
+    await wrapper.find('input[type="text"]').setValue('buyer@example.com')
+    await wrapper.find('textarea').setValue(validSession())
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+  }
+
+  const checkoutPanel = (wrapper: any) => wrapper.find('[aria-labelledby="recharge-checkout-title"]')
+
+  it('桌面：window.open 在任何 await 之前同步发出（拿 about:blank 句柄），再 replace 成收银台', async () => {
+    vi.useFakeTimers()
+    setPointerEnv(1440)
+    const sequence: string[] = []
+    const blank = fakeBlankWindow()
+    let createOrderCallsWhenOpened = -1
+    vi.spyOn(window, 'open').mockImplementation((url?: string, target?: string) => {
+      // 记录「开窗那一刻已经建了几张单」：必须是 0，说明开窗早于建单（在任何 await 之前）。
+      createOrderCallsWhenOpened = hoisted.createOrder.mock.calls.length
+      sequence.push(`open:${url}:${target}`)
+      return blank.handle
+    })
+    hoisted.createOrder.mockImplementation(async () => {
+      sequence.push('createOrder')
+      return { data: { data: { order_no: 'R2026001' } } }
+    })
+    hoisted.pay.mockImplementation(async () => {
+      sequence.push('pay')
+      return { data: { data: { pay_url: PAY_URL } } }
+    })
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillReady(wrapper)
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    expect(sequence[0]).toBe('open:about:blank:_blank')
+    expect(createOrderCallsWhenOpened).toBe(0)
+    expect(sequence.indexOf('open:about:blank:_blank')).toBeLessThan(sequence.indexOf('createOrder'))
+    // 句柄在手 → 跨域只能 replace（避免 about:blank 留在历史里），不走 assign。
+    expect(blank.replace).toHaveBeenCalledTimes(1)
+    expect(blank.replace).toHaveBeenCalledWith(PAY_URL)
+    expect(assignSpy).not.toHaveBeenCalled()
+    // 成功换页后不再 close 这个窗口（里面已经是收银台）。
+    expect(blank.close).not.toHaveBeenCalled()
+    expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
+    expect(hoisted.pay).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('桌面成功开新标签后：原页换成「本单已创建」面板（订单号 + 两个操作），主付款按钮消失，表单保留', async () => {
+    vi.useFakeTimers()
+    setPointerEnv(1440)
+    const blank = fakeBlankWindow()
+    vi.spyOn(window, 'open').mockImplementation(() => blank.handle)
+    hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026001' } } })
+    hoisted.pay.mockResolvedValue({ data: { data: { pay_url: PAY_URL } } })
+
+    const { wrapper, router } = await mountPage('/recharge?plan=plus')
+    await fillReady(wrapper)
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    const panel = checkoutPanel(wrapper)
+    expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain(zhCN.gptRecharge.checkoutPanel.openedTitle)
+    expect(panel.text()).toContain(zhCN.gptRecharge.checkoutPanel.orderNoLabel)
+    expect(panel.text()).toContain('R2026001')
+    expect(panel.text()).toContain(zhCN.gptRecharge.checkoutPanel.openedHint)
+    // 两个操作：查看订单进度（主）+ 重新打开收银台（次）
+    expect(panel.text()).toContain(zhCN.gptRecharge.checkoutPanel.viewProgress)
+    expect(panel.text()).toContain(zhCN.gptRecharge.checkoutPanel.reopen)
+    // 面板出现后主付款按钮不再可点（整段被替掉，连点造不出第二张单）
+    expect(buyButton(wrapper)).toBeUndefined()
+    // 原页留在 /recharge（没被收银台顶掉），表单三项一律保留
+    expect(router.currentRoute.value.path).toBe('/recharge')
+    expect((wrapper.find('textarea').element as HTMLTextAreaElement).value).not.toBe('')
+    expect((wrapper.find('input[type="text"]').element as HTMLInputElement).value).toBe('buyer@example.com')
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('桌面但新窗口被拦截：不顶掉当前页，面板切「继续付款」，只建一单；点它只 assign 同一地址', async () => {
+    vi.useFakeTimers()
+    setPointerEnv(1440)
+    vi.spyOn(window, 'open').mockImplementation(() => null)
+    hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026001' } } })
+    hoisted.pay.mockResolvedValue({ data: { data: { pay_url: PAY_URL } } })
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+    const { wrapper, router } = await mountPage('/recharge?plan=plus')
+    await fillReady(wrapper)
+
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    // 兜底不是"静默失败"：不自动跳走，页面留着，明确告知被拦截
+    expect(assignSpy).not.toHaveBeenCalled()
+    expect(router.currentRoute.value.path).toBe('/recharge')
+    const panel = checkoutPanel(wrapper)
+    expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain(zhCN.gptRecharge.checkoutPanel.blockedTitle)
+    expect(panel.text()).toContain(zhCN.gptRecharge.checkoutPanel.blockedHint)
+    expect(panel.text()).toContain('R2026001')
+    expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
+
+    // 点「继续付款」：同一张单的收银台地址，在当前标签页打开，不新建订单
+    const cont = panel.findAll('button').find((b: any) => b.text().includes(zhCN.gptRecharge.checkoutPanel.continuePay))
+    expect(cont).toBeTruthy()
+    await cont!.trigger('click')
+    await flushPromises()
+    expect(assignSpy).toHaveBeenCalledWith(PAY_URL)
+    expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
+    expect(hoisted.pay).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('「重新打开收银台」只复用同一张单的 pay_url：不产生第二张单；再被拦截就切回「继续付款」', async () => {
+    vi.useFakeTimers()
+    setPointerEnv(1440)
+    const blank = fakeBlankWindow()
+    const open = vi.spyOn(window, 'open').mockImplementation(() => blank.handle)
+    hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026001' } } })
+    hoisted.pay.mockResolvedValue({ data: { data: { pay_url: PAY_URL } } })
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillReady(wrapper)
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    const reopen = checkoutPanel(wrapper)
+      .findAll('button')
+      .find((b: any) => b.text().includes(zhCN.gptRecharge.checkoutPanel.reopen))
+    expect(reopen).toBeTruthy()
+    await reopen!.trigger('click')
+    await flushPromises()
+
+    // 第二次开窗用的是同一张单的 pay_url，不再走建单 / 支付接口
+    expect(open).toHaveBeenCalledTimes(2)
+    expect(open.mock.calls[1][0]).toBe(PAY_URL)
+    expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
+    expect(hoisted.pay).toHaveBeenCalledTimes(1)
+
+    // 再被拦截一次：面板切回「继续付款」形态，仍然只有这一张单
+    open.mockImplementation(() => null)
+    await checkoutPanel(wrapper)
+      .findAll('button')
+      .find((b: any) => b.text().includes(zhCN.gptRecharge.checkoutPanel.reopen))!
+      .trigger('click')
+    await flushPromises()
+    expect(checkoutPanel(wrapper).text()).toContain(zhCN.gptRecharge.checkoutPanel.blockedHint)
+    expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
+    expect(hoisted.pay).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('「查看订单进度」进 /recharge/orders/:orderNo', async () => {
+    vi.useFakeTimers()
+    setPointerEnv(1440)
+    const blank = fakeBlankWindow()
+    vi.spyOn(window, 'open').mockImplementation(() => blank.handle)
+    hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026001' } } })
+    hoisted.pay.mockResolvedValue({ data: { data: { pay_url: PAY_URL } } })
+    const { wrapper, router } = await mountPage('/recharge?plan=plus')
+    await fillReady(wrapper)
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    const view = checkoutPanel(wrapper)
+      .findAll('button')
+      .find((b: any) => b.text().includes(zhCN.gptRecharge.checkoutPanel.viewProgress))
+    await view!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/recharge/orders/R2026001')
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  /** 手机形态的公共断言：不开新标签、当前标签页 assign、不出面板。 */
+  const expectSameTabCheckout = async (wrapper: any, open: any, assignSpy: any) => {
+    expect(open).not.toHaveBeenCalled()
+    expect(assignSpy).toHaveBeenCalledWith(PAY_URL)
+    expect(checkoutPanel(wrapper).exists()).toBe(false)
+  }
+
+  it('手机（375 宽）：当前标签页跳转，不开新标签、不出面板', async () => {
+    vi.useFakeTimers()
+    setPointerEnv(375)
+    const open = vi.spyOn(window, 'open').mockImplementation(() => fakeBlankWindow().handle)
+    hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026001' } } })
+    hoisted.pay.mockResolvedValue({ data: { data: { pay_url: PAY_URL } } })
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillReady(wrapper)
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    await expectSameTabCheckout(wrapper, open, assignSpy)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('触屏粗指针（宽度够也不开）：当前标签页跳转，不开新标签、不出面板', async () => {
+    vi.useFakeTimers()
+    setPointerEnv(1440, true)
+    const open = vi.spyOn(window, 'open').mockImplementation(() => fakeBlankWindow().handle)
+    hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026001' } } })
+    hoisted.pay.mockResolvedValue({ data: { data: { pay_url: PAY_URL } } })
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillReady(wrapper)
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    await expectSameTabCheckout(wrapper, open, assignSpy)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('按钮提前说清「在新标签页打开」：桌面且会话已核验时才出现，并挂到 aria-describedby', async () => {
+    vi.useFakeTimers()
+    setPointerEnv(1440)
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    // 会话还没核验：按钮禁用，提示位留给「粘贴会话后自动核验」
+    expect(wrapper.find('#recharge-pay-newtab-hint').exists()).toBe(false)
+    await fillReady(wrapper)
+    const buy = buyButton(wrapper)!
+    expect(buy.attributes('aria-describedby')).toBe('recharge-pay-newtab-hint')
+    expect(wrapper.find('#recharge-pay-newtab-hint').text()).toContain('新标签页')
+    wrapper.unmount()
+    vi.useRealTimers()
+
+    // 手机端不开新标签，不该有这句提示
+    vi.useFakeTimers()
+    setPointerEnv(375)
+    const mobile = await mountPage('/recharge?plan=plus')
+    await fillReady(mobile.wrapper)
+    expect(mobile.wrapper.find('#recharge-pay-newtab-hint').exists()).toBe(false)
+    expect(buyButton(mobile.wrapper)!.attributes('aria-describedby')).toBeUndefined()
+    mobile.wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('开窗后中途被闸拦下（实时库存为 0）：预开的空白页关掉，不留白板标签页', async () => {
+    vi.useFakeTimers()
+    setPointerEnv(1440)
+    const blank = fakeBlankWindow()
+    vi.spyOn(window, 'open').mockImplementation(() => blank.handle)
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillReady(wrapper)
+    plansResponse = SOLD_OUT
+
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    expect(hoisted.createOrder).not.toHaveBeenCalled()
+    expect(blank.close).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain(zhCN.gptRecharge.stockUnavailable)
+    expect(checkoutPanel(wrapper).exists()).toBe(false)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('只回二维码 / 处理中：关掉预开空白页，仍落订单页渲染', async () => {
+    vi.useFakeTimers()
+    setPointerEnv(1440)
+    const blank = fakeBlankWindow()
+    vi.spyOn(window, 'open').mockImplementation(() => blank.handle)
+    hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026001' } } })
+    hoisted.pay.mockResolvedValue({ data: { data: { qr_code: 'https://qr.example/abc', status: 'processing' } } })
+    const { wrapper, router } = await mountPage('/recharge?plan=plus')
+    await fillReady(wrapper)
+
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    expect(blank.close).toHaveBeenCalledTimes(1)
+    expect(router.currentRoute.value.path).toBe('/recharge/orders/R2026001')
+    wrapper.unmount()
+    vi.useRealTimers()
   })
 })
