@@ -58,15 +58,20 @@ type writerAdapter struct {
 	payments *paymentapp.PaymentService
 }
 
-func (a writerAdapter) CreatePayment(input paymenttransport.CreatePaymentInput) (*paymenttransport.CreatePaymentResult, error) {
-	result, err := a.payments.CreatePayment(paymentapp.CreatePaymentInput{
+func createPaymentInputFromTransport(input paymenttransport.CreatePaymentInput) paymentapp.CreatePaymentInput {
+	return paymentapp.CreatePaymentInput{
 		OrderID:       input.OrderID,
 		ChannelID:     input.ChannelID,
 		UseBalance:    input.UseBalance,
+		ForceNew:      input.ForceNew,
 		ClientIP:      input.ClientIP,
 		Context:       input.Context,
 		RequestScheme: input.RequestScheme,
-	})
+	}
+}
+
+func (a writerAdapter) CreatePayment(input paymenttransport.CreatePaymentInput) (*paymenttransport.CreatePaymentResult, error) {
+	result, err := a.payments.CreatePayment(createPaymentInputFromTransport(input))
 	if err != nil {
 		return nil, mapTransportError(err)
 	}

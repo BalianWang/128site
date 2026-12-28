@@ -43,6 +43,7 @@ type CreatePaymentInput struct {
 	OrderID       uint
 	ChannelID     uint
 	UseBalance    bool
+	ForceNew      bool
 	ClientIP      string
 	Context       context.Context
 	RequestScheme string
@@ -75,12 +76,14 @@ type CreatePaymentRequest struct {
 	OrderNo    string `json:"order_no" binding:"required"`
 	ChannelID  uint   `json:"channel_id"`
 	UseBalance bool   `json:"use_balance"`
+	ForceNew   bool   `json:"force_new,omitempty"`
 }
 
 // CreateGuestPaymentRequest 游客发起支付请求。
 type CreateGuestPaymentRequest struct {
 	OrderNo   string `json:"order_no" binding:"required"`
 	ChannelID uint   `json:"channel_id" binding:"required"`
+	ForceNew  bool   `json:"force_new,omitempty"`
 }
 
 // WriteHandler 处理前台支付创建与捕获 HTTP。
@@ -124,6 +127,7 @@ func (h *WriteHandler) CreatePayment(c *gin.Context) {
 		OrderID:       order.ID,
 		ChannelID:     req.ChannelID,
 		UseBalance:    req.UseBalance,
+		ForceNew:      req.ForceNew,
 		ClientIP:      c.ClientIP(),
 		Context:       c.Request.Context(),
 		RequestScheme: ginutil.RequestScheme(c),
@@ -213,6 +217,7 @@ func (h *WriteHandler) CreateGuestPayment(c *gin.Context) {
 		OrderID:       guestOrder.ID,
 		ChannelID:     req.ChannelID,
 		UseBalance:    false,
+		ForceNew:      req.ForceNew,
 		ClientIP:      c.ClientIP(),
 		Context:       c.Request.Context(),
 		RequestScheme: ginutil.RequestScheme(c),

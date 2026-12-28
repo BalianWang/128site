@@ -33,6 +33,7 @@ type CreatePaymentResp struct {
 	Chain           string       `json:"chain,omitempty"`
 	TokenID         string       `json:"token_id,omitempty"`
 	ExpiresAt       *time.Time   `json:"expires_at,omitempty"`
+	CreatedAt       time.Time    `json:"created_at"`
 	ChannelName     string       `json:"channel_name,omitempty"`
 }
 
@@ -65,6 +66,7 @@ func NewCreatePaymentResp(result *CreatePaymentResultView) CreatePaymentResp {
 		resp.FeeAmount = result.Payment.FeeAmount
 		resp.FeePolicy = result.Payment.FeePolicy
 		resp.ExpiresAt = result.Payment.ExpiredAt
+		resp.CreatedAt = result.Payment.CreatedAt
 		info := ExtractCryptoWalletInfo(
 			result.Payment.ProviderType,
 			result.Payment.InteractionMode,
@@ -97,6 +99,7 @@ type LatestPaymentResp struct {
 	Chain           string       `json:"chain,omitempty"`
 	TokenID         string       `json:"token_id,omitempty"`
 	ExpiresAt       *time.Time   `json:"expires_at"`
+	CreatedAt       time.Time    `json:"created_at"`
 	PayableAmount   money.Amount `json:"payable_amount"`
 	// Currency 是 PayableAmount 的实际币种，见 CreatePaymentResp.Currency 注释。
 	Currency  string       `json:"currency"`
@@ -122,11 +125,12 @@ func NewLatestPaymentResp(payment *paymentdomain.Payment, orderNo string) Latest
 		Chain:           info.Chain,
 		TokenID:         info.TokenID,
 		ExpiresAt:       payment.ExpiredAt,
+		CreatedAt:       payment.CreatedAt,
 		PayableAmount:   payment.Amount,
 		Currency:        payment.Currency,
 		FeeAmount:       payment.FeeAmount,
 		FeePolicy:       payment.FeePolicy,
 	}
 	// 排除：OrderID、FeeRate、FixedFee、Currency、Status、
-	// ProviderRef、GatewayOrderNo、ProviderPayload、CreatedAt、UpdatedAt、PaidAt、CallbackAt
+	// ProviderRef、GatewayOrderNo、ProviderPayload、UpdatedAt、PaidAt、CallbackAt
 }

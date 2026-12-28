@@ -26,6 +26,7 @@ type CreatePaymentInput struct {
 	OrderID          uint
 	ChannelID        uint
 	UseBalance       bool
+	ForceNew         bool
 	ClientIP         string
 	Context          context.Context
 	ReturnBizType    string
@@ -141,21 +142,23 @@ func (s *PaymentService) CreatePayment(input CreatePaymentInput) (*CreatePayment
 				return err
 			}
 
-			existing, err := paymentRepo.GetLatestPendingByOrderChannel(lockedOrder.ID, channel.ID, time.Now())
-			if err != nil {
-				return ErrPaymentCreateFailed
-			}
-			if existing != nil && hasProviderResult(existing) {
-				legacyFeePayment := existing.FeeAmount.Decimal.IsPositive() &&
-					(existing.FeePolicy == "" || existing.FeePolicy == constants.PaymentFeePolicyLegacyCustomerSurcharge)
-				if !legacyFeePayment || feeConfig.ReuseLegacyOrderFeePayment {
-					if _, err := paymentRepo.SupersedePendingByOrderID(lockedOrder.ID, existing.ID, time.Now()); err != nil {
-						return ErrPaymentCreateFailed
+			if !input.ForceNew {
+				existing, err := paymentRepo.GetLatestPendingByOrderChannel(lockedOrder.ID, channel.ID, time.Now())
+				if err != nil {
+					return ErrPaymentCreateFailed
+				}
+				if existing != nil && hasProviderResult(existing) {
+					legacyFeePayment := existing.FeeAmount.Decimal.IsPositive() &&
+						(existing.FeePolicy == "" || existing.FeePolicy == constants.PaymentFeePolicyLegacyCustomerSurcharge)
+					if !legacyFeePayment || feeConfig.ReuseLegacyOrderFeePayment {
+						if _, err := paymentRepo.SupersedePendingByOrderID(lockedOrder.ID, existing.ID, time.Now()); err != nil {
+							return ErrPaymentCreateFailed
+						}
+						reusedPending = true
+						payment = existing
+						order = &lockedOrder
+						return nil
 					}
-					reusedPending = true
-					payment = existing
-					order = &lockedOrder
-					return nil
 				}
 			}
 		}

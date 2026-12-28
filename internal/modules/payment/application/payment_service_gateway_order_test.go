@@ -1698,3 +1698,180 @@ func TestCreateWalletRechargeGatewayFailureAfterEarlyCallbackKeepsSuccess(t *tes
 		t.Fatalf("credited recharge was overwritten: payment=%s recharge=%s", payment.Status, recharge.Status)
 	}
 }
+
+type forceNewGateway struct {
+	calls int
+}
+
+func (g *forceNewGateway) Type() string {
+	return constants.PaymentProviderOfficial + ":" + constants.PaymentChannelTypeWechat
+}
+
+func (g *forceNewGateway) ValidateConfig(jsonmap.JSON, string) error {
+	return nil
+}
+
+func (g *forceNewGateway) CreatePayment(_ context.Context, _ jsonmap.JSON, _ paymentcontract.GatewayCreateInput) (*paymentcontract.GatewayCreateResult, error) {
+	g.calls++
+	return &paymentcontract.GatewayCreateResult{
+		QRCodeURL: "weixin://wxpay/bizpayurl?pr=force-new",
+		Payload:   jsonmap.JSON{"force_new_attempt": g.calls},
+	}, nil
+}
+
+func TestCreatePaymentForceNewCreatesNewAttempt(t *testing.T) {
+	t.Run("false reuses existing pending payment", func(t *testing.T) {
+		svc, db := setupPaymentServiceWalletTest(t)
+		channel, order := createFeePolicyOrderFixture(t, db, "Force New Reuse Gateway", "DJ-FORCE-NEW-REUSE")
+		now := time.Now()
+		expiresAt := now.Add(15 * time.Minute)
+		old := &paymentdomain.Payment{
+			OrderID: order.ID, ChannelID: channel.ID,
+			ProviderType: channel.ProviderType, ChannelType: channel.ChannelType, InteractionMode: channel.InteractionMode,
+			Amount: money.FromDecimal(decimal.NewFromInt(100)), FeeRate: channel.FeeRate, FixedFee: channel.FixedFee,
+			FeeAmount: money.FromDecimal(decimal.NewFromInt(3)), FeePolicy: constants.PaymentFeePolicyMerchantAbsorbed,
+			Currency: "CNY", Status: constants.PaymentStatusPending, QRCode: "force-new-old-qr",
+			ProviderPayload: jsonmap.JSON{"force_new_attempt": "old"},
+			ExpiredAt:       &expiresAt, CreatedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute),
+		}
+		if err := db.Create(old).Error; err != nil {
+			t.Fatalf("create old payment failed: %v", err)
+		}
+		gateway := &forceNewGateway{}
+		registerTestGateway(t, svc, channel.ProviderType, channel.ChannelType, gateway)
+
+		result, err := svc.CreatePayment(CreatePaymentInput{
+			OrderID: order.ID, ChannelID: channel.ID, Context: context.Background(),
+		})
+		if err != nil {
+			t.Fatalf("reuse pending payment failed: %v", err)
+		}
+		if result.Payment == nil || result.Payment.ID != old.ID {
+			t.Fatalf("reused payment ID = %v, want %d", result.Payment, old.ID)
+		}
+		if got := result.Payment.ProviderPayload["force_new_attempt"]; got != "old" {
+			t.Fatalf("reused payload = %#v, want old payload", result.Payment.ProviderPayload)
+		}
+		if gateway.calls != 0 {
+			t.Fatalf("gateway calls = %d, want 0", gateway.calls)
+		}
+
+		var stored paymentdomain.Payment
+		if err := db.First(&stored, old.ID).Error; err != nil {
+			t.Fatalf("reload reused payment failed: %v", err)
+		}
+		if stored.Status != constants.PaymentStatusPending || stored.SupersededAt != nil || stored.SupersededByPaymentID != nil {
+			t.Fatalf("reused payment was changed: status=%s superseded_at=%v superseded_by=%v",
+				stored.Status, stored.SupersededAt, stored.SupersededByPaymentID)
+		}
+	})
+
+	t.Run("true creates and supersedes a new payment attempt", func(t *testing.T) {
+		svc, db := setupPaymentServiceWalletTest(t)
+		channel, order := createFeePolicyOrderFixture(t, db, "Force New Create Gateway", "DJ-FORCE-NEW-CREATE")
+		now := time.Now()
+		expiresAt := now.Add(15 * time.Minute)
+		oldCreatedAt := now.Add(-time.Minute)
+		old := &paymentdomain.Payment{
+			OrderID: order.ID, ChannelID: channel.ID,
+			ProviderType: channel.ProviderType, ChannelType: channel.ChannelType, InteractionMode: channel.InteractionMode,
+			Amount: money.FromDecimal(decimal.NewFromInt(100)), FeeRate: channel.FeeRate, FixedFee: channel.FixedFee,
+			FeeAmount: money.FromDecimal(decimal.NewFromInt(3)), FeePolicy: constants.PaymentFeePolicyMerchantAbsorbed,
+			Currency: "CNY", Status: constants.PaymentStatusPending, QRCode: "force-new-old-qr",
+			ProviderPayload: jsonmap.JSON{"force_new_attempt": "old"},
+			ExpiredAt:       &expiresAt, CreatedAt: oldCreatedAt, UpdatedAt: oldCreatedAt,
+		}
+		if err := db.Create(old).Error; err != nil {
+			t.Fatalf("create old payment failed: %v", err)
+		}
+		gateway := &forceNewGateway{}
+		registerTestGateway(t, svc, channel.ProviderType, channel.ChannelType, gateway)
+
+		result, err := svc.CreatePayment(CreatePaymentInput{
+			OrderID: order.ID, ChannelID: channel.ID, ForceNew: true, Context: context.Background(),
+		})
+		if err != nil {
+			t.Fatalf("force new payment failed: %v", err)
+		}
+		if result.Payment == nil {
+			t.Fatal("expected new payment result")
+		}
+		if result.Payment.ID == old.ID {
+			t.Fatalf("ForceNew reused old payment ID %d", old.ID)
+		}
+		if !result.Payment.CreatedAt.After(oldCreatedAt) {
+			t.Fatalf("new CreatedAt = %s, want after %s", result.Payment.CreatedAt, oldCreatedAt)
+		}
+		if got := result.Payment.ProviderPayload["force_new_attempt"]; got != 1 {
+			t.Fatalf("new provider payload = %#v, want regenerated attempt marker 1", result.Payment.ProviderPayload)
+		}
+		if gateway.calls != 1 {
+			t.Fatalf("gateway calls = %d, want 1", gateway.calls)
+		}
+
+		var storedOld paymentdomain.Payment
+		if err := db.First(&storedOld, old.ID).Error; err != nil {
+			t.Fatalf("reload old payment failed: %v", err)
+		}
+		if storedOld.Status != constants.PaymentStatusExpired {
+			t.Fatalf("old status = %s, want expired", storedOld.Status)
+		}
+		if storedOld.SupersededAt == nil {
+			t.Fatal("old payment SupersededAt is nil")
+		}
+		if storedOld.SupersededByPaymentID == nil || *storedOld.SupersededByPaymentID != result.Payment.ID {
+			t.Fatalf("old superseded_by = %v, want new ID %d", storedOld.SupersededByPaymentID, result.Payment.ID)
+		}
+	})
+
+	for _, tc := range []struct {
+		name      string
+		orderNo   string
+		status    string
+		expired   bool
+		wantError error
+	}{
+		{name: "expired order", orderNo: "DJ-FORCE-NEW-EXPIRED", status: constants.OrderStatusPendingPayment, expired: true, wantError: orderapp.ErrOrderStatusInvalid},
+		{name: "canceled order", orderNo: "DJ-FORCE-NEW-CANCELED", status: constants.OrderStatusCanceled, wantError: orderapp.ErrOrderStatusInvalid},
+		{name: "paid order", orderNo: "DJ-FORCE-NEW-PAID", status: constants.OrderStatusPaid, wantError: orderapp.ErrOrderStatusInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, db := setupPaymentServiceWalletTest(t)
+			channel, order := createFeePolicyOrderFixture(t, db, "Force New Invalid Gateway "+tc.name, tc.orderNo)
+			updates := map[string]interface{}{"status": tc.status}
+			if tc.expired {
+				expiredAt := time.Now().Add(-time.Minute)
+				updates["expires_at"] = expiredAt
+			}
+			if err := db.Model(order).Updates(updates).Error; err != nil {
+				t.Fatalf("update order status failed: %v", err)
+			}
+			old := &paymentdomain.Payment{
+				OrderID: order.ID, ChannelID: channel.ID,
+				ProviderType: channel.ProviderType, ChannelType: channel.ChannelType, InteractionMode: channel.InteractionMode,
+				Amount: money.FromDecimal(decimal.NewFromInt(100)), Currency: "CNY",
+				Status: constants.PaymentStatusPending, QRCode: "force-new-invalid-old-qr",
+				CreatedAt: time.Now().Add(-time.Minute), UpdatedAt: time.Now().Add(-time.Minute),
+			}
+			if err := db.Create(old).Error; err != nil {
+				t.Fatalf("create old payment failed: %v", err)
+			}
+			registerTestGateway(t, svc, channel.ProviderType, channel.ChannelType, &forceNewGateway{})
+
+			_, err := svc.CreatePayment(CreatePaymentInput{
+				OrderID: order.ID, ChannelID: channel.ID, ForceNew: true, Context: context.Background(),
+			})
+			if !errors.Is(err, tc.wantError) {
+				t.Fatalf("error = %v, want %v", err, tc.wantError)
+			}
+
+			var count int64
+			if err := db.Model(&paymentdomain.Payment{}).Where("order_id = ?", order.ID).Count(&count).Error; err != nil {
+				t.Fatalf("count payments failed: %v", err)
+			}
+			if count != 1 {
+				t.Fatalf("payment count = %d, want 1", count)
+			}
+		})
+	}
+}
