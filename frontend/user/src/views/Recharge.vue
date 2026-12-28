@@ -27,7 +27,7 @@
             :plans="plans"
             :selected-id="selectedId"
             :label-id="planLabelId"
-            :disabled="submitting"
+            :disabled="formLocked"
             @select="selectPlan"
           />
         </div>
@@ -44,7 +44,7 @@
             required
             aria-required="true"
             :placeholder="t('gptRecharge.contactPlaceholder')"
-            :disabled="submitting"
+            :disabled="formLocked"
           />
 
           <label for="recharge-session" class="mb-2 mt-5 block text-sm font-semibold">
@@ -91,6 +91,7 @@
             :aria-describedby="sessionErrorText ? 'recharge-session-error' : undefined"
             :placeholder="sessionPlaceholder"
             :disabled="submitting"
+            :readonly="createdCheckout !== null"
           />
 
           <!-- 会话自己的错误只挂在框下面（与核验组件同处），不再占用页面顶部那条 red alert。 -->
@@ -169,7 +170,7 @@
           </div>
 
           <label class="mt-5 flex flex-wrap items-start gap-3 text-sm">
-            <Checkbox v-model="consented" class="mt-1" :disabled="submitting" />
+            <Checkbox v-model="consented" class="mt-1" :disabled="formLocked" />
             <span>
               <span class="font-semibold">{{ t('gptRecharge.consentCheck') }}</span>
               <!--
@@ -618,6 +619,13 @@ const submitDisabled = computed(
     selectedSoldOut.value ||
     plans.value.every((p) => !isPlanInStock(p)),
 )
+
+/**
+ * 表单冻结：提交中，或本单已创建（面板已出现）。
+ * 面板出现后再改档位 / 联系方式只会让表单与已绑订单脱钩（好在这页已无第二次建单入口），
+ * 所以直接冻住；会话框例外——那里用 readonly 而不是 disabled，买家仍要能选中复制自己贴的凭据。
+ */
+const formLocked = computed(() => submitting.value || createdCheckout.value !== null)
 
 /**
  * 按钮右侧那行提示要提前说清「会开新标签页」，别让买家以为点了没反应。
