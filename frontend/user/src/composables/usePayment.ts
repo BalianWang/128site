@@ -733,16 +733,28 @@ export function usePayment() {
 
   const debouncedLoadOrder = debounceAsync(loadOrder, 250)
 
-  const hasCountdownDeadline = computed(() => Boolean(
-    expiresAtMs.value || qrDisplayDeadlineMs.value,
+  const hasActiveCountdownDeadline = computed(() => {
+    const currentTime = now.value
+    return [expiresAtMs.value, qrDisplayDeadlineMs.value].some((deadline) => (
+      deadline !== null && deadline > currentTime
+    ))
+  })
+
+  const countdownAllowed = computed(() => (
+    order.value?.status === 'pending_payment'
+    && !orderExpired.value
+    && !orderCanceled.value
+    && hasActiveCountdownDeadline.value
   ))
 
   const startCountdown = () => {
-    if (!hasCountdownDeadline.value || countdownTimer.value) return
-    if (order.value?.status !== 'pending_payment') return
+    if (!countdownAllowed.value || countdownTimer.value) return
     now.value = appStore.getServerTime()
     countdownTimer.value = window.setInterval(() => {
       now.value = appStore.getServerTime()
+      if (!countdownAllowed.value) {
+        stopCountdown()
+      }
     }, 1000)
   }
 
@@ -1495,14 +1507,17 @@ export function usePayment() {
   )
 
   const syncCountdown = () => {
-    if (order.value?.status !== 'pending_payment' || !hasCountdownDeadline.value) {
+    if (!countdownAllowed.value) {
       stopCountdown()
       return
     }
     startCountdown()
   }
 
-  watch([expiresAtMs, qrDisplayDeadlineMs], syncCountdown)
+  watch(
+    [expiresAtMs, qrDisplayDeadlineMs, orderExpired, orderCanceled],
+    syncCountdown,
+  )
 
   watch(remainingMs, (value) => {
     if (value === null) return

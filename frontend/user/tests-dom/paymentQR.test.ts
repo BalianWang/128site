@@ -408,10 +408,20 @@ describe('支付二维码窗口与订单过期', () => {
       data: { data: makePayment({ expires_at: null }) },
     })
 
+    const setIntervalSpy = vi.spyOn(window, 'setInterval')
+    const clearIntervalSpy = vi.spyOn(window, 'clearInterval')
     const { wrapper } = await mountPayment()
+
+    const countdownIntervalId = setIntervalSpy.mock.calls
+      .map((call, index) => ({
+        delay: call[1],
+        id: setIntervalSpy.mock.results[index]?.value,
+      }))
+      .find((item) => item.delay === 1000)?.id
 
     expect(wrapper.vm.showCountdown).toBe(false)
     expect(wrapper.text()).toContain('03:00')
+    expect(countdownIntervalId).toBeDefined()
 
     await vi.advanceTimersByTimeAsync(3 * 60_000)
     await flushPromises()
@@ -419,6 +429,7 @@ describe('支付二维码窗口与订单过期', () => {
     expect(wrapper.find('img[alt="QR Code"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('二维码已过期')
     expect(wrapper.text()).not.toContain('订单已过期，请勿继续扫码支付')
+    expect(clearIntervalSpy).toHaveBeenCalledWith(countdownIntervalId)
 
     const detailCallsAtQrExpiry = hoisted.userDetail.mock.calls.length
     await vi.advanceTimersByTimeAsync(5_000)
