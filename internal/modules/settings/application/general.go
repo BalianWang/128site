@@ -76,6 +76,35 @@ func NormalizePaymentFeeConfig(value jsonmap.JSON) jsonmap.JSON {
 	}
 }
 
+// NormalizePaymentRecoveryConfig 将迟到支付自动恢复配置限制在唯一的布尔开关内，
+// 未知字段一律剔除；非法值按关闭处理（fail-closed）。
+func NormalizePaymentRecoveryConfig(value jsonmap.JSON) jsonmap.JSON {
+	enabled := false
+	if value != nil {
+		enabled = settingsvalue.ParseBool(value[constants.SettingFieldLatePaymentAutoRecover])
+	}
+	return jsonmap.JSON{
+		constants.SettingFieldLatePaymentAutoRecover: enabled,
+	}
+}
+
+// GetLatePaymentAutoRecoverEnabled 读取迟到支付自动恢复开关。
+// 服务为空、设置行缺失、JSON 为空或字段非法时均返回关闭；仓储错误原样上抛，
+// 由调用方记录日志并按关闭处理（fail-closed）。
+func (s *Service) GetLatePaymentAutoRecoverEnabled() (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	value, err := s.GetByKey(constants.SettingKeyPaymentRecoveryConfig)
+	if err != nil {
+		return false, err
+	}
+	if len(value) == 0 {
+		return false, nil
+	}
+	return settingsvalue.ParseBool(value[constants.SettingFieldLatePaymentAutoRecover]), nil
+}
+
 // GetConfig 获取站点配置（合并默认值）
 func (s *Service) GetConfig(defaults map[string]interface{}) (map[string]interface{}, error) {
 	data := make(map[string]interface{})

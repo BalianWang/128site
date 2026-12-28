@@ -522,6 +522,8 @@ const (
 	SettingKeyPaymentConfig                = "payment_config"
 	SettingFieldCustomerFeeEnabled         = "customer_fee_enabled"
 	SettingFieldReuseLegacyOrderFeePayment = "reuse_legacy_order_fee_payment"
+	SettingKeyPaymentRecoveryConfig        = "payment_recovery_config"
+	SettingFieldLatePaymentAutoRecover     = "late_payment_auto_recover"
 
 	SettingKeyRegistrationConfig            = "registration_config"
 	SettingFieldRegistrationEnabled         = "registration_enabled"

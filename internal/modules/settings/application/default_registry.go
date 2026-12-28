@@ -89,4 +89,8 @@ var defaultSettingRegistry = MustNewRegistry(
 		Key:       constants.SettingKeyPaymentConfig,
 		Normalize: NormalizePaymentFeeConfig,
 	},
+	Definition{
+		Key:       constants.SettingKeyPaymentRecoveryConfig,
+		Normalize: NormalizePaymentRecoveryConfig,
+	},
 )
