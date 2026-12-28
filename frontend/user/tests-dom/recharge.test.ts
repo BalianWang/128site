@@ -1037,4 +1037,31 @@ describe('充值页：一条直线（库存闸 → 建单 → 直跳收银台）
     wrapper.unmount()
     vi.useRealTimers()
   })
+
+  it('库存闸在途时连点：入口重入锁挡下第二次点击，第二次连闸请求都不发', async () => {
+    vi.useFakeTimers()
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    await fillContactAndSession(wrapper)
+    hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026004' } } })
+    // 首次加载已经拉过一次目录；之后把点击闸的响应挂起，模拟"实时库存还在路上"。
+    const gateCallsBefore = hoisted.plans.mock.calls.length
+    let resolveGate: ((v: any) => void) | undefined
+    hoisted.plans.mockImplementation(() => new Promise((res) => { resolveGate = res }))
+
+    const buy = buyButton(wrapper)
+    await buy!.trigger('click')
+    await flushPromises()
+    // 闸在途、submitting 尚未置位（探测段不冻结）：第二次点击必须被入口锁直接挡回。
+    await buy!.trigger('click')
+    await flushPromises()
+    expect(hoisted.plans.mock.calls.length).toBe(gateCallsBefore + 1)
+    expect(hoisted.createOrder).not.toHaveBeenCalled()
+
+    resolveGate!(structuredClone(PLUS_ONLY))
+    await flushPromises()
+    expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
+    expect(hoisted.pay).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
 })
