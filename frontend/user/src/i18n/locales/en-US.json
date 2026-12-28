@@ -125,7 +125,9 @@
   },
   "contactQr": {
     "qq": "QQ Support",
+    "qqSubtitle": "Scan to add friend",
     "xhs": "Xiaohongshu",
+    "xhsSubtitle": "Follow for offers",
     "qqTitle": "QQ Support",
     "qqHint": "Scan the QR code with mobile QQ, or click the link to add me.",
     "qqLinkLabel": "Add friend:",

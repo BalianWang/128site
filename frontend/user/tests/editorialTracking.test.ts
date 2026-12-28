@@ -25,8 +25,8 @@ test('money and price modules own no typography', () => {
   }
 })
 
-test('footer keeps its four-column grid and reads the year as a number', () => {
+test('footer keeps its three-column grid and reads the year as a number', () => {
   const footer = read(new URL('../src/components/Footer.vue', import.meta.url))
-  assert.match(footer, /grid-cols-2 md:grid-cols-4/)
+  assert.match(footer, /grid-cols-2 gap-8 md:grid-cols-\[1\.5fr_1fr_1\.8fr\] md:gap-12/)
   assert.match(footer, /tabular-nums/)
 })

@@ -125,7 +125,9 @@
   },
   "contactQr": {
     "qq": "QQ 客服",
+    "qqSubtitle": "掃碼新增好友",
     "xhs": "小紅書",
+    "xhsSubtitle": "追蹤取得優惠",
     "qqTitle": "QQ 客服",
     "qqHint": "打開手機 QQ 掃一掃，或點擊連結新增好友。",
     "qqLinkLabel": "加好友：",

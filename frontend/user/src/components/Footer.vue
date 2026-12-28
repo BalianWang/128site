@@ -1,9 +1,13 @@
 <template>
   <footer class="relative border-t border-hairline bg-[var(--ui-bg-page)] text-muted-foreground">
     <div class="container mx-auto px-4 py-16 relative">
-      <div class="grid grid-cols-2 md:grid-cols-4 gap-8 md:gap-12 mb-16">
+      <!--
+        三列：品牌 / 快捷链接 / 联系入口。联系入口给到最宽的一档 —— 那对卡片在桌面上要两列并排
+        （每张 ≈220px 才装得下 40px 图标盒 + 标题 + 箭头），塞进原来的 1/4 栏会被挤成两行或截断。
+      -->
+      <div class="grid grid-cols-2 gap-8 md:grid-cols-[1.5fr_1fr_1.8fr] md:gap-12 mb-16">
         <!-- Brand -->
-        <div class="col-span-2 space-y-6">
+        <div class="col-span-2 space-y-6 md:col-span-1">
           <div class="flex items-center space-x-3">
             <img
               v-if="brandLogo"
@@ -48,21 +52,28 @@
         </div>
 
         <!-- Contact -->
-        <div>
+        <div class="col-span-2 md:col-span-1">
           <h4 class="t-caption mb-4 uppercase text-muted-foreground">{{ t('footer.contact') }}</h4>
           <div class="space-y-4">
-            <button type="button"
-              class="flex items-center gap-3 rounded-[6px] border border-hairline bg-surface-soft p-3 text-sm transition-colors hover:text-foreground"
-              @click="openDialog('qq')">
-              <ContactGlyph channel="qq" />
-              <span>{{ t('contactQr.qq') }}</span>
-            </button>
-            <button type="button"
-              class="flex items-center gap-3 rounded-[6px] border border-hairline bg-surface-soft p-3 text-sm transition-colors hover:text-foreground"
-              @click="openDialog('xhs')">
-              <ContactGlyph channel="xhs" />
-              <span>{{ t('contactQr.xhs') }}</span>
-            </button>
+            <!--
+              二维码入口：两张卡等宽等高，xl（≥1280）起并排；更窄一律单列但同宽（w-full）。
+              并排断点不能下探到 lg：Tailwind container 在 1024–1279 封顶 1024px，联系列只有 ~350px，
+              分给两张卡各 ~167px，文本区剩 53px，「扫码添加好友」/「Scan to add friend」会被截断。
+            -->
+            <div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
+              <ContactEntryCard
+                channel="qq"
+                :title="t('contactQr.qq')"
+                :subtitle="t('contactQr.qqSubtitle')"
+                @open="openDialog('qq')"
+              />
+              <ContactEntryCard
+                channel="xhs"
+                :title="t('contactQr.xhs')"
+                :subtitle="t('contactQr.xhsSubtitle')"
+                @open="openDialog('xhs')"
+              />
+            </div>
             <a v-if="config?.contact?.email" :href="`mailto:${config.contact.email}`"
               class="flex items-center gap-3 rounded-[6px] border border-hairline bg-surface-soft p-3 text-sm transition-colors hover:text-foreground">
               <Mail class="w-5 h-5 text-muted-foreground" />
@@ -131,7 +142,7 @@ import { useI18n } from 'vue-i18n'
 import { Mail, Headphones } from 'lucide-vue-next'
 import { useFooterConfig } from '../composables/useFooterConfig'
 import ContactQrDialog from './ContactQrDialog.vue'
-import ContactGlyph from './ContactGlyph.vue'
+import ContactEntryCard from './ContactEntryCard.vue'
 
 const { t } = useI18n()
 const {

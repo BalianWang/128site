@@ -125,7 +125,9 @@
   },
   "contactQr": {
     "qq": "QQ 客服",
+    "qqSubtitle": "扫码添加好友",
     "xhs": "小红书",
+    "xhsSubtitle": "关注获取优惠",
     "qqTitle": "QQ 客服",
     "qqHint": "打开手机 QQ 扫一扫，或点击链接添加好友。",
     "qqLinkLabel": "加好友：",
