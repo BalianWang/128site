@@ -1344,7 +1344,7 @@ export const messages = {
         exceptions: {
           superseded_payment_succeeded: '已替换的旧支付链接迟到成功',
           duplicate_payment_succeeded: '订单已支付后又收到另一笔成功款',
-          closed_order_payment_succeeded: '已关闭订单收到成功款',
+          closed_order_payment_succeeded: '已收款 · 原订单已取消（待人工处理）',
           underpaid_payment_succeeded: '收款金额不足以完成订单，款项已转入用户余额',
           payer_ip_mismatch_payment_succeeded: '支付 IP 与下单 IP 不一致（防诈骗拦截），已拒绝完成订单',
           create_rejected_by_gateway: '商户明确拒绝建单，未产生支付链接',
@@ -6276,7 +6276,7 @@ export const messages = {
         exceptions: {
           superseded_payment_succeeded: '已替換的舊支付連結遲到成功',
           duplicate_payment_succeeded: '訂單已支付後又收到另一筆成功款',
-          closed_order_payment_succeeded: '已關閉訂單收到成功款',
+          closed_order_payment_succeeded: '已收款 · 原訂單已取消（待人工處理）',
           underpaid_payment_succeeded: '收款金額不足以完成訂單，款項已轉入用戶餘額',
           payer_ip_mismatch_payment_succeeded: '支付 IP 與下單 IP 不一致（防詐騙攔截），已拒絕完成訂單',
           create_rejected_by_gateway: '商戶明確拒絕建單，未產生支付連結',
@@ -11208,7 +11208,7 @@ export const messages = {
         exceptions: {
           superseded_payment_succeeded: 'A superseded payment link succeeded late',
           duplicate_payment_succeeded: 'Another payment succeeded after the order was already paid',
-          closed_order_payment_succeeded: 'A closed order received a successful payment',
+          closed_order_payment_succeeded: 'Paid · order canceled (needs manual review)',
           underpaid_payment_succeeded: 'The amount received was not enough to fulfill the order; it was credited to the customer wallet',
           payer_ip_mismatch_payment_succeeded: 'Payer IP did not match order IP (fraud protection); order fulfillment was blocked',
           create_rejected_by_gateway: 'The payment provider rejected order creation; no payment link was issued',

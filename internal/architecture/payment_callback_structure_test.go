@@ -13,10 +13,17 @@ func TestPaymentCallbackImplementationIsSplitByResponsibility(t *testing.T) {
 	serviceDirectory := filepath.Join(repositoryRoot, "internal", "modules", "payment", "application")
 	expected := map[string][]string{
 		"payment_service_callback.go": {
-			"HandleCallback", "updateCallbackMeta", "applyPaymentUpdate",
-			"mergeProviderPayload", "markOrderPaid", "validateCallbackPaymentFacts",
-			"updateCallbackMetaWithRepo", "canAdoptVerifiedLegacyDujiaoPayCurrency",
-			"adoptVerifiedLegacyDujiaoPayCurrency", "creditUnderpaidToWallet",
+			"HandleCallback",
+			"adoptVerifiedLegacyDujiaoPayCurrency",
+			"applyPaymentUpdate",
+			"canAdoptVerifiedLegacyDujiaoPayCurrency",
+			"creditUnderpaidToWallet",
+			"enqueueClosedOrderPaymentAlert",
+			"markOrderPaid",
+			"mergeProviderPayload",
+			"updateCallbackMeta",
+			"updateCallbackMetaWithRepo",
+			"validateCallbackPaymentFacts",
 		},
 		"payment_service_callback_wallet.go": {
 			"handleWalletRechargeCallback", "applyWalletRechargePaymentUpdate", "canApplyWalletRechargeCallback",

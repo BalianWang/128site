@@ -6,6 +6,7 @@ import (
 	"time"
 
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
+	notificationcontract "github.com/dujiao-next/internal/modules/notification/contract"
 	orderapp "github.com/dujiao-next/internal/modules/order/application"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
@@ -17,6 +18,7 @@ import (
 	"github.com/dujiao-next/internal/shared/money"
 
 	"github.com/shopspring/decimal"
+	"go.uber.org/zap"
 )
 
 // PaymentCallbackInput 支付回调输入
@@ -136,7 +138,7 @@ func (s *PaymentService) HandleCallback(input PaymentCallbackInput) (*paymentdom
 
 	previousStatus := payment.Status
 	now := time.Now()
-	updated, processedOrder, orderPaid, err := s.applyPaymentUpdate(payment, order, status, input, now)
+	applyResult, err := s.applyPaymentUpdate(payment, order, status, input, now)
 	if err != nil {
 		log.Errorw("payment_callback_apply_failed",
 			"order_id", order.ID,
@@ -146,18 +148,29 @@ func (s *PaymentService) HandleCallback(input PaymentCallbackInput) (*paymentdom
 		)
 		return nil, err
 	}
-	if orderPaid {
-		s.enqueueOrderPaidAsync(processedOrder, updated, log)
+	if applyResult.orderPaid {
+		s.enqueueOrderPaidAsync(applyResult.order, applyResult.payment, log)
+	}
+	if previousStatus != constants.PaymentStatusSuccess &&
+		applyResult.payment.ExceptionCode == constants.PaymentExceptionClosedOrderSucceeded &&
+		applyResult.exceptionChanged {
+		s.enqueueClosedOrderPaymentAlert(
+			applyResult.payment,
+			applyResult.order,
+			constants.PaymentExceptionClosedOrderSucceeded,
+			"已收款 · 原订单已取消（待人工处理）",
+			log,
+		)
 	}
 	log.Infow("payment_callback_processed",
-		"order_id", processedOrder.ID,
-		"order_no", processedOrder.OrderNo,
+		"order_id", applyResult.order.ID,
+		"order_no", applyResult.order.OrderNo,
 		"previous_status", previousStatus,
-		"new_status", updated.Status,
-		"order_paid", orderPaid,
-		"exception_code", updated.ExceptionCode,
+		"new_status", applyResult.payment.Status,
+		"order_paid", applyResult.orderPaid,
+		"exception_code", applyResult.payment.ExceptionCode,
 	)
-	return updated, nil
+	return applyResult.payment, nil
 }
 
 func validateCallbackPaymentFacts(payment *paymentdomain.Payment, businessOrderNo, status string, input PaymentCallbackInput) error {
@@ -261,9 +274,18 @@ func updateCallbackMetaWithRepo(repo paymentcontract.Store, payment *paymentdoma
 	return payment, nil
 }
 
-func (s *PaymentService) applyPaymentUpdate(payment *paymentdomain.Payment, order *orderdomain.Order, status string, input PaymentCallbackInput, now time.Time) (*paymentdomain.Payment, *orderdomain.Order, bool, error) {
-	returnVal := payment
-	processedOrder := order
+type paymentApplyResult struct {
+	payment          *paymentdomain.Payment
+	order            *orderdomain.Order
+	orderPaid        bool
+	exceptionChanged bool
+}
+
+func (s *PaymentService) applyPaymentUpdate(payment *paymentdomain.Payment, order *orderdomain.Order, status string, input PaymentCallbackInput, now time.Time) (*paymentApplyResult, error) {
+	result := &paymentApplyResult{
+		payment: payment,
+		order:   order,
+	}
 	orderPaid := false
 
 	err := s.paymentRepo.WithinTransaction(func(tx paymentcontract.Transaction) error {
@@ -283,12 +305,13 @@ func (s *PaymentService) applyPaymentUpdate(payment *paymentdomain.Payment, orde
 		if lockedPayment == nil {
 			return ErrPaymentNotFound
 		}
+		originalExceptionCode := lockedPayment.ExceptionCode
 		if err := validateCallbackPaymentFacts(lockedPayment, lockedOrder.OrderNo, status, input); err != nil {
 			return err
 		}
 		adoptVerifiedLegacyDujiaoPayCurrency(lockedPayment, status, input)
-		returnVal = lockedPayment
-		processedOrder = lockedOrder
+		result.payment = lockedPayment
+		result.order = lockedOrder
 
 		// 人工确认：订单必须仍未支付（待支付或已取消）。支付记录可能已是 success
 		// （迟到回调只记账不履约），此时仍要继续恢复订单，不能走下面的幂等短路。
@@ -314,11 +337,19 @@ func (s *PaymentService) applyPaymentUpdate(payment *paymentdomain.Payment, orde
 
 		if lockedPayment.Status == constants.PaymentStatusSuccess && !manualRecover {
 			_, err := updateCallbackMetaWithRepo(paymentRepo, lockedPayment, constants.PaymentStatusSuccess, input)
-			return err
+			if err != nil {
+				return err
+			}
+			result.exceptionChanged = false
+			return nil
 		}
 		if lockedPayment.Status == status && !manualRecover {
 			_, err := updateCallbackMetaWithRepo(paymentRepo, lockedPayment, status, input)
-			return err
+			if err != nil {
+				return err
+			}
+			result.exceptionChanged = false
+			return nil
 		}
 
 		orderOpen := lockedOrder.Status == constants.OrderStatusPendingPayment && lockedOrder.PaidAt == nil
@@ -378,6 +409,7 @@ func (s *PaymentService) applyPaymentUpdate(payment *paymentdomain.Payment, orde
 			// 订单已被人工恢复履约，之前"迟到/关闭订单成功"的待处理异常标记随之解除。
 			lockedPayment.ExceptionCode = ""
 		}
+		result.exceptionChanged = lockedPayment.ExceptionCode != originalExceptionCode
 
 		lockedPayment.Status = status
 		lockedPayment.CallbackAt = &now
@@ -430,9 +462,47 @@ func (s *PaymentService) applyPaymentUpdate(payment *paymentdomain.Payment, orde
 		return nil
 	})
 	if err != nil {
-		return nil, nil, false, err
+		return nil, err
 	}
-	return returnVal, processedOrder, orderPaid, nil
+	result.orderPaid = orderPaid
+	return result, nil
+}
+
+func (s *PaymentService) enqueueClosedOrderPaymentAlert(
+	payment *paymentdomain.Payment,
+	order *orderdomain.Order,
+	alertType string,
+	message string,
+	log *zap.SugaredLogger,
+) {
+	if s.notificationSvc == nil {
+		return
+	}
+	if err := s.notificationSvc.Enqueue(notificationcontract.EnqueueInput{
+		EventType: constants.NotificationEventExceptionAlert,
+		BizType:   constants.NotificationBizTypePaymentCallback,
+		BizID:     payment.ID,
+		Data: jsonmap.JSON{
+			"payment_id":     payment.ID,
+			"order_id":       order.ID,
+			"order_no":       order.OrderNo,
+			"amount":         payment.Amount.String(),
+			"currency":       payment.Currency,
+			"exception_code": payment.ExceptionCode,
+			"source":         constants.NotificationBizTypePaymentCallback,
+			"occurred_at":    time.Now().Format("2006-01-02 15:04:05"),
+			"alert_type":     alertType,
+			"alert_level":    "warning",
+			"message":        message,
+		},
+	}); err != nil {
+		log.Warnw("payment_exception_alert_enqueue_failed",
+			"payment_id", payment.ID,
+			"order_id", order.ID,
+			"alert_type", alertType,
+			"error", err,
+		)
+	}
 }
 
 // creditUnderpaidToWallet 把"支付成功但金额不足以履约订单"的款项转入用户余额。
