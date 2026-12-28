@@ -3,6 +3,8 @@ package gormstore
 import (
 	"strings"
 
+	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
+	cardsecretgormstore "github.com/dujiao-next/internal/modules/cardsecret/infrastructure/gormstore"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
 	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
@@ -43,6 +45,11 @@ func (tx transaction) Payments() paymentcontract.Store {
 // Recharge 返回绑定同一事务的充值任务仓储。
 func (tx transaction) Recharge() gptcontract.Store {
 	return gptgormstore.New(tx.db, tx.guestCredentialSecret)
+}
+
+// RechargeSecrets 返回绑定同一事务的充值卡密仓储；支付发起闸口据此核对子单预留卡。
+func (tx transaction) RechargeSecrets() cardsecretcontract.RechargeRepository {
+	return cardsecretgormstore.NewRechargeStore(tx.db)
 }
 
 func (tx transaction) PaymentChannels() paymentcontract.ChannelStore {

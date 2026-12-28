@@ -50,6 +50,9 @@ type PlanItem struct {
 	Price    string `json:"price"`
 	Currency string `json:"currency"`
 	Saleable bool   `json:"saleable"`
+	// Available 为该 SKU 当前可外发的内部卡张数（available 且未隔离）；售罄条目照常返回，
+	// 只把 Saleable 置 false，前端据此置灰而不是把套餐从目录里丢掉。
+	Available int64 `json:"available"`
 }
 
 // PlanCatalog 套餐目录读取窄端口；按商品与 SKU 快照返回可售条目。
@@ -297,6 +300,10 @@ func rechargeCheckoutRejection(err error) (key string, ok bool) {
 	switch {
 	case errors.Is(err, orderapplication.ErrRechargeSlotConflict):
 		return "error.recharge_slot_conflict", true
+	case errors.Is(err, orderapplication.ErrCardSecretInsufficient):
+		// 库存不足与参数无效分开报：前端按"暂时无库存"就地提示并禁用按钮，而不是当成
+		// 填错表单。事务已整体回滚，不建单不占卡。
+		return "error.recharge_stock_unavailable", true
 	case errors.Is(err, application.ErrCheckoutInvalid),
 		errors.Is(err, application.ErrCheckoutSKUUnsupported),
 		errors.Is(err, orderapplication.ErrRechargeCheckoutInvalid),
@@ -308,8 +315,7 @@ func rechargeCheckoutRejection(err error) (key string, ok bool) {
 		errors.Is(err, orderapplication.ErrProductNotAvailable),
 		// 收款资格不满足（站点币种非 CNY、渠道停用/配置不全）：买家换个时间再来即可，
 		// 与"商品不可售"同类归 4xx（缺陷 N20）。
-		errors.Is(err, orderapplication.ErrRechargeUnavailable),
-		errors.Is(err, orderapplication.ErrCardSecretInsufficient):
+		errors.Is(err, orderapplication.ErrRechargeUnavailable):
 		return "error.recharge_checkout_invalid", true
 	case errors.Is(err, orderapplication.ErrRechargeSessionUnusable),
 		errors.Is(err, gptcontract.ErrSessionNotFound):
@@ -367,6 +373,9 @@ func (h *StorefrontHandler) mapPaymentError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, application.ErrAccessDenied):
 		ginutil.RespondError(c, response.CodeForbidden, "error.recharge_access_denied", nil)
+	case errors.Is(err, paymentrechargeapp.ErrRechargeReservedMissing):
+		// 预留卡已失效：订单还在，买家返回订单页重新发起支付即可，不属服务端故障。
+		ginutil.RespondError(c, response.CodeConflict, "error.recharge_reserved_missing", nil)
 	default:
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_payment_failed", err)
 	}

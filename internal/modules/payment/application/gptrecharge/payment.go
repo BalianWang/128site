@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
@@ -31,7 +32,16 @@ var (
 	ErrRechargeAccessVersion    = errors.New("gpt recharge access version mismatch")
 	ErrRechargeTxAdapterMissing = errors.New("gpt recharge transaction adapter missing")
 	ErrRechargeAttemptConflict  = errors.New("gpt recharge attempt conflict")
+	// ErrRechargeReservedMissing 表示子单已不持有可外发的预留卡（被释放 / 隔离 / 清掉）：
+	// 支付发起必须在此闸口拒绝，不得再外呼网关。
+	ErrRechargeReservedMissing = errors.New("gpt recharge reserved card missing")
 )
+
+// rechargeSecretsTx 是支付事务工作单元暴露充值卡密仓储的窄端口（与下单侧同口径，
+// 包不同故各自声明）。断言失败属装配缺陷，按 500 明确失败，不静默放行。
+type rechargeSecretsTx interface {
+	RechargeSecrets() cardsecretcontract.RechargeRepository
+}
 
 // Config 充值收款配置快照，由装配层从全局配置注入。
 type Config struct {
@@ -144,6 +154,11 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 			return ErrRechargeTxAdapterMissing
 		}
 		rechargeStore := rechargePort.Recharge()
+		secretsPort, ok := any(tx).(rechargeSecretsTx)
+		if !ok {
+			return ErrRechargeTxAdapterMissing
+		}
+		rechargeSecrets := secretsPort.RechargeSecrets()
 
 		locked, err := tx.Orders().GetByIDForUpdate(orderID)
 		if err != nil || locked == nil {
@@ -184,6 +199,17 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 		}
 		if lockedChild.BizType != constants.FulfillmentTypeGPTRecharge {
 			return ErrRechargeInvalid
+		}
+
+		// 跳转前最后一道闸：子单必须确实持有可外发（未隔离）的预留卡。预留被释放 /
+		// 隔离 / 清掉后，订单仍停在待付款但已没有可发的卡；此处已锁子单、仍在同一事务
+		// 连接上，校验通过后才允许往下走建支付尝试，任何网关外呼之前必须先过这道闸。
+		reserved, err := rechargeSecrets.ListReleasableReservedByChildOrderID(lockedChild.ID)
+		if err != nil {
+			return ErrRechargeInvalid
+		}
+		if len(reserved) == 0 {
+			return ErrRechargeReservedMissing
 		}
 
 		task, err := rechargeStore.GetTaskByChildOrderID(lockedChild.ID)

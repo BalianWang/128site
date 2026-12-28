@@ -5,23 +5,30 @@ import (
 )
 
 // RegisterStorefrontRoutes 注册订阅充值前台路由；匿名访问，浏览器写入口挂 CSRF 令牌校验。
-// 回调路径为 GET、无 Cookie 语义，不在本组中间件作用域内。limiter 按 IP 分桶限流。
+// 回调路径为 GET、无 Cookie 语义，不在本组中间件作用域内。readLimiter 只读目录限流，
+// writeLimiter 写接口限流，均按 IP 分桶。
 func RegisterStorefrontRoutes(
 	group *gin.RouterGroup,
 	storefront *StorefrontHandler,
 	access *Handler,
 	sessions *SessionHandler,
 	csrf gin.HandlerFunc,
-	limiter gin.HandlerFunc,
+	readLimiter gin.HandlerFunc,
+	writeLimiter gin.HandlerFunc,
 ) {
 	recharge := group.Group("/gpt-recharge")
 
-	recharge.GET("/plans", storefront.Plans)
+	// 目录是匿名只读拉取：挂只读限流，避免页面反复刷新 / 爬虫把库存计数打到后端。
+	readGroup := recharge.Group("")
+	if readLimiter != nil {
+		readGroup.Use(readLimiter)
+	}
+	readGroup.GET("/plans", storefront.Plans)
 	recharge.POST("/browser", storefront.Browser)
 
 	protected := recharge.Group("", csrf)
-	if limiter != nil {
-		protected.Use(limiter)
+	if writeLimiter != nil {
+		protected.Use(writeLimiter)
 	}
 	protected.POST("/orders", storefront.CreateOrder)
 	protected.GET("/orders/:order_id", func(c *gin.Context) { access.GetRechargeOrder(c, defaultSiteID) })

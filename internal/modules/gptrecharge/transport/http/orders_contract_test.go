@@ -363,7 +363,7 @@ func newRegistryRouter(orders CheckoutOrderService, payments RechargePaymentServ
 	router := gin.New()
 	group := router.Group("/api/v1")
 	noop := func(c *gin.Context) { c.Next() }
-	RegisterStorefrontRoutes(group, handler, nil, nil, noop, nil)
+	RegisterStorefrontRoutes(group, handler, nil, nil, noop, nil, nil)
 	return router
 }
 
@@ -492,7 +492,7 @@ func TestStorefrontRoutesDropLegacyGrantChain(t *testing.T) {
 	router := gin.New()
 	group := router.Group("")
 	sessionHandler := NewSessionHandler(&fakeSessionService{}, &fakeOrderResolver{order: &orderdomain.Order{ID: 5001, OrderNo: "ORD-5001"}})
-	RegisterStorefrontRoutes(group, nil, nil, sessionHandler, nil, nil)
+	RegisterStorefrontRoutes(group, nil, nil, sessionHandler, nil, nil, nil)
 
 	var routes []string
 	for _, r := range router.Routes() {

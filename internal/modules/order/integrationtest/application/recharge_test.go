@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -617,6 +618,10 @@ func TestRechargeCheckout(t *testing.T) {
 	t.Run("empty_stock_rejected_and_rolls_back", func(t *testing.T) {
 		f := newRechargeFixture(t, 15, nil, nil)
 
+		var cardsBefore int64
+		if err := f.db.Model(&cardsecretdomain.Secret{}).Count(&cardsBefore).Error; err != nil {
+			t.Fatalf("count cards before failed: %v", err)
+		}
 		_, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-nostock-1", "buyer@example.com"))
 		if !errors.Is(err, ErrCardSecretInsufficient) {
 			t.Fatalf("expected ErrCardSecretInsufficient, got %v", err)
@@ -627,6 +632,13 @@ func TestRechargeCheckout(t *testing.T) {
 		if f.countTasks(t) != 0 {
 			t.Fatalf("empty stock must leave no tasks, got %d", f.countTasks(t))
 		}
+		var cardsAfter int64
+		if err := f.db.Model(&cardsecretdomain.Secret{}).Count(&cardsAfter).Error; err != nil {
+			t.Fatalf("count cards after failed: %v", err)
+		}
+		if cardsAfter != cardsBefore {
+			t.Fatalf("empty stock must not insert cards: before=%d after=%d", cardsBefore, cardsAfter)
+		}
 		var cards []cardsecretdomain.Secret
 		if err := f.db.Where("purpose = ?", cardsecretdomain.PurposeRecharge).Find(&cards).Error; err != nil {
 			t.Fatalf("list cards failed: %v", err)
@@ -635,6 +647,64 @@ func TestRechargeCheckout(t *testing.T) {
 			if card.Status != cardsecretdomain.StatusAvailable {
 				t.Fatalf("rolled back reserve must leave card available: %+v", card)
 			}
+		}
+	})
+
+	// 并发争最后一张卡：恰好一单成功，其余全部被拒（库存不足或占位冲突）；
+	// reserved 卡不超过一张，不留孤儿父子单 / 任务。
+	t.Run("concurrent_last_card_single_winner", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-plus-race")
+
+		// 单连接串行化事务：SQLite 写锁竞争不应把业务拒绝伪装成数据库错误；
+		// 胜者由事务内条件更新裁决，败者在占卡或占位环节被拒。
+		if sqlDB, err := f.db.DB(); err == nil {
+			sqlDB.SetMaxOpenConns(1)
+		}
+
+		const contenders = 6
+		var wg sync.WaitGroup
+		errs := make(chan error, contenders)
+		start := make(chan struct{})
+		for i := 0; i < contenders; i++ {
+			i := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", fmt.Sprintf("req-race-%d", i), "buyer@example.com"))
+				errs <- err
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		var winners, rejected int
+		for i := 0; i < contenders; i++ {
+			switch err := <-errs; {
+			case err == nil:
+				winners++
+			case errors.Is(err, ErrCardSecretInsufficient), errors.Is(err, ErrRechargeSlotConflict),
+				errors.Is(err, ErrRechargeSessionUnusable):
+				rejected++
+			default:
+				t.Fatalf("unexpected checkout error: %v", err)
+			}
+		}
+		if winners != 1 {
+			t.Fatalf("winners=%d, want exactly 1", winners)
+		}
+		if rejected != contenders-1 {
+			t.Fatalf("rejected=%d, want %d", rejected, contenders-1)
+		}
+		if f.countOrders(t) != 2 {
+			t.Fatalf("orders=%d, want 1 parent + 1 child (no orphan)", f.countOrders(t))
+		}
+		if f.countTasks(t) != 1 {
+			t.Fatalf("tasks=%d, want 1", f.countTasks(t))
+		}
+		if cards := f.reservedCards(t); len(cards) > 1 {
+			t.Fatalf("reserved cards=%d, want <= 1", len(cards))
 		}
 	})
 

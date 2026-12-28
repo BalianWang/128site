@@ -521,7 +521,8 @@ func skuCodeOfItems(items []orderdomain.OrderItem) string {
 //
 // 可售标记与实际下单侧同口径（缺陷 31）：商品必须存在且已上架、SKU 启用、价格为正，
 // 并且该 SKU 还有可用内部卡。只看"SKU 启用 + 正价"会让商品下架、缺货、卡全被隔离的套餐
-// 依然显示可售，买家点进去必然失败。币种每次读取，运营改站点币种后立即生效，不再停在
+// 依然显示可售，买家点进去必然失败。售罄档不剔除：条目照常返回，available=0、
+// saleable=false，由前端置灰。币种每次读取，运营改站点币种后立即生效，不再停在
 // 装配那一刻。展示只是提示，成交仍由下单事务内的校验与预占最终裁决。
 type rechargePlanCatalog struct {
 	skus      productcontract.SKURepository
@@ -577,24 +578,23 @@ func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, erro
 		if !ok {
 			continue
 		}
-		// 收款资格与下单、支付同口径：站点币种必须是 CNY（收款渠道固定 CNY，改币种后
-		// 展示价与实收价不一致），且按当前支付渠道配置确实收得到这笔钱（缺陷 N20）。
 		price := sku.PriceAmount.Decimal.Round(2)
-		saleable := currencyMatched &&
-			sku.IsActive &&
-			price.GreaterThan(decimal.Zero) &&
-			available[sku.ID] > 0 &&
-			r.collectableOK(price)
-		if !saleable {
+		// 非库存条件：SKU 启用、正价、站点币种 CNY、当前渠道确实收得到钱。这些不满足的套餐
+		// 不进目录；库存为 0 不再剔除条目——售罄档照常返回，只把 Saleable 置 false，
+		// 前端据此置灰并提示，而不是让套餐从目录里消失。
+		if !currencyMatched || !sku.IsActive ||
+			!price.GreaterThan(decimal.Zero) || !r.collectableOK(price) {
 			continue
 		}
+		stock := available[sku.ID]
 		items = append(items, gpthttp.PlanItem{
-			SKUID:    sku.ID,
-			SKUCode:  code,
-			Name:     code,
-			Price:    sku.PriceAmount.String(),
-			Currency: currency,
-			Saleable: true,
+			SKUID:     sku.ID,
+			SKUCode:   code,
+			Name:      code,
+			Price:     sku.PriceAmount.String(),
+			Currency:  currency,
+			Saleable:  stock > 0,
+			Available: stock,
 		})
 	}
 	return items, nil

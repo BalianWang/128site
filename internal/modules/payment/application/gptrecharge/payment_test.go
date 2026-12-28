@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
@@ -52,6 +53,8 @@ func setupRechargePaymentDB(t *testing.T) *gorm.DB {
 		&gptdomain.Receipt{},
 		&gptdomain.Event{},
 		&gptdomain.Session{},
+		&cardsecretdomain.Batch{},
+		&cardsecretdomain.Secret{},
 	); err != nil {
 		t.Fatalf("auto migrate failed: %v", err)
 	}
@@ -226,6 +229,26 @@ func seedRechargeOrder(t *testing.T, db *gorm.DB, opts rechargeOrderOpts) uint {
 	}
 	if err := db.Create(task).Error; err != nil {
 		t.Fatalf("create recharge task failed: %v", err)
+	}
+	// 夹具给子单预占一张可外发内部卡：支付发起闸口要求子单确实持有 reserved 卡，
+	// 正路径用例必须带上这张卡才能过闸。隔离 / 释放的变体在各自用例里改动这张卡。
+	keyVersion := "v1"
+	fingerprint := fmt.Sprintf("fp-recharge-%d", child.ID)
+	reserved := cardsecretdomain.Secret{
+		ProductID:   productID,
+		SKUID:       skuID,
+		Secret:      "sealed-ciphertext",
+		Status:      cardsecretdomain.StatusReserved,
+		OrderID:     &child.ID,
+		Purpose:     cardsecretdomain.PurposeRecharge,
+		Fingerprint: &fingerprint,
+		KeyVersion:  &keyVersion,
+		ReservedAt:  &now,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := db.Create(&reserved).Error; err != nil {
+		t.Fatalf("seed reserved card failed: %v", err)
 	}
 	return parent.ID
 }
@@ -1607,4 +1630,86 @@ func TestReviewF30ConflictWriteFailure(t *testing.T) {
 		t.Fatal("failed mark changed receipt")
 	}
 	assertOrderUnpaid(t, db, id)
+}
+
+func seedChildOrderID(t *testing.T, db *gorm.DB, parentID uint) uint {
+	t.Helper()
+	var child orderdomain.Order
+	if err := db.Where("parent_id = ?", parentID).First(&child).Error; err != nil {
+		t.Fatalf("load child order failed: %v", err)
+	}
+	return child.ID
+}
+
+// TestStartRechargePaymentReservedGate 支付发起前最后一道闸：子单不再持有可外发预留卡
+// （被释放或被隔离）时，在任何网关外呼之前拒绝，回 ErrRechargeReservedMissing；
+// 有可外发预留卡的正路径仍正常回 pay_url。
+func TestStartRechargePaymentReservedGate(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(db *gorm.DB, childID uint)
+	}{
+		{
+			name: "released",
+			mutate: func(db *gorm.DB, childID uint) {
+				if err := db.Model(&cardsecretdomain.Secret{}).Where("order_id = ?", childID).
+					Updates(map[string]any{
+						"status":      cardsecretdomain.StatusAvailable,
+						"order_id":    nil,
+						"reserved_at": nil,
+					}).Error; err != nil {
+					t.Fatalf("release card failed: %v", err)
+				}
+			},
+		},
+		{
+			name: "quarantined",
+			mutate: func(db *gorm.DB, childID uint) {
+				if err := db.Model(&cardsecretdomain.Secret{}).Where("order_id = ?", childID).
+					Update("quarantined_at", time.Now()).Error; err != nil {
+					t.Fatalf("quarantine card failed: %v", err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupRechargePaymentDB(t)
+			channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+			orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+			childID := seedChildOrderID(t, db, orderID)
+			tc.mutate(db, childID)
+
+			creator := &fakeCreator{payURL: "https://epay.example.com/pay/ok"}
+			svc := newTestService(db, defaultConfig(channelID), creator, nil)
+
+			_, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
+			if !errors.Is(err, ErrRechargeReservedMissing) {
+				t.Fatalf("err=%v, want ErrRechargeReservedMissing", err)
+			}
+			if creator.calls != 0 {
+				t.Fatalf("gate must block gateway outbound, calls=%d", creator.calls)
+			}
+		})
+	}
+
+	t.Run("reserved_card_present_returns_pay_url", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+
+		creator := &fakeCreator{payURL: "https://epay.example.com/pay/ok"}
+		svc := newTestService(db, defaultConfig(channelID), creator, nil)
+		start, err := svc.StartRechargePayment(context.Background(), orderID, []byte(testRechargeDigest))
+		if err != nil {
+			t.Fatalf("start payment with reserved card failed: %v", err)
+		}
+		if start.PayURL == "" {
+			t.Fatal("pay_url must be returned on positive path")
+		}
+		if creator.calls != 1 {
+			t.Fatalf("creator calls=%d, want 1", creator.calls)
+		}
+	})
 }

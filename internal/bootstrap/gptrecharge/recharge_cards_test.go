@@ -592,29 +592,41 @@ func TestRechargePlanCatalogMatchesActualSaleability(t *testing.T) {
 		}
 	})
 
-	t.Run("out_of_stock_sku_is_hidden", func(t *testing.T) {
+	t.Run("out_of_stock_sku_still_listed_unavailable", func(t *testing.T) {
 		catalog := newTestPlanCatalog(t, rechargeProduct(true),
 			[]productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true), rechargeSKU(12, "PRO20", 899, true)},
 			[]cardsecretcontract.RechargeStockCount{availableCount(11, 2)}, &currency)
 		items := plansOf(t, catalog)
-		if len(items) != 1 || items[0].SKUCode != "PLUS" {
-			t.Fatalf("out-of-stock SKU must be hidden, got %+v", items)
+		if len(items) != 2 {
+			t.Fatalf("sold-out SKU must stay listed, got %+v", items)
+		}
+		byCode := make(map[string]gpthttp.PlanItem, len(items))
+		for _, item := range items {
+			byCode[item.SKUCode] = item
+		}
+		plus := byCode["PLUS"]
+		if plus.Available != 2 || !plus.Saleable {
+			t.Fatalf("PLUS plan=%+v", plus)
+		}
+		pro := byCode["PRO20"]
+		if pro.Available != 0 || pro.Saleable {
+			t.Fatalf("PRO20 plan=%+v", pro)
 		}
 	})
 
-	t.Run("quarantined_stock_is_hidden", func(t *testing.T) {
+	t.Run("quarantined_stock_listed_unavailable", func(t *testing.T) {
 		quarantined := availableCount(11, 5)
 		quarantined.Quarantined = true
 		catalog := newTestPlanCatalog(t, rechargeProduct(true),
 			[]productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true)},
 			[]cardsecretcontract.RechargeStockCount{quarantined}, &currency)
 		items := plansOf(t, catalog)
-		if len(items) != 0 {
-			t.Fatalf("quarantined stock must hide plan, got %+v", items)
+		if len(items) != 1 || items[0].Available != 0 || items[0].Saleable {
+			t.Fatalf("quarantined-only stock must list plan unavailable, got %+v", items)
 		}
 	})
 
-	t.Run("reserved_and_used_cards_are_not_available", func(t *testing.T) {
+	t.Run("reserved_and_used_cards_listed_unavailable", func(t *testing.T) {
 		reserved := availableCount(11, 4)
 		reserved.Status = cardsecretdomain.StatusReserved
 		used := availableCount(11, 6)
@@ -623,8 +635,8 @@ func TestRechargePlanCatalogMatchesActualSaleability(t *testing.T) {
 			[]productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true)},
 			[]cardsecretcontract.RechargeStockCount{reserved, used}, &currency)
 		items := plansOf(t, catalog)
-		if len(items) != 0 {
-			t.Fatalf("reserved/used cards must hide plan, got %+v", items)
+		if len(items) != 1 || items[0].Available != 0 || items[0].Saleable {
+			t.Fatalf("reserved/used-only stock must list plan unavailable, got %+v", items)
 		}
 	})
 
