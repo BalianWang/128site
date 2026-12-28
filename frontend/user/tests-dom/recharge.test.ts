@@ -101,6 +101,10 @@ const clickButtonByText = async (wrapper: any, text: string) => {
 const buyButton = (wrapper: any) =>
   wrapper.findAll('button').find((b: any) => b.text().includes(zhCN.gptRecharge.buyButton))
 
+/** 第三态：选中档已售罄时的「联系客服补货」按钮。 */
+const restockButton = (wrapper: any) =>
+  wrapper.findAll('button').find((b: any) => b.text().includes(zhCN.common.planRestock))
+
 /** 卡片底部状态带里的状态点（第一个 span）。 */
 const statusDot = (card: any) => card.find('[role="status"]').findAll('span')[0]
 
@@ -981,16 +985,66 @@ describe('充值页：一条直线（库存闸 → 建单 → 直跳收银台）
     await flushPromises()
   }
 
-  it('目录售罄条目：整卡置灰、带「暂时无库存」徽标，点击不选中', async () => {
+  it('目录售罄条目：可以选中、带「暂时无库存」徽标，选中后按钮换成不可点的「联系客服补货」', async () => {
     plansResponse = SOLD_OUT
     const { wrapper } = await mountPage('/recharge?plan=plus')
+    // ?plan=plus 指向的档售罄：不预选（沿用「不猜别的档」的规则），但卡片本身点得动
     const card = planButtons(wrapper)[0]
-    expect(card.attributes('disabled')).toBeDefined()
+    expect(card.attributes('disabled')).toBeUndefined()
     expect(card.text()).toContain(zhCN.gptRecharge.stockUnavailable)
+
     await card.trigger('click')
     await flushPromises()
-    expect(selectedPlanButtons(wrapper)).toHaveLength(0)
-    expect(buyButton(wrapper)?.attributes('disabled')).toBeDefined()
+    expect(selectedPlanButtons(wrapper)).toHaveLength(1)
+
+    // 选中后不再给「支付宝付款」入口，改成与首页同一套三态里的第三态
+    expect(buyButton(wrapper)).toBeUndefined()
+    const restock = restockButton(wrapper)
+    expect(restock).toBeTruthy()
+    expect(restock!.text()).toContain(zhCN.common.planRestock)
+    expect(restock!.attributes('disabled')).toBeDefined()
+    expect(restock!.attributes('aria-disabled')).toBe('true')
+    expect(restock!.attributes('aria-label')).toBe(zhCN.common.planRestockAria.replace('{name}', 'PLUS'))
+    expect(restock!.classes()).toContain('cursor-not-allowed')
+    wrapper.unmount()
+  })
+
+  it('售罄档选中后点「联系客服补货」：零请求、零跳转', async () => {
+    plansResponse = SOLD_OUT
+    const { wrapper, router } = await mountPage('/recharge?plan=plus')
+    await planButtons(wrapper)[0].trigger('click')
+    await flushPromises()
+    const before = { plans: hoisted.plans.mock.calls.length, path: router.currentRoute.value.fullPath }
+
+    const restock = restockButton(wrapper)!
+    await restock.trigger('click')
+    restock.element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+
+    expect(hoisted.plans.mock.calls.length).toBe(before.plans)
+    expect(hoisted.submitSession).not.toHaveBeenCalled()
+    expect(hoisted.createOrder).not.toHaveBeenCalled()
+    expect(hoisted.pay).not.toHaveBeenCalled()
+    expect(router.currentRoute.value.fullPath).toBe(before.path)
+    wrapper.unmount()
+  })
+
+  it('库存未知（available 缺失）：按钮仍是可点的「支付宝付款」，由点击时的实时闸兜住', async () => {
+    // 旧后端 / 目录未给 available：不许当成售罄去拦，退回"可点"，闸在看得到实时库存的那一侧
+    plansResponse = {
+      data: {
+        data: {
+          plans: [{ sku_id: '3', sku_code: 'PLUS', name: 'PLUS', price: '128.00', currency: 'CNY', saleable: true }],
+        },
+      },
+    }
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    expect(selectedPlanButtons(wrapper)).toHaveLength(1)
+    expect(restockButton(wrapper)).toBeUndefined()
+    const buy = buyButton(wrapper)!
+    expect(buy.text()).toContain(zhCN.gptRecharge.buyButton)
+    // 付款按钮本身没被"未知库存"冻住（其它必填项另算）
+    expect(buy.text()).not.toContain(zhCN.common.planRestock)
     wrapper.unmount()
   })
 
@@ -1008,7 +1062,8 @@ describe('充值页：一条直线（库存闸 → 建单 → 直跳收银台）
     expect(hoisted.createOrder).not.toHaveBeenCalled()
     expect(hoisted.pay).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain(zhCN.gptRecharge.stockUnavailable)
-    expect(planButtons(wrapper)[0].attributes('disabled')).toBeDefined()
+    // 卡片不再做成点不动的：售罄是可选中状态，闸只是把选择清掉、把付款挡住
+    expect(planButtons(wrapper)[0].attributes('disabled')).toBeUndefined()
     expect(buyButton(wrapper)?.attributes('disabled')).toBeDefined()
     wrapper.unmount()
     vi.useRealTimers()

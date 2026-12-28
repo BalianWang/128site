@@ -14,6 +14,8 @@
     "nextBanner": "下一張",
     "switchBanner": "切換到第 {n} 張",
     "backToTop": "回到頂部",
+    "planRestock": "聯繫客服補貨",
+    "planRestockAria": "聯繫客服補貨 · {name}（目前無庫存）",
     "api": {
       "responseMissing": "伺服器回應異常",
       "requestFailed": "請求失敗",
@@ -180,6 +182,7 @@
     },
       "plans": {
         "title": "選擇一個訂閱方案",
+        "subtitle": "直接儲值訂閱到你自己的ChatGPT帳號",
         "perMonth": "/ 月",
         "cta": "訂閱",
         "select": "選擇此方案",

@@ -9,6 +9,9 @@ import {
   POPULAR_PLAN,
   formatPlanPrice,
   parsePlanQuery,
+  planAvailability,
+  planKeyOfSkuCode,
+  planStockFromCatalog,
   planSubscribeTarget,
   resolvePlanSelection,
 } from '../src/constants/plans.ts'
@@ -240,4 +243,89 @@ test('the tier carried in the URL is preselected only when that exact tier is on
   )
   // 空白 SKU 编码按「未指定」处理，不会匹配到任何档
   assert.deepEqual(resolvePlanSelection(plusOnly, '   '), { selectedId: '3', requestedUnavailable: false })
+})
+
+/**
+ * 卡片按钮的第三态（联系客服补货）全靠这条判定：0/正数/缺失必须分得清。
+ * 「拿不到」折叠成售罄会把买家用一句假缺货拦在门外，折叠成有货才会由实时闸兜底，
+ * 所以 unknown 是独立的一档，不是 0。
+ */
+test('availability is a tri-state and never turns "unknown" into "sold out"', () => {
+  assert.equal(planAvailability(0), 'out')
+  assert.equal(planAvailability(5), 'in')
+  for (const junk of [undefined, null, Number.NaN, -1, '3', {}, []]) {
+    assert.equal(planAvailability(junk), 'unknown', `should treat ${JSON.stringify(junk)} as unknown`)
+  }
+})
+
+test('the catalog maps onto plan keys through the one SKU table', () => {
+  assert.equal(planKeyOfSkuCode('PLUS'), 'plus')
+  assert.equal(planKeyOfSkuCode(' plus '), 'plus', 'SKU 编码大小写/空白不敏感')
+  assert.equal(planKeyOfSkuCode('PRO5'), 'pro100')
+  assert.equal(planKeyOfSkuCode('PRO20'), 'pro200')
+  assert.equal(planKeyOfSkuCode('PRO50'), 'pro500')
+  for (const junk of ['', '   ', 'PRO9', 'GPT']) assert.equal(planKeyOfSkuCode(junk), null)
+  for (const key of PLAN_KEYS) assert.equal(planKeyOfSkuCode(PLAN_SKU_CODES[key]), key, `${key} 反查失败`)
+
+  assert.deepEqual(
+    planStockFromCatalog([
+      { sku_code: 'PLUS', available: 0 },
+      { sku_code: 'PRO5', available: 4 },
+      { sku_code: 'PRO20' },
+      { sku_code: 'GPT', available: 1 },
+    ]),
+    { plus: 'out', pro100: 'in', pro200: 'unknown' },
+    '售罄/有货/未知逐档映射，不认识的编码忽略',
+  )
+  // 目录整条为空（开售闸未就绪后端回空数组）≠ 全售罄：表为空，调用方按 unknown 处理
+  assert.deepEqual(planStockFromCatalog([]), {})
+})
+
+test('the plans subtitle sits between the heading and the cards, verbatim', () => {
+  const zh = readJson('../src/i18n/locales/zh-CN.json').home.plans
+  // 逐字：ChatGPT 连写、不加空格（这不是笔误，是用户给定的写法）
+  assert.equal(zh.subtitle, '直接充值订阅到你自己的ChatGPT账号')
+  for (const loc of ['zh-TW', 'en-US']) {
+    const subtitle = readJson(`../src/i18n/locales/${loc}.json`).home.plans.subtitle
+    assert.ok(typeof subtitle === 'string' && subtitle.includes('ChatGPT'), `${loc} 副标题缺失或没点明 ChatGPT`)
+  }
+  const home = read('../src/views/Home.vue')
+  const section = home.slice(home.indexOf('id="home-plans"'), home.indexOf('id="home-evidence"'))
+  assert.match(section, /SectionHeading[\s\S]*home\.plans\.subtitle[\s\S]*<PlanCard/, '副标题必须夹在区块标题与卡片之间')
+  assert.match(section, /max-w-\[60ch\]/, '副标题要限宽，避免宽屏拉成一整行')
+})
+
+test('restock copy exists in every locale and names the tier plus the shortage', () => {
+  const expected: Record<string, string> = {
+    'zh-CN': '联系客服补货',
+    'zh-TW': '聯繫客服補貨',
+    'en-US': 'Contact support for restock',
+  }
+  for (const loc of LOCALES) {
+    const common = readJson(`../src/i18n/locales/${loc}.json`).common
+    assert.equal(common.planRestock, expected[loc], `${loc} planRestock 文案漂移`)
+    assert.ok(common.planRestockAria.includes('{name}'), `${loc} 可访问名要带档位`)
+    assert.match(common.planRestockAria, /無庫存|无庫存|无库存|out of stock/i, `${loc} 可访问名要念出"无库存"`)
+  }
+})
+
+test('home cards and the recharge page share one availability rule', () => {
+  const card = read('../src/components/PlanCard.vue')
+  assert.match(card, /availability\?: PlanAvailability/, 'PlanCard 必须接收库存三态')
+  assert.match(card, /soldOut && selected/, '第三态只在"选中且售罄"时出现')
+  assert.match(card, /aria-disabled="true"/)
+  assert.match(card, /cursor-not-allowed/)
+
+  const home = read('../src/views/Home.vue')
+  assert.match(home, /usePlanStock/, '首页要拉一次库存映射')
+  assert.match(home, /:availability="stock\[plan\.key\] \?\? 'unknown'"/, '目录没给的档按 unknown 传下去')
+
+  const recharge = read('../src/views/Recharge.vue')
+  assert.match(recharge, /planAvailability\(plan\.available\)/, '充值页必须用同一处三态判定')
+  assert.ok(!recharge.includes(':disabled="!isPlanInStock(plan)"'), '售罄卡不许再做成一整卡 disabled')
+  assert.match(recharge, /common\.planRestock/, '充值页同一句补货文案')
+
+  // 库存映射不做轮询：一次页面加载就够
+  const composable = read('../src/composables/usePlanStock.ts')
+  assert.ok(!/setInterval|setTimeout/.test(composable), '库存映射不许挂轮询')
 })

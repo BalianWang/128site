@@ -103,6 +103,55 @@ export const resolvePlanSelection = (
 }
 
 /**
+ * 单档库存三态。卡片按钮要靠它区分「订阅」与「联系客服补货」，
+ * 所以「拿不到」必须独立成 unknown 而不是折叠成 0 或 1：
+ * - in      目录给了 available > 0，确认有货
+ * - out     目录给了 available === 0，确认售罄
+ * - unknown 目录没返回这一档 / available 字段缺失 / 整个目录请求失败
+ *
+ * unknown 一律按「有货」对待（按钮仍是可点的「订阅」），由充值页点击时的实时
+ * 库存闸兜底——绝不把「读不到」当成「售罄」去拦买家（读不到就放行，与全站
+ * 库存口径一致：拦人的地方在看得到实时库存的那一侧）。
+ */
+export type PlanAvailability = 'in' | 'out' | 'unknown'
+
+/** available 是后端整数字段；缺失 / 非数字 / 负数一律 unknown，不做"猜 0"。 */
+export const planAvailability = (available: unknown): PlanAvailability => {
+  const count = typeof available === 'number' ? available : Number.NaN
+  if (!Number.isFinite(count) || count < 0) return 'unknown'
+  return count > 0 ? 'in' : 'out'
+}
+
+/** SKU 编码 → 档位 key（PLAN_SKU_CODES 的反查）；目录里出现不认识的编码返回 null。 */
+export const planKeyOfSkuCode = (skuCode: string): PlanKey | null => {
+  const wanted = skuCode.trim().toUpperCase()
+  if (!wanted) return null
+  const hit = (PLAN_KEYS as readonly PlanKey[]).find((key) => PLAN_SKU_CODES[key] === wanted)
+  return hit ?? null
+}
+
+/** 逐档库存表：目录里没出现的档不在表里，调用方按 unknown 处理。 */
+export type PlanStockMap = Partial<Record<PlanKey, PlanAvailability>>
+
+/**
+ * 目录条目 → 逐档库存。只认 sku_code 与 available 两个字段：
+ * `saleable === false` 不翻译成「售罄」（停售 / 闸门未开与「缺货补货」是两件事，
+ * 那种情况该由充值页的"暂停售卖"文案解释，而不是催买家去找客服补货）。
+ * 目录可能一条都不返回（开售闸未就绪时后端回空数组），此时表为空 = 全 unknown。
+ */
+export const planStockFromCatalog = (
+  items: readonly { sku_code?: unknown; available?: unknown }[],
+): PlanStockMap => {
+  const stock: PlanStockMap = {}
+  for (const item of items) {
+    const key = typeof item.sku_code === 'string' ? planKeyOfSkuCode(item.sku_code) : null
+    if (!key) continue
+    stock[key] = planAvailability(item.available)
+  }
+  return stock
+}
+
+/**
  * 逐条权益的图标，下标与 i18n 的 benefits 数组一一对应。
  * 条数对不上时多出来的条目退化成勾（见 PlanCard），不会渲染空图标。
  */

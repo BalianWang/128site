@@ -17,14 +17,18 @@
         </Alert>
 
         <p class="mb-4 text-sm font-semibold">{{ t('gptRecharge.plansTitle') }}</p>
+        <!--
+          售罄档照样可以选中（仍然带「该套餐暂时无库存」徽标）：不选中就永远到不了
+          下面那个「联系客服补货」的态。以前这里是 disabled + 半透明，把售罄档做成
+          "点不动"，与首页套餐卡的三态口径打架，改齐成同一条：能选、选完告诉你补货。
+        -->
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <button
             v-for="plan in plans"
             :key="plan.sku_id"
             type="button"
-            class="theme-float rounded-[22px] bg-card p-5 text-left transition-opacity disabled:opacity-50"
+            class="theme-float rounded-[22px] bg-card p-5 text-left transition-colors"
             :class="selectedId === plan.sku_id ? 'ring-2 ring-foreground' : ''"
-            :disabled="!isPlanInStock(plan)"
             @click="selectPlan(plan)"
           >
             <div class="flex items-center justify-between gap-2">
@@ -147,7 +151,25 @@
           </label>
 
           <div class="mt-5 flex flex-wrap items-center gap-3">
+            <!--
+              选中档已知售罄（目录里 available === 0）：不给付款入口，改成"联系客服补货"。
+              与首页套餐卡同一套三态语义，禁用方式也一致：disabled + aria-disabled，
+              可访问名带上"当前无库存"，点击不触发任何请求、不跳转。
+              墨色主按钮降级为 muted 描边，别让按不动的按钮看起来像主操作。
+            -->
             <Button
+              v-if="selectedSoldOut"
+              variant="outline"
+              class="cursor-not-allowed border-hairline bg-transparent text-muted-foreground shadow-none hover:bg-transparent hover:text-muted-foreground disabled:pointer-events-auto disabled:opacity-100"
+              disabled
+              aria-disabled="true"
+              :aria-label="restockAriaLabel"
+              @click.stop
+            >
+              {{ t('common.planRestock') }}
+            </Button>
+            <Button
+              v-else
               class="font-bold"
               :disabled="submitDisabled"
               @click="handlePay"
@@ -166,7 +188,7 @@
               </span>
               {{ submitting ? t('gptRecharge.buying') : t('gptRecharge.buyButton') }}
             </Button>
-            <span v-if="saleClosed" class="text-sm text-muted-foreground">{{ t('gptRecharge.saleClosed') }}</span>
+            <span v-if="saleClosed && !selectedSoldOut" class="text-sm text-muted-foreground">{{ t('gptRecharge.saleClosed') }}</span>
           </div>
         </section>
       </template>
@@ -185,7 +207,7 @@ import { AlipayGlyph } from '@/components/BrandIcons'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
-import { PLAN_SKU_CODES, parsePlanQuery, resolvePlanSelection } from '../constants/plans'
+import { PLAN_SKU_CODES, parsePlanQuery, planAvailability, resolvePlanSelection } from '../constants/plans'
 import { sessionExpired } from '../utils/sessionCredential'
 import { usePageSeo } from '../composables/usePageSeo'
 import { gptRechargeAPI, parsePlanCatalog, type RechargePlanItem, type RechargeAccountSnapshot } from '../api'
@@ -223,8 +245,32 @@ const planUnavailable = ref(false)
 /** 库存闸：saleable 与 available>0 同时成立才算可售；available 缺失（旧后端）时退回 saleable。 */
 const isPlanInStock = (plan: RechargePlanItem): boolean =>
   plan.saleable && (plan.available === undefined || plan.available > 0)
+/** 选中档：下面那个三态按钮要拿它的名字与库存。 */
+const selectedPlanEntry = computed<RechargePlanItem | null>(
+  () => plans.value.find((plan) => plan.sku_id === selectedId.value) ?? null,
+)
+/**
+ * 选中档已知售罄（available === 0）：付款按钮换成不可点的「联系客服补货」。
+ * 与首页套餐卡共用 planAvailability 这一处判定，两页不会各说一套。
+ * available 缺失 / 目录没返回 → unknown，这里不成立 → 仍是可点的「付款」，由点击时的实时闸兜底。
+ */
+const selectedSoldOut = computed(() => {
+  const plan = selectedPlanEntry.value
+  return plan !== null && planAvailability(plan.available) === 'out'
+})
+const restockAriaLabel = computed(() => {
+  const plan = selectedPlanEntry.value
+  return t('common.planRestockAria', { name: plan?.name || plan?.sku_code || '' })
+})
+/**
+ * 全部档"停售"（开售闸没开）才提示「当前暂停售卖」。
+ * 注意售罄档的 saleable 同样是 false，所以必须再用 available 把"没货"和"没开售"分开：
+ * 全是售罄时该说的是补货，不是"暂停售卖"。
+ */
 const saleClosed = computed(
-  () => plans.value.length > 0 && plans.value.every((plan) => !isPlanInStock(plan)),
+  () =>
+    plans.value.length > 0 &&
+    plans.value.every((plan) => !plan.saleable && planAvailability(plan.available) !== 'out'),
 )
 
 // 账号快照：只取自提交会话的同一响应，不另发核验请求；旧后端缺省时为 null，卡片整块不渲染。
@@ -342,6 +388,7 @@ const submitDisabled = computed(
     (!sessionRef.value && !sessionText.value.trim()) ||
     !consented.value ||
     accountActive.value ||
+    selectedSoldOut.value ||
     plans.value.every((p) => !isPlanInStock(p)),
 )
 
@@ -397,8 +444,8 @@ watch(
 )
 
 const selectPlan = (plan: RechargePlanItem) => {
-  // 售罄卡点击不选中（按钮 disabled 已挡住，这里再兜底一层）。
-  if (!isPlanInStock(plan)) return
+  // 售罄档也允许选中：选中后下面那个按钮才切到「联系客服补货」，
+  // 否则买家只能在付款时撞一次"该套餐暂时无库存"的报错。
   selectedId.value = plan.sku_id
   // 买家自己改选了一个可售档：那条「所选套餐暂时不可售」说的已经不是他现在要买的档，随手指一起消失。
   if (planUnavailable.value) {

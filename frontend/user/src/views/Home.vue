@@ -129,6 +129,9 @@
     <!-- 套餐：四档共用同一套交付与售后，订阅落到充值页（档位随 query 带过去） -->
     <section id="home-plans" class="container mx-auto px-4 pt-16 md:pt-20">
       <SectionHeading :title="t('home.plans.title')" />
+      <!-- 副标题点明"充的是你自己的账号"：这是和商品中心/代下单最容易被误解的一处。
+           16px（t-body）+ muted，跟着区块标题缩进；60ch 上限避免桌面宽屏拉成一整行。 -->
+      <p class="t-body mt-3 max-w-[60ch] text-muted-foreground">{{ t('home.plans.subtitle') }}</p>
       <div class="mt-8 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <PlanCard
           v-for="plan in plans"
@@ -141,6 +144,7 @@
           :benefits="plan.benefits"
           :popular="plan.popular"
           :selected="plan.key === selectedPlan"
+          :availability="stock[plan.key] ?? 'unknown'"
           @select="selectedPlan = plan.key"
         />
       </div>
@@ -215,6 +219,7 @@ import PlanCard from '../components/PlanCard.vue'
 import SectionHeading from '../components/SectionHeading.vue'
 import Testimonials from '../components/Testimonials.vue'
 import { useAnnouncement, type HomeAnnouncement } from '../composables/useAnnouncement'
+import { usePlanStock } from '../composables/usePlanStock'
 
 const { t, tm } = useI18n()
 const { getLocalizedText, siteCurrency } = useLocalized()
@@ -237,6 +242,9 @@ const benefitsOf = (key: string): string[] => {
 
 /** 订阅方案单选：默认落在运营推荐的那一档，点哪张卡就切到哪一档 */
 const selectedPlan = ref<PlanKey>(POPULAR_PLAN)
+
+/** 卡片按钮的第三态要按库存走：进页面拉一次目录（不轮询），拿不到就是未知 = 仍显示「订阅」。 */
+const { stock } = usePlanStock()
 
 const plans = computed(() =>
   PLAN_KEYS.map((key) => {

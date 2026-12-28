@@ -14,6 +14,8 @@
     "nextBanner": "Next",
     "switchBanner": "Switch to slide {n}",
     "backToTop": "Back to Top",
+    "planRestock": "Contact support for restock",
+    "planRestockAria": "Contact support for restock · {name} (currently out of stock)",
     "api": {
       "responseMissing": "Server response is invalid",
       "requestFailed": "Request failed",
@@ -180,6 +182,7 @@
     },
       "plans": {
         "title": "Choose a subscription",
+        "subtitle": "Subscribe directly on your own ChatGPT account",
         "perMonth": "/mo",
         "cta": "Subscribe",
         "select": "Choose this plan",
