@@ -40,6 +40,7 @@
             {{ oldCodeCooldown > 0 ? t('personalCenter.security.countdown', { seconds: oldCodeCooldown }) : t('personalCenter.security.sendOldCode') }}
           </Button>
         </div>
+        <p v-if="codeTtlHint" class="mt-1.5 text-xs text-muted-foreground">{{ codeTtlHint }}</p>
       </div>
 
       <div>
@@ -62,6 +63,7 @@
             {{ newCodeCooldown > 0 ? t('personalCenter.security.countdown', { seconds: newCodeCooldown }) : t('personalCenter.security.sendNewCode') }}
           </Button>
         </div>
+        <p v-if="codeTtlHint" class="mt-1.5 text-xs text-muted-foreground">{{ codeTtlHint }}</p>
       </div>
     </div>
 
@@ -82,8 +84,10 @@ import { useI18n } from 'vue-i18n'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { useVerifyCodeTtl } from '@/composables/useVerifyCodeTtl'
 
 const { t } = useI18n()
+const { codeTtlHint } = useVerifyCodeTtl()
 
 defineProps<{
   currentEmailDisplay: string

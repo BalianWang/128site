@@ -15,6 +15,7 @@ import (
 	captchaapp "github.com/dujiao-next/internal/modules/captcha/application"
 	googleauthapp "github.com/dujiao-next/internal/modules/identity/googleauth/application"
 	telegramauthapp "github.com/dujiao-next/internal/modules/identity/telegramauth/application"
+	userauthapp "github.com/dujiao-next/internal/modules/identity/userauth/application"
 	resellerapplication "github.com/dujiao-next/internal/modules/reseller/application"
 	resellercontract "github.com/dujiao-next/internal/modules/reseller/contract"
 	"github.com/dujiao-next/internal/shared/jsonmap"
@@ -69,6 +70,17 @@ func (a publicConfigSettingsAdapter) GetAffiliateSettingMap() (map[string]interf
 		return nil, err
 	}
 	return map[string]interface{}(settingsintegration.EncodeAffiliateSetting(setting)), nil
+}
+
+// GetVerifyCodeTTLMinutes 验证码有效期（分钟）。
+// 与发信/落库共用 userauthapp.ResolveVerifyCodeExpireMinutes（≤0 → 10），
+// 页面提示因此不可能和后端实际到期时间对不上。
+func (a publicConfigSettingsAdapter) GetVerifyCodeTTLMinutes() int {
+	var emailCfg config.EmailConfig
+	if a.cfg != nil {
+		emailCfg = a.cfg.Email
+	}
+	return userauthapp.ResolveVerifyCodeExpireMinutes(emailCfg.VerifyCode)
 }
 
 func (a publicConfigSettingsAdapter) GetSMTPEnabled() bool {

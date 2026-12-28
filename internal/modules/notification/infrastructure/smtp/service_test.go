@@ -254,7 +254,7 @@ func TestBuildOrderStatusContentFromTemplateIncludesSiteBrand(t *testing.T) {
 }
 
 func TestBuildVerifyCodeContentUsesResolvedWhiteLabelBrand(t *testing.T) {
-	subject, body := buildVerifyCodeContent("123456", "register", i18n.LocaleZH, mailbrand.Brand{
+	subject, body := buildVerifyCodeContent("123456", "register", i18n.LocaleZH, 10, mailbrand.Brand{
 		SiteName: "白标商店",
 		SiteURL:  "https://shop.example.test",
 	})
@@ -267,6 +267,47 @@ func TestBuildVerifyCodeContentUsesResolvedWhiteLabelBrand(t *testing.T) {
 	}
 	if strings.Contains(body, "128PLUS") || strings.Contains(body, "main.example.test") {
 		t.Fatalf("body leaked main-site brand: %s", body)
+	}
+}
+
+// 有效期只能来自调用方传入的参数：三语正文都要带上它，且不许把默认的 10 写死。
+func TestBuildVerifyCodeContentRendersExpireMinutesPerLocale(t *testing.T) {
+	tests := []struct {
+		name       string
+		locale     string
+		minutes    int
+		wantSubstr string
+	}{
+		{name: "zh-cn", locale: i18n.LocaleZH, minutes: 15, wantSubstr: "15 分钟内有效"},
+		{name: "zh-tw", locale: i18n.LocaleTW, minutes: 15, wantSubstr: "15 分鐘內有效"},
+		{name: "en-us", locale: i18n.LocaleEN, minutes: 15, wantSubstr: "It expires in 15 minutes."},
+		{name: "zh-cn one minute", locale: i18n.LocaleZH, minutes: 1, wantSubstr: "1 分钟内有效"},
+	}
+	for _, test := range tests {
+		_, body := buildVerifyCodeContent("123456", "register", test.locale, test.minutes)
+		if !strings.Contains(body, test.wantSubstr) {
+			t.Fatalf("%s: body should contain %q, got: %s", test.name, test.wantSubstr, body)
+		}
+		// 传 15 分钟时正文里不该冒出 10（写死默认值的典型症状）
+		if test.minutes != 10 {
+			for _, stale := range []string{"10 分钟内有效", "10 分鐘內有效", "It expires in 10 minutes."} {
+				if strings.Contains(body, stale) {
+					t.Fatalf("%s: body leaked hardcoded default %q: %s", test.name, stale, body)
+				}
+			}
+		}
+	}
+
+	// 同一封邮件里"请勿泄露/Do not share"只应出现一次（有效期并入原句，而不是另起一句重复提醒）
+	for _, locale := range []string{i18n.LocaleZH, i18n.LocaleTW, i18n.LocaleEN} {
+		_, body := buildVerifyCodeContent("123456", "register", locale, 10)
+		joined := body
+		if n := strings.Count(joined, "请勿泄露") + strings.Count(joined, "請勿洩露") + strings.Count(joined, "Do not share it."); n != 1 {
+			t.Fatalf("%s: expected exactly one non-share warning, got %d in: %s", locale, n, body)
+		}
+		if !strings.Contains(body, "10") {
+			t.Fatalf("%s: body should render the default 10 minutes when caller passes 10, got: %s", locale, body)
+		}
 	}
 }
 

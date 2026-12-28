@@ -62,6 +62,7 @@
                 {{ countdown > 0 ? t('auth.common.countdown', { seconds: countdown }) : t('auth.common.sendCode') }}
               </Button>
             </div>
+            <p v-if="codeTtlHint" class="mt-1.5 text-xs text-muted-foreground">{{ codeTtlHint }}</p>
           </div>
 
           <!-- 新密码 -->
@@ -101,8 +102,10 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { useForgot } from '../../../composables/useForgot'
+import { useVerifyCodeTtl } from '../../../composables/useVerifyCodeTtl'
 
 const { t } = useI18n()
+const { codeTtlHint } = useVerifyCodeTtl()
 
 const {
   userAuthStore, brandSiteName, emailVerificationEnabled,

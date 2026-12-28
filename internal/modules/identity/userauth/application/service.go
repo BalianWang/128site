@@ -576,11 +576,14 @@ func (s *Service) sendVerifyCode(ctx context.Context, email, purpose, locale str
 		}
 	}
 
+	// 有效期只算一次：落库的 ExpiresAt 与邮件正文里的"N 分钟内有效"必须是同一个数，
+	// 两处各算一次迟早会漂移（一边改了默认值/配置解析，另一边没跟上）。
+	expireMinutes := ResolveVerifyCodeExpireMinutes(s.cfg.Email.VerifyCode)
 	record := &emailverificationdomain.Code{
 		Email:     email,
 		Purpose:   strings.ToLower(purpose),
 		Code:      code,
-		ExpiresAt: now.Add(time.Duration(resolveExpireMinutes(s.cfg.Email.VerifyCode)) * time.Minute),
+		ExpiresAt: now.Add(time.Duration(expireMinutes) * time.Minute),
 		SentAt:    now,
 		CreatedAt: now,
 	}
@@ -589,7 +592,7 @@ func (s *Service) sendVerifyCode(ctx context.Context, email, purpose, locale str
 	if err := s.codeRepo.Create(record); err != nil {
 		return err
 	}
-	if err := s.emailService.SendVerifyCode(email, code, purpose, locale, brand); err != nil {
+	if err := s.emailService.SendVerifyCode(email, code, purpose, locale, expireMinutes, brand); err != nil {
 		// 未送达的验证码不能占用发送间隔，也不能顶替用户手里仍有效的上一封；删除失败只退回旧行为，不掩盖发信错误
 		_ = s.codeRepo.Delete(record.ID)
 		return err
@@ -660,9 +663,17 @@ func resolveNicknameFromEmail(email string) string {
 	return userdomain.SanitizeDisplayName(email)
 }
 
-func resolveExpireMinutes(cfg config.VerifyCodeConfig) int {
+// DefaultVerifyCodeExpireMinutes 验证码有效期兜底值（分钟）。
+// 配置缺失 / 非正数时用它——这是全站唯一的那个 10。
+const DefaultVerifyCodeExpireMinutes = 10
+
+// ResolveVerifyCodeExpireMinutes 验证码有效期（分钟），≤0 一律兜底为 DefaultVerifyCodeExpireMinutes。
+//
+// 公开配置（/public/config 的 verify_code_ttl_minutes）与发信正文都走这一个函数，
+// 页面上写的"N 分钟"因此永远等于后端真正执行的到期时间，不存在第二份默认值。
+func ResolveVerifyCodeExpireMinutes(cfg config.VerifyCodeConfig) int {
 	if cfg.ExpireMinutes <= 0 {
-		return 10
+		return DefaultVerifyCodeExpireMinutes
 	}
 	return cfg.ExpireMinutes
 }

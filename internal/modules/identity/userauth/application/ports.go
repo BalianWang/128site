@@ -12,8 +12,11 @@ import (
 
 // VerificationEmailSender defines the only email capability required by user
 // authentication. Infrastructure implementations are supplied by composition.
+//
+// expireMinutes 是这条验证码的**真实有效期**（与落库的 ExpiresAt 用同一个值），
+// 由应用层算好再传进来：邮件正文要告诉买家多久内必须用掉，模板自己不许猜默认值。
 type VerificationEmailSender interface {
-	SendVerifyCode(toEmail, code, purpose, locale string, brand mailbrand.Brand) error
+	SendVerifyCode(toEmail, code, purpose, locale string, expireMinutes int, brand mailbrand.Brand) error
 }
 
 // AuthTransaction is the persistence surface required by cross-aggregate

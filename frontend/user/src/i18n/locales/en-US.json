@@ -1110,7 +1110,8 @@
       "captchaRefreshing": "Refreshing...",
       "captchaCodePlaceholder": "Enter the image captcha",
       "showPassword": "Show password",
-      "hidePassword": "Hide password"
+      "hidePassword": "Hide password",
+      "codeTtlHint": "This code is valid for {minutes} minutes. Use it soon."
     },
     "login": {
       "title": "User Login",

@@ -68,8 +68,11 @@ func (s *Service) SetConfig(cfg *config.EmailConfig) {
 }
 
 // SendVerifyCode 发送邮箱验证码
-func (s *Service) SendVerifyCode(toEmail, code, purpose, locale string, brand mailbrand.Brand) error {
-	subject, body := buildVerifyCodeContent(code, purpose, locale, brand)
+//
+// expireMinutes 由应用层按"真正落库的那个到期时间"传入，模板只负责把它写进正文，
+// 自己不留默认值——否则页面/配置改了有效期，邮件里的分钟数会一直是旧的。
+func (s *Service) SendVerifyCode(toEmail, code, purpose, locale string, expireMinutes int, brand mailbrand.Brand) error {
+	subject, body := buildVerifyCodeContent(code, purpose, locale, expireMinutes, brand)
 	return s.sendTextEmail(toEmail, subject, body, brand)
 }
 
@@ -273,7 +276,7 @@ func buildEmailMessageWithAttachment(from, to, subject, body, attachName, attach
 	return buf.String()
 }
 
-func buildVerifyCodeContent(code, purpose, locale string, brands ...mailbrand.Brand) (string, string) {
+func buildVerifyCodeContent(code, purpose, locale string, expireMinutes int, brands ...mailbrand.Brand) (string, string) {
 	normalized := normalizeLocale(locale)
 	purposeKey := strings.ToLower(strings.TrimSpace(purpose))
 	brand := firstMailBrand(brands)
@@ -295,7 +298,7 @@ func buildVerifyCodeContent(code, purpose, locale string, brands ...mailbrand.Br
 			subject = "更換郵箱驗證碼"
 			purposeText = "更換郵箱"
 		}
-		body := fmt.Sprintf("您的驗證碼是：%s\n\n該驗證碼用於 %s，請勿洩露。", code, purposeText)
+		body := fmt.Sprintf("您的驗證碼是：%s\n\n該驗證碼用於 %s，%d 分鐘內有效，請勿洩露。", code, purposeText, expireMinutes)
 		return applyVerifyCodeBrand(normalized, subject, body, brand)
 	case i18n.LocaleEN:
 		subject := "Email Verification Code"
@@ -314,7 +317,7 @@ func buildVerifyCodeContent(code, purpose, locale string, brands ...mailbrand.Br
 			subject = "Change Email Code"
 			purposeText = "change email"
 		}
-		body := fmt.Sprintf("Your verification code is: %s\n\nThis code is for %s. Do not share it.", code, purposeText)
+		body := fmt.Sprintf("Your verification code is: %s\n\nThis code is for %s. It expires in %d minutes. Do not share it.", code, purposeText, expireMinutes)
 		return applyVerifyCodeBrand(normalized, subject, body, brand)
 	default:
 		subject := "邮箱验证码"
@@ -333,7 +336,7 @@ func buildVerifyCodeContent(code, purpose, locale string, brands ...mailbrand.Br
 			subject = "更换邮箱验证码"
 			purposeText = "更换邮箱"
 		}
-		body := fmt.Sprintf("您的验证码是：%s\n\n该验证码用于 %s，请勿泄露。", code, purposeText)
+		body := fmt.Sprintf("您的验证码是：%s\n\n该验证码用于 %s，%d 分钟内有效，请勿泄露。", code, purposeText, expireMinutes)
 		return applyVerifyCodeBrand(normalized, subject, body, brand)
 	}
 }

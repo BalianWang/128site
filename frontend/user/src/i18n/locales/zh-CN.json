@@ -1058,7 +1058,8 @@
       "captchaRefreshing": "刷新中...",
       "captchaCodePlaceholder": "请输入图片验证码",
       "showPassword": "显示密码",
-      "hidePassword": "隐藏密码"
+      "hidePassword": "隐藏密码",
+      "codeTtlHint": "验证码 {minutes} 分钟内有效，请及时使用"
     },
     "login": {
       "title": "用户登录",

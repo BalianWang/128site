@@ -154,6 +154,7 @@
                   {{ countdown > 0 ? t('auth.common.countdown', { seconds: countdown }) : t('auth.common.sendCode') }}
                 </Button>
               </div>
+              <p v-if="codeTtlHint" class="mt-1.5 text-xs text-muted-foreground">{{ codeTtlHint }}</p>
             </div>
 
             <label class="flex cursor-pointer items-start gap-3 rounded-[14px] border bg-background px-4 py-3 text-xs text-muted-foreground">
@@ -202,8 +203,10 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { useRegister } from '../../../composables/useRegister'
+import { useVerifyCodeTtl } from '../../../composables/useVerifyCodeTtl'
 
 const { t } = useI18n()
+const { codeTtlHint } = useVerifyCodeTtl()
 
 const {
   userAuthStore, brandSiteName,

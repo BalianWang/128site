@@ -32,6 +32,8 @@ type Settings interface {
 	GetWalletOnlyPayment() bool
 	GetAffiliateSettingMap() (map[string]interface{}, error)
 	GetSMTPEnabled() bool
+	// GetVerifyCodeTTLMinutes 验证码有效期（分钟），与发信/落库同一个 resolver（≤0 → 10）。
+	GetVerifyCodeTTLMinutes() int
 	GetRegistrationEnabled(defaultValue bool) (bool, error)
 	GetEmailVerificationEnabled(defaultValue bool) (bool, error)
 	GetRegistrationInviteOnly() (bool, error)
@@ -202,6 +204,9 @@ func (h *Handler) GetConfig(c *gin.Context) {
 	data["affiliate"] = affiliateSetting
 
 	data["smtp_enabled"] = h.settings.GetSMTPEnabled()
+	// 有效期跟着公开配置下发，前端才能把"N 分钟内有效"写成跟后端一致的数字；
+	// 前端拿不到这个字段时按"不渲染提示"处理，绝不自己填一个默认值。
+	data["verify_code_ttl_minutes"] = h.settings.GetVerifyCodeTTLMinutes()
 	registrationEnabled, _ := h.settings.GetRegistrationEnabled(true)
 	emailVerificationEnabled, _ := h.settings.GetEmailVerificationEnabled(true)
 	data["registration_enabled"] = registrationEnabled

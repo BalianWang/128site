@@ -26,7 +26,7 @@ import (
 
 type noopVerifySender struct{}
 
-func (noopVerifySender) SendVerifyCode(_, _, _, _ string, _ mailbrand.Brand) error { return nil }
+func (noopVerifySender) SendVerifyCode(_, _, _, _ string, _ int, _ mailbrand.Brand) error { return nil }
 
 // 在分销站注册/登录拿到的凭证必须带上该站点标识，否则中间件会把分销站用户全部拒之门外。
 func TestLoginAdapterBindsTokenToRequestReseller(t *testing.T) {

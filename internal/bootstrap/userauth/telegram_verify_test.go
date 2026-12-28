@@ -32,7 +32,7 @@ type telegramVerificationSender struct {
 	sent int
 }
 
-func (s *telegramVerificationSender) SendVerifyCode(_, _, _, _ string, _ mailbrand.Brand) error {
+func (s *telegramVerificationSender) SendVerifyCode(_, _, _, _ string, _ int, _ mailbrand.Brand) error {
 	s.sent++
 	return nil
 }

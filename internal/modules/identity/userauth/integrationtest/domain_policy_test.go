@@ -31,7 +31,7 @@ import (
 
 type verificationEmailSenderStub struct{}
 
-func (verificationEmailSenderStub) SendVerifyCode(_, _, _, _ string, _ mailbrand.Brand) error {
+func (verificationEmailSenderStub) SendVerifyCode(_, _, _, _ string, _ int, _ mailbrand.Brand) error {
 	return nil
 }
 
@@ -39,7 +39,7 @@ type capturingVerificationEmailSender struct {
 	brand mailbrand.Brand
 }
 
-func (s *capturingVerificationEmailSender) SendVerifyCode(_, _, _, _ string, brand mailbrand.Brand) error {
+func (s *capturingVerificationEmailSender) SendVerifyCode(_, _, _, _ string, _ int, brand mailbrand.Brand) error {
 	s.brand = brand
 	return nil
 }
@@ -165,7 +165,7 @@ func TestSendVerifyCodePropagatesRequestTenantBrandToSender(t *testing.T) {
 
 type countingVerificationEmailSender struct{ sent int }
 
-func (s *countingVerificationEmailSender) SendVerifyCode(_, _, _, _ string, _ mailbrand.Brand) error {
+func (s *countingVerificationEmailSender) SendVerifyCode(_, _, _, _ string, _ int, _ mailbrand.Brand) error {
 	s.sent++
 	return nil
 }
@@ -192,7 +192,7 @@ func TestSendVerifyCodeRejectsChangeEmailPurposes(t *testing.T) {
 
 type toggleVerificationEmailSender struct{ fail bool }
 
-func (s *toggleVerificationEmailSender) SendVerifyCode(_, _, _, _ string, _ mailbrand.Brand) error {
+func (s *toggleVerificationEmailSender) SendVerifyCode(_, _, _, _ string, _ int, _ mailbrand.Brand) error {
 	if s.fail {
 		return errors.New("smtp timeout")
 	}
