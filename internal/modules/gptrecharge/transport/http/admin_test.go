@@ -206,8 +206,8 @@ func TestAdminRevealContactMaskedByDefaultAndAuditedPlaintext(t *testing.T) {
 		t.Fatalf("default contact=%v, want masked", got)
 	}
 
-	// 明文查看：解密返回明文，审计落库并断言经办人与目标任务。
-	rec = doAdminRequest(handler, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/contact", task.ID), 7, "")
+	// 明文查看：二次确认后解密返回明文，审计落库并断言经办人与目标任务。
+	rec = doAdminContactRevealRequest(handler, "42", 7, true)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("reveal status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -238,7 +238,7 @@ func TestAdminRevealContactFailsClosedOnAuditError(t *testing.T) {
 	// 审计写入失败：500，响应不含明文。
 	auditor := &fakeRevealAuditor{fail: errors.New("audit sink unavailable")}
 	handler := NewAdminHandler(store, nil, revealer, auditor, nil, nil, &fakeReviewService{}, nil, nil, nil, nil)
-	rec := doAdminRequest(handler, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/contact", task.ID), 7, "")
+	rec := doAdminContactRevealRequest(handler, "42", 7, true)
 	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
 		t.Fatalf("audit failure status=%d, want 500", got)
 	}
@@ -248,7 +248,7 @@ func TestAdminRevealContactFailsClosedOnAuditError(t *testing.T) {
 
 	// 审计端口缺失同样 fail-closed。
 	handlerNoAudit := NewAdminHandler(store, nil, revealer, nil, nil, nil, &fakeReviewService{}, nil, nil, nil, nil)
-	rec = doAdminRequest(handlerNoAudit, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/contact", task.ID), 7, "")
+	rec = doAdminContactRevealRequest(handlerNoAudit, "42", 7, true)
 	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
 		t.Fatalf("nil auditor status=%d, want 500", got)
 	}
@@ -259,12 +259,33 @@ func TestAdminRevealContactFailsClosedOnAuditError(t *testing.T) {
 	// 解密失败同样不回明文。
 	revealErr := &fakeRevealer{err: errors.New("decrypt failed")}
 	handlerRevealErr := NewAdminHandler(store, nil, revealErr, &fakeRevealAuditor{}, nil, nil, &fakeReviewService{}, nil, nil, nil, nil)
-	rec = doAdminRequest(handlerRevealErr, http.MethodPost, fmt.Sprintf("/gpt-recharge/orders/%d/contact", task.ID), 7, "")
+	rec = doAdminContactRevealRequest(handlerRevealErr, "42", 7, true)
 	if got := decodeStatus(t, rec); got != http.StatusInternalServerError {
 		t.Fatalf("decrypt failure status=%d, want 500", got)
 	}
 	if strings.Contains(rec.Body.String(), "buyer@example.com") {
 		t.Fatal("decrypt failure response must not contain plaintext contact")
+	}
+}
+
+// TestRevealContactRequiresConfirmation 缺 X-Confirm-Reveal 时拒绝（428），不解密、不留审计，
+// 响应不携带买家联系方式明文。二次确认语义与 RevealSession 对齐。
+func TestRevealContactRequiresConfirmation(t *testing.T) {
+	task := &gptdomain.Task{ID: 42, ParentOrderID: uintPtr(1001), ContactCiphertext: "cipher"}
+	store := &fakeAdminReadStore{task: task}
+	auditor := &fakeRevealAuditor{}
+	revealer := &fakeRevealer{plaintext: "buyer@example.com"}
+	h := NewAdminHandler(store, nil, revealer, auditor, nil, nil, nil, nil, nil, nil, nil)
+
+	rec := doAdminContactRevealRequest(h, "42", 7, false)
+	if rec.Code != http.StatusPreconditionRequired {
+		t.Fatalf("status=%d body=%s, want 428", rec.Code, rec.Body.String())
+	}
+	if len(auditor.records) != 0 {
+		t.Fatalf("audit records=%d, want 0 on missing confirmation", len(auditor.records))
+	}
+	if strings.Contains(rec.Body.String(), "buyer@example.com") {
+		t.Fatal("missing confirmation response must not contain plaintext contact")
 	}
 }
 
@@ -736,6 +757,25 @@ func assertNoSessionLeak(t *testing.T, body string, records []AuditRecord) {
 			}
 		}
 	}
+}
+
+func doAdminContactRevealRequest(handler *AdminHandler, taskID string, adminID uint, confirmed bool) *httptest.ResponseRecorder {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		if adminID != 0 {
+			c.Set("admin_id", adminID)
+		}
+		c.Next()
+	})
+	router.POST("/gpt-recharge/orders/:id/contact", handler.RevealContact)
+	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/"+taskID+"/contact", nil)
+	if confirmed {
+		req.Header.Set("X-Confirm-Reveal", "1")
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
 }
 
 func doAdminRevealRequest(handler *AdminHandler, taskID string, adminID uint, confirmed bool) *httptest.ResponseRecorder {

@@ -2,16 +2,21 @@ package cardsecrethttp
 
 import (
 	"errors"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	"github.com/dujiao-next/internal/i18n"
+	"github.com/dujiao-next/internal/logger"
+	auditlogapp "github.com/dujiao-next/internal/modules/auditlog/application"
 	cardsecretapp "github.com/dujiao-next/internal/modules/cardsecret/application"
 	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	"github.com/dujiao-next/internal/platform/http/ginutil"
 	"github.com/dujiao-next/internal/platform/http/response"
+	"github.com/dujiao-next/internal/shared/jsonmap"
 
 	"github.com/gin-gonic/gin"
 )
@@ -29,15 +34,102 @@ type Service interface {
 	ListBatches(productID, skuID uint, page, pageSize int) ([]cardsecretapp.CardSecretBatchSummary, int64, error)
 }
 
-type AdminHandler struct {
-	service Service
+// AuditRecorder 后台审计留痕窄端口。明文带出类操作（导出 / 联系方式揭示）审计写失败
+// 即 fail-closed，绝不"无留痕地外泄"；其余写操作审计失败按 Error 日志暴露但不回滚已完成
+// 的业务写入（回 500 会诱使运营重试并重复导入）。审计条目明细绝不携带卡密明文 / 密文 / 指纹。
+type AuditRecorder interface {
+	Record(input auditlogapp.AuthzRecord) error
 }
 
-func NewAdminHandler(service Service) *AdminHandler {
+type AdminHandler struct {
+	service Service
+	audit   AuditRecorder
+}
+
+func NewAdminHandler(service Service, audit AuditRecorder) *AdminHandler {
 	if service == nil {
 		panic("card secret admin handler: required dependency is nil")
 	}
-	return &AdminHandler{service: service}
+	return &AdminHandler{service: service, audit: audit}
+}
+
+// recordAudit 写一条后台审计：返回错误由调用方决定处置。detail 只记录实体标识 / 数量 /
+// 范围 / 结果，禁止放入卡密明文、密文或指纹。
+func (h *AdminHandler) recordAudit(c *gin.Context, action, object string, detail jsonmap.JSON) error {
+	if h == nil || h.audit == nil {
+		return nil
+	}
+	return h.audit.Record(auditlogapp.AuthzRecord{
+		OperatorAdminID:  c.GetUint("admin_id"),
+		OperatorUsername: strings.TrimSpace(c.GetString("username")),
+		Action:           action,
+		Object:           object,
+		Method:           c.Request.Method,
+		RequestID:        strings.TrimSpace(c.GetString("request_id")),
+		Detail:           detail,
+	})
+}
+
+// recordAuditOrAbort 明文带出前的审计闸：审计写不进去就不给数据。返回 false 时已写好
+// 500 响应，调用方必须立即 return，且不得再输出任何码体字节。
+func (h *AdminHandler) recordAuditOrAbort(c *gin.Context, action, object string, detail jsonmap.JSON) bool {
+	if err := h.recordAudit(c, action, object, detail); err != nil {
+		logger.Errorw("card_secret_audit_write_failed", "action", action, "error", err)
+		ginutil.RespondError(c, response.CodeInternal, "error.card_secret_export_failed", err)
+		return false
+	}
+	return true
+}
+
+// recordAuditBestEffort 非明文外泄类写操作的审计：失败只升级为 Error 日志，不让已完成的
+// 写入以失败态回给运营（避免重复导入 / 重复改动）。
+func (h *AdminHandler) recordAuditBestEffort(c *gin.Context, action, object string, detail jsonmap.JSON) {
+	if err := h.recordAudit(c, action, object, detail); err != nil {
+		logger.Errorw("card_secret_audit_write_failed", "action", action, "error", err)
+	}
+}
+
+// requireRevealConfirmation 明文 / 敏感数据带出操作的二次确认头校验；缺
+// X-Confirm-Reveal: 1 → 428，语义与 gptrecharge RevealSession 对齐。
+func requireRevealConfirmation(c *gin.Context) bool {
+	if strings.TrimSpace(c.GetHeader("X-Confirm-Reveal")) != "1" {
+		response.ErrorWithHTTPStatus(c, http.StatusPreconditionRequired, response.CodeBadRequest,
+			i18n.T(i18n.ResolveLocale(c), "error.card_secret_confirm_required"))
+		return false
+	}
+	return true
+}
+
+// filterAuditScope 抽取查询条件的脱敏标识用于审计范围描述；不含任何卡密内容。
+func filterAuditScope(filter *CardSecretQueryRequest) jsonmap.JSON {
+	if filter == nil {
+		return jsonmap.JSON{}
+	}
+	return jsonmap.JSON{
+		"product_id": filter.ProductID,
+		"sku_id":     filter.SKUID,
+		"batch_id":   filter.BatchID,
+		"status":     strings.TrimSpace(filter.Status),
+		"batch_no":   strings.TrimSpace(filter.BatchNo),
+	}
+}
+
+// countExportedSecrets 从导出产物统计带出条数：txt 按非空行，csv 按数据行（去掉表头）。
+func countExportedSecrets(content []byte, contentType string) int {
+	if strings.Contains(contentType, "csv") {
+		rows := strings.Count(string(content), "\n")
+		if rows <= 0 {
+			return 0
+		}
+		return rows - 1
+	}
+	count := 0
+	for _, line := range strings.Split(string(content), "\n") {
+		if strings.TrimSpace(line) != "" {
+			count++
+		}
+	}
+	return count
 }
 
 // CreateCardSecretBatchRequest 批量录入卡密请求
@@ -125,6 +217,11 @@ func (h *AdminHandler) CreateCardSecretBatch(c *gin.Context) {
 		return
 	}
 
+	auditDetail := jsonmap.JSON{
+		"product_id":   req.ProductID,
+		"sku_id":       req.SKUID,
+		"secret_count": len(req.Secrets),
+	}
 	batch, created, err := h.service.CreateCardSecretBatch(cardsecretapp.CreateCardSecretBatchInput{
 		ProductID:   req.ProductID,
 		SKUID:       req.SKUID,
@@ -136,6 +233,8 @@ func (h *AdminHandler) CreateCardSecretBatch(c *gin.Context) {
 		Deduplicate: req.Deduplicate,
 	})
 	if err != nil {
+		auditDetail["result"] = "failed"
+		h.recordAuditBestEffort(c, "card_secret.batch_create", "card_secret/batch", auditDetail)
 		switch {
 		case errors.Is(err, cardsecretapp.ErrProductSKURequired):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
@@ -158,6 +257,12 @@ func (h *AdminHandler) CreateCardSecretBatch(c *gin.Context) {
 		}
 		return
 	}
+
+	auditDetail["secret_count"] = created
+	auditDetail["batch_id"] = batch.ID
+	auditDetail["batch_no"] = batch.BatchNo
+	auditDetail["result"] = "success"
+	h.recordAuditBestEffort(c, "card_secret.batch_create", "card_secret/batch", auditDetail)
 
 	response.Success(c, gin.H{
 		"created":  created,
@@ -195,6 +300,10 @@ func (h *AdminHandler) ImportCardSecretCSV(c *gin.Context) {
 		return
 	}
 
+	auditDetail := jsonmap.JSON{
+		"product_id": productID,
+		"sku_id":     skuID,
+	}
 	batch, created, err := h.service.ImportCardSecretCSV(cardsecretapp.ImportCardSecretCSVInput{
 		ProductID:   productID,
 		SKUID:       skuID,
@@ -205,6 +314,8 @@ func (h *AdminHandler) ImportCardSecretCSV(c *gin.Context) {
 		Deduplicate: deduplicate,
 	})
 	if err != nil {
+		auditDetail["result"] = "failed"
+		h.recordAuditBestEffort(c, "card_secret.import_csv", "card_secret/import", auditDetail)
 		switch {
 		case errors.Is(err, cardsecretapp.ErrProductSKURequired):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
@@ -227,6 +338,12 @@ func (h *AdminHandler) ImportCardSecretCSV(c *gin.Context) {
 		}
 		return
 	}
+
+	auditDetail["secret_count"] = created
+	auditDetail["batch_id"] = batch.ID
+	auditDetail["batch_no"] = batch.BatchNo
+	auditDetail["result"] = "success"
+	h.recordAuditBestEffort(c, "card_secret.import_csv", "card_secret/import", auditDetail)
 
 	response.Success(c, gin.H{
 		"created":  created,
@@ -359,8 +476,16 @@ func (h *AdminHandler) BatchUpdateCardSecretStatus(c *gin.Context) {
 		return
 	}
 
+	auditDetail := jsonmap.JSON{
+		"ids_count": len(req.IDs),
+		"batch_id":  req.BatchID,
+		"status_to": strings.TrimSpace(req.Status),
+		"filter":    filterAuditScope(req.Filter),
+	}
 	rows, err := h.service.BatchUpdateCardSecretStatus(req.IDs, req.BatchID, buildCardSecretListInput(req.Filter), req.Status)
 	if err != nil {
+		auditDetail["result"] = "failed"
+		h.recordAuditBestEffort(c, "card_secret.batch_status_update", "card_secret/batch-status", auditDetail)
 		switch {
 		case errors.Is(err, cardsecretcontract.ErrProtectedRechargeSecret):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_protected", nil)
@@ -376,6 +501,10 @@ func (h *AdminHandler) BatchUpdateCardSecretStatus(c *gin.Context) {
 		return
 	}
 
+	auditDetail["affected"] = rows
+	auditDetail["result"] = "success"
+	h.recordAuditBestEffort(c, "card_secret.batch_status_update", "card_secret/batch-status", auditDetail)
+
 	response.Success(c, gin.H{
 		"affected": rows,
 	})
@@ -389,8 +518,15 @@ func (h *AdminHandler) BatchDeleteCardSecrets(c *gin.Context) {
 		return
 	}
 
+	auditDetail := jsonmap.JSON{
+		"ids_count": len(req.IDs),
+		"batch_id":  req.BatchID,
+		"filter":    filterAuditScope(req.Filter),
+	}
 	rows, err := h.service.BatchDeleteCardSecrets(req.IDs, req.BatchID, buildCardSecretListInput(req.Filter))
 	if err != nil {
+		auditDetail["result"] = "failed"
+		h.recordAuditBestEffort(c, "card_secret.batch_delete", "card_secret/batch-delete", auditDetail)
 		switch {
 		case errors.Is(err, cardsecretcontract.ErrProtectedRechargeSecret):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_protected", nil)
@@ -406,21 +542,37 @@ func (h *AdminHandler) BatchDeleteCardSecrets(c *gin.Context) {
 		return
 	}
 
+	auditDetail["affected"] = rows
+	auditDetail["result"] = "success"
+	h.recordAuditBestEffort(c, "card_secret.batch_delete", "card_secret/batch-delete", auditDetail)
+
 	response.Success(c, gin.H{
 		"affected": rows,
 	})
 }
 
-// ExportCardSecrets 批量导出卡密
+// ExportCardSecrets 批量导出卡密。明文带出操作：缺 X-Confirm-Reveal: 1 → 428；
+// 导出留痕只记条数 / 批次范围 / 格式 / 导出者，明细与响应均不写卡密明文。
 func (h *AdminHandler) ExportCardSecrets(c *gin.Context) {
+	if !requireRevealConfirmation(c) {
+		return
+	}
 	var req ExportCardSecretRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		ginutil.RespondBindError(c, err)
 		return
 	}
 
+	auditDetail := jsonmap.JSON{
+		"batch_id":  req.BatchID,
+		"ids_count": len(req.IDs),
+		"filter":    filterAuditScope(req.Filter),
+		"format":    strings.ToLower(strings.TrimSpace(req.Format)),
+	}
 	content, contentType, err := h.service.ExportCardSecrets(req.IDs, req.BatchID, buildCardSecretListInput(req.Filter), req.Format)
 	if err != nil {
+		auditDetail["result"] = "failed"
+		h.recordAuditBestEffort(c, "card_secret.export", "card_secret/export", auditDetail)
 		switch {
 		case errors.Is(err, cardsecretapp.ErrInvalid):
 			ginutil.RespondError(c, response.CodeBadRequest, "error.card_secret_invalid", nil)
@@ -432,21 +584,41 @@ func (h *AdminHandler) ExportCardSecrets(c *gin.Context) {
 		return
 	}
 
+	auditDetail["exported_count"] = countExportedSecrets(content, contentType)
+	auditDetail["result"] = "success"
+	// 明文码体出站前的最后一道闸：审计写不进去就不给数据。
+	if !h.recordAuditOrAbort(c, "card_secret.export", "card_secret/export", auditDetail) {
+		return
+	}
+
 	normalizedFormat := strings.ToLower(strings.TrimSpace(req.Format))
 	filename := "card-secrets-" + time.Now().Format("20060102-150405") + "." + normalizedFormat
 	c.Header("Content-Type", contentType)
 	c.Header("Content-Disposition", "attachment; filename=\""+filename+"\"")
+	c.Header("Cache-Control", "no-store")
 	c.Data(200, contentType, content)
 }
 
-// ExportAvailableCardSecrets 从可用库存中导出卡密并出库
+// ExportAvailableCardSecrets 从可用库存中导出卡密并出库。明文带出操作：缺
+// X-Confirm-Reveal: 1 → 428；导出留痕只记条数 / 商品批次范围 / 格式 / 导出者。
 func (h *AdminHandler) ExportAvailableCardSecrets(c *gin.Context) {
+	if !requireRevealConfirmation(c) {
+		return
+	}
 	var req ExportAvailableCardSecretRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		ginutil.RespondBindError(c, err)
 		return
 	}
 
+	auditDetail := jsonmap.JSON{
+		"product_id":          req.ProductID,
+		"sku_id":              req.SKUID,
+		"batch_id":            req.BatchID,
+		"limit":               req.Limit,
+		"format":              strings.ToLower(strings.TrimSpace(req.Format)),
+		"delete_after_export": req.DeleteAfterExport,
+	}
 	result, err := h.service.ExportAvailableCardSecrets(cardsecretapp.ExportAvailableCardSecretInput{
 		ProductID:         req.ProductID,
 		SKUID:             req.SKUID,
@@ -456,6 +628,8 @@ func (h *AdminHandler) ExportAvailableCardSecrets(c *gin.Context) {
 		DeleteAfterExport: req.DeleteAfterExport,
 	})
 	if err != nil {
+		auditDetail["result"] = "failed"
+		h.recordAuditBestEffort(c, "card_secret.export_available", "card_secret/export-available", auditDetail)
 		switch {
 		case errors.Is(err, cardsecretapp.ErrInvalid),
 			errors.Is(err, cardsecretapp.ErrProductSKUInvalid):
@@ -475,10 +649,17 @@ func (h *AdminHandler) ExportAvailableCardSecrets(c *gin.Context) {
 		return
 	}
 
+	auditDetail["exported_count"] = result.Count
+	auditDetail["result"] = "success"
+	if !h.recordAuditOrAbort(c, "card_secret.export_available", "card_secret/export-available", auditDetail) {
+		return
+	}
+
 	normalizedFormat := strings.ToLower(strings.TrimSpace(req.Format))
 	filename := "card-secrets-available-" + time.Now().Format("20060102-150405") + "." + normalizedFormat
 	c.Header("Content-Type", result.ContentType)
 	c.Header("Content-Disposition", "attachment; filename=\""+filename+"\"")
+	c.Header("Cache-Control", "no-store")
 	c.Header("X-Exported-Count", strconv.Itoa(result.Count))
 	c.Data(200, result.ContentType, result.Content)
 }

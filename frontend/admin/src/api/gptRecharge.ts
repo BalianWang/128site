@@ -153,7 +153,9 @@ export const gptRechargeAPI = {
   listReceipts: (params?: RechargeReceiptListParams) => api.get('/admin/gpt-recharge/receipts', { params }),
   inventory: (productId: number) =>
     api.get('/admin/gpt-recharge/inventory', { params: { product_id: productId } }),
-  revealContact: (id: number) => api.post(`/admin/gpt-recharge/orders/${id}/contact`, {}),
+  // 联系方式揭示：与 revealSession 同款二次确认头，缺头后端回 428 且不解密。
+  revealContact: (id: number) =>
+    api.post(`/admin/gpt-recharge/orders/${id}/contact`, {}, { headers: { 'X-Confirm-Reveal': '1' } }),
   // 会话脱敏查看：必须带 X-Confirm-Reveal: 1 二次确认头；后端只回受控 PII 与掩码事实，
   // 令牌 / 密文原文不下发。
   revealSession: (id: number) =>

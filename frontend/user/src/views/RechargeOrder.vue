@@ -67,7 +67,17 @@
           <div class="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
             <div>
               <div class="text-xs text-muted-foreground">{{ t('gptRecharge.orderNo') }}</div>
-              <div class="mt-1 text-sm font-semibold">{{ order.order_no }}</div>
+              <div class="mt-1 flex flex-wrap items-center gap-2">
+                <span data-testid="order-no" class="text-sm font-semibold break-all">{{ order.order_no }}</span>
+                <button
+                  type="button"
+                  data-testid="copy-order-no"
+                  class="text-xs text-muted-foreground underline underline-offset-4 hover:text-foreground"
+                  @click="onCopyOrderNo"
+                >
+                  {{ orderCopied ? t('gptRecharge.copied') : t('gptRecharge.orderNoCopy') }}
+                </button>
+              </div>
               <div class="mt-2 text-xs text-muted-foreground">
                 {{ t('gptRecharge.plan') }}：{{ order.sku_code }}
               </div>
@@ -92,16 +102,52 @@
           <AlertDescription>{{ payFailedNotice }}</AlertDescription>
         </Alert>
 
-        <Alert v-if="isClosed" class="mt-6">
-          <AlertDescription>{{ t('gptRecharge.orderClosed') }}</AlertDescription>
-        </Alert>
-
-        <Alert
-          v-if="stageKey === 'gptRecharge.stage.manual_review' || stageKey === 'gptRecharge.stage.refund_pending'"
-          class="mt-6"
-        >
-          <AlertDescription>{{ t('gptRecharge.reviewTip') }}</AlertDescription>
-        </Alert>
+        <!-- 非成功态出口：中立原因说明 + 下一步 + 可点客服入口；阶段/支付态均来自后端真实下发。 -->
+        <section v-if="exitState" data-testid="order-exit" class="theme-float mt-6 rounded-[22px] bg-card p-5 md:p-6">
+          <Alert>
+            <AlertDescription>
+              <p data-testid="exit-reason">{{ exitReason }}</p>
+              <p class="mt-2" data-testid="exit-next">{{ exitNext }}</p>
+            </AlertDescription>
+          </Alert>
+          <div data-testid="order-contact" class="mt-4">
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <ContactEntryCard
+                channel="qq"
+                :title="t('contactQr.qq')"
+                :subtitle="t('contactQr.qqSubtitle')"
+                @open="openDialog('qq')"
+              />
+              <ContactEntryCard
+                channel="xhs"
+                :title="t('contactQr.xhs')"
+                :subtitle="t('contactQr.xhsSubtitle')"
+                @open="openDialog('xhs')"
+              />
+            </div>
+            <div class="mt-3 flex flex-wrap items-center gap-3">
+              <a
+                v-if="contactEmail"
+                :href="`mailto:${contactEmail}`"
+                class="text-sm text-primary underline underline-offset-4 hover:opacity-80"
+              >
+                {{ t('footer.email') }}
+              </a>
+              <a
+                v-if="contactSupportUrl"
+                :href="contactSupportUrl"
+                :target="contactSupportUrl.startsWith('https://') ? '_blank' : undefined"
+                rel="noopener noreferrer"
+                class="text-sm text-primary underline underline-offset-4 hover:opacity-80"
+              >
+                {{ t('footer.supportUrl') }}
+              </a>
+              <router-link to="/about" class="text-sm text-primary underline underline-offset-4 hover:opacity-80">
+                {{ t('gptRecharge.contactAbout') }}
+              </router-link>
+            </div>
+          </div>
+        </section>
 
         <!-- 动作级失败提示（缺陷 N21）：详情已渲染时订单级 error 不会显示，
              支付 / 重新查询 / 发找回码 / 补交 / 销毁凭据失败必须在这里给回执和重试出口。 -->
@@ -204,13 +250,57 @@
           <p class="mt-3 text-xs break-all text-muted-foreground">{{ payQRCode }}</p>
         </div>
 
+        <!-- 通用帮助入口：在途 / 成功态也保留一条可点的人工通道，不只依赖找回码。 -->
+        <section class="theme-float mt-6 rounded-[22px] bg-card p-5 md:p-6">
+          <h2 class="mb-3 text-base font-bold">{{ t('gptRecharge.contactBlockTitle') }}</h2>
+          <div data-testid="order-contact-help">
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <ContactEntryCard
+                channel="qq"
+                :title="t('contactQr.qq')"
+                :subtitle="t('contactQr.qqSubtitle')"
+                @open="openDialog('qq')"
+              />
+              <ContactEntryCard
+                channel="xhs"
+                :title="t('contactQr.xhs')"
+                :subtitle="t('contactQr.xhsSubtitle')"
+                @open="openDialog('xhs')"
+              />
+            </div>
+            <div class="mt-3 flex flex-wrap items-center gap-3">
+              <a
+                v-if="contactEmail"
+                :href="`mailto:${contactEmail}`"
+                class="text-sm text-primary underline underline-offset-4 hover:opacity-80"
+              >
+                {{ t('footer.email') }}
+              </a>
+              <a
+                v-if="contactSupportUrl"
+                :href="contactSupportUrl"
+                :target="contactSupportUrl.startsWith('https://') ? '_blank' : undefined"
+                rel="noopener noreferrer"
+                class="text-sm text-primary underline underline-offset-4 hover:opacity-80"
+              >
+                {{ t('footer.supportUrl') }}
+              </a>
+              <router-link to="/about" class="text-sm text-primary underline underline-offset-4 hover:opacity-80">
+                {{ t('gptRecharge.contactAbout') }}
+              </router-link>
+            </div>
+          </div>
+        </section>
+
       </template>
+
+      <ContactQrDialog v-model="dialogOpen" :channel="dialogChannel" />
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -218,11 +308,15 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
+import ContactEntryCard from '@/components/ContactEntryCard.vue'
+import ContactQrDialog from '@/components/ContactQrDialog.vue'
 import { usePageSeo } from '../composables/usePageSeo'
 import { useRechargeOrder } from '../composables/useRechargeOrder'
+import { useFooterConfig } from '../composables/useFooterConfig'
 import { gptRechargeAPI } from '../api'
 import { useAppStore } from '../stores/app'
 import { copyText } from '../utils/clipboard'
+import { normalizeRechargePayment, normalizeRechargeStage } from '../utils/rechargeStage'
 import QRCode from 'qrcode'
 
 const { t } = useI18n()
@@ -252,7 +346,6 @@ const {
   payQRCode,
   payNotice,
   payFailedNotice,
-  isClosed,
   stageKey,
   stageVariant,
   paymentKey,
@@ -304,6 +397,57 @@ const onCopyRecoveryCode = async () => {
   if (!recoveryCode.value) return
   await copyText(recoveryCode.value)
   copied.value = true
+}
+
+// —— 非成功态出口：阶段/支付态只取后端真实下发值，前端不造进度、不补冻结原因。 ——
+type ExitState = 'closed' | 'refunded' | 'manual_review' | 'refund_pending' | 'unknown' | 'payment_canceled'
+
+const exitState = computed<ExitState | null>(() => {
+  const stage = normalizeRechargeStage(order.value?.stage ?? '')
+  const payment = normalizeRechargePayment(order.value?.payment_status ?? '')
+  switch (stage) {
+    case 'closed':
+      return 'closed'
+    case 'refunded':
+      return 'refunded'
+    case 'manual_review':
+      return 'manual_review'
+    case 'refund_pending':
+      return 'refund_pending'
+    case 'unknown':
+      return 'unknown'
+    case 'pending_payment':
+      return payment === 'canceled' ? 'payment_canceled' : null
+    default:
+      return null
+  }
+})
+
+const exitReason = computed(() =>
+  exitState.value ? t(`gptRecharge.exit.${exitState.value}.reason`) : '',
+)
+const exitNext = computed(() =>
+  exitState.value ? t(`gptRecharge.exit.${exitState.value}.next`) : '',
+)
+
+// 订单号一键复制（与找回码复制相互独立）。
+const orderCopied = ref(false)
+const onCopyOrderNo = async () => {
+  if (!order.value?.order_no) return
+  await copyText(order.value.order_no)
+  orderCopied.value = true
+}
+
+// 联系入口：配置项（邮箱 / 在线客服）可选；QQ / 小红书卡片与站内联系页兜底，不依赖配置一定有值。
+const { contact } = useFooterConfig()
+const contactEmail = computed(() => contact.value?.email ?? '')
+const contactSupportUrl = computed(() => contact.value?.support_url ?? '')
+
+const dialogOpen = ref(false)
+const dialogChannel = ref<'qq' | 'xhs'>('qq')
+const openDialog = (channel: 'qq' | 'xhs') => {
+  dialogChannel.value = channel
+  dialogOpen.value = true
 }
 
 onMounted(init)

@@ -1937,6 +1937,35 @@
     "attachButton": "Submit and resubmit",
     "destroyButton": "Destroy my credential now",
     "reviewTip": "This order is under manual review. Contact support if a refund is needed.",
+    "exit": {
+      "closed": {
+        "reason": "This order is closed (it may have timed out unpaid or been cancelled).",
+        "next": "If you still want to buy, return to the recharge page to place a new order. If you have already paid, contact support with your order number to check."
+      },
+      "refunded": {
+        "reason": "The payment for this order has been refunded.",
+        "next": "If you have questions about the refund amount or arrival, contact support with your order number."
+      },
+      "manual_review": {
+        "reason": "This order is under manual review and cannot be completed automatically for now.",
+        "next": "Please wait for the review result; the status on this page will update accordingly. If there is no progress for a long time, contact support with your order number."
+      },
+      "refund_pending": {
+        "reason": "The refund for this order is being processed.",
+        "next": "Please wait for the refund to arrive. If it has not arrived after the estimated time, contact support with your order number."
+      },
+      "unknown": {
+        "reason": "The current status of this order cannot be identified right now.",
+        "next": "Recheck the payment status to refresh. If the status keeps looking abnormal, contact support with your order number."
+      },
+      "payment_canceled": {
+        "reason": "This payment was not completed (cancelled or unsuccessful).",
+        "next": "You can try paying again. If you have been charged, contact support with your order number to check whether it arrived."
+      }
+    },
+    "orderNoCopy": "Copy order number",
+    "contactBlockTitle": "Need help? Contact support",
+    "contactAbout": "View other contact channels",
     "recoveryCodeTitle": "Save your recovery code",
     "recoveryCodeHint": "The recovery code is shown only once. Copy and save it now",
     "copy": "Copy",

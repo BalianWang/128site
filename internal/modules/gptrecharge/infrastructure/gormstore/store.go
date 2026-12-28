@@ -99,13 +99,25 @@ func (s *Store) Claim(id uint, version uint64, from, to domain.Status, now time.
 			return err
 		}
 
+		updates := map[string]any{
+			"status":     string(to),
+			"version":    version + 1,
+			"updated_at": now,
+		}
+		// 关单查证结论不明打的复核标记是临时止损信号，不是业务冻结：权威证据到达、
+		// 任务被认领进入履约时必须在同一个 CAS 内清掉，否则残留原因会同时挡住排队扫描、
+		// 提交闸门、退款白名单与买家动作，让「钱已收」的单永久占卡（复审 C-1）。
+		// 只认这一个令牌；真实业务冻结（结果冲突、上游拒绝等）不因认领被清除。
+		clearedTransient := false
+		if task.FrozenReason == contract.FreezeReasonRecheckInconclusive && to != domain.StatusPendingPayment {
+			updates["frozen_reason"] = ""
+			updates["reason"] = ""
+			clearedTransient = true
+		}
+
 		result := tx.Model(&domain.Task{}).
 			Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL", id, version, string(from)).
-			Updates(map[string]any{
-				"status":     string(to),
-				"version":    version + 1,
-				"updated_at": now,
-			})
+			Updates(updates)
 		if result.Error != nil {
 			return result.Error
 		}
@@ -123,6 +135,22 @@ func (s *Store) Claim(id uint, version uint64, from, to domain.Status, now time.
 		}
 		if err := tx.Create(&event).Error; err != nil {
 			return err
+		}
+		if clearedTransient {
+			// 清标记必须留痕：事后能解释「这张待付单原本被查证不明标记过，实收到达后放行」。
+			cleared := domain.Event{
+				TaskID:      id,
+				AttemptNo:   task.AttemptNo,
+				Event:       contract.RecheckFlagClearedEvent,
+				FromStatus:  from,
+				ToStatus:    to,
+				Operator:    "system",
+				EvidenceRef: contract.FreezeReasonRecheckInconclusive,
+				At:          now,
+			}
+			if err := tx.Create(&cleared).Error; err != nil {
+				return err
+			}
 		}
 
 		claimed = true

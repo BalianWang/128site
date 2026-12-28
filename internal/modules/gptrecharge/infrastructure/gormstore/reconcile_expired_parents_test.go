@@ -34,7 +34,7 @@ func setupExpiredParentsDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("open sqlite failed: %v", err)
 	}
-	if err := db.AutoMigrate(&gptdomain.Task{}, &orderdomain.Order{}, &orderdomain.OrderItem{}); err != nil {
+	if err := db.AutoMigrate(&gptdomain.Task{}, &gptdomain.Event{}, &orderdomain.Order{}, &orderdomain.OrderItem{}); err != nil {
 		t.Fatalf("auto migrate expired parents schema failed: %v", err)
 	}
 	return db
@@ -278,6 +278,61 @@ func seedPaidOrder(t *testing.T, db *gorm.DB, no string, paidAt time.Time, delet
 		t.Fatalf("seed order %s failed: %v", no, err)
 	}
 	return order
+}
+
+// TestReviewRecheckFailureLedger 关单前查证失败留痕：按父单计数连续失败；达上限后复用既有
+// 冻结入口打人工复核标记，状态保持待付；已被其它原因冻结时不覆盖首个原因。任务未命中按
+// 未命中处理，不报错。
+func TestReviewRecheckFailureLedger(t *testing.T) {
+	db := setupExpiredParentsDB(t)
+	store := gptgormstore.New(db, "expired-secret")
+	now := time.Now().UTC()
+	past := now.Add(-10 * time.Minute)
+
+	// 任务不存在：未命中返回 0 / false，不报错。
+	if n, err := store.RecordRecheckFailure(424242, now); err != nil || n != 0 {
+		t.Fatalf("missing task: n=%d err=%v", n, err)
+	}
+	if ok, err := store.MarkRecheckReview(424242, gptcontract.FreezeReasonRecheckInconclusive, now); err != nil || ok {
+		t.Fatalf("missing task review: ok=%v err=%v", ok, err)
+	}
+
+	parent := seedExpiredOrder(t, db, "ORD-RC-1", expiredOrderSeed{
+		status:    constants.OrderStatusPendingPayment,
+		expiresAt: &past,
+	})
+	task := seedExpiredTask(t, db, parent.ID, gptdomain.StatusPendingPayment)
+
+	for i := 1; i <= 3; i++ {
+		n, err := store.RecordRecheckFailure(parent.ID, now)
+		if err != nil {
+			t.Fatalf("record failure %d failed: %v", i, err)
+		}
+		if n != i {
+			t.Fatalf("consecutive=%d, want %d", n, i)
+		}
+	}
+
+	ok, err := store.MarkRecheckReview(parent.ID, gptcontract.FreezeReasonRecheckInconclusive, now)
+	if err != nil || !ok {
+		t.Fatalf("escalate: ok=%v err=%v", ok, err)
+	}
+	var reloaded gptdomain.Task
+	if err := db.First(&reloaded, task.ID).Error; err != nil {
+		t.Fatalf("reload task failed: %v", err)
+	}
+	if reloaded.FrozenReason != gptcontract.FreezeReasonRecheckInconclusive {
+		t.Fatalf("frozen_reason=%q, want %q", reloaded.FrozenReason, gptcontract.FreezeReasonRecheckInconclusive)
+	}
+	if reloaded.Status != gptdomain.StatusPendingPayment {
+		t.Fatalf("status=%s, must stay pending_payment (freeze keeps state)", reloaded.Status)
+	}
+
+	// 已被冻结：第二次标记不覆盖首个原因，返回 false。
+	ok2, err := store.MarkRecheckReview(parent.ID, gptcontract.FreezeReasonRecheckInconclusive, now)
+	if err != nil || ok2 {
+		t.Fatalf("second mark: ok=%v err=%v, want false", ok2, err)
+	}
 }
 
 // TestReviewListAwaitingAuthOverdue 超时口径只认父单不可变 paid_at：awaiting_auth 且 paid_at

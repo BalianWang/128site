@@ -61,6 +61,8 @@ type OrderService struct {
 	rechargeProductID       uint
 	expireMinutes           int
 	rechargeExpiryChecker   RechargeExpiryChecker
+	rechargeAuditor         RecheckAuditor
+	recheckFailureLimit     int
 	rechargeCollectability  RechargeCollectability
 	rechargeSessionEraser   gptcontract.SessionEraser
 	rechargeAccountChecker  gptcontract.SessionAccountChecker
@@ -101,6 +103,15 @@ type RechargeExpiryChecker interface {
 	RecheckRechargeOrderPending(ctx context.Context, orderID uint) (bool, error)
 }
 
+// RecheckAuditor 关单前查证失败留痕端口：连续失败次数落在既有充值任务审计事件上，
+// 达到上限后打人工复核标记。端口未装配时只记结构化日志，fail-closed 不解除。
+type RecheckAuditor interface {
+	// RecordRecheckFailure 登记一次查证失败；返回当前连续失败次数（含本次）。
+	RecordRecheckFailure(parentOrderID uint, now time.Time) (consecutive int, err error)
+	// MarkRecheckReview 把达上限的待付任务打人工复核标记；已被其它原因冻结时返回 false。
+	MarkRecheckReview(parentOrderID uint, reason string, now time.Time) (bool, error)
+}
+
 // RechargeCollectability 是"按当前配置这笔金额现在能不能收到钱"的窄端口，由支付侧实现
 // （渠道启用、版本/商户/网关齐备、无费率与换算、CNY）。目录与下单必须与发起支付同口径，
 // 否则会"标可售、能下单、付款才拒"（缺陷 N20）。
@@ -132,6 +143,7 @@ type OrderServiceOptions struct {
 	ProductMappingService   upstreamStockEnsurer
 	RechargeProductID       uint
 	ExpireMinutes           int
+	RecheckFailureLimit     int
 }
 
 // SetProductMappingService 注入商品映射服务（用于下单前上游库存兜底校验）。
@@ -157,6 +169,14 @@ func (s *OrderService) SetRechargeExpiryChecker(svc RechargeExpiryChecker) {
 		return
 	}
 	s.rechargeExpiryChecker = svc
+}
+
+// SetRecheckAuditor 注入查证失败留痕 / 人工复核标记端口。
+func (s *OrderService) SetRecheckAuditor(auditor RecheckAuditor) {
+	if s == nil {
+		return
+	}
+	s.rechargeAuditor = auditor
 }
 
 // SetRechargeSessionEraser 注入关单后尽力而为擦除绑定会话的窄端口。
@@ -208,7 +228,19 @@ func NewOrderService(opts OrderServiceOptions) *OrderService {
 		productMappingService:   opts.ProductMappingService,
 		rechargeProductID:       opts.RechargeProductID,
 		expireMinutes:           opts.ExpireMinutes,
+		recheckFailureLimit:     recheckFailureLimitOrDefault(opts.RecheckFailureLimit),
 	}
+}
+
+// defaultRecheckFailureLimit 关单前查证连续失败进入人工复核的默认上限：TTL 15 分钟、
+// 补偿扫描每分钟一轮，默认 5 轮仍查不明即打复核标记，避免网关长时间故障把待付单无限悬挂。
+const defaultRecheckFailureLimit = 5
+
+func recheckFailureLimitOrDefault(limit int) int {
+	if limit > 0 {
+		return limit
+	}
+	return defaultRecheckFailureLimit
 }
 
 // CreateOrderInput 创建订单输入

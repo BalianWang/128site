@@ -57,6 +57,9 @@ var (
 	ErrRechargeSessionUnusable = errors.New("recharge session unusable")
 	// ErrRechargeUnavailable 站点币种不是 CNY，或按当前配置收不到钱（渠道停用/配置不全/
 	// 金额超限/收款链路未装配）。目录、下单与发起支付必须同口径停卖（缺陷 N20）。
-	ErrRechargeUnavailable   = errors.New("recharge not collectable")
+	ErrRechargeUnavailable = errors.New("recharge not collectable")
+	// ErrRecheckInconclusive 关单前网关查证结论不明（超时 / 上游 5xx / 缺交易号等待核）：
+	// fail-closed 不关单、不放预留卡，订单保持待付等待下一轮查证或人工复核。
+	ErrRecheckInconclusive   = errors.New("recharge expiry recheck inconclusive")
 	ErrOrderBizTypeImmutable = ordercontract.ErrOrderBizTypeImmutable
 )

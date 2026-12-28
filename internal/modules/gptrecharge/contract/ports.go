@@ -279,6 +279,13 @@ type Store interface {
 	// LatestRequeryEvidence 读取任务最近一次只读补查留痕（事件 manual_requery），供后台
 	// 详情页回读脱敏结论；没有则返回 (nil, nil)。只读，不产生任何状态变化。
 	LatestRequeryEvidence(taskID uint) (*domain.Event, error)
+	// RecordRecheckFailure 按父单定位任务并追加一条关单前查证失败事件；返回当前连续失败
+	// 次数（含本次）。任务不存在时返回 (0, nil)，调用方按未命中处理。
+	RecordRecheckFailure(parentOrderID uint, now time.Time) (consecutive int, err error)
+	// MarkRecheckReview 把查证连续失败达上限的待付任务打人工复核标记（复用既有冻结入口；
+	// 状态边不允许时保留待付态，仅置冻结原因）。已被其它原因冻结时返回 (false, nil)，
+	// 不覆盖首个冻结原因。
+	MarkRecheckReview(parentOrderID uint, reason string, now time.Time) (bool, error)
 	// ReleaseExpiredQueued 原子撤销过期授权：queued 且未外发（无上游 UUID）的任务回到
 	// awaiting_auth，清挑战 / 授权 / 目标，推进版本与代次，写事件 grant_expired_release。
 	// 条件复核版本 / 状态 / 冻结 / 未外发；未命中返回 (false, nil)。
@@ -393,7 +400,19 @@ const (
 	FreezeReasonChannelReversal = "channel_reversal"
 	// FreezeReasonPartialReversal 渠道外部部分冲正（少收），需人工核对后再决定处置。
 	FreezeReasonPartialReversal = "partial_reversal"
+	// FreezeReasonRecheckInconclusive 关单前网关查证连续失败（超时 / 上游 5xx / 缺交易号
+	// 等待核不明）：fail-closed 不关单、不放卡，打人工复核标记。任务仍是待付态，晚到
+	// 实收归属链路不受该标记阻断。
+	FreezeReasonRecheckInconclusive = "recheck_inconclusive"
 )
+
+// RecheckFailureEvent 关单前查证失败留痕事件名：按任务计数连续失败次数，达到上限后
+// 打人工复核标记。事件只记受控类别，不落上游自由文本与支付凭据。
+const RecheckFailureEvent = "order_recheck_failed"
+
+// RecheckFlagClearedEvent 临时复核标记被权威证据清除的留痕事件名：任务认领进入履约时
+// 清掉 FreezeReasonRecheckInconclusive，事件只记受控令牌，不落上游自由文本。
+const RecheckFlagClearedEvent = "recheck_flag_cleared"
 
 var ErrSettleConflict = errors.New("recharge settle conflict")
 

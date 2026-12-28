@@ -670,10 +670,12 @@ func (s *Store) RestoreManualReviewAfterUnpaid(task *gptdomain.Task, frozenReaso
 
 // operatorForFreeze 冻结事件经办人标签：按冻结来源区分，便于审计回溯。
 func operatorForFreeze(reason string) string {
-	if reason == gptcontract.FreezeReasonReceiptConflict {
+	switch reason {
+	case gptcontract.FreezeReasonReceiptConflict, gptcontract.FreezeReasonRecheckInconclusive:
 		return gptdomain.FreezeOperatorPayment
+	default:
+		return gptdomain.FreezeOperatorReversal
 	}
-	return gptdomain.FreezeOperatorReversal
 }
 
 // refundFact 是一条追加式退款事实；Action 取值 claim / resolve_unpaid / confirm /

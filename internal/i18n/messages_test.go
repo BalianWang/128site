@@ -13,6 +13,8 @@ func TestRechargeSessionErrorKeysRegistered(t *testing.T) {
 		"error.recharge_session_expired",
 		"error.recharge_session_failed",
 		"error.recharge_session_confirm_required",
+		"error.recharge_contact_confirm_required",
+		"error.card_secret_confirm_required",
 		"error.recharge_session_already_erased",
 		"error.recharge_account_active_subscription",
 		"error.recharge_account_status_unknown",

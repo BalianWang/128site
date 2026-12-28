@@ -310,11 +310,17 @@ func (h *AdminHandler) batchTasksByParent(orderIDs []uint) map[uint]*gptdomain.T
 	return by
 }
 
-// RevealContact 留痕读取联系方式明文：先落审计，审计失败 / 解密失败一律
-// fail-closed 返回错误，响应绝不携带明文。默认接口仍走掩码。
+// RevealContact 留痕读取联系方式明文：二次确认后先落审计，审计失败 / 解密失败一律
+// fail-closed 返回错误，响应绝不携带明文。默认接口仍走掩码。缺 X-Confirm-Reveal: 1
+// → 428，语义与 RevealSession 对齐。
 func (h *AdminHandler) RevealContact(c *gin.Context) {
 	task, ok := h.loadTask(c)
 	if !ok {
+		return
+	}
+	if strings.TrimSpace(c.GetHeader("X-Confirm-Reveal")) != "1" {
+		response.ErrorWithHTTPStatus(c, http.StatusPreconditionRequired, response.CodeBadRequest,
+			i18n.T(i18n.ResolveLocale(c), "error.recharge_contact_confirm_required"))
 		return
 	}
 	adminID := c.GetUint("admin_id")

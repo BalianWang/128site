@@ -90,8 +90,16 @@ func (s *OrderService) ensureOrderCanceledIfExpired(order *orderdomain.Order) er
 	}
 	// 读侧懒同步方法签名不携带 request ctx（既有契约）；主动查证在事务外执行，
 	// 取消传导以 worker 关单路径传入的 ctx 为准。
-	if refreshed, ok := s.recheckRechargeExpiry(context.Background(), order); ok {
+	refreshed, outcome, err := s.recheckRechargeExpiry(context.Background(), order)
+	if err != nil {
+		// 结论不明 fail-closed：保持待付，不传导成关单；留痕已在查证端口内登记。
+		return nil
+	}
+	if outcome == recheckPaid {
 		*order = *refreshed
+		return nil
+	}
+	if outcome == recheckInconclusive {
 		return nil
 	}
 	if err := s.cancelOrderWithChildren(order, true); err != nil {

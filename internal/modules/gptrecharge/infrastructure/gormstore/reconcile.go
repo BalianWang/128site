@@ -2,6 +2,7 @@ package gormstore
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
@@ -163,6 +164,65 @@ func (s *Store) LatestRequeryEvidence(taskID uint) (*gptdomain.Event, error) {
 		return nil, nil
 	}
 	return &event, nil
+}
+
+// RecordRecheckFailure 按父单定位任务并追加一条关单前查证失败事件；返回当前连续失败
+// 次数（含本次）。事件只记受控类别，不落上游自由文本与支付凭据；任务不存在时返回 (0, nil)。
+func (s *Store) RecordRecheckFailure(parentOrderID uint, now time.Time) (int, error) {
+	if parentOrderID == 0 {
+		return 0, nil
+	}
+	task, err := s.GetTaskByParentOrderID(parentOrderID)
+	if err != nil {
+		return 0, err
+	}
+	if task == nil {
+		return 0, nil
+	}
+	// 计数只认「连续」：以上一个结论明确的事件为界，之后才是本轮连续失败次数。否则
+	// 隔很久才出现一次的零星不明会累加成上限、误打人工复核标记（复审 I-1）。
+	var lastDecisive gptdomain.Event
+	if err := s.db.Where("task_id = ? AND event <> ?", task.ID, gptcontract.RecheckFailureEvent).
+		Order("id DESC").Limit(1).Find(&lastDecisive).Error; err != nil {
+		return 0, err
+	}
+	var count int64
+	if err := s.db.Model(&gptdomain.Event{}).
+		Where("task_id = ? AND event = ? AND id > ?", task.ID, gptcontract.RecheckFailureEvent, lastDecisive.ID).
+		Count(&count).Error; err != nil {
+		return 0, err
+	}
+	event := gptdomain.Event{
+		TaskID:    task.ID,
+		AttemptNo: task.AttemptNo,
+		Event:     gptcontract.RecheckFailureEvent,
+		Operator:  "system",
+		At:        now.UTC(),
+	}
+	if err := s.db.Create(&event).Error; err != nil {
+		return 0, err
+	}
+	return int(count) + 1, nil
+}
+
+// MarkRecheckReview 复用既有冻结入口把查证连续失败达上限的待付任务打人工复核标记：
+// 状态边不允许 pending_payment → manual_review，故保留待付态仅置冻结原因，晚到实收
+// 归属链路不受阻断。已被其它原因冻结时不覆盖首个原因，返回 (false, nil)。
+func (s *Store) MarkRecheckReview(parentOrderID uint, reason string, now time.Time) (bool, error) {
+	if parentOrderID == 0 {
+		return false, nil
+	}
+	task, err := s.GetTaskByParentOrderID(parentOrderID)
+	if err != nil {
+		return false, err
+	}
+	if task == nil {
+		return false, nil
+	}
+	if strings.TrimSpace(task.FrozenReason) != "" {
+		return false, nil
+	}
+	return s.FreezeTask(task, reason, "", now)
 }
 
 // ListDueQueued 列出到期可提交的排队任务（next_action_at 为空或已到期），按主键升序、afterID 之后分页。

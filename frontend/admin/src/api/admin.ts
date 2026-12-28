@@ -622,10 +622,11 @@ export const adminAPI = {
     api.patch('/admin/card-secrets/batch-status', data),
   batchDeleteCardSecrets: (data: AdminBatchCardSecretDeletePayload) =>
     api.post('/admin/card-secrets/batch-delete', data),
+  // 卡密导出会带出明文码体：必须显式二次确认头，后端缺头回 428 且不留导出审计。
   exportCardSecrets: (data: AdminExportCardSecretsPayload) =>
-    api.post('/admin/card-secrets/export', data, { blob: true }),
+    api.post('/admin/card-secrets/export', data, { blob: true, headers: { 'X-Confirm-Reveal': '1' } }),
   exportAvailableCardSecrets: (data: AdminExportAvailableCardSecretsPayload) =>
-    api.post('/admin/card-secrets/export-available', data, { blob: true }),
+    api.post('/admin/card-secrets/export-available', data, { blob: true, headers: { 'X-Confirm-Reveal': '1' } }),
   getCardSecretStats: (params?: Record<string, unknown>) => api.get('/admin/card-secrets/stats', { params }),
   getCardSecretBatches: (params?: Record<string, unknown>) => api.get('/admin/card-secrets/batches', { params }),
   getCardSecretTemplate: () => api.get('/admin/card-secrets/template'),

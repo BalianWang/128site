@@ -220,6 +220,7 @@ vi.mock('../src/api/client', () => ({
 
 import { api } from '../src/api/client'
 import { gptRechargeAPI } from '../src/api/gptRecharge'
+import { adminAPI } from '../src/api/admin'
 
 describe('gpt recharge admin API contract', () => {
   beforeEach(() => {
@@ -246,9 +247,26 @@ describe('gpt recharge admin API contract', () => {
     expect(api.get).toHaveBeenCalledWith('/admin/gpt-recharge/orders/101')
   })
 
-  it('reveals contact through the audited support endpoint', async () => {
+  it('reveals contact through the audited support endpoint with the confirmation header', async () => {
     await gptRechargeAPI.revealContact(101)
-    expect(api.post).toHaveBeenCalledWith('/admin/gpt-recharge/orders/101/contact', {})
+    // 后端缺 X-Confirm-Reveal 回 428 且不解密，前端必须无条件带头。
+    expect(api.post).toHaveBeenCalledWith('/admin/gpt-recharge/orders/101/contact', {}, {
+      headers: { 'X-Confirm-Reveal': '1' },
+    })
+  })
+
+  it('sends the confirmation header on both card secret exports', async () => {
+    await adminAPI.exportCardSecrets({ ids: [1, 2], format: 'txt' })
+    expect(api.post).toHaveBeenCalledWith('/admin/card-secrets/export', { ids: [1, 2], format: 'txt' }, {
+      blob: true,
+      headers: { 'X-Confirm-Reveal': '1' },
+    })
+    await adminAPI.exportAvailableCardSecrets({ product_id: 3, sku_id: 9, limit: 5, format: 'csv' })
+    expect(api.post).toHaveBeenCalledWith(
+      '/admin/card-secrets/export-available',
+      { product_id: 3, sku_id: 9, limit: 5, format: 'csv' },
+      { blob: true, headers: { 'X-Confirm-Reveal': '1' } },
+    )
   })
 
   it('queries the original order and sends a non-empty review reason on review', async () => {

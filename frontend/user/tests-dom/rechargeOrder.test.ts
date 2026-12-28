@@ -66,6 +66,7 @@ const mountOrderPage = async (url: string = `/recharge/orders/${ORDER_NO}`) => {
       { path: '/recharge', component: { template: '<div />' } },
       { path: '/recharge/recover', component: { template: '<div />' } },
       { path: '/recharge/orders/:order_no', component: { template: '<div />' } },
+      { path: '/about', component: { template: '<div />' } },
     ],
   })
   await router.push(url)
@@ -137,6 +138,91 @@ describe('充值订单页：错误文案口径', () => {
     expect(wrapper.text()).toContain(zhCN.gptRecharge.errors.generic)
     expect(consoleSpy).toHaveBeenCalled()
 
+    wrapper.unmount()
+  })
+})
+
+const exitOrder = (over: Record<string, unknown>) => ({
+  order_no: ORDER_NO,
+  sku_code: 'PLUS',
+  amount: '128.00',
+  currency: 'CNY',
+  stage: 'closed',
+  payment_status: 'unpaid',
+  allowed_actions: [],
+  ...over,
+})
+
+// 非成功态：阶段/支付态全部来自后端真实下发值，前端不造进度。
+const exitCases = [
+  { name: '已关单/超时', stage: 'closed', payment_status: 'unpaid', exit: 'closed' },
+  { name: '已退款', stage: 'refunded', payment_status: 'refunded', exit: 'refunded' },
+  { name: '需人工复核', stage: 'manual_review', payment_status: 'paid', exit: 'manual_review' },
+  { name: '退款处理中', stage: 'refund_pending', payment_status: 'paid', exit: 'refund_pending' },
+  { name: '状态未知', stage: 'unknown', payment_status: 'unknown', exit: 'unknown' },
+  { name: '支付未完成', stage: 'pending_payment', payment_status: 'canceled', exit: 'payment_canceled' },
+] as const
+
+describe('充值订单页：非成功态必须给出路', () => {
+  it.each(exitCases)('$name：原因说明 + 下一步 + 可点客服入口 + 单号可复制', async (c) => {
+    stubHostTimers()
+    hoisted.getOrder.mockResolvedValue({
+      data: { data: exitOrder({ stage: c.stage, payment_status: c.payment_status }) },
+    })
+
+    const wrapper = await mountOrderPage()
+    const bundle = zhCN.gptRecharge
+
+    // 出口横幅：中立原因说明 + 下一步做什么
+    const exit = wrapper.find('[data-testid="order-exit"]')
+    expect(exit.exists(), '非成功态必须渲染出口横幅').toBe(true)
+    expect(wrapper.text()).toContain(bundle.exit[c.exit].reason)
+    expect(wrapper.text()).toContain(bundle.exit[c.exit].next)
+
+    // 可点的客服/人工入口：兜底指向站内联系区块（router-link 渲染为 <a>）
+    const contact = wrapper.find('[data-testid="order-contact"]')
+    expect(contact.exists(), '出口横幅内必须有联系区块').toBe(true)
+    expect(contact.find('a[href="/about"]').exists(), '必须有可点的站内联系入口').toBe(true)
+
+    // 订单号可见且可一键复制
+    expect(wrapper.text()).toContain(ORDER_NO)
+    const copyBtn = wrapper.find('[data-testid="copy-order-no"]')
+    expect(copyBtn.exists(), '订单号必须有一键复制按钮').toBe(true)
+
+    // 不泄露内部字段名 / 上游错误原文
+    const text = wrapper.text()
+    for (const bad of ['check_status', 'frozen_reason', 'upstream_risk', 'Illegal invocation']) {
+      expect(text).not.toContain(bad)
+    }
+
+    wrapper.unmount()
+  })
+
+  // 在途态不是"失败"，不能给失败出口横幅（会给买家"这单完了"的错觉）。
+  it.each([
+    { name: '等授权', stage: 'awaiting_auth' },
+    { name: '排队中', stage: 'queued' },
+    { name: '提交中', stage: 'submitting' },
+    { name: '处理中', stage: 'processing' },
+  ] as const)('$name 在途不渲染出口横幅', async (c) => {
+    stubHostTimers()
+    hoisted.getOrder.mockResolvedValue({
+      data: { data: exitOrder({ stage: c.stage, payment_status: 'paid' }) },
+    })
+
+    const wrapper = await mountOrderPage()
+    expect(wrapper.find('[data-testid="order-exit"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('充值成功不渲染失败出口横幅', async () => {
+    stubHostTimers()
+    hoisted.getOrder.mockResolvedValue({
+      data: { data: exitOrder({ stage: 'success', payment_status: 'paid' }) },
+    })
+
+    const wrapper = await mountOrderPage()
+    expect(wrapper.find('[data-testid="order-exit"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })

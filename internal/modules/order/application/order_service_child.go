@@ -587,25 +587,71 @@ func (s *OrderService) cancelSingleOrderInTx(tx ordercontract.Transaction, order
 	return nil
 }
 
-// recheckRechargeExpiry 在写事务外按网关单号查证在途充值尝试；已核实到账则返回
-// 刷新后的订单并跳过关单；查证失败仍按原计划关单并保留对账，晚款走异常核实流程。
-func (s *OrderService) recheckRechargeExpiry(ctx context.Context, order *orderdomain.Order) (*orderdomain.Order, bool) {
+// recheckOutcome 关单前网关查证结论三态：明确未付 / 已付 / 结论不明。
+type recheckOutcome int
+
+const (
+	recheckUnpaid recheckOutcome = iota
+	recheckPaid
+	recheckInconclusive
+)
+
+// recheckRechargeExpiry 在写事务外按网关单号查证在途充值尝试。
+//   - 已核实到账：返回刷新后的订单并跳过关单；
+//   - 明确未付：返回 unpaid，调用方按原计划关单；
+//   - 结论不明（超时 / 上游 5xx / 缺交易号等待核）：fail-closed，不关单、不放卡，
+//     登记失败留痕并在连续失败达上限后打人工复核标记。
+func (s *OrderService) recheckRechargeExpiry(ctx context.Context, order *orderdomain.Order) (*orderdomain.Order, recheckOutcome, error) {
 	if order == nil || order.BizType != constants.FulfillmentTypeGPTRecharge || s.rechargeExpiryChecker == nil {
-		return nil, false
+		return nil, recheckUnpaid, nil
 	}
 	paid, err := s.rechargeExpiryChecker.RecheckRechargeOrderPending(ctx, order.ID)
 	if err != nil {
-		logger.Warnw("recharge_expiry_recheck_failed", "order_id", order.ID, "error", err)
-		return nil, false
+		s.recordRecheckFailure(order.ID, err)
+		return nil, recheckInconclusive, ErrRecheckInconclusive
 	}
 	if !paid {
-		return nil, false
+		return nil, recheckUnpaid, nil
 	}
 	refreshed, err := s.orderStore.GetByID(order.ID)
 	if err != nil || refreshed == nil {
-		return nil, false
+		// 已核到账但重载失败同样按结论不明处理：存储故障不得伪装成"未支付"放卡关单。
+		return nil, recheckInconclusive, ErrOrderFetchFailed
 	}
-	return refreshed, true
+	return refreshed, recheckPaid, nil
+}
+
+// recordRecheckFailure 登记一次查证失败并在连续失败达上限后进入人工复核。留痕端口未
+// 装配时只记结构化告警，fail-closed 结论不变；留痕写库失败不阻断关单决策（下一轮重试）。
+func (s *OrderService) recordRecheckFailure(orderID uint, checkErr error) {
+	if s.rechargeAuditor == nil {
+		logger.Warnw("recharge_expiry_recheck_failed", "order_id", orderID, "error", checkErr)
+		return
+	}
+	now := time.Now()
+	consecutive, err := s.rechargeAuditor.RecordRecheckFailure(orderID, now)
+	if err != nil {
+		logger.Warnw("recheck_failure_ledger_failed", "order_id", orderID, "error", err)
+		return
+	}
+	if consecutive < s.recheckFailureLimit {
+		logger.Warnw("recharge_expiry_recheck_failed",
+			"order_id", orderID, "consecutive", consecutive, "error", checkErr)
+		return
+	}
+	escalated, err := s.rechargeAuditor.MarkRecheckReview(orderID, gptcontract.FreezeReasonRecheckInconclusive, now)
+	if err != nil {
+		logger.Warnw("recheck_review_mark_failed",
+			"order_id", orderID, "consecutive", consecutive, "error", err)
+		return
+	}
+	if escalated {
+		logger.Errorw("recheck_inconclusive_escalated_review",
+			"order_id", orderID, "consecutive", consecutive)
+	} else {
+		logger.Warnw("recharge_expiry_recheck_failed",
+			"order_id", orderID, "consecutive", consecutive, "error", checkErr)
+	}
 }
 
 // CancelExpiredOrder 超时取消订单
@@ -630,7 +676,11 @@ func (s *OrderService) CancelExpiredOrder(ctx context.Context, orderID uint) (*o
 	if order.ExpiresAt.After(now) {
 		return order, nil
 	}
-	if refreshed, ok := s.recheckRechargeExpiry(ctx, order); ok {
+	refreshed, outcome, err := s.recheckRechargeExpiry(ctx, order)
+	if err != nil {
+		return order, err
+	}
+	if outcome == recheckPaid {
 		return refreshed, nil
 	}
 	if err := s.cancelOrderWithChildren(order, true); err != nil {
