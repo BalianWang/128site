@@ -527,9 +527,26 @@ watch(sessionText, (newVal) => {
   scheduleProbe(text)
 })
 
+/**
+ * 点击级重入锁：从进入 handlePay 到建单 + 支付整段结束，只允许一条在途流程。
+ *
+ * 不能只靠 submitting：它要等会话探测结束才置位（探测段有意不冻结输入），
+ * 首次 await 之前的那段窗口里第二次点击会并发穿透，多发一次实时目录请求
+ * 甚至第二次 createOrder。服务端幂等键 + 占位槽仍会兜住数据，但前端不该白跑。
+ */
+const payFlowLock = ref(false)
+
 const handlePay = async () => {
-  // 防连点：建单 + 支付整段在途时再次点击直接返回，同一意图复用同一幂等键。
-  if (submitting.value) return
+  if (payFlowLock.value) return
+  payFlowLock.value = true
+  try {
+    await runPayFlow()
+  } finally {
+    payFlowLock.value = false
+  }
+}
+
+const runPayFlow = async () => {
   error.value = ''
   notice.value = ''
   const planId = selectedId.value
