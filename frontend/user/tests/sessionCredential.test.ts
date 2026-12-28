@@ -7,16 +7,31 @@ const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8'
 const readJson = (rel: string) => JSON.parse(read(rel))
 
 const LOCALES = ['zh-CN', 'zh-TW', 'en-US']
-/** 会话凭据区块的键：三语必须齐备，缺一条就是英文界面蹦中文。 */
-const SESSION_KEYS = ['sessionHint', 'sessionPlaceholder', 'openSessionButton']
+/** 会话凭据区块的键：四步操作说明 + 输入框占位 + 会话页按钮，三语必须齐备，缺一条就是英文界面蹦中文。 */
+const SESSION_KEYS = [
+  'sessionStep1',
+  'sessionStep2',
+  'sessionStep3',
+  'sessionStep4',
+  'sessionPlaceholder',
+  'openSessionButton',
+]
 /** 授权说明固定两条（consentPoint1/consentPoint2），多的键一律视为残留。 */
 const CONSENT_KEYS = ['consentCheck', 'consentPoint1', 'consentPoint2']
 /** QQ 弹层一行式链接块（LinkCopyRow）的键：三语都要有，缺一条会让复制按钮变成无名按钮。 */
 const CONTACT_LINK_KEYS = ['qqLinkLabel', 'copyLink', 'qqCopied']
 /** 旧的大胶囊按钮文案键，下线后三语都不许残留。 */
 const REMOVED_CONTACT_KEYS = ['qqCopy']
-/** 已下线的「从剪贴板粘贴」按钮相关键，三语都不许再出现。 */
-const REMOVED_KEYS = ['pasteButton', 'pasteSuccess', 'pasteEmpty', 'pasteDenied', 'pasteInvalid', 'consentPoint3', 'consentPoint4']
+/**
+ * 已下线的键，三语都不许再出现：
+ * - 剪贴板按钮那批（paste*）；
+ * - consentPoint3/4（授权说明只留两条）；
+ * - sessionHint —— 旧的单段箭头文案，已被 sessionStep1..4 取代，留着就是孤立键。
+ */
+const REMOVED_KEYS = [
+  'pasteButton', 'pasteSuccess', 'pasteEmpty', 'pasteDenied', 'pasteInvalid',
+  'consentPoint3', 'consentPoint4', 'sessionHint',
+]
 
 const b64url = (obj: unknown) =>
   Buffer.from(JSON.stringify(obj)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
@@ -77,11 +92,34 @@ test('会话凭据与授权说明的文案三语齐备且非空', () => {
       assert.ok(!/上述|above/i.test(block[key]), `${loc} 的 ${key} 残留「上述/above」旧措辞`)
       assert.ok(!/授权说明|授權說明|authorization terms/i.test(block[key]), `${loc} 的 ${key} 残留「授权说明/authorization terms」旧措辞`)
     }
-    // 提示讲清三步：先登录/打开会话页 → 复制 → 粘贴到下方输入框
-    assert.ok(/会话页|會話頁|session page/i.test(block.sessionHint), `${loc} 的 sessionHint 没讲打开会话页`)
-    assert.ok(/复制|複製|copy/i.test(block.sessionHint), `${loc} 的 sessionHint 没讲复制这一步`)
-    assert.ok(/粘贴|貼上|paste/i.test(block.sessionHint), `${loc} 的 sessionHint 没讲粘贴到输入框`)
-    assert.ok(/下方|下方|below/i.test(block.sessionHint), `${loc} 的 sessionHint 没指向下方输入框`)
+    // 操作说明是四步流程，每步各管一件事；顺序不许打乱（第 1 步登录 → 第 2 步进会话页 → 第 3 步全选复制 → 第 4 步粘贴）
+    assert.ok(/登录|登入|signed in|sign in/i.test(block.sessionStep1), `${loc} 第 1 步没讲先登录 ChatGPT`)
+    assert.ok(/ChatGPT/.test(block.sessionStep1), `${loc} 第 1 步没点名 ChatGPT`)
+    assert.ok(/会话页|會話頁|session page/i.test(block.sessionStep2), `${loc} 第 2 步没讲进会话页`)
+    assert.ok(/按钮|按鈕|button/i.test(block.sessionStep2), `${loc} 第 2 步没指向按钮`)
+    // 第 2 步引用的按钮名必须和按钮本身一致，否则"照着点"点不到。
+    // 只按"去掉空白后包含"比较：正文里刻意保留了不带空格的写法（“进入ChatGPT会话页”），
+    // 按钮标签则有空格（进入 ChatGPT 会话页），两者指的是同一个名字，不许被当成两回事。
+    const squeeze = (text: string) => text.replace(/\s+/g, '')
+    assert.ok(
+      squeeze(block.sessionStep2).includes(squeeze(block.openSessionButton)),
+      `${loc} 第 2 步引用的按钮名与 openSessionButton 不一致`,
+    )
+    for (const combo of ['Ctrl+A', 'Ctrl+C']) {
+      assert.ok(block.sessionStep3.includes(combo), `${loc} 第 3 步缺快捷键 ${combo}`)
+    }
+    for (const mac of ['⌘/Ctrl+A', '⌘+C']) {
+      assert.ok(block.sessionStep3.includes(mac), `${loc} 第 3 步缺 Mac 快捷键 ${mac}`)
+    }
+    assert.ok(/复制|複製|copy/i.test(block.sessionStep3), `${loc} 第 3 步没讲复制`)
+    assert.ok(/粘贴|貼上|paste/i.test(block.sessionStep4), `${loc} 第 4 步没讲粘贴`)
+    assert.ok(/下方|下方|below/i.test(block.sessionStep4), `${loc} 第 4 步没指向下方输入框`)
+    for (const combo of ['Ctrl+V', '⌘/Ctrl+V']) {
+      assert.ok(block.sessionStep4.includes(combo), `${loc} 第 4 步缺快捷键 ${combo}`)
+    }
+    // 占位文案讲清"整页、完整"
+    assert.ok(/JSON/i.test(block.sessionPlaceholder), `${loc} 的 sessionPlaceholder 没提 JSON`)
+    assert.ok(/全部|整页|entire|full/i.test(block.sessionPlaceholder), `${loc} 的 sessionPlaceholder 没强调全部内容`)
   }
 })
 

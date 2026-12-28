@@ -53,7 +53,18 @@
           />
 
           <label class="mb-2 mt-5 block text-sm font-semibold">{{ t('gptRecharge.sessionLabel') }}</label>
-          <p class="mb-2 text-xs text-muted-foreground">{{ t('gptRecharge.sessionHint') }}</p>
+          <!--
+            操作说明是四步有序流程，不是一个句子：`<ol>` 才有"先做 1 再做 2"的语义和语义化编号
+            （读屏会念"第 1 项，共 4 项"）。排版 token 与下方授权说明那两条同源 ——
+            space-y-1 / pl-5 / text-muted-foreground 一致，只有编号样式（list-decimal）与字号不同，
+            别给它单独加粗或加深色：两句都是同等重要的操作提示。
+          -->
+          <ol class="mb-3 list-decimal space-y-1 pl-5 text-[13px] text-muted-foreground">
+            <li>{{ t('gptRecharge.sessionStep1') }}</li>
+            <li>{{ t('gptRecharge.sessionStep2') }}</li>
+            <li>{{ t('gptRecharge.sessionStep3') }}</li>
+            <li>{{ t('gptRecharge.sessionStep4') }}</li>
+          </ol>
           <!-- 跨域读不到会话（无 CORS、Cookie 是 HttpOnly+SameSite=Lax），所以只提供
                「新标签打开会话页」一个入口，复制粘贴由买家在下方输入框里自己完成：
                不读剪贴板、不问权限，凭据也不落任何持久化存储。 -->

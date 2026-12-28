@@ -190,13 +190,61 @@ describe('充值页：档位预选与提示', () => {
 })
 
 describe('充值页：会话凭据区块', () => {
-  it('只有「打开 ChatGPT 会话页」一个辅助按钮：新标签外链、带 noopener noreferrer', async () => {
+  it('操作说明是四步有序列表：文案逐字、list-decimal、与授权说明共用同一套排版 token', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    const steps = wrapper.findAll('ol li')
+    expect(steps).toHaveLength(4)
+
+    // 逐字断言（zh-CN 原文，一个标点都不许改）
+    const expected = [
+      zhCN.gptRecharge.sessionStep1,
+      zhCN.gptRecharge.sessionStep2,
+      zhCN.gptRecharge.sessionStep3,
+      zhCN.gptRecharge.sessionStep4,
+    ]
+    expect(steps.map((s: any) => s.text())).toEqual(expected)
+    // 快捷键串必须真的出现在页面上（不是只躺在语言包里）
+    expect(steps[2].text()).toContain('⌘/Ctrl+A')
+    expect(steps[2].text()).toContain('Ctrl+A')
+    expect(steps[2].text()).toContain('⌘+C')
+    expect(steps[3].text()).toContain('⌘/Ctrl+V')
+    expect(steps[3].text()).toContain('Ctrl+V')
+
+    const list = wrapper.get('ol')
+    expect(list.classes()).toContain('list-decimal')
+    expect(list.classes()).toContain('space-y-1')
+    expect(list.classes()).toContain('pl-5')
+    expect(list.classes()).toContain('text-muted-foreground')
+    // 与授权说明那个 ul 同一套间距/缩进/颜色 token（只允许编号样式不同）
+    const consent = wrapper.get('ul')
+    for (const token of ['space-y-1', 'pl-5', 'text-muted-foreground']) {
+      expect(consent.classes()).toContain(token)
+    }
+    // 每一步都不自带颜色/字重（上次刚统一过：不许某一步单独加粗加深）
+    for (const [index, step] of steps.entries()) {
+      const own = step.classes().filter((c: string) => /^(text-|font-|leading-|tracking-)/.test(c))
+      expect(own, `第 ${index + 1} 步自己带了排版 class：${own.join(',')}`).toEqual([])
+    }
+    wrapper.unmount()
+  })
+
+  it('输入框 placeholder 是「粘贴会话页全部内容（JSON），务必完整」', async () => {
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+    expect(wrapper.get('textarea').attributes('placeholder')).toBe('粘贴会话页全部内容（JSON），务必完整')
+    expect(zhCN.gptRecharge.sessionPlaceholder).toBe('粘贴会话页全部内容（JSON），务必完整')
+    wrapper.unmount()
+  })
+
+  it('只有「进入 ChatGPT 会话页」一个辅助按钮：新标签外链、带 noopener noreferrer', async () => {
     const { wrapper } = await mountPage('/recharge?plan=plus')
     const link = wrapper.find('a[href="https://chatgpt.com/api/auth/session"]')
     expect(link.exists()).toBe(true)
     expect(link.attributes('target')).toBe('_blank')
     expect(link.attributes('rel')).toBe('noopener noreferrer')
+    // 按钮标题与第 2 步的指代必须是同一个名字（正文里保留无空格写法，按钮里有空格）
+    expect(link.text()).toBe('进入 ChatGPT 会话页')
     expect(link.text()).toContain(zhCN.gptRecharge.openSessionButton)
+    expect(zhCN.gptRecharge.sessionStep2).toContain('进入ChatGPT会话页')
 
     // 剪贴板按钮已下线：辅助入口只剩这一个，页面也不再出现任何「从剪贴板…」按钮
     const helperButtons = wrapper.findAll('button').filter((b: any) => b.text().includes('ChatGPT'))
