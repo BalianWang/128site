@@ -7,7 +7,7 @@ import (
 )
 
 // 公开配置里的 verify_code_ttl_minutes 必须与发信/落库同一个 resolver：
-// 与 userauthapp.ResolveVerifyCodeExpireMinutes 完全一致的兜底（≤0 → 10），不另存一份默认值。
+// 与 userauthapp.ResolveVerifyCodeExpireMinutes 完全一致的兜底（≤0 → config.DefaultVerifyCodeExpireMinutes），不另存一份默认值。
 func TestPublicConfigVerifyCodeTTLMinutes(t *testing.T) {
 	tests := []struct {
 		name string

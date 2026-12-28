@@ -32,7 +32,7 @@ type Settings interface {
 	GetWalletOnlyPayment() bool
 	GetAffiliateSettingMap() (map[string]interface{}, error)
 	GetSMTPEnabled() bool
-	// GetVerifyCodeTTLMinutes 验证码有效期（分钟），与发信/落库同一个 resolver（≤0 → 10）。
+	// GetVerifyCodeTTLMinutes 验证码有效期（分钟），与发信/落库同一个 resolver（≤0 → config.DefaultVerifyCodeExpireMinutes）。
 	GetVerifyCodeTTLMinutes() int
 	GetRegistrationEnabled(defaultValue bool) (bool, error)
 	GetEmailVerificationEnabled(defaultValue bool) (bool, error)
