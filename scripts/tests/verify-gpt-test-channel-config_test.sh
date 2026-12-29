@@ -155,6 +155,9 @@ elif case == "callback_loopback":
 elif case == "search_error":
     # 搜索接口对每个常见参数都返回 HTTP 400 业务错误；不能被当成“搜索无结果”。
     pass
+elif case == "search_business_leak":
+    # HTTP 200 但业务错误信封中仍可能携带泄露的测试 SKU；泄露扫描不能被业务成功判断跳过。
+    pass
 
 routes = [
     {"method": "GET", "path": "/__health", "status": 200,
@@ -172,19 +175,37 @@ routes = [
     {"method": "GET", "path": "/api/v1/admin/payment-channels",
      "status": 200, "body": channels_body},
 ]
-if case == "search_error":
-    for param in ("keyword", "q", "search"):
-        routes.append({
-            "method": "GET",
-            "path": "/api/v1/products",
-            "query": {param: ["MOCK001"]},
-            "status": 400,
-            "body": {"code": 40000, "message": "invalid search query"},
-        })
 with open(out_path, "w", encoding="utf-8") as handle:
     json.dump({"routes": routes, "default": {"status": 404, "body": {"code": 40404}}},
               handle, ensure_ascii=False)
 PY
+
+if [[ "$case" == "search_error" || "$case" == "search_business_leak" ]]; then
+  for param in keyword q search; do
+    if [[ "$case" == "search_business_leak" ]]; then
+      route_status=200
+      route_body='{"code":40000,"message":"MOCK001 search failure detail"}'
+    else
+      route_status=400
+      route_body='{"code":40000,"message":"invalid search query"}'
+    fi
+    python3 - "$dir/routes.json" "$param" "$route_status" "$route_body" <<'PY'
+import json, sys
+path, param, status, body = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+with open(path, encoding="utf-8") as handle:
+    config = json.load(handle)
+config["routes"].append({
+    "method": "GET",
+    "path": "/api/v1/products",
+    "query": {param: ["MOCK001"]},
+    "status": status,
+    "body": json.loads(body),
+})
+with open(path, "w", encoding="utf-8") as handle:
+    json.dump(config, handle, ensure_ascii=False)
+PY
+  done
+fi
 }
 
 # start_stub <case> <dir> 会设置 PORT/SERVER_PID/REQUEST_LOG。
@@ -557,6 +578,46 @@ if grep -q 'userinfo-secret-token' "$dir/out" "$dir/err" 2>/dev/null; then
   fail "脚本输出泄露 URL 密码"
 else
   pass "输出未包含 URL 密码"
+fi
+
+# 21. 显式期望生产环境但无法解析 Worker 地址时，按 runbook 返回退出码 3；
+#     非法 URL/userinfo 仍为参数错误 2（已由用例 20 覆盖）。
+dir="$TMP_ROOT/explicit-missing-worker"
+mkdir -p "$dir"
+write_config "$dir/config.yml" "secret-real-key-xyz" "secret-mock-key-abc" false
+sed -i.bak -E \
+  -e 's#^( *mock_merchant_base_url:).*#\1 ""#' \
+  "$dir/config.yml" && rm -f "$dir/config.yml.bak"
+rc_missing_worker=$(run_verify "$dir/config.yml" "$dir" --expected-worker-env production)
+if [[ $rc_missing_worker -eq 3 ]]; then
+  pass "显式生产 Worker 目标缺失时退出码为 3"
+else
+  fail "显式生产 Worker 目标缺失应退出 3，实际 ${rc_missing_worker}"
+fi
+if grep -q '无法确定 Worker 地址' "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
+  pass "输出 Worker 地址缺失原因"
+else
+  fail "缺少 Worker 地址缺失原因"
+fi
+
+# 22. HTTP 200 但业务错误信封中包含 MOCK001 时，泄露扫描仍必须失败。
+dir="$TMP_ROOT/search-business-leak"
+mkdir -p "$dir"
+write_config "$dir/config.yml" "secret-real-key-xyz" "secret-mock-key-abc"
+start_stub search_business_leak "$dir"
+common_args "$dir" >"$dir/args"
+rc_search_biz_leak=$(run_verify "$dir/config.yml" "$dir" $(cat "$dir/args"))
+stop_stub
+assert_fail "HTTP 200 业务错误体中的 MOCK001 仍被判定为搜索泄露" "$rc_search_biz_leak" "$dir/verify.err"
+if grep -q '公开搜索.*返回了测试 SKU' "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
+  pass "业务错误信封中的泄露命中搜索失败规则"
+else
+  fail "未命中业务错误信封内的 MOCK001 泄露"
+fi
+if grep -q 'PASS: 公开搜索未返回' "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
+  fail "业务错误响应不应输出搜索无泄露 PASS"
+else
+  pass "业务错误响应未被误报为搜索验证通过"
 fi
 
 echo

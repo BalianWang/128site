@@ -619,7 +619,7 @@ resolve_worker_target() {
       return 0
     fi
     fail "无法确定 Worker 地址：请用 --merchant-worker-url 或在配置中设置 mock_merchant_base_url"
-    return 1
+    return 3
   fi
 }
 
@@ -937,17 +937,20 @@ PY
   local search_succeeded=0
   for param in keyword q search; do
     local search_url="${products_url}?${param}=MOCK001"
-    if http_request GET "$search_url" && [[ "$HTTP_CODE" == "200" ]] \
-       && response_is_business_success "$HTTP_BODY"; then
-      search_succeeded=1
+    if http_request GET "$search_url" && [[ "$HTTP_CODE" == "200" ]]; then
+      # 泄露扫描优先于业务信封判定：即使 code!=0/error 非空，只要 HTTP 200
+      # 响应体携带测试 SKU，也必须判失败。
       if grep -qiE 'MOCK001|mock001' <<<"$HTTP_BODY"; then
         fail "公开搜索（${param}=MOCK001）返回了测试 SKU"
         search_hit=1
       fi
+      if response_is_business_success "$HTTP_BODY"; then
+        search_succeeded=1
+      else
+        warn "公开搜索参数 ${param} 返回 HTTP 200 但响应体是业务错误，未计入自动验证"
+      fi
     elif [[ "$HTTP_CODE" == "404" || "$HTTP_CODE" == "400" ]]; then
       : # 接口不支持该参数/路径，或返回业务错误信封；不能当作“无泄露”的成功证据。
-    elif [[ "$HTTP_CODE" == "200" ]]; then
-      warn "公开搜索参数 ${param} 返回 HTTP 200 但响应体是业务错误，未计入自动验证"
     else
       warn "公开搜索参数 ${param} 探测异常 HTTP ${HTTP_CODE}"
     fi
