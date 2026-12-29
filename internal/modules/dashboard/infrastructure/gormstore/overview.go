@@ -119,8 +119,13 @@ func (r *Store) GetOverview(startAt, endAt time.Time, includeTestOrders bool) (d
 }
 
 // GetPaymentOrderAlertCounts 获取支付订单告警计数。
-// 告警口径不提供 include_test_orders 开关：测试通道的失败/待支付订单不触发
-// 真实经营告警，默认始终按内部测试 SKU 排除。
+//
+// 设计例外（已由评审确认）：内部支付/待支付告警（经 notification 模块调用的
+// 告警计数路径）**刻意始终排除内部测试订单 MOCK001**，不提供
+// include_test_orders 开关，也不向 notification 透传该参数——测试通道的失败或
+// 待支付订单绝不能触发真实运营告警。include_test_orders 仅用于面向运营的
+// HTTP 报表查询（GetOverview/GetTrends/GetProfit*/排行榜等），由
+// reporting.Query 经 dashboard service 传入。
 func (r *Store) GetPaymentOrderAlertCounts(startAt, endAt time.Time) (dashboard.PaymentOrderAlertCountsRow, error) {
 	result := dashboard.PaymentOrderAlertCountsRow{}
 
