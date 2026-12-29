@@ -940,31 +940,14 @@ const handlePay = async () => {
   // 面板已经出现（本单已创建）：主按钮本该禁用，这里再兜一次，绝不第二次建单。
   if (createdCheckout.value) return
   payFlowLock.value = true
-  // 关键：新标签必须在 click 的**同步**阶段打开。浏览器只认「用户手势期间」的 window.open，
-  // 一旦先 await 过实时库存 / 建单 / 支付，再开窗就会被当成弹窗拦截。
-  // 先拿 about:blank 句柄，等 pay_url 到手后再 replace 过去。
-  // 移动端（粗指针或 < 768）不走这条路，维持当前标签页跳转。
-  const blankWindow = opensCheckoutInNewTab.value ? window.open('about:blank', '_blank') : null
   try {
-    await runPayFlow(blankWindow)
+    await runPayFlow()
   } finally {
     payFlowLock.value = false
   }
 }
 
-const runPayFlow = async (blankWindow: Window | null) => {
-  let win = blankWindow
-  // 预开的空白页在任一中止路径上都要关掉，别给买家留一个白板标签页；
-  // 已被 replace 成收银台（win 置空）或压根没开（null）时这里是空操作。
-  const dropWindow = () => {
-    if (!win) return
-    try {
-      win.close()
-    } catch {
-      /* 关不掉就算了：绝不能因为收尾失败把结果覆盖成报错 */
-    }
-    win = null
-  }
+const runPayFlow = async () => {
   let ref = sessionRef.value
   let orderBound = false
   let orderNo = ''
@@ -1051,18 +1034,15 @@ const runPayFlow = async (blankWindow: Window | null) => {
     requestKey.value = null
     orderBound = true
 
-    // 同一次点击内立即发起支付。拿到的收银台地址分三种落法：
-    // 1) 预开的空白页还在 → replace 过去（跨域只能这样，replace 是为了别让 about:blank 留在历史里）；
-    // 2) 桌面但新窗口被拦截 → 不顶掉当前页，交给面板上的「继续付款」，订单已落地不会重复建单；
-    // 3) 移动端 → 维持旧行为，当前标签页直跳收银台。
+    // 桌面端默认走本页扫码，不预开任何空白标签页（避免下单失败时"新标签闪一下又退回"）。
+    // 仅当服务端回退到 redirect 收银台时才尝试新开标签；若被浏览器拦截，订单已落地，
+    // 交给面板上的「继续付款」在当前标签页打开同一张单，绝不重复建单。移动端保持当前页跳转。
     const payOptions = paymentDeviceKind === 'desktop' ? { interaction_mode: 'qr' } : {}
     const payResponse = await gptRechargeAPI.pay(orderNo, payOptions)
     const payData = payResponse.data.data || {}
     const parsedPay = parsePayStart(payData)
     const payUrl = parsedPay.payUrl
     if (parsedPay.isQr) {
-      // 桌面扫码：关闭预开的空白页，留在本页展示自绘二维码、倒计时与刷新入口。
-      dropWindow()
       const qrCheckout: CreatedCheckout = {
         mode: 'qr',
         orderNo,
@@ -1083,32 +1063,28 @@ const runPayFlow = async (blankWindow: Window | null) => {
       return
     }
     if (payUrl) {
-      if (win) {
-        const opened = win
-        win = null
-        // 不给外部收银台保留反向控制原页面的能力（与 usePayment.ts 的同款流程一致）：
-        // 先断 opener 再把空白页换成收银台地址。
-        try {
-          opened.opener = null
-        } catch {
-          /* 个别浏览器只读，断不掉也不影响跳转 */
-        }
-        opened.location.replace(payUrl)
-        createdCheckout.value = { mode: 'redirect', orderNo, payUrl, opened: true }
-        return
-      }
       if (opensCheckoutInNewTab.value) {
+        // 不用第三参 'noopener'：需要拿到句柄判断是否被拦截；成功后手动断开 opener，
+        // 不给外部收银台反向控制原页面的能力。
+        const opened = window.open(payUrl, '_blank')
+        if (opened) {
+          try {
+            opened.opener = null
+          } catch {
+            /* 个别浏览器只读，断不掉也不影响跳转 */
+          }
+          createdCheckout.value = { mode: 'redirect', orderNo, payUrl, opened: true }
+          return
+        }
         createdCheckout.value = { mode: 'redirect', orderNo, payUrl, opened: false }
         return
       }
       window.location.assign(payUrl)
       return
     }
-    // 只有二维码 / 处理中：落订单页渲染，不在本页自造收银台（预开的空白页随之关掉）。
-    dropWindow()
+    // 只有二维码 / 处理中：落订单页渲染，不在本页自造收银台。
     await router.push(`/recharge/orders/${encodeURIComponent(orderNo)}`)
   } catch (err: any) {
-    dropWindow()
     if (orderBound) {
       // 支付发起失败：订单已生成，会话引用不得销毁（买家在订单页可直接重试支付），
       // 落到订单页带参提示，不在这里清会话与联系方式。
@@ -1129,7 +1105,6 @@ const runPayFlow = async (blankWindow: Window | null) => {
     error.value = resolveErrorMessage(err)
   } finally {
     submitting.value = false
-    dropWindow()
   }
 }
 

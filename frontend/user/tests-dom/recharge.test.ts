@@ -1831,12 +1831,11 @@ describe('充值页：付款闸与 session 状态', () => {
 /**
  * 收银台开在哪个标签页。
  *
- * 守三件事：
- * 1) 桌面点「付款」不能把充值页整个顶掉 —— 收银台进新标签页，原页留一张「本单已创建」的轻面板；
- * 2) window.open 必须在 click 的同步阶段发出（一旦先 await 建单 / 库存闸，就会被弹窗拦截），
- *    而且句柄要等 pay_url 到手后再 replace 过去；
- * 3) 新窗口被拦截时不静默失败：面板切「继续付款」形态，订单已落地、绝不重复建单；
- *    「重新打开收银台」只复用同一张单的 pay_url；
+ * 守几件事：
+ * 1) 桌面默认留在本页展示扫码，不在下单前预开 about:blank（避免失败时新标签闪一下又关闭）；
+ * 2) 仅 redirect 回退时开新标签；新窗口被拦截不静默失败：面板切「继续付款」形态，
+ *    订单已落地、绝不重复建单；
+ * 3) 「重新打开收银台」只复用同一张单的 pay_url；
  * 4) 手机（粗指针或 < 768）维持旧行为：当前标签页跳转，不开新标签、不出面板。
  */
 describe('充值页：收银台新标签页与原地面板', () => {
@@ -1853,15 +1852,12 @@ describe('充值页：收银台新标签页与原地面板', () => {
 
   const checkoutPanel = (wrapper: any) => wrapper.find('[aria-labelledby="recharge-checkout-title"]')
 
-  it('桌面：window.open 在任何 await 之前同步发出（拿 about:blank 句柄），再 replace 成收银台', async () => {
+  it('桌面：不预开空白页；redirect 回退在拿到 pay_url 后直接开新标签并断开 opener', async () => {
     vi.useFakeTimers()
     setPointerEnv(1440)
     const sequence: string[] = []
     const blank = fakeBlankWindow()
-    let createOrderCallsWhenOpened = -1
-    vi.spyOn(window, 'open').mockImplementation((url?: string, target?: string) => {
-      // 记录「开窗那一刻已经建了几张单」：必须是 0，说明开窗早于建单（在任何 await 之前）。
-      createOrderCallsWhenOpened = hoisted.createOrder.mock.calls.length
+    const open = vi.spyOn(window, 'open').mockImplementation((url?: string, target?: string) => {
       sequence.push(`open:${url}:${target}`)
       return blank.handle
     })
@@ -1880,16 +1876,11 @@ describe('充值页：收银台新标签页与原地面板', () => {
     await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
     await flushPromises()
 
-    expect(sequence[0]).toBe('open:about:blank:_blank')
-    expect(createOrderCallsWhenOpened).toBe(0)
-    expect(sequence.indexOf('open:about:blank:_blank')).toBeLessThan(sequence.indexOf('createOrder'))
-    // 句柄在手 → 跨域只能 replace（避免 about:blank 留在历史里），不走 assign。
-    expect(blank.replace).toHaveBeenCalledTimes(1)
-    expect(blank.replace).toHaveBeenCalledWith(PAY_URL)
+    // 不预开 about:blank：只有当服务端明确返回 redirect 收银台时才开窗。
+    expect(sequence).toEqual(['createOrder', 'pay', `open:${PAY_URL}:_blank`])
+    expect(open).toHaveBeenCalledWith(PAY_URL, '_blank')
     expect(assignSpy).not.toHaveBeenCalled()
-    // 成功换页后不再 close 这个窗口（里面已经是收银台）。
-    expect(blank.close).not.toHaveBeenCalled()
-    // 断掉 opener：不给外部收银台反向控制原页面的能力
+    // 不给外部收银台反向控制原页面的能力
     expect((blank.handle as any).opener).toBeNull()
     expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
     expect(hoisted.pay).toHaveBeenCalledTimes(1)
@@ -2098,11 +2089,9 @@ describe('充值页：收银台新标签页与原地面板', () => {
     vi.useRealTimers()
   })
 
-  it('开窗后中途被闸拦下（实时库存为 0）：预开的空白页关掉，不留白板标签页', async () => {
+  it('中途被闸拦下（实时库存为 0）：不开任何新窗口，不残留空白标签页', async () => {
     vi.useFakeTimers()
     setPointerEnv(1440)
-    const blank = fakeBlankWindow()
-    vi.spyOn(window, 'open').mockImplementation(() => blank.handle)
     const { wrapper } = await mountPage('/recharge?plan=plus')
     await fillReady(wrapper)
     plansResponse = SOLD_OUT
@@ -2111,18 +2100,16 @@ describe('充值页：收银台新标签页与原地面板', () => {
     await flushPromises()
 
     expect(hoisted.createOrder).not.toHaveBeenCalled()
-    expect(blank.close).toHaveBeenCalledTimes(1)
+    expect(openSpy).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain(zhCN.gptRecharge.stockUnavailable)
     expect(checkoutPanel(wrapper).exists()).toBe(false)
     wrapper.unmount()
     vi.useRealTimers()
   })
 
-  it('建单抛错：预开空白页被关掉，落框下/顶部错误，不残留白板标签页', async () => {
+  it('建单抛错：不开任何新窗口，落框下/顶部错误', async () => {
     vi.useFakeTimers()
     setPointerEnv(1440)
-    const blank = fakeBlankWindow()
-    vi.spyOn(window, 'open').mockImplementation(() => blank.handle)
     hoisted.createOrder.mockRejectedValue(Object.assign(new Error('upstream down'), { status: 502, statusCode: 502 }))
     const { wrapper } = await mountPage('/recharge?plan=plus')
     await fillReady(wrapper)
@@ -2132,17 +2119,15 @@ describe('充值页：收银台新标签页与原地面板', () => {
 
     expect(hoisted.createOrder).toHaveBeenCalledTimes(1)
     expect(hoisted.pay).not.toHaveBeenCalled()
-    expect(blank.close).toHaveBeenCalledTimes(1)
+    expect(openSpy).not.toHaveBeenCalled()
     expect(checkoutPanel(wrapper).exists()).toBe(false)
     wrapper.unmount()
     vi.useRealTimers()
   })
 
-  it('pay 抛错：预开空白页被关掉，落订单页 pay_failed', async () => {
+  it('pay 抛错：不开任何新窗口，落订单页 pay_failed', async () => {
     vi.useFakeTimers()
     setPointerEnv(1440)
-    const blank = fakeBlankWindow()
-    vi.spyOn(window, 'open').mockImplementation(() => blank.handle)
     hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026001' } } })
     hoisted.pay.mockRejectedValue(Object.assign(new Error('upstream down'), { status: 502, statusCode: 502 }))
     const { wrapper, router } = await mountPage('/recharge?plan=plus')
@@ -2151,19 +2136,16 @@ describe('充值页：收银台新标签页与原地面板', () => {
     await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
     await flushPromises()
 
-    expect(blank.close).toHaveBeenCalledTimes(1)
-    expect(blank.replace).not.toHaveBeenCalled()
+    expect(openSpy).not.toHaveBeenCalled()
     expect(router.currentRoute.value.path).toBe('/recharge/orders/R2026001')
     expect(router.currentRoute.value.query.pay_failed).toBe('1')
     wrapper.unmount()
     vi.useRealTimers()
   })
 
-  it('桌面扫码模式：留在本页展示二维码、3 分钟窗口与订单倒计时，不跳转易支付收银台', async () => {
+  it('桌面扫码模式：留在本页展示二维码、3 分钟窗口与订单倒计时，不跳转易支付收银台也不开新标签', async () => {
     vi.useFakeTimers()
     setPointerEnv(1440)
-    const blank = fakeBlankWindow()
-    vi.spyOn(window, 'open').mockImplementation(() => blank.handle)
     hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026001' } } })
     hoisted.pay.mockResolvedValue({
       data: {
@@ -2183,9 +2165,9 @@ describe('充值页：收银台新标签页与原地面板', () => {
     await fillReady(wrapper)
     await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
     await flushPromises()
+    await vi.advanceTimersByTimeAsync(1)
 
-    expect(blank.close).toHaveBeenCalledTimes(1)
-    expect(blank.replace).not.toHaveBeenCalled()
+    expect(openSpy).not.toHaveBeenCalled()
     expect(assignSpy).not.toHaveBeenCalled()
     expect(router.currentRoute.value.path).toBe('/recharge')
     expect(hoisted.pay).toHaveBeenCalledWith('R2026001', { interaction_mode: 'qr' })
@@ -2220,11 +2202,9 @@ describe('充值页：收银台新标签页与原地面板', () => {
     vi.useRealTimers()
   })
 
-  it('只回二维码 / 处理中：关掉预开空白页，仍落订单页渲染', async () => {
+  it('只回二维码 / 处理中：不打开任何新窗口，仍落订单页渲染', async () => {
     vi.useFakeTimers()
     setPointerEnv(1440)
-    const blank = fakeBlankWindow()
-    vi.spyOn(window, 'open').mockImplementation(() => blank.handle)
     hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026001' } } })
     hoisted.pay.mockResolvedValue({ data: { data: { qr_code: 'https://qr.example/abc', status: 'processing' } } })
     const { wrapper, router } = await mountPage('/recharge?plan=plus')
@@ -2233,7 +2213,7 @@ describe('充值页：收银台新标签页与原地面板', () => {
     await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
     await flushPromises()
 
-    expect(blank.close).toHaveBeenCalledTimes(1)
+    expect(openSpy).not.toHaveBeenCalled()
     expect(router.currentRoute.value.path).toBe('/recharge/orders/R2026001')
     wrapper.unmount()
     vi.useRealTimers()
