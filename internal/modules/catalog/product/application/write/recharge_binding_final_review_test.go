@@ -102,15 +102,6 @@ func TestEnsureRechargeBindingSafeKeepsBindingChangesBlockedUnderInventoryOrOrde
 			},
 		},
 		{
-			name:         "reorder existing real SKUs",
-			existing:     realRows,
-			activeOrders: 1,
-			rows: []normalizedProductSKU{
-				normalizedRechargeBindingRow(2, "PRO5", "499.00"),
-				normalizedRechargeBindingRow(1, "PLUS", "199.00"),
-			},
-		},
-		{
 			name:         "delete existing mock SKU",
 			existing:     withMock,
 			activeOrders: 1,
@@ -167,6 +158,55 @@ func TestEnsureRechargeBindingSafeKeepsBindingChangesBlockedUnderInventoryOrOrde
 				t.Fatalf("expected ErrProductRechargeBindingLocked, got %v", err)
 			}
 		})
+	}
+}
+
+func TestApplyRechargeSKUsAllowsReorderingExistingRowsUnderLock(t *testing.T) {
+	first := rechargeBindingSKU(1, "PLUS", "199.00")
+	second := rechargeBindingSKU(2, "PRO5", "499.00")
+	first.SortOrder = 10
+	second.SortOrder = 20
+	first.ProductID = 1001
+	second.ProductID = 1001
+
+	repo := &lockingSKURepository{
+		memorySKURepository: &memorySKURepository{
+			rows:   []productdomain.ProductSKU{first, second},
+			nextID: 2,
+		},
+		lockRows: []productdomain.ProductSKU{first, second},
+	}
+	orders := &rechargeOrderRepoStub{activeItems: 1}
+	cards := &memoryCardSecretRepo{recharge: 1}
+
+	reorderedFirst := normalizedRechargeBindingRow(2, "PRO5", "499.00")
+	reorderedFirst.SortOrder = 10
+	reorderedSecond := normalizedRechargeBindingRow(1, "PLUS", "199.00")
+	reorderedSecond.SortOrder = 20
+
+	service := NewWriteService(Options{})
+	if err := service.applyProductSKUsWithStockGuard(
+		repo,
+		cards,
+		orders,
+		1001,
+		constants.FulfillmentTypeGPTRecharge,
+		[]normalizedProductSKU{reorderedFirst, reorderedSecond},
+	); err != nil {
+		t.Fatalf("reordering existing bound SKUs must remain allowed, got %v", err)
+	}
+
+	updated, err := repo.ListByProduct(1001, false)
+	if err != nil {
+		t.Fatalf("list reordered SKUs failed: %v", err)
+	}
+	byID := map[uint]productdomain.ProductSKU{}
+	for _, sku := range updated {
+		byID[sku.ID] = sku
+	}
+	if byID[2].SortOrder != 10 || byID[1].SortOrder != 20 {
+		t.Fatalf("expected submitted sort orders to persist (id1=20 id2=10), got id1=%d id2=%d",
+			byID[1].SortOrder, byID[2].SortOrder)
 	}
 }
 
