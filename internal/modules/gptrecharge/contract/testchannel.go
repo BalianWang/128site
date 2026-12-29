@@ -38,7 +38,8 @@ var (
 	ErrTestChannelUnavailable = errors.New("gpt test channel unavailable")
 	// ErrTestAccountNotAllowed 账号不在测试白名单（含空账号 ID）。
 	ErrTestAccountNotAllowed = errors.New("gpt test account not allowed")
-	// ErrTestDailyLimitExceeded 命中 UTC+8 自然日配额（含限额为 0 的 fail-closed 情形）。
+	// ErrTestDailyLimitExceeded 命中 MOCK001 的 UTC+8 自然日全局新建单量上限
+	// （含限额为 0 的 fail-closed 情形；上限按 SKU 全局计数，不按账号拆分）。
 	ErrTestDailyLimitExceeded = errors.New("gpt test sku daily order limit exceeded")
 	// ErrTestOrderCountUnavailable 配额计数失败或计数端口未装配；无法确认未超限即拒绝。
 	ErrTestOrderCountUnavailable = errors.New("gpt test order count unavailable")
@@ -61,8 +62,9 @@ type AccountVerifier interface {
 	VerifySessionRechargeable(ctx context.Context, tenantID, browserDigest, sessionRef string) (AccountIdentity, error)
 }
 
-// DailyOrderCounter 统计某 SKU 自 since（UTC 日界）以来的有效订单数；
-// 计数端口由订单存储实现，调用方在事务外做配额预检。
+// DailyOrderCounter 统计 MOCK001 自 since（UTC 日界）以来的新建订单数。
+// 计数为 SKU 级全局口径：不按账号、租户或订单归属过滤（因此方法签名没有
+// accountID/tenantID）；计数端口由订单存储实现，调用方在事务外做配额预检。
 type DailyOrderCounter interface {
 	CountOrdersBySKUSince(skuCode string, since time.Time) (int64, error)
 }
@@ -92,7 +94,8 @@ type RechargeTestChannel interface {
 	// VerifyAccount 仅在 Ready 时委托 AccountVerifier；未就绪或核验失败返回错误。
 	VerifyAccount(ctx context.Context, tenantID, browserDigest, sessionRef string) (AccountIdentity, error)
 
-	// AllowCreate 事务外的完整创建预检：Ready + 账号白名单 + UTC+8 自然日配额。
+	// AllowCreate 事务外的完整创建预检：Ready + 账号白名单 + MOCK001 的
+	// UTC+8 自然日全局单量配额（白名单只控制账号能否发起，不参与配额拆分）。
 	// 配额计数失败、限额为 0 或已达上限均拒绝。
 	AllowCreate(identity AccountIdentity) error
 
@@ -105,6 +108,6 @@ type RechargeTestChannel interface {
 	RouteForPlan(planCode string) Channel
 
 	// AuthorizeMockCreate 模拟商户 Router 每次创建前的账号授权：
-	// 仅 Ready + 白名单，不做日配额检查（配额在事务外 AllowCreate 已完成）。
+	// 仅 Ready + 白名单，不做全局日配额检查（配额在事务外 AllowCreate 已完成）。
 	AuthorizeMockCreate(accountID string) error
 }

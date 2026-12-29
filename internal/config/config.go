@@ -81,8 +81,9 @@ type GptRechargeConfig struct {
 	// TestSKUAllowedAccountIDs 允许使用内部测试 SKU 的账号 ID 白名单；
 	// 为空（或仅含空白项）时测试通道不得就绪，且下单一律拒绝。
 	TestSKUAllowedAccountIDs []string `mapstructure:"test_sku_allowed_account_ids"`
-	// TestSKUDailyOrderLimit 每个白名单账号在 UTC+8 自然日内的测试单上限；
-	// 0 或负数按 0 处理（fail-closed：计数为 0 也拒绝）。
+	// TestSKUDailyOrderLimit 是 MOCK001 在 UTC+8 自然日内的新建订单总量上限
+	// （全局口径，不按账号或租户拆分；账号白名单只决定谁能发起，不改变总量计数）。
+	// 0 或负数按 0 处理（fail-closed：即使当日计数为 0，count>=0 仍拒绝）。
 	TestSKUDailyOrderLimit int `mapstructure:"test_sku_daily_order_limit"`
 	// MockMerchantEnabled 模拟商户通道总开关；默认 false，关闭时不发起任何 Mock 外呼。
 	MockMerchantEnabled bool `mapstructure:"mock_merchant_enabled"`
@@ -121,7 +122,8 @@ func (c GptRechargeConfig) AccountProbeEnabled() bool {
 
 // TestChannelConfigReady 判断内部测试通道（MOCK001 + 模拟商户）是否具备装配与下单条件。
 // 除显式开关与模拟客户端就绪外，还要求：SKU 编码为固定值、模拟商户三件套非空、
-// 账号白名单至少有一个有效 ID。日限额不在此校验——0 限额是合法的 fail-closed 拒绝配置。
+// 账号白名单至少有一个有效 ID。全局日限额不在此校验——0 限额是合法的
+// fail-closed 拒绝配置（配额计数在下单事务外执行）。
 // 任何一项不满足都返回 false，调用方据此禁用测试通道且不影响真实四档。
 func (c GptRechargeConfig) TestChannelConfigReady(mockClientReady bool) bool {
 	if !c.MockMerchantEnabled || !mockClientReady {
@@ -690,7 +692,7 @@ func Load(path string) (*Config, error) {
 	viper.SetDefault("gpt_recharge.account_probe_base_url", "https://chatgpt.com")
 	viper.SetDefault("gpt_recharge.account_probe_timeout", "2s")
 	viper.SetDefault("gpt_recharge.account_probe_enabled", "true")
-	// 内部测试通道：默认关闭、白名单为空、日限额 0（fail-closed）；
+	// 内部测试通道：默认关闭、白名单为空、全局日限额 0（fail-closed）；
 	// SKU 编码为固定 MOCK001，模拟商户凭据缺省为空。
 	viper.SetDefault("gpt_recharge.test_sku_code", testChannelSKUCode)
 	viper.SetDefault("gpt_recharge.test_sku_allowed_account_ids", []string{})

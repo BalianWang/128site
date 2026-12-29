@@ -1,12 +1,12 @@
 // Package testchannel 实现内部测试 SKU（MOCK001）的下单门禁策略：
-// 就绪判定、账号白名单、UTC+8 自然日配额、目录/路由真值表与事务内外分级授权。
-// 本服务不发起任何网络调用，也不直接访问数据库：账号核验、订单计数与告警都通过
-// 构造期注入的窄接口完成；任何依赖缺失或计数不确定都按 fail-closed 拒绝。
+// 就绪判定、账号白名单、UTC+8 自然日 MOCK001 全局单量配额、目录/路由真值表与
+// 事务内外分级授权。本服务不发起任何网络调用，也不直接访问数据库：账号核验、
+// 订单计数与告警都通过构造期注入的窄接口完成；任何依赖缺失或计数不确定都按
+// fail-closed 拒绝。对外错误只携带固定哨兵文案与受控 reason，绝不拼接上游原文。
 package testchannel
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
@@ -112,20 +112,23 @@ func (s *Service) VerifyAccount(ctx context.Context, tenantID, browserDigest, se
 	}
 	if s.verifier == nil {
 		return gptcontract.AccountIdentity{}, s.failDependency(
-			gptcontract.ReasonVerifierUnavailable, AlertKindVerifyUnavailable, nil,
+			gptcontract.ReasonVerifierUnavailable, AlertKindVerifyUnavailable,
 			gptcontract.ErrTestChannelUnavailable)
 	}
 
 	identity, err := s.verifier.VerifySessionRechargeable(ctx, tenantID, browserDigest, sessionRef)
 	if err != nil {
+		// 有意不保留 err：上游错误文本可能含会话/账号派生自由文本，
+		// 错误链只暴露固定哨兵与 reason（见 testChannelError）。
 		return gptcontract.AccountIdentity{}, s.failDependency(
-			gptcontract.ReasonVerifyFailed, AlertKindVerifyFailed, err,
+			gptcontract.ReasonVerifyFailed, AlertKindVerifyFailed,
 			gptcontract.ErrTestAccountVerifyFailed)
 	}
 	return identity, nil
 }
 
-// AllowCreate 是事务外的完整预检：就绪 → 白名单 → UTC+8 当日计数。
+// AllowCreate 是事务外的完整预检：就绪 → 白名单 → UTC+8 当日 MOCK001 全局单量计数。
+// 日限额是该 SKU 当日全部新单的全局上限（不按账号拆分；白名单只决定账号能否发起）。
 // 配额计数错误、计数器缺失或限额 <=0 均按 fail-closed 拒绝。
 func (s *Service) AllowCreate(identity gptcontract.AccountIdentity) error {
 	if !s.Ready() {
@@ -136,15 +139,16 @@ func (s *Service) AllowCreate(identity gptcontract.AccountIdentity) error {
 	}
 	if s.counter == nil {
 		return s.failDependency(
-			gptcontract.ReasonCountUnavailable, AlertKindCountUnavailable, nil,
+			gptcontract.ReasonCountUnavailable, AlertKindCountUnavailable,
 			gptcontract.ErrTestOrderCountUnavailable)
 	}
 
 	since := s.dayStart()
 	count, err := s.counter.CountOrdersBySKUSince(gptcontract.TestSKUCode, since)
 	if err != nil {
+		// 不把计数存储的原始错误文本放进对外 error（可能含 SQL/参数等敏感信息）。
 		return s.failDependency(
-			gptcontract.ReasonCountUnavailable, AlertKindCountUnavailable, err,
+			gptcontract.ReasonCountUnavailable, AlertKindCountUnavailable,
 			gptcontract.ErrTestOrderCountUnavailable)
 	}
 
@@ -165,7 +169,8 @@ func (s *Service) AuthorizeCreate(identity gptcontract.AccountIdentity) error {
 }
 
 // AuthorizeMockCreate 供模拟商户 Router 在每次 Mock Create 前调用；
-// 与 AuthorizeCreate 相同，只做 Ready+白名单，不做配额检查。
+// 与 AuthorizeCreate 相同，只做 Ready+白名单，不做全局日配额检查
+// （配额在事务外 AllowCreate 已按 SKU 全局计数完成）。
 func (s *Service) AuthorizeMockCreate(accountID string) error {
 	return s.authorizeAccount(accountID)
 }
@@ -202,22 +207,37 @@ func (s *Service) dayStart() time.Time {
 	return time.Date(year, month, day, 0, 0, 0, 0, cstZone).UTC()
 }
 
-// deny 记录受控拒绝事件并返回带 reason 的哨兵错误。
+// deny 记录受控拒绝事件并返回固定形态的错误（哨兵文案 + reason）。
 // 日志只允许出现 reason 字段；不记录账号、邮箱、会话引用或卡密。
 func (s *Service) deny(reason string, sentinel error) error {
 	logger.Warnw("gpt_recharge_test_channel_denied", "reason", reason)
-	return fmt.Errorf("%w: %s", sentinel, reason)
+	return &testChannelError{sentinel: sentinel, reason: reason}
 }
 
-// failDependency 处理无法确认放行的依赖错误：错误原文可能含上游自由文本，
-// 因此不写入日志与告警 detail，只记录固定 reason；错误链仍向调用方保留原始 cause。
-func (s *Service) failDependency(reason, alertKind string, cause error, sentinel error) error {
+// failDependency 处理无法确认放行的依赖错误（核验/计数）。原始错误可能含上游
+// 自由文本或会话派生信息，因此既不写入日志/告警 detail，也不进入 Error() 与
+// errors.Unwrap 链；只保留固定 reason 与哨兵，调用方按 errors.Is 分类。
+func (s *Service) failDependency(reason, alertKind string, sentinel error) error {
 	logger.Errorw("gpt_recharge_test_channel_denied", "reason", reason)
 	s.alert(alertKind, reason)
-	if cause != nil {
-		return fmt.Errorf("%w: %w", sentinel, cause)
-	}
-	return fmt.Errorf("%w: %s", sentinel, reason)
+	return &testChannelError{sentinel: sentinel, reason: reason}
+}
+
+// testChannelError 是测试通道对外错误的唯一具体类型。Error() 只包含哨兵的固定
+// 文案与受控 reason 令牌；Unwrap 仅暴露哨兵，因此 errors.Is 仍可命中，
+// 但不会经错误链泄露被有意丢弃的上游 cause 文本。
+type testChannelError struct {
+	sentinel error
+	reason   string
+}
+
+func (e *testChannelError) Error() string {
+	return e.sentinel.Error() + ": " + e.reason
+}
+
+// Unwrap 返回哨兵错误，支撑 errors.Is/errors.As；不返回任何上游原始错误。
+func (e *testChannelError) Unwrap() error {
+	return e.sentinel
 }
 
 func (s *Service) alert(kind, detail string) {

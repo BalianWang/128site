@@ -223,14 +223,21 @@ func TestVerifyAccount(t *testing.T) {
 		require.Equal(t, contract.ReasonVerifierUnavailable, alerts.events[0].detail)
 	})
 
-	t.Run("verifier_error_is_wrapped_and_alerted_without_upstream_text", func(t *testing.T) {
-		upstream := errors.New("upstream free text must not be logged")
+	t.Run("verifier_error_is_redacted_but_classifiable", func(t *testing.T) {
+		upstream := errors.New("upstream free text token=secret email=user@example.test")
 		s, _, _, alerts := newReadyService(t, func(o *Options) {
 			o.Verifier = &fakeVerifier{err: upstream}
 		})
 		id, err := s.VerifyAccount(context.Background(), "t", "d", "r")
 		require.ErrorIs(t, err, contract.ErrTestAccountVerifyFailed)
-		require.ErrorIs(t, err, upstream)
+		// 原始上游错误不得进入 Error() 或错误链（cause 有意不保留），
+		// 防止 Task 7/9 的通用 err 日志带出会话/账号派生文本。
+		require.NotErrorIs(t, err, upstream)
+		require.NotContains(t, err.Error(), "upstream free text")
+		require.NotContains(t, err.Error(), "token=")
+		require.NotContains(t, err.Error(), "user@example.test")
+		require.Contains(t, err.Error(), contract.ErrTestAccountVerifyFailed.Error())
+		require.Contains(t, err.Error(), contract.ReasonVerifyFailed)
 		require.Equal(t, contract.AccountIdentity{}, id)
 		require.Len(t, alerts.events, 1)
 		require.Equal(t, AlertKindVerifyFailed, alerts.events[0].kind)
@@ -286,13 +293,17 @@ func TestAllowCreateWhitelistAndQuota(t *testing.T) {
 	})
 
 	t.Run("counter_error_fails_closed_and_alerts", func(t *testing.T) {
-		countErr := errors.New("count query failed")
+		countErr := errors.New("count query failed: table orders token=secret")
 		s, _, _, alerts := newReadyService(t, func(o *Options) {
 			o.Counter = &fakeCounter{err: countErr}
 		})
 		err := s.AllowCreate(contract.AccountIdentity{AccountID: "1001"})
 		require.ErrorIs(t, err, contract.ErrTestOrderCountUnavailable)
-		require.ErrorIs(t, err, countErr)
+		// 计数存储原始错误同样不得经 Error()/错误链外溢。
+		require.NotErrorIs(t, err, countErr)
+		require.NotContains(t, err.Error(), "count query failed")
+		require.NotContains(t, err.Error(), "token=")
+		require.Contains(t, err.Error(), contract.ReasonCountUnavailable)
 		require.Len(t, alerts.events, 1)
 		require.Equal(t, AlertKindCountUnavailable, alerts.events[0].kind)
 	})
