@@ -29,6 +29,7 @@ import (
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
 	gptmerchant "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/merchant"
 	gptqueue "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/queueadapter"
+	gptrouting "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/routingmerchant"
 	gptversion "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/version"
 	gpthttp "github.com/dujiao-next/internal/modules/gptrecharge/transport/http"
 	orderapp "github.com/dujiao-next/internal/modules/order/application"
@@ -156,15 +157,22 @@ func Assemble(c *container.Container) error {
 		return fmt.Errorf("%w: order service required by account gate", errWiringConfigMissing)
 	}
 	c.OrderService.SetRechargeAccountChecker(accountGate)
-	testChannel := buildRechargeTestChannel(c, cfg, accountGate, alerts)
+	// Mock 商户只在测试开关与网关配置齐备时构造；缺配置或非法 HTTPS 等构造失败
+	// 一律降级为 nil（由测试通道统一记录固定 reason），绝不阻断真实四档装配。
+	mockMerchant := buildMockMerchant(cfg)
+	testChannel := buildRechargeTestChannel(c, cfg, accountGate, alerts, mockMerchant)
 	c.OrderService.SetRechargeTestChannel(testChannel)
 	c.GptRechargeTestChannel = testChannel
+
+	// 真实/Mock 分流 Router 同时注入提交、轮询与补偿扫描；授权能力只委托真实客户端，
+	// Mock 就绪与否都不能放行真实销售闸门（设计 §4.4）。
+	router := gptrouting.New(merchantClient, mockMerchant, testChannel)
 
 	// 确认即投建单、受理即投查询：两条即时通道复用同一个协调器，省掉一次分钟级空档，
 	// 短授权窗口才赶得上（缺陷 38）。
 	submit := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
 		Store:       store,
-		Merchant:    merchantClient,
+		Merchant:    router,
 		Gate:        coordinator,
 		Queue:       coordinator,
 		Cards:       cards,
@@ -178,7 +186,7 @@ func Assemble(c *container.Container) error {
 
 	poll := gptapplication.NewPollService(gptapplication.PollOptions{
 		Store:    store,
-		Merchant: merchantClient,
+		Merchant: router,
 		Cards:    cards,
 		Gate:     coordinator,
 		Alerts:   alerts,
@@ -196,7 +204,7 @@ func Assemble(c *container.Container) error {
 		Store:          store,
 		Submitter:      submit,
 		Poller:         poll,
-		Merchant:       merchantClient,
+		Merchant:       router,
 		Coordinator:    coordinator,
 		Versions:       resolver,
 		Alerts:         alerts,
@@ -206,7 +214,8 @@ func Assemble(c *container.Container) error {
 		SaleDisabled:  !cfg.Enabled,
 		// 上游受托授权契约未提供时 AuthorizationContractReady() 恒 false，销售闸门据此停售；
 		// 与提交开关（coordinator.SubmissionAllowed）独立，任一不满足都停新售（缺陷 02）。
-		AuthCapability: merchantClient,
+		// Router 只把该判断委托给真实商户；Mock 客户端的契约状态不参与放行。
+		AuthCapability: router,
 		Breaker:        breaker,
 		SaleSwitch:     saleSwitch,
 	})
@@ -255,12 +264,14 @@ func Assemble(c *container.Container) error {
 
 // buildRechargeTestChannel 装配 MOCK001 测试通道。每日计数依赖订单 GORM 仓储的
 // 专属 SQL 实现；若当前订单仓储不满足计数端口，只把测试通道降级为关闭，不影响真实四档。
-// Mock 商户客户端在后续任务接入前明确视为未就绪，避免把未验证的外部调用当成可下单。
+// mockMerchant 为模拟商户客户端：缺失或构造失败时 MockClientReady=false，通道
+// Ready() 随之关闭；Router 仍可被构造，但 Mock 创建/查询会 fail-closed。
 func buildRechargeTestChannel(
 	c *container.Container,
 	cfg config.GptRechargeConfig,
 	verifier gptcontract.AccountVerifier,
 	alerts gptcontract.AlertSink,
+	mockMerchant gptcontract.Merchant,
 ) gptcontract.RechargeTestChannel {
 	counter, ok := c.OrderStore.(gptcontract.DailyOrderCounter)
 	if !ok {
@@ -271,16 +282,41 @@ func buildRechargeTestChannel(
 
 	channel := gpttestchannel.New(gpttestchannel.Options{
 		Config:          cfg,
-		MockClientReady: false,
+		MockClientReady: mockMerchant != nil,
 		Verifier:        verifier,
 		Counter:         counter,
 		Alerts:          alerts,
 	})
 	if !channel.Ready() {
+		// 只允许固定 reason 令牌；配置值、URL、密钥与上游自由文本一律不进日志。
 		logger.Warnw("gpt_recharge_test_channel_disabled",
 			"reason", "test_channel_not_ready")
 	}
 	return channel
+}
+
+// buildMockMerchant 按生产配置构造 MOCK001 模拟商户 HTTP 客户端。总开关关闭、
+// 网关/密钥/契约版本任一缺失，或 NewClient 校验失败（如非 HTTPS）时返回 nil。
+// 构造错误可能携带 URL 等配置细节，这里不记录原始 err；降级事实由测试通道统一以
+// 固定事件 gpt_recharge_test_channel_disabled 输出。本函数不发起网络调用。
+func buildMockMerchant(cfg config.GptRechargeConfig) gptcontract.Merchant {
+	if !cfg.MockMerchantEnabled {
+		return nil
+	}
+	if strings.TrimSpace(cfg.MockMerchantBaseURL) == "" ||
+		strings.TrimSpace(cfg.MockMerchantAPIKey) == "" ||
+		strings.TrimSpace(cfg.MockMerchantContractVersion) == "" {
+		return nil
+	}
+	client, err := gptmerchant.NewClient(gptmerchant.Config{
+		BaseURL:         cfg.MockMerchantBaseURL,
+		APIKey:          cfg.MockMerchantAPIKey,
+		ContractVersion: cfg.MockMerchantContractVersion,
+	})
+	if err != nil {
+		return nil
+	}
+	return client
 }
 
 // assemblyBlocker 汇总装配期必需的配置与能力；返回 nil 表示可以装配。
