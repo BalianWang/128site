@@ -46,3 +46,16 @@ func TestJSONNilDatabaseValueStaysNull(t *testing.T) {
 		t.Fatalf("nil JSON should produce a NULL driver value, got %#v", encoded)
 	}
 }
+
+func TestJSONScanAcceptsTextColumn(t *testing.T) {
+	var decoded JSON
+	if err := decoded.Scan(`{"api_path":"/mapi.php","epay_version":"v1"}`); err != nil {
+		t.Fatalf("scan text JSON: %v", err)
+	}
+	if decoded["api_path"] != "/mapi.php" || decoded["epay_version"] != "v1" {
+		t.Fatalf("unexpected decoded text JSON: %#v", decoded)
+	}
+	if err := decoded.Scan(struct{}{}); err == nil {
+		t.Fatal("unsupported source type must surface an error")
+	}
+}

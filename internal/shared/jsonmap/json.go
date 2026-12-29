@@ -7,6 +7,7 @@ package jsonmap
 import (
 	"database/sql/driver"
 	"encoding/json"
+	"fmt"
 )
 
 // JSON is a JSON object with database/sql serialization support.
@@ -26,9 +27,16 @@ func (value *JSON) Scan(source interface{}) error {
 		*value = make(JSON)
 		return nil
 	}
-	bytes, ok := source.([]byte)
-	if !ok {
-		return nil
+	var data []byte
+	switch typed := source.(type) {
+	case []byte:
+		data = typed
+	case string:
+		// SQLite 的 TEXT 列（例如人工 SQL 修正过的 JSON 列）会以 string 返回；
+		// 与 blob 同样按 JSON 解码，不能静默留下空 map。
+		data = []byte(typed)
+	default:
+		return fmt.Errorf("jsonmap: unsupported JSON source type %T", source)
 	}
-	return json.Unmarshal(bytes, value)
+	return json.Unmarshal(data, value)
 }

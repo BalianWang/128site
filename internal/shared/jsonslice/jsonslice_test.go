@@ -35,3 +35,16 @@ func TestUintsValueAndScan(t *testing.T) {
 		t.Fatalf("unexpected uints: %#v", decoded)
 	}
 }
+
+func TestStringsScanAcceptsTextColumn(t *testing.T) {
+	var items Strings
+	if err := items.Scan(`["order","wallet"]`); err != nil {
+		t.Fatalf("scan text strings: %v", err)
+	}
+	if !reflect.DeepEqual(items, Strings{"order", "wallet"}) {
+		t.Fatalf("unexpected decoded strings: %#v", items)
+	}
+	if err := items.Scan(123); err == nil {
+		t.Fatal("unsupported source type must surface an error")
+	}
+}
