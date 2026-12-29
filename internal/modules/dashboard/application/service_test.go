@@ -11,53 +11,61 @@ import (
 )
 
 type dashboardServiceRepoStub struct {
-	overview       dashboardcontract.OverviewRow
-	profitOverview dashboardcontract.ProfitOverviewRow
-	profitTrends   []dashboardcontract.ProfitTrendRow
-	stock          dashboardcontract.StockStatsRow
+	overview              dashboardcontract.OverviewRow
+	profitOverview        dashboardcontract.ProfitOverviewRow
+	profitTrends          []dashboardcontract.ProfitTrendRow
+	stock                 dashboardcontract.StockStatsRow
+	lastIncludeTestOrders bool
 }
 
-func (s dashboardServiceRepoStub) GetOverview(startAt, endAt time.Time) (dashboardcontract.OverviewRow, error) {
+func (s *dashboardServiceRepoStub) GetOverview(startAt, endAt time.Time, includeTestOrders bool) (dashboardcontract.OverviewRow, error) {
+	s.lastIncludeTestOrders = includeTestOrders
 	return s.overview, nil
 }
 
-func (s dashboardServiceRepoStub) GetPaymentOrderAlertCounts(startAt, endAt time.Time) (dashboardcontract.PaymentOrderAlertCountsRow, error) {
+func (s *dashboardServiceRepoStub) GetPaymentOrderAlertCounts(startAt, endAt time.Time) (dashboardcontract.PaymentOrderAlertCountsRow, error) {
 	return dashboardcontract.PaymentOrderAlertCountsRow{}, nil
 }
 
-func (s dashboardServiceRepoStub) GetOrderTrends(startAt, endAt time.Time) ([]dashboardcontract.OrderTrendRow, error) {
+func (s *dashboardServiceRepoStub) GetOrderTrends(startAt, endAt time.Time, includeTestOrders bool) ([]dashboardcontract.OrderTrendRow, error) {
+	s.lastIncludeTestOrders = includeTestOrders
 	return []dashboardcontract.OrderTrendRow{}, nil
 }
 
-func (s dashboardServiceRepoStub) GetPaymentTrends(startAt, endAt time.Time) ([]dashboardcontract.PaymentTrendRow, error) {
+func (s *dashboardServiceRepoStub) GetPaymentTrends(startAt, endAt time.Time, includeTestOrders bool) ([]dashboardcontract.PaymentTrendRow, error) {
+	s.lastIncludeTestOrders = includeTestOrders
 	return []dashboardcontract.PaymentTrendRow{}, nil
 }
 
-func (s dashboardServiceRepoStub) GetStockStats(lowStockThreshold int64) (dashboardcontract.StockStatsRow, error) {
+func (s *dashboardServiceRepoStub) GetStockStats(lowStockThreshold int64) (dashboardcontract.StockStatsRow, error) {
 	return s.stock, nil
 }
 
-func (s dashboardServiceRepoStub) GetInventoryAlertItems(lowStockThreshold int64) ([]dashboardcontract.InventoryAlertRow, error) {
+func (s *dashboardServiceRepoStub) GetInventoryAlertItems(lowStockThreshold int64) ([]dashboardcontract.InventoryAlertRow, error) {
 	return []dashboardcontract.InventoryAlertRow{}, nil
 }
 
-func (s dashboardServiceRepoStub) GetTopProducts(startAt, endAt time.Time, limit int) ([]dashboardcontract.ProductRankingRow, error) {
+func (s *dashboardServiceRepoStub) GetTopProducts(startAt, endAt time.Time, limit int, includeTestOrders bool) ([]dashboardcontract.ProductRankingRow, error) {
+	s.lastIncludeTestOrders = includeTestOrders
 	return []dashboardcontract.ProductRankingRow{}, nil
 }
 
-func (s dashboardServiceRepoStub) GetProfitOverview(startAt, endAt time.Time) (dashboardcontract.ProfitOverviewRow, error) {
+func (s *dashboardServiceRepoStub) GetProfitOverview(startAt, endAt time.Time, includeTestOrders bool) (dashboardcontract.ProfitOverviewRow, error) {
+	s.lastIncludeTestOrders = includeTestOrders
 	return s.profitOverview, nil
 }
 
-func (s dashboardServiceRepoStub) GetProfitTrends(startAt, endAt time.Time) ([]dashboardcontract.ProfitTrendRow, error) {
+func (s *dashboardServiceRepoStub) GetProfitTrends(startAt, endAt time.Time, includeTestOrders bool) ([]dashboardcontract.ProfitTrendRow, error) {
+	s.lastIncludeTestOrders = includeTestOrders
 	return s.profitTrends, nil
 }
 
-func (s dashboardServiceRepoStub) GetTopChannels(startAt, endAt time.Time, limit int) ([]dashboardcontract.ChannelRankingRow, error) {
+func (s *dashboardServiceRepoStub) GetTopChannels(startAt, endAt time.Time, limit int, includeTestOrders bool) ([]dashboardcontract.ChannelRankingRow, error) {
+	s.lastIncludeTestOrders = includeTestOrders
 	return []dashboardcontract.ChannelRankingRow{}, nil
 }
 
-func (s dashboardServiceRepoStub) GetTotalUserBalance() (float64, error) {
+func (s *dashboardServiceRepoStub) GetTotalUserBalance() (float64, error) {
 	return 0, nil
 }
 
@@ -70,7 +78,7 @@ func (s dashboardSettingReaderStub) GetDashboardSetting() (settingsstorefront.Da
 }
 
 func TestDashboardOverviewUsesPaidOrdersForPaymentConversionRate(t *testing.T) {
-	service := NewService(dashboardServiceRepoStub{
+	service := NewService(&dashboardServiceRepoStub{
 		overview: dashboardcontract.OverviewRow{
 			OrdersTotal:     10,
 			PaidOrders:      6,
@@ -102,7 +110,7 @@ func TestDashboardOverviewUsesPaidOrdersForPaymentConversionRate(t *testing.T) {
 }
 
 func TestDashboardOverviewBuildsInventoryAlertsFromStockStats(t *testing.T) {
-	service := NewService(dashboardServiceRepoStub{
+	service := NewService(&dashboardServiceRepoStub{
 		overview: dashboardcontract.OverviewRow{
 			PendingPaymentOrders: 25,
 			PaymentsFailed:       12,
@@ -129,7 +137,7 @@ func TestDashboardOverviewBuildsInventoryAlertsFromStockStats(t *testing.T) {
 }
 
 func TestDashboardOverviewAppliesRefundCostPolicy(t *testing.T) {
-	repo := dashboardServiceRepoStub{
+	repo := &dashboardServiceRepoStub{
 		profitOverview: dashboardcontract.ProfitOverviewRow{
 			TotalRevenue: 0,
 			TotalCost:    3,
@@ -174,7 +182,7 @@ func TestEffectiveDashboardCostSupportsCrossPeriodRefundAdjustment(t *testing.T)
 }
 
 func TestDashboardProfitDeductsPaymentFees(t *testing.T) {
-	service := NewService(dashboardServiceRepoStub{
+	service := NewService(&dashboardServiceRepoStub{
 		overview: dashboardcontract.OverviewRow{Currency: "CNY"},
 		profitOverview: dashboardcontract.ProfitOverviewRow{
 			TotalRevenue: 100,
@@ -198,7 +206,7 @@ func TestDashboardProfitDeductsPaymentFees(t *testing.T) {
 func TestDashboardProfitCombinesRefundCostReversalAndPaymentFees(t *testing.T) {
 	setting := settingsstorefront.DefaultDashboardSetting()
 	setting.Accounting.RefundReversesCost = true
-	service := NewService(dashboardServiceRepoStub{
+	service := NewService(&dashboardServiceRepoStub{
 		overview: dashboardcontract.OverviewRow{Currency: "CNY"},
 		profitOverview: dashboardcontract.ProfitOverviewRow{
 			TotalRevenue: 100,
@@ -220,5 +228,35 @@ func TestDashboardProfitCombinesRefundCostReversalAndPaymentFees(t *testing.T) {
 	}
 }
 
-var _ dashboardcontract.Repository = dashboardServiceRepoStub{}
+var _ dashboardcontract.Repository = (*dashboardServiceRepoStub)(nil)
 var _ dashboardcontract.SettingReader = dashboardSettingReaderStub{}
+
+// include_test_orders 必须沿 handler(reporting.Query) → service → repository 贯通；
+// 缓存键也按该开关隔离，避免默认结果与显式包含结果互相命中。
+func TestDashboardTrendsAndRankingsForwardIncludeTestOrders(t *testing.T) {
+	repo := &dashboardServiceRepoStub{}
+	service := NewService(repo, nil)
+	ctx := context.Background()
+
+	for _, include := range []bool{false, true} {
+		query := reportingdomain.Query{
+			Range:             "7d",
+			Timezone:          "Asia/Shanghai",
+			ForceRefresh:      true,
+			IncludeTestOrders: include,
+		}
+		if _, err := service.GetTrends(ctx, query); err != nil {
+			t.Fatalf("GetTrends include=%v: %v", include, err)
+		}
+		if repo.lastIncludeTestOrders != include {
+			t.Fatalf("GetTrends forwarded include=%v, repo saw %v", include, repo.lastIncludeTestOrders)
+		}
+
+		if _, err := service.GetRankings(ctx, query); err != nil {
+			t.Fatalf("GetRankings include=%v: %v", include, err)
+		}
+		if repo.lastIncludeTestOrders != include {
+			t.Fatalf("GetRankings forwarded include=%v, repo saw %v", include, repo.lastIncludeTestOrders)
+		}
+	}
+}

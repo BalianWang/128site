@@ -31,12 +31,19 @@ func paidOrderStatuses() []string {
 	}
 }
 
-func onlinePaymentBase(db *gorm.DB, startAt, endAt time.Time) *gorm.DB {
+// onlinePaymentBase 构造外部支付（非钱包余额）的时间范围基础查询。
+// includeTestOrders=false 时按支付关联订单的 SKU 快照排除内部测试单。
+func onlinePaymentBase(db *gorm.DB, startAt, endAt time.Time, includeTestOrders bool) *gorm.DB {
 	timeWhere, timeArgs := timeRangeQuery(db, "payments.created_at", startAt, endAt)
 	args := append(timeArgs, constants.PaymentProviderWallet)
-	return db.Model(&paymentdomain.Payment{}).
+	query := db.Model(&paymentdomain.Payment{}).
 		Where("payments.deleted_at IS NULL").
 		Where(timeWhere+" AND payments.provider_type <> ?", args...)
+	if !includeTestOrders {
+		excludeSQL, excludeArgs := excludeInternalTestOrders(db, "payments.order_id")
+		query = query.Where(excludeSQL, excludeArgs...)
+	}
+	return query
 }
 
 var _ dashboard.Repository = (*Store)(nil)

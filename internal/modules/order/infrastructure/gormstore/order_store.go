@@ -100,6 +100,23 @@ func skuCodeJSONCondition(dialect, itemAlias string) string {
 	return "json_extract(" + column + ", '$.sku_code') = ?"
 }
 
+// orderSKUExistsSQL 返回“订单（含充值父子单的子单）存在指定 SKU 快照”的
+// EXISTS 谓词。orderIDExpr 为外层订单 ID 表达式（如 orders.id）；SKU 编码通过
+// 占位符参数化传入，兼容 SQLite/Postgres。
+func orderSKUExistsSQL(dialect, orderIDExpr string) string {
+	skuMatch := skuCodeJSONCondition(dialect, "oi")
+	return fmt.Sprintf(
+		"EXISTS ("+
+			"SELECT 1 FROM order_items oi "+
+			"WHERE oi.deleted_at IS NULL AND ("+
+			"oi.order_id = %[1]s OR "+
+			"oi.order_id IN (SELECT child.id FROM orders child WHERE child.deleted_at IS NULL AND child.parent_id = %[1]s)"+
+			") AND %[2]s"+
+			")",
+		orderIDExpr, skuMatch,
+	)
+}
+
 func (r *Store) withChildren(query *gorm.DB) *gorm.DB {
 	return query.
 		Where("orders.deleted_at IS NULL").
@@ -596,6 +613,11 @@ func (r *Store) ListAdmin(filter ordercontract.ListFilter) ([]orderdomain.Order,
 				append(args1, args2...)...,
 			)
 		}
+	}
+	if skuCode := strings.TrimSpace(filter.SKUCode); skuCode != "" {
+		// 与 ProductKeyword 一样覆盖父单自身订单项与充值子单订单项；
+		// 管理列表默认不按 SKU 排除测试单，仅在显式筛选时收窄。
+		query = query.Where(orderSKUExistsSQL(r.db.Dialector.Name(), "orders.id"), skuCode)
 	}
 	if filter.CreatedFrom != nil {
 		query = query.Where("created_at >= ?", *filter.CreatedFrom)

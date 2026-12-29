@@ -10,14 +10,14 @@ import (
 )
 
 // GetTopChannels 获取支付渠道排行榜
-func (r *Store) GetTopChannels(startAt, endAt time.Time, limit int) ([]dashboard.ChannelRankingRow, error) {
+func (r *Store) GetTopChannels(startAt, endAt time.Time, limit int, includeTestOrders bool) ([]dashboard.ChannelRankingRow, error) {
 	if limit <= 0 {
 		limit = 5
 	}
 	rows := make([]dashboard.ChannelRankingRow, 0)
 	timeWhere, timeArgs := timeRangeQuery(r.db, "payments.created_at", startAt, endAt)
 	args := append(timeArgs, constants.PaymentProviderWallet)
-	if err := r.db.Model(&paymentdomain.Payment{}).
+	query := r.db.Model(&paymentdomain.Payment{}).
 		Select(`
 			payments.channel_id as channel_id,
 			COALESCE(payment_channels.name, '') as channel_name,
@@ -29,7 +29,12 @@ func (r *Store) GetTopChannels(startAt, endAt time.Time, limit int) ([]dashboard
 		`).
 		Joins("LEFT JOIN payment_channels ON payment_channels.id = payments.channel_id").
 		Where("payments.deleted_at IS NULL").
-		Where(timeWhere+" AND payments.provider_type <> ?", args...).
+		Where(timeWhere+" AND payments.provider_type <> ?", args...)
+	if !includeTestOrders {
+		excludeSQL, excludeArgs := excludeInternalTestOrders(r.db, "payments.order_id")
+		query = query.Where(excludeSQL, excludeArgs...)
+	}
+	if err := query.
 		Group("payments.channel_id, payment_channels.name, payments.provider_type, payments.channel_type").
 		Order("success_amount DESC, success_count DESC").
 		Limit(limit).

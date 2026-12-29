@@ -3,6 +3,7 @@ package application
 import (
 	"testing"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 
 	coupondomain "github.com/dujiao-next/internal/modules/coupon/domain"
@@ -12,6 +13,31 @@ import (
 
 	"github.com/shopspring/decimal"
 )
+
+func TestResolveAdminOrderSKUFilter(t *testing.T) {
+	tests := []struct {
+		name        string
+		skuCode     string
+		planType    string
+		wantSKUCode string
+		wantOK      bool
+	}{
+		{name: "both empty means no SKU filter", wantSKUCode: "", wantOK: true},
+		{name: "explicit sku is trimmed and wins", skuCode: " MOCK001 ", planType: "plus", wantSKUCode: gptcontract.TestSKUCode, wantOK: true},
+		{name: "plan mock001 maps to test sku", planType: " mock001 ", wantSKUCode: gptcontract.TestSKUCode, wantOK: true},
+		{name: "real plan maps to real sku", planType: "pro5", wantSKUCode: "PRO5", wantOK: true},
+		{name: "unknown plan yields no match", planType: "not-a-plan", wantSKUCode: "", wantOK: false},
+		{name: "explicit sku bypasses invalid plan", skuCode: "PLUS", planType: "unknown", wantSKUCode: "PLUS", wantOK: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotSKU, gotOK := resolveAdminOrderSKUFilter(tc.skuCode, tc.planType)
+			if gotOK != tc.wantOK || gotSKU != tc.wantSKUCode {
+				t.Fatalf("resolve = (%q, %v), want (%q, %v)", gotSKU, gotOK, tc.wantSKUCode, tc.wantOK)
+			}
+		})
+	}
+}
 
 func TestMergeCreateOrderItems(t *testing.T) {
 	items := []CreateOrderItem{

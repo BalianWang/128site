@@ -8,17 +8,19 @@ import (
 )
 
 // Repository is the persistence port consumed by the dashboard use cases.
+// includeTestOrders 为 false（默认）时，订单/支付/退款/手续费等经营统计排除
+// 内部测试 SKU（MOCK001）订单；库存等非订单口径不受该参数影响。
 type Repository interface {
-	GetOverview(startAt, endAt time.Time) (OverviewRow, error)
+	GetOverview(startAt, endAt time.Time, includeTestOrders bool) (OverviewRow, error)
 	GetPaymentOrderAlertCounts(startAt, endAt time.Time) (PaymentOrderAlertCountsRow, error)
-	GetOrderTrends(startAt, endAt time.Time) ([]OrderTrendRow, error)
-	GetPaymentTrends(startAt, endAt time.Time) ([]PaymentTrendRow, error)
-	GetProfitOverview(startAt, endAt time.Time) (ProfitOverviewRow, error)
-	GetProfitTrends(startAt, endAt time.Time) ([]ProfitTrendRow, error)
+	GetOrderTrends(startAt, endAt time.Time, includeTestOrders bool) ([]OrderTrendRow, error)
+	GetPaymentTrends(startAt, endAt time.Time, includeTestOrders bool) ([]PaymentTrendRow, error)
+	GetProfitOverview(startAt, endAt time.Time, includeTestOrders bool) (ProfitOverviewRow, error)
+	GetProfitTrends(startAt, endAt time.Time, includeTestOrders bool) ([]ProfitTrendRow, error)
 	GetStockStats(lowStockThreshold int64) (StockStatsRow, error)
 	GetInventoryAlertItems(lowStockThreshold int64) ([]InventoryAlertRow, error)
-	GetTopProducts(startAt, endAt time.Time, limit int) ([]ProductRankingRow, error)
-	GetTopChannels(startAt, endAt time.Time, limit int) ([]ChannelRankingRow, error)
+	GetTopProducts(startAt, endAt time.Time, limit int, includeTestOrders bool) ([]ProductRankingRow, error)
+	GetTopChannels(startAt, endAt time.Time, limit int, includeTestOrders bool) ([]ChannelRankingRow, error)
 	GetTotalUserBalance() (float64, error)
 }
 

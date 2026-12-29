@@ -81,7 +81,7 @@ func TestTrendQueriesBucketByRequestedTimezone(t *testing.T) {
 	startAt := time.Date(2026, 3, 1, 0, 0, 0, 0, location)
 	endAt := time.Date(2026, 3, 3, 0, 0, 0, 0, location)
 
-	orderRows, err := repo.GetOrderTrends(startAt, endAt)
+	orderRows, err := repo.GetOrderTrends(startAt, endAt, false)
 	if err != nil {
 		t.Fatalf("get order trends failed: %v", err)
 	}
@@ -95,7 +95,7 @@ func TestTrendQueriesBucketByRequestedTimezone(t *testing.T) {
 		t.Fatalf("unexpected second order trend row: %+v", orderRows[1])
 	}
 
-	paymentRows, err := repo.GetPaymentTrends(startAt, endAt)
+	paymentRows, err := repo.GetPaymentTrends(startAt, endAt, false)
 	if err != nil {
 		t.Fatalf("get payment trends failed: %v", err)
 	}

@@ -88,7 +88,9 @@ func TestOrderAdminHTTPLivesInTransport(t *testing.T) {
 	assertFileDeclaresFunctions(t, filepath.Join(transportRoot, "create_handler.go"), []string{
 		"NewCreateHandler", "CreateOrder", "CreateGuestOrder", "CreateOrderAndPay", "CreateGuestOrderAndPay",
 	})
-	assertDirectoryGoFileBudget(t, transportRoot, 7)
+	// 管理订单 SKU/plan 筛选的 HTTP 参数透传测试独立成文件；
+	// 传输层生产文件保持 7 个，测试文件预算为 1。
+	assertDirectoryGoFileBudget(t, transportRoot, 8)
 
 	for _, legacy := range []string{
 		filepath.Join(repositoryRoot, "internal", "http", "handlers", "admin", "order_admin.go"),

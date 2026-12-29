@@ -2,6 +2,7 @@ package gormstore
 
 import (
 	"fmt"
+	"github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	"github.com/dujiao-next/internal/persistence/gormutil"
 	"strings"
 	"time"
@@ -10,6 +11,34 @@ import (
 
 	"gorm.io/gorm"
 )
+
+// internalTestOrderExistsSQL 返回“指定订单（含充值父子单关联的子单）包含内部
+// 测试 SKU 快照”的 EXISTS 谓词。orderIDExpr 为外层订单 ID 表达式（如
+// orders.id、payments.order_id、order_refund_records.order_id）。SKU 编码为
+// 占位符参数，SQLite/Postgres 均兼容；调用方用返回的 args 绑定常量。
+func internalTestOrderExistsSQL(dialect, orderIDExpr string) string {
+	skuMatch := "json_extract(oi.sku_snapshot_json, '$.sku_code') = ?"
+	if dialect == "postgres" || dialect == "postgresql" {
+		skuMatch = "oi.sku_snapshot_json::jsonb->>'sku_code' = ?"
+	}
+	return fmt.Sprintf(
+		"EXISTS ("+
+			"SELECT 1 FROM order_items oi "+
+			"WHERE oi.deleted_at IS NULL AND ("+
+			"oi.order_id = %[1]s OR "+
+			"oi.order_id IN (SELECT child.id FROM orders child WHERE child.deleted_at IS NULL AND child.parent_id = %[1]s)"+
+			") AND %[2]s"+
+			")",
+		orderIDExpr, skuMatch,
+	)
+}
+
+// excludeInternalTestOrders 返回 NOT EXISTS 过滤条件与参数；includeTestOrders
+// 为 true 时调用方不应追加该条件（显式排查包含测试单）。
+func excludeInternalTestOrders(db *gorm.DB, orderIDExpr string) (string, []interface{}) {
+	return "NOT " + internalTestOrderExistsSQL(gormutil.DialectName(db), orderIDExpr),
+		[]interface{}{contract.TestSKUCode}
+}
 
 func localizedJSONCoalesceExpr(db *gorm.DB, column string) string {
 	parts := make([]string, 0, len(constants.SupportedLocales)+1)

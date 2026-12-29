@@ -20,4 +20,49 @@ func TestParseQuery(t *testing.T) {
 	if query.Range != "custom" || query.From == nil || query.To == nil || query.Timezone != "UTC" || !query.ForceRefresh {
 		t.Fatalf("unexpected query: %+v", query)
 	}
+	if query.IncludeTestOrders {
+		t.Fatalf("include_test_orders must default to false, got %+v", query)
+	}
+}
+
+func TestParseQueryIncludeTestOrders(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "absent defaults false", raw: "", want: false},
+		{name: "true", raw: "include_test_orders=true", want: true},
+		{name: "1 accepted like other bool params", raw: "include_test_orders=1", want: true},
+		{name: "false", raw: "include_test_orders=false", want: false},
+		{name: "0", raw: "include_test_orders=0", want: false},
+		{name: "case insensitive", raw: "include_test_orders=TRUE", want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			req := httptest.NewRequest("GET", "/?"+tc.raw, nil)
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = req
+
+			query, err := ParseQuery(ctx)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if query.IncludeTestOrders != tc.want {
+				t.Fatalf("IncludeTestOrders = %v, want %v", query.IncludeTestOrders, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseQueryInvalidIncludeTestOrders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	req := httptest.NewRequest("GET", "/?include_test_orders=maybe", nil)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = req
+
+	if _, err := ParseQuery(ctx); err == nil {
+		t.Fatal("invalid include_test_orders must return error")
+	}
 }

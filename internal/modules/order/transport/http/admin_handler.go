@@ -39,6 +39,8 @@ type OrderListFilter struct {
 	OrderNo        string
 	GuestEmail     string
 	ProductKeyword string
+	SKUCode        string
+	PlanType       string
 	CreatedFrom    *time.Time
 	CreatedTo      *time.Time
 	SortBy         string
@@ -163,6 +165,8 @@ func (h *AdminHandler) AdminListOrders(c *gin.Context) {
 	userID, _ = ginutil.ParseQueryUint(userIDRaw, false)
 
 	productKeyword := strings.TrimSpace(c.Query("product_keyword"))
+	skuCode := strings.TrimSpace(c.Query("sku_code"))
+	planType := strings.TrimSpace(c.Query("plan_type"))
 	sortBy := strings.TrimSpace(c.Query("sort_by"))
 	sortOrder := strings.TrimSpace(c.Query("sort_order"))
 
@@ -175,6 +179,8 @@ func (h *AdminHandler) AdminListOrders(c *gin.Context) {
 		OrderNo:        orderNo,
 		GuestEmail:     guestEmail,
 		ProductKeyword: productKeyword,
+		SKUCode:        skuCode,
+		PlanType:       planType,
 		CreatedFrom:    createdFrom,
 		CreatedTo:      createdTo,
 		SortBy:         sortBy,

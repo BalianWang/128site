@@ -16,8 +16,9 @@ import (
 	dashboard "github.com/dujiao-next/internal/modules/dashboard/contract"
 )
 
-// GetOverview 获取总览统计
-func (r *Store) GetOverview(startAt, endAt time.Time) (dashboard.OverviewRow, error) {
+// GetOverview 获取总览统计。includeTestOrders=false 时排除内部测试 SKU 订单
+// （含充值父子单关联的子单）；支付统计经 onlinePaymentBase 统一排除。
+func (r *Store) GetOverview(startAt, endAt time.Time, includeTestOrders bool) (dashboard.OverviewRow, error) {
 	result := dashboard.OverviewRow{}
 
 	// 订单聚合：将 6 个串行 COUNT/SUM 查询合并为 1 个
@@ -48,10 +49,14 @@ func (r *Store) GetOverview(startAt, endAt time.Time) (dashboard.OverviewRow, er
 	`, paidIn, constants.OrderStatusCompleted, constants.OrderStatusPendingPayment, processingIn, paidIn)
 
 	timeWhere, timeArgs := timeRangeQuery(r.db, "created_at", startAt, endAt)
-	if err := r.db.Model(&orderdomain.Order{}).
+	orderQuery := r.db.Model(&orderdomain.Order{}).
 		Select(orderSelectSQL).
-		Where("deleted_at IS NULL AND parent_id IS NULL AND "+timeWhere, timeArgs...).
-		Scan(&orderAgg).Error; err != nil {
+		Where("deleted_at IS NULL AND parent_id IS NULL AND "+timeWhere, timeArgs...)
+	if !includeTestOrders {
+		excludeSQL, excludeArgs := excludeInternalTestOrders(r.db, "orders.id")
+		orderQuery = orderQuery.Where(excludeSQL, excludeArgs...)
+	}
+	if err := orderQuery.Scan(&orderAgg).Error; err != nil {
 		return result, err
 	}
 	result.OrdersTotal = orderAgg.OrdersTotal
@@ -73,7 +78,7 @@ func (r *Store) GetOverview(startAt, endAt time.Time) (dashboard.OverviewRow, er
 		COALESCE(SUM(CASE WHEN status = '%s' THEN 1 ELSE 0 END), 0) as payments_failed
 	`, constants.PaymentStatusSuccess, constants.PaymentStatusFailed)
 
-	if err := onlinePaymentBase(r.db, startAt, endAt).
+	if err := onlinePaymentBase(r.db, startAt, endAt, includeTestOrders).
 		Select(paymentSelectSQL).
 		Scan(&paymentAgg).Error; err != nil {
 		return result, err
@@ -113,18 +118,23 @@ func (r *Store) GetOverview(startAt, endAt time.Time) (dashboard.OverviewRow, er
 	return result, nil
 }
 
-// GetPaymentOrderAlertCounts 获取支付订单告警计数
+// GetPaymentOrderAlertCounts 获取支付订单告警计数。
+// 告警口径不提供 include_test_orders 开关：测试通道的失败/待支付订单不触发
+// 真实经营告警，默认始终按内部测试 SKU 排除。
 func (r *Store) GetPaymentOrderAlertCounts(startAt, endAt time.Time) (dashboard.PaymentOrderAlertCountsRow, error) {
 	result := dashboard.PaymentOrderAlertCountsRow{}
 
 	timeWhere, timeArgs := timeRangeQuery(r.db, "created_at", startAt, endAt)
-	if err := r.db.Model(&orderdomain.Order{}).
-		Where("deleted_at IS NULL AND parent_id IS NULL AND status = ? AND "+timeWhere, append([]interface{}{constants.OrderStatusPendingPayment}, timeArgs...)...).
-		Count(&result.PendingPaymentOrders).Error; err != nil {
+	pendingQuery := r.db.Model(&orderdomain.Order{}).
+		Where("deleted_at IS NULL AND parent_id IS NULL AND status = ? AND "+timeWhere,
+			append([]interface{}{constants.OrderStatusPendingPayment}, timeArgs...)...)
+	excludeSQL, excludeArgs := excludeInternalTestOrders(r.db, "orders.id")
+	pendingQuery = pendingQuery.Where(excludeSQL, excludeArgs...)
+	if err := pendingQuery.Count(&result.PendingPaymentOrders).Error; err != nil {
 		return result, err
 	}
 
-	if err := onlinePaymentBase(r.db, startAt, endAt).
+	if err := onlinePaymentBase(r.db, startAt, endAt, false).
 		Where("status = ?", constants.PaymentStatusFailed).
 		Count(&result.PaymentsFailed).Error; err != nil {
 		return result, err

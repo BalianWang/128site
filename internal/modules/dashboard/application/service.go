@@ -41,7 +41,7 @@ func (s *Service) GetOverview(ctx context.Context, input reportingdomain.Query) 
 
 	setting := s.loadSetting()
 
-	cacheKey := fmt.Sprintf("dashboard:overview:%s:%d:%d:%s:%d:%d:%d:%d:%t",
+	cacheKey := fmt.Sprintf("dashboard:overview:%s:%d:%d:%s:%d:%d:%d:%d:%t:%t",
 		window.Range,
 		window.StartAt.Unix(),
 		window.EndAt.Unix(),
@@ -51,6 +51,7 @@ func (s *Service) GetOverview(ctx context.Context, input reportingdomain.Query) 
 		setting.Alert.PendingPaymentOrdersThreshold,
 		setting.Alert.PaymentsFailedThreshold,
 		setting.Accounting.RefundReversesCost,
+		input.IncludeTestOrders,
 	)
 	if !input.ForceRefresh {
 		var cached OverviewResponse
@@ -60,11 +61,11 @@ func (s *Service) GetOverview(ctx context.Context, input reportingdomain.Query) 
 		}
 	}
 
-	overview, err := s.repo.GetOverview(window.StartAt, window.EndAt)
+	overview, err := s.repo.GetOverview(window.StartAt, window.EndAt, input.IncludeTestOrders)
 	if err != nil {
 		return nil, err
 	}
-	profitOverview, err := s.repo.GetProfitOverview(window.StartAt, window.EndAt)
+	profitOverview, err := s.repo.GetProfitOverview(window.StartAt, window.EndAt, input.IncludeTestOrders)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +180,7 @@ func (s *Service) GetTrends(ctx context.Context, input reportingdomain.Query) (*
 	}
 
 	setting := s.loadSetting()
-	cacheKey := fmt.Sprintf("dashboard:trends:%s:%d:%d:%s:%t", window.Range, window.StartAt.Unix(), window.EndAt.Unix(), window.Timezone, setting.Accounting.RefundReversesCost)
+	cacheKey := fmt.Sprintf("dashboard:trends:%s:%d:%d:%s:%t:%t", window.Range, window.StartAt.Unix(), window.EndAt.Unix(), window.Timezone, setting.Accounting.RefundReversesCost, input.IncludeTestOrders)
 	if !input.ForceRefresh {
 		var cached TrendResponse
 		hit, cacheErr := cache.GetJSON(ctx, cacheKey, &cached)
@@ -188,15 +189,15 @@ func (s *Service) GetTrends(ctx context.Context, input reportingdomain.Query) (*
 		}
 	}
 
-	orderRows, err := s.repo.GetOrderTrends(window.StartAt, window.EndAt)
+	orderRows, err := s.repo.GetOrderTrends(window.StartAt, window.EndAt, input.IncludeTestOrders)
 	if err != nil {
 		return nil, err
 	}
-	paymentRows, err := s.repo.GetPaymentTrends(window.StartAt, window.EndAt)
+	paymentRows, err := s.repo.GetPaymentTrends(window.StartAt, window.EndAt, input.IncludeTestOrders)
 	if err != nil {
 		return nil, err
 	}
-	profitRows, err := s.repo.GetProfitTrends(window.StartAt, window.EndAt)
+	profitRows, err := s.repo.GetProfitTrends(window.StartAt, window.EndAt, input.IncludeTestOrders)
 	if err != nil {
 		return nil, err
 	}
@@ -258,13 +259,14 @@ func (s *Service) GetRankings(ctx context.Context, input reportingdomain.Query) 
 
 	setting := s.loadSetting()
 
-	cacheKey := fmt.Sprintf("dashboard:rankings:%s:%d:%d:%s:%d:%d",
+	cacheKey := fmt.Sprintf("dashboard:rankings:%s:%d:%d:%s:%d:%d:%t",
 		window.Range,
 		window.StartAt.Unix(),
 		window.EndAt.Unix(),
 		window.Timezone,
 		setting.Ranking.TopProductsLimit,
 		setting.Ranking.TopChannelsLimit,
+		input.IncludeTestOrders,
 	)
 	if !input.ForceRefresh {
 		var cached RankingsResponse
@@ -274,11 +276,11 @@ func (s *Service) GetRankings(ctx context.Context, input reportingdomain.Query) 
 		}
 	}
 
-	productRows, err := s.repo.GetTopProducts(window.StartAt, window.EndAt, setting.Ranking.TopProductsLimit)
+	productRows, err := s.repo.GetTopProducts(window.StartAt, window.EndAt, setting.Ranking.TopProductsLimit, input.IncludeTestOrders)
 	if err != nil {
 		return nil, err
 	}
-	channelRows, err := s.repo.GetTopChannels(window.StartAt, window.EndAt, setting.Ranking.TopChannelsLimit)
+	channelRows, err := s.repo.GetTopChannels(window.StartAt, window.EndAt, setting.Ranking.TopChannelsLimit, input.IncludeTestOrders)
 	if err != nil {
 		return nil, err
 	}

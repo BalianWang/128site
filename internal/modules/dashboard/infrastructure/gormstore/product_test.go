@@ -81,7 +81,7 @@ func TestGetTopProductsIncludesChildOrderItems(t *testing.T) {
 		t.Fatalf("create order item failed: %v", err)
 	}
 
-	rows, err := repo.GetTopProducts(now.Add(-time.Hour), now.Add(time.Hour), 5)
+	rows, err := repo.GetTopProducts(now.Add(-time.Hour), now.Add(time.Hour), 5, false)
 	if err != nil {
 		t.Fatalf("get top products failed: %v", err)
 	}
@@ -167,7 +167,7 @@ func TestGetTopProductsGroupsBySKU(t *testing.T) {
 		}
 	}
 
-	rows, err := repo.GetTopProducts(now.Add(-time.Hour), now.Add(time.Hour), 10)
+	rows, err := repo.GetTopProducts(now.Add(-time.Hour), now.Add(time.Hour), 10, false)
 	if err != nil {
 		t.Fatalf("GetTopProducts failed: %v", err)
 	}

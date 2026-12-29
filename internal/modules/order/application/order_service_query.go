@@ -540,8 +540,34 @@ func orderScopeFromTenant(tenant resellercontract.TenantContext) ordercontract.T
 	return ordercontract.TenantScope{}
 }
 
+// resolveAdminOrderSKUFilter 解析管理订单列表的 SKU 筛选条件。
+// 显式 sku_code 优先（直接命中订单项快照）；仅提供 plan_type 时通过
+// gptcontract.SKUCodeForPlan 反向映射。未知 plan 返回 ok=false，由调用方按
+// “无命中”处理（与未知 status 等筛选返回空集的既有口径一致），不静默退化为全量。
+func resolveAdminOrderSKUFilter(skuCode, planType string) (string, bool) {
+	skuCode = strings.TrimSpace(skuCode)
+	if skuCode != "" {
+		return skuCode, true
+	}
+	planType = strings.TrimSpace(planType)
+	if planType == "" {
+		return "", true
+	}
+	mapped, ok := gptcontract.SKUCodeForPlan(planType)
+	if !ok {
+		return "", false
+	}
+	return mapped, true
+}
+
 // ListOrdersForAdmin 管理端订单列表
 func (s *OrderService) ListOrdersForAdmin(filter ordercontract.ListFilter) ([]orderdomain.Order, int64, error) {
+	skuCode, resolved := resolveAdminOrderSKUFilter(filter.SKUCode, filter.PlanType)
+	if !resolved {
+		return []orderdomain.Order{}, 0, nil
+	}
+	filter.SKUCode = skuCode
+
 	orders, total, err := s.orderStore.ListAdmin(filter)
 	if err != nil {
 		return nil, 0, ErrOrderFetchFailed
