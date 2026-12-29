@@ -74,7 +74,29 @@ type GptRechargeConfig struct {
 	AccountProbeTimeout string `mapstructure:"account_probe_timeout"`
 	// AccountProbeEnabledRaw 核验闸门开关；缺省 true，显式 false/0/off 才关闭。
 	AccountProbeEnabledRaw string `mapstructure:"account_probe_enabled"`
+
+	// TestSKUCode 内部测试套餐编码，固定为 MOCK001（与 gptrecharge 契约常量一致）；
+	// 配置成其他值时测试通道不得就绪，fail-closed。
+	TestSKUCode string `mapstructure:"test_sku_code"`
+	// TestSKUAllowedAccountIDs 允许使用内部测试 SKU 的账号 ID 白名单；
+	// 为空（或仅含空白项）时测试通道不得就绪，且下单一律拒绝。
+	TestSKUAllowedAccountIDs []string `mapstructure:"test_sku_allowed_account_ids"`
+	// TestSKUDailyOrderLimit 每个白名单账号在 UTC+8 自然日内的测试单上限；
+	// 0 或负数按 0 处理（fail-closed：计数为 0 也拒绝）。
+	TestSKUDailyOrderLimit int `mapstructure:"test_sku_daily_order_limit"`
+	// MockMerchantEnabled 模拟商户通道总开关；默认 false，关闭时不发起任何 Mock 外呼。
+	MockMerchantEnabled bool `mapstructure:"mock_merchant_enabled"`
+	// MockMerchantBaseURL / MockMerchantAPIKey / MockMerchantContractVersion
+	// 模拟商户的网关地址、凭据与契约版本；任一为空，或模拟客户端未就绪，
+	// 测试通道都不得判定为就绪。
+	MockMerchantBaseURL         string `mapstructure:"mock_merchant_base_url"`
+	MockMerchantAPIKey          string `mapstructure:"mock_merchant_api_key"`
+	MockMerchantContractVersion string `mapstructure:"mock_merchant_contract_version"`
 }
+
+// testChannelSKUCode 是配置层校验用的固定内部测试编码；与
+// gptrecharge/contract.TestSKUCode 保持同一字面值（config 不反向依赖业务模块）。
+const testChannelSKUCode = "MOCK001"
 
 // AccountProbeTimeoutDuration 解析核验超时；缺省或非法回落 2s。
 func (c GptRechargeConfig) AccountProbeTimeoutDuration() time.Duration {
@@ -95,6 +117,30 @@ func (c GptRechargeConfig) AccountProbeEnabled() bool {
 		return false
 	}
 	return true
+}
+
+// TestChannelConfigReady 判断内部测试通道（MOCK001 + 模拟商户）是否具备装配与下单条件。
+// 除显式开关与模拟客户端就绪外，还要求：SKU 编码为固定值、模拟商户三件套非空、
+// 账号白名单至少有一个有效 ID。日限额不在此校验——0 限额是合法的 fail-closed 拒绝配置。
+// 任何一项不满足都返回 false，调用方据此禁用测试通道且不影响真实四档。
+func (c GptRechargeConfig) TestChannelConfigReady(mockClientReady bool) bool {
+	if !c.MockMerchantEnabled || !mockClientReady {
+		return false
+	}
+	if strings.ToUpper(strings.TrimSpace(c.TestSKUCode)) != testChannelSKUCode {
+		return false
+	}
+	if strings.TrimSpace(c.MockMerchantBaseURL) == "" ||
+		strings.TrimSpace(c.MockMerchantAPIKey) == "" ||
+		strings.TrimSpace(c.MockMerchantContractVersion) == "" {
+		return false
+	}
+	for _, accountID := range c.TestSKUAllowedAccountIDs {
+		if strings.TrimSpace(accountID) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // CSRFTokenSecret 返回 CSRF 令牌签名密钥；未独立配置时回落到通用应用密钥。
@@ -640,6 +686,19 @@ func Load(path string) (*Config, error) {
 	viper.SetDefault("gpt_recharge.recovery_code_secret", "")
 	viper.SetDefault("gpt_recharge.csrf_secret", "")
 	viper.SetDefault("gpt_recharge.submit_allowed", false)
+	// 账号核验：缺省上游域名、2s 超时、默认启用（显式 false/0/off 才关闭）。
+	viper.SetDefault("gpt_recharge.account_probe_base_url", "https://chatgpt.com")
+	viper.SetDefault("gpt_recharge.account_probe_timeout", "2s")
+	viper.SetDefault("gpt_recharge.account_probe_enabled", "true")
+	// 内部测试通道：默认关闭、白名单为空、日限额 0（fail-closed）；
+	// SKU 编码为固定 MOCK001，模拟商户凭据缺省为空。
+	viper.SetDefault("gpt_recharge.test_sku_code", testChannelSKUCode)
+	viper.SetDefault("gpt_recharge.test_sku_allowed_account_ids", []string{})
+	viper.SetDefault("gpt_recharge.test_sku_daily_order_limit", 0)
+	viper.SetDefault("gpt_recharge.mock_merchant_enabled", false)
+	viper.SetDefault("gpt_recharge.mock_merchant_base_url", "")
+	viper.SetDefault("gpt_recharge.mock_merchant_api_key", "")
+	viper.SetDefault("gpt_recharge.mock_merchant_contract_version", "")
 	viper.SetDefault("reseller.enabled", false)
 	viper.SetDefault("reseller.main_hosts", []string{"localhost", "127.0.0.1", "::1"})
 	viper.SetDefault("reseller.trusted_forwarded_host", false)

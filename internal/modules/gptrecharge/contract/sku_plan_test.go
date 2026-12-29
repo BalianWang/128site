@@ -76,3 +76,83 @@ func TestPlanCodeFromSKU(t *testing.T) {
 		}
 	}
 }
+
+// TestMock001InternalTestSKUContract 锁定内部测试 SKU MOCK001 的元数据口径：
+// 归一化、plan 映射、卡前缀反查、plan→SKU 反向映射与公开可见性谓词。
+// 真实四档（PLUS/PRO5/PRO20/PRO50）的既有映射由上面的用例继续锁定，本用例只做追加。
+func TestMock001InternalTestSKUContract(t *testing.T) {
+	t.Run("normalize_and_plan", func(t *testing.T) {
+		code, ok := NormalizeSKUCode("  mock001 ")
+		if !ok || code != TestSKUCode {
+			t.Fatalf("NormalizeSKUCode(\"  mock001 \") = (%q, %v), want (%q, true)", code, ok, TestSKUCode)
+		}
+		plan, ok := PlanCodeFromSKU("MOCK001")
+		if !ok || plan != TestPlanCode {
+			t.Fatalf("PlanCodeFromSKU(MOCK001) = (%q, %v), want (%q, true)", plan, ok, TestPlanCode)
+		}
+	})
+
+	t.Run("card_prefix", func(t *testing.T) {
+		plan := PlanCodeFromCardKey("  MOCK001-TEST-CARD ")
+		if plan != TestPlanCode {
+			t.Fatalf("PlanCodeFromCardKey(MOCK001-*) = %q, want %q", plan, TestPlanCode)
+		}
+		// 非保留前缀仍返回空串，测试卡不能误判为真实套餐。
+		if got := PlanCodeFromCardKey("OTHER-123"); got != "" {
+			t.Fatalf("PlanCodeFromCardKey(OTHER-123) = %q, want empty", got)
+		}
+	})
+
+	t.Run("reverse_plan_code", func(t *testing.T) {
+		for plan, wantSKU := range map[string]string{
+			"mock001": "MOCK001",
+			"MOCK001": "MOCK001", // 输入大小写不敏感
+			"plus":    "PLUS",
+			"pro5":    "PRO5",
+			"pro20":   "PRO20",
+			"pro50":   "PRO50",
+			"  pro20": "PRO20",
+		} {
+			sku, ok := SKUCodeForPlan(plan)
+			if !ok || sku != wantSKU {
+				t.Fatalf("SKUCodeForPlan(%q) = (%q, %v), want (%q, true)", plan, sku, ok, wantSKU)
+			}
+		}
+		for _, plan := range []string{"", "unknown", "mock"} {
+			if sku, ok := SKUCodeForPlan(plan); ok || sku != "" {
+				t.Fatalf("SKUCodeForPlan(%q) = (%q, %v), want (\"\", false)", plan, sku, ok)
+			}
+		}
+	})
+
+	t.Run("internal_and_public_visibility", func(t *testing.T) {
+		internal := []string{"MOCK001", " mock001 "}
+		for _, raw := range internal {
+			if !IsInternalTestSKU(raw) {
+				t.Fatalf("IsInternalTestSKU(%q) = false, want true", raw)
+			}
+			if IsPublicVisibleSKU(raw) {
+				t.Fatalf("IsPublicVisibleSKU(%q) = true, want false (内部测试 SKU 不得公开)", raw)
+			}
+		}
+
+		public := []string{"PLUS", "pro5", "PRO20", " PRO50 "}
+		for _, raw := range public {
+			if IsInternalTestSKU(raw) {
+				t.Fatalf("IsInternalTestSKU(%q) = true, want false", raw)
+			}
+			if !IsPublicVisibleSKU(raw) {
+				t.Fatalf("IsPublicVisibleSKU(%q) = false, want true (真实四档保持公开)", raw)
+			}
+		}
+
+		for _, raw := range []string{"", "FOO", " MOCK "} {
+			if IsInternalTestSKU(raw) {
+				t.Fatalf("IsInternalTestSKU(%q) = true, want false", raw)
+			}
+			if IsPublicVisibleSKU(raw) {
+				t.Fatalf("IsPublicVisibleSKU(%q) = true, want false (归一化失败不可公开)", raw)
+			}
+		}
+	})
+}

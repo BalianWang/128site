@@ -479,6 +479,8 @@ type RechargeCardSource interface {
 }
 
 // AlertSink 充值异常告警出口；装配归 T13，未注入时仅保留本地证据。
+// 测试通道（MOCK001）的拒绝/配额/账号核验异常复用本出口时，kind 与 detail
+// 只允许受控事件名与 reason 令牌；不得传邮箱、卡密、令牌、API Key 或上游自由文本。
 type AlertSink interface {
 	AlertRecharge(kind string, taskID uint, attemptNo int, detail string)
 }
