@@ -119,6 +119,7 @@ with open(path, "r", encoding="utf-8") as handle:
 
 gpt = (cfg.get("gpt_recharge") or {})
 db = (cfg.get("database") or {})
+web = (cfg.get("web") or {})
 
 def scalar(value):
     if value is None:
@@ -143,6 +144,7 @@ fields = {
     "MOCK_BASE_URL": gpt.get("mock_merchant_base_url"),
     "MOCK_API_KEY": gpt.get("mock_merchant_api_key"),
     "MOCK_CONTRACT_VERSION": gpt.get("mock_merchant_contract_version"),
+    "WEB_ADMIN_PATH": web.get("admin_path"),
     "DB_DRIVER": db.get("driver"),
     "DB_DSN": db.get("dsn"),
 }
@@ -182,12 +184,69 @@ import sys
 from urllib.parse import urlparse
 try:
     u = urlparse(sys.argv[1])
-    if not u.scheme or not u.netloc:
-        print("")
-    else:
-        print(f"{u.scheme}://{u.netloc}")
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("invalid origin")
+    if u.username is not None or u.password is not None:
+        raise ValueError("userinfo is forbidden")
+    port = u.port
+    if port and not (1 <= port <= 65535):
+        raise ValueError("invalid port")
 except Exception:
-    print("")
+    sys.exit(2)
+
+host = u.hostname
+print(f"{u.scheme}://{host}" + (f":{port}" if port else ""))
+PY
+}
+
+# 校验完整业务 URL（允许路径/查询），但拒绝 userinfo 与非法 scheme/host。
+validate_http_url() {
+  python3 - "$1" <<'PY'
+import sys
+from urllib.parse import urlparse
+try:
+    u = urlparse(sys.argv[1])
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("invalid url")
+    if u.username is not None or u.password is not None:
+        raise ValueError("userinfo is forbidden")
+    if u.port and not (1 <= u.port <= 65535):
+        raise ValueError("invalid port")
+except Exception:
+    sys.exit(2)
+PY
+}
+
+# 后台 SPA 可能挂载在 /dj-admin 等路径；支付渠道 API 位于同源 /api/v1/admin。
+# 仅剥离精确匹配的已配置 SPA 路径（含尾斜杠），不猜测其他反向代理前缀。
+admin_api_base() {
+  local url="$1" admin_path="$2"
+  python3 - "$url" "$admin_path" <<'PY'
+import sys
+from urllib.parse import urlparse
+
+url, admin_path = sys.argv[1], sys.argv[2]
+try:
+    u = urlparse(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("invalid url")
+    if u.username is not None or u.password is not None:
+        raise ValueError("userinfo is forbidden")
+    if u.port and not (1 <= u.port <= 65535):
+        raise ValueError("invalid port")
+except Exception:
+    sys.exit(2)
+
+if not admin_path or not admin_path.startswith("/"):
+    admin_path = "/dj-admin"
+admin_path = admin_path.rstrip("/") or "/"
+path = (u.path or "/").rstrip("/") or "/"
+if path == admin_path:
+    path = ""
+
+host = u.hostname
+origin = f"{u.scheme}://{host}" + (f":{u.port}" if u.port else "")
+print(origin + path)
 PY
 }
 
@@ -266,6 +325,33 @@ sys.exit(0 if a <= b else 1)
 PY
 }
 
+# HTTP 200 不代表业务成功：非空错误信封（code!=0 或 error 非空且无 data）
+# 不能作为“搜索无 MOCK001”的验证证据。
+response_is_business_success() {
+  python3 - "$1" <<'PY'
+import json, sys
+try:
+    data = json.loads(sys.argv[1])
+except Exception:
+    # 搜索接口的成功响应应为 JSON 信封或 JSON 数组；HTML/纯文本/空体通常是
+    # 网关错误，不能作为“未返回 MOCK001”的验证证据。
+    sys.exit(1)
+if isinstance(data, dict):
+    code = data.get("code")
+    if code is not None:
+        try:
+            numeric_code = int(code)
+        except (TypeError, ValueError):
+            numeric_code = None
+        if numeric_code not in (0, 200) and str(code) not in ("0", "200", "success"):
+            sys.exit(1)
+    error = data.get("error")
+    if error and "data" not in data:
+        sys.exit(1)
+sys.exit(0)
+PY
+}
+
 # 从 Worker 源码解析生产危险场景 ID；解析失败时使用内置清单（与 scenarios.ts 同步）。
 danger_scenarios() {
   local source="$1"
@@ -321,18 +407,98 @@ require_worker_credentials_if_production() {
 }
 
 # ---------------------------------------------------------------------------
-# 阶段 A：配置静态校验（仅在 mock 通道启用时执行强校验）。
+# 阶段 A：配置静态校验。
+# 真实商户字段在“已提供”时始终校验；MOCK001 测试通道专属要求仅在启用时执行。
 # ---------------------------------------------------------------------------
+validate_real_merchant() {
+  local require_present="$1"
+  local ok=1
+
+  if [[ -n "$REAL_BASE_URL" ]]; then
+    if ! validate_http_url "$REAL_BASE_URL"; then
+      fail "真实 merchant_base_url 非法，或 URL 中包含用户名/密码（禁止把密钥放在 URL userinfo 中）"
+      ok=0
+    elif ! [[ "$REAL_BASE_URL" =~ ^https:// ]]; then
+      fail "真实 merchant_base_url 必须为 HTTPS"
+      ok=0
+    elif is_loopback_url "$REAL_BASE_URL"; then
+      fail "真实 merchant_base_url 不能指向回环地址"
+      ok=0
+    else
+      pass "真实 merchant_base_url 格式合法且非回环（不输出 URL 凭据）"
+    fi
+  elif [[ "$require_present" == "1" ]]; then
+    fail "merchant_base_url 为空"
+    ok=0
+  else
+    info "未配置 merchant_base_url：跳过真实商户地址必填校验（仅校验已提供字段）"
+  fi
+
+  if [[ -n "$REAL_API_KEY" ]]; then
+    pass "真实商户 API Key 已配置（值不打印）"
+  elif [[ "$require_present" == "1" ]]; then
+    fail "merchant_api_key 为空"
+    ok=0
+  else
+    info "未配置 merchant_api_key：跳过真实密钥必填校验（仅校验已提供字段）"
+  fi
+
+  if [[ -n "$PROBE_BASE_URL" ]]; then
+    if ! validate_http_url "$PROBE_BASE_URL"; then
+      fail "account_probe_base_url 非法，或 URL 中包含用户名/密码"
+      ok=0
+    elif ! [[ "$PROBE_BASE_URL" =~ ^https:// ]]; then
+      fail "account_probe_base_url 必须为 HTTPS"
+      ok=0
+    elif is_loopback_url "$PROBE_BASE_URL"; then
+      fail "account_probe_base_url 不能指向回环地址"
+      ok=0
+    else
+      pass "account_probe_base_url 格式合法且非回环"
+    fi
+  else
+    warn "account_probe_base_url 未配置（将使用默认 https://chatgpt.com）"
+  fi
+
+  # 真实/探测地址不得与 Mock 同 host（防止误把生产流量打到测试 Worker）。
+  if [[ -n "$REAL_BASE_URL" && -n "$MOCK_BASE_URL" ]]; then
+    local real_host mock_host
+    real_host=$(host_of "$REAL_BASE_URL")
+    mock_host=$(host_of "$MOCK_BASE_URL")
+    if [[ -n "$real_host" && "$real_host" == "$mock_host" ]]; then
+      fail "真实 merchant_base_url 与 mock_merchant_base_url 指向同一 host（${real_host}）"
+      ok=0
+    fi
+  fi
+  if [[ -n "$PROBE_BASE_URL" && -n "$MOCK_BASE_URL" ]]; then
+    local probe_host mock_host
+    probe_host=$(host_of "$PROBE_BASE_URL")
+    mock_host=$(host_of "$MOCK_BASE_URL")
+    if [[ -n "$probe_host" && "$probe_host" == "$mock_host" ]]; then
+      fail "account_probe_base_url 与 Mock 地址同 host"
+      ok=0
+    fi
+  fi
+
+  return $(( ok == 1 ? 0 : 1 ))
+}
+
 validate_config() {
   info "校验 gpt_recharge 配置（mock_merchant_enabled=${MOCK_ENABLED:-false}）"
 
-  if [[ "${MOCK_ENABLED}" != "true" ]]; then
-    warn "模拟商户通道未启用：跳过 MOCK001 通道启用态的强校验；" \
-         "如需上线核验，请在专用测试环境显式启用并提供白名单/限额/凭据。"
-    return 0
+  local ok=1
+  local require_real=0
+  if [[ "${MOCK_ENABLED}" == "true" ]]; then
+    require_real=1
   fi
 
-  local ok=1
+  validate_real_merchant "$require_real" || ok=0
+
+  if [[ "${MOCK_ENABLED}" != "true" ]]; then
+    warn "模拟商户通道未启用：跳过 MOCK001 测试 SKU/白名单/限额/Mock 密钥等启用态强校验；" \
+         "已提供的真实商户、探测地址与 host 隔离字段仍会校验。"
+    return $(( ok == 1 ? 0 : 1 ))
+  fi
 
   # 固定测试 SKU（Task 6  ruling：改编码会使测试通道不可用）。
   if [[ "$TEST_SKU_CODE" != "MOCK001" ]]; then
@@ -356,52 +522,26 @@ validate_config() {
     pass "测试单日限额=${TEST_DAILY_LIMIT}"
   fi
 
-  # 真实商户地址：HTTPS、非回环、不得指向 Mock。
-  if [[ -z "$REAL_BASE_URL" ]]; then
-    fail "merchant_base_url 为空"
-    ok=0
-  else
-    if ! [[ "$REAL_BASE_URL" =~ ^https:// ]]; then
-      fail "真实 merchant_base_url 必须为 HTTPS"
-      ok=0
-    elif is_loopback_url "$REAL_BASE_URL"; then
-      fail "真实 merchant_base_url 不能指向回环地址"
-      ok=0
-    fi
-  fi
-
-  if [[ -z "$REAL_API_KEY" ]]; then
-    fail "merchant_api_key 为空"
-    ok=0
-  fi
-
-  if [[ -z "$PROBE_BASE_URL" ]]; then
-    warn "account_probe_base_url 未配置（将使用默认 https://chatgpt.com）"
-  elif [[ ! "$PROBE_BASE_URL" =~ ^https:// ]]; then
-    fail "account_probe_base_url 必须为 HTTPS"
-    ok=0
-  elif is_loopback_url "$PROBE_BASE_URL"; then
-    fail "account_probe_base_url 不能指向回环地址"
-    ok=0
-  fi
-
   # Mock 地址：生产形态必须 HTTPS 且非回环；本地回环仅允许在 local 期望下使用。
   if [[ -z "$MOCK_BASE_URL" ]]; then
     fail "mock_merchant_base_url 为空"
     ok=0
-  else
-    if is_loopback_url "$MOCK_BASE_URL"; then
-      if [[ "$EXPECTED_WORKER_ENV" == "production" ]]; then
-        fail "生产 Worker 的 mock_merchant_base_url 不能是回环地址"
-        ok=0
-      elif [[ ! "$MOCK_BASE_URL" =~ ^http://127\.0\.0\.1:|^http://localhost: ]]; then
-        fail "回环 Mock 地址必须是 http://127.0.0.1:<port> 或 http://localhost:<port>"
-        ok=0
-      fi
-    elif [[ ! "$MOCK_BASE_URL" =~ ^https:// ]]; then
-      fail "非回环 mock_merchant_base_url 必须为 HTTPS"
+  elif ! validate_http_url "$MOCK_BASE_URL"; then
+    fail "mock_merchant_base_url 非法，或 URL 中包含用户名/密码"
+    ok=0
+  elif is_loopback_url "$MOCK_BASE_URL"; then
+    if [[ "$EXPECTED_WORKER_ENV" == "production" ]]; then
+      fail "生产 Worker 的 mock_merchant_base_url 不能是回环地址"
+      ok=0
+    elif [[ ! "$MOCK_BASE_URL" =~ ^http://127\.0\.0\.1:|^http://localhost: ]]; then
+      fail "回环 Mock 地址必须是 http://127.0.0.1:<port> 或 http://localhost:<port>"
       ok=0
     fi
+  elif [[ ! "$MOCK_BASE_URL" =~ ^https:// ]]; then
+    fail "非回环 mock_merchant_base_url 必须为 HTTPS"
+    ok=0
+  else
+    pass "mock_merchant_base_url 格式合法（主机名不打印凭据）"
   fi
 
   if [[ -z "$MOCK_API_KEY" ]]; then
@@ -428,26 +568,6 @@ validate_config() {
     pass "Mock 契约版本已声明"
   fi
 
-  # 真实/探测地址不得与 Mock 同 host（防止误把生产流量打到测试 Worker）。
-  if [[ -n "$REAL_BASE_URL" && -n "$MOCK_BASE_URL" ]]; then
-    local real_host mock_host
-    real_host=$(host_of "$REAL_BASE_URL")
-    mock_host=$(host_of "$MOCK_BASE_URL")
-    if [[ -n "$real_host" && "$real_host" == "$mock_host" ]]; then
-      fail "真实 merchant_base_url 与 mock_merchant_base_url 指向同一 host（${real_host}）"
-      ok=0
-    fi
-  fi
-  if [[ -n "$PROBE_BASE_URL" && -n "$MOCK_BASE_URL" ]]; then
-    local probe_host mock_host
-    probe_host=$(host_of "$PROBE_BASE_URL")
-    mock_host=$(host_of "$MOCK_BASE_URL")
-    if [[ -n "$probe_host" && "$probe_host" == "$mock_host" ]]; then
-      fail "account_probe_base_url 与 Mock 地址同 host"
-      ok=0
-    fi
-  fi
-
   return $(( ok == 1 ? 0 : 1 ))
 }
 
@@ -463,8 +583,11 @@ resolve_worker_target() {
   # 管理面/健康检查在源站根路径：无论传入的是裸源还是带 /api/v1 的商户地址，
   # 都先剥离路径，避免拼出 /api/v1/__health 这类 404。
   local worker_origin
-  worker_origin=$(origin_of "$MERCHANT_WORKER_URL")
-  if [[ -n "$worker_origin" ]]; then
+  if [[ -n "$MERCHANT_WORKER_URL" ]]; then
+    if ! worker_origin=$(origin_of "$MERCHANT_WORKER_URL" 2>/dev/null); then
+      echo "FAIL: --merchant-worker-url 非法，或 URL 中包含用户名/密码；请只提供 scheme://host[:port]（可含 /api/v1 业务前缀）" >&2
+      return 2
+    fi
     MERCHANT_WORKER_URL="$worker_origin"
   fi
   if [[ -z "$WORKER_ADMIN_URL" ]]; then
@@ -472,10 +595,11 @@ resolve_worker_target() {
     WORKER_ADMIN_URL="$MERCHANT_WORKER_URL"
   else
     local admin_origin
-    admin_origin=$(origin_of "$WORKER_ADMIN_URL")
-    if [[ -n "$admin_origin" ]]; then
-      WORKER_ADMIN_URL="$admin_origin"
+    if ! admin_origin=$(origin_of "$WORKER_ADMIN_URL" 2>/dev/null); then
+      echo "FAIL: --worker-admin-url 非法，或 URL 中包含用户名/密码；请不要在 URL 中内嵌凭据" >&2
+      return 2
     fi
+    WORKER_ADMIN_URL="$admin_origin"
   fi
   if [[ "$EXPECTED_WORKER_ENV" == "auto" ]]; then
     if is_loopback_url "$MERCHANT_WORKER_URL"; then
@@ -680,7 +804,13 @@ verify_shop() {
     return 0
   fi
 
-  local base="${SHOP_URL%/}"
+  local shop_origin
+  if ! shop_origin=$(origin_of "$SHOP_URL" 2>/dev/null); then
+    fail "--shop-url 非法，或 URL 中包含用户名/密码；请只提供店铺源站地址（不要内嵌凭据）"
+    return 1
+  fi
+  SHOP_URL="$shop_origin"
+  local base="$SHOP_URL"
   info "核验店铺公开面：${base}"
 
   # 1) 默认套餐目录不得包含测试 SKU。
@@ -802,28 +932,31 @@ PY
     warn "未从商品列表解析到 slug，跳过详情/关联自动检查"
   fi
 
-  # 5) 公开搜索（尝试常见参数名；404/400 视为该部署无搜索接口，转人工）。
+  # 5) 公开搜索（尝试常见参数名；400/404 视为该部署无搜索接口，转人工）。
   local search_hit=0
+  local search_succeeded=0
   for param in keyword q search; do
     local search_url="${products_url}?${param}=MOCK001"
-    if http_request GET "$search_url" && [[ "$HTTP_CODE" == "200" ]]; then
+    if http_request GET "$search_url" && [[ "$HTTP_CODE" == "200" ]] \
+       && response_is_business_success "$HTTP_BODY"; then
+      search_succeeded=1
       if grep -qiE 'MOCK001|mock001' <<<"$HTTP_BODY"; then
         fail "公开搜索（${param}=MOCK001）返回了测试 SKU"
         search_hit=1
       fi
     elif [[ "$HTTP_CODE" == "404" || "$HTTP_CODE" == "400" ]]; then
-      : # 接口不支持该参数/路径，继续尝试下一个
+      : # 接口不支持该参数/路径，或返回业务错误信封；不能当作“无泄露”的成功证据。
+    elif [[ "$HTTP_CODE" == "200" ]]; then
+      warn "公开搜索参数 ${param} 返回 HTTP 200 但响应体是业务错误，未计入自动验证"
     else
       warn "公开搜索参数 ${param} 探测异常 HTTP ${HTTP_CODE}"
     fi
   done
-  if [[ $search_hit -eq 0 ]]; then
-    # 只有在确实探测到可用搜索（任一 200）时才声明通过，否则给人工提示。
-    if [[ -n "$HTTP_BODY" ]]; then
-      pass "公开搜索未返回 MOCK001"
-    else
-      warn "未能自动验证公开搜索（接口不可用或被限流），请按 runbook 人工搜索 MOCK001/mock001/0.01"
-    fi
+  if [[ $search_hit -eq 0 && $search_succeeded -eq 1 ]]; then
+    pass "公开搜索未返回 MOCK001（至少一个搜索请求成功）"
+  elif [[ $search_hit -eq 0 ]]; then
+    warn "未能自动验证公开搜索：没有成功的搜索响应（HTTP 400/404/网络或业务错误）；" \
+         "请按 runbook 人工搜索 MOCK001/mock001/0.01"
   fi
 
   return 0
@@ -839,6 +972,14 @@ verify_payment() {
       "费率为 0。"
     return 0
   fi
+
+  local normalized_admin_url
+  if ! normalized_admin_url=$(admin_api_base "$ADMIN_URL" "${WEB_ADMIN_PATH:-/dj-admin}" 2>/dev/null); then
+    fail "--admin-url 非法，或 URL 中包含用户名/密码；请提供后台源站或 ${WEB_ADMIN_PATH:-/dj-admin} 路径，不要内嵌凭据"
+    return 1
+  fi
+  ADMIN_URL="$normalized_admin_url"
+
   if [[ -z "$ADMIN_TOKEN" ]]; then
     fail "提供了 --admin-url 但缺少 --admin-token（后台 Bearer 令牌）；" \
          "若不希望自动读取支付渠道，请不要传 --admin-url"
@@ -991,7 +1132,11 @@ main() {
   parse_args "$@"
   check_python_deps
   load_config "$CONFIG_PATH"
-  resolve_worker_target || exit 3
+  local resolve_rc=0
+  resolve_worker_target || resolve_rc=$?
+  if [[ "$resolve_rc" -ne 0 ]]; then
+    exit "$resolve_rc"
+  fi
 
   # 配置阶段即使有失败也继续收集网络结果（便于一次性报告），但最终非零。
   validate_config || true

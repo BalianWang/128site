@@ -54,6 +54,15 @@ def main() -> int:
                 log.write(json.dumps(record, ensure_ascii=False) + "\n")
 
         def _send_json(self, status: int, body) -> None:
+            if isinstance(body, dict) and isinstance(body.get("raw"), str):
+                raw = body["raw"].encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if not isinstance(body, (bytes, bytearray)):
                 body = json.dumps(body, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
@@ -99,6 +108,10 @@ def main() -> int:
                             break
                     if not ok:
                         continue
+                elif query:
+                    # 未声明 query 的精确路径路由不应匹配带查询串的请求；
+                    # 否则 ?keyword=... 会错误命中无搜索参数的商品列表夹具。
+                    continue
                 match = route
                 break
 

@@ -276,7 +276,11 @@ else:
     if not id_col:
         emit("NOT_FOUND column=orders.id")
         scope_unknown = 1
-    else:
+    if not status_col:
+        emit("NOT_FOUND column=orders.status")
+        scope_unknown = 1
+        warnings.append("orders.status 缺失，无法确认测试订单终态（fail-closed）")
+    elif id_col:
         select_cols = [id_col]
         if no_col:
             select_cols.append(no_col)
@@ -358,6 +362,8 @@ if table_exists("payments"):
     pcols = columns_of("payments")
     if "order_id" not in pcols or "status" not in pcols:
         emit("NOT_FOUND column=payments.order_id/status")
+        scope_unknown = 1
+        warnings.append("payments.order_id/status 缺失，无法完整核对 Go 支付前置（fail-closed）")
     elif mock_order_ids:
         placeholders = ",".join("?" for _ in mock_order_ids)
         amt_col = "amount" if "amount" in pcols else None
@@ -423,6 +429,8 @@ if table_exists("card_secrets"):
     ccols = columns_of("card_secrets")
     if "status" not in ccols:
         emit("NOT_FOUND column=card_secrets.status")
+        scope_unknown = 1
+        warnings.append("card_secrets.status 缺失，无法确认测试卡是否仍被占用（fail-closed）")
     else:
         mock_sku_ids = set()
         if table_exists("product_skus"):
@@ -475,6 +483,8 @@ if table_exists("gpt_recharge_tasks"):
     tcols = columns_of("gpt_recharge_tasks")
     if "status" not in tcols:
         emit("NOT_FOUND column=gpt_recharge_tasks.status")
+        scope_unknown = 1
+        warnings.append("gpt_recharge_tasks.status 缺失，无法确认充值/退款任务是否终态（fail-closed）")
     else:
         link_col = None
         if "child_order_id" in tcols:
@@ -483,6 +493,8 @@ if table_exists("gpt_recharge_tasks"):
             link_col = "parent_order_id"
         if not link_col:
             emit("NOT_FOUND column=gpt_recharge_tasks.child_order_id/parent_order_id")
+            scope_unknown = 1
+            warnings.append("gpt_recharge_tasks 订单关联列缺失，无法关联 MOCK001 任务（fail-closed）")
         elif mock_order_ids:
             placeholders = ",".join("?" for _ in mock_order_ids)
             rows = cur.execute(
@@ -561,32 +573,76 @@ if not isinstance(orders, list):
     print("scope_unknown=1")
     sys.exit(0)
 terminal = {"success", "failed"}
+known = terminal | {"pending", "processing", "checking", "pending_verification"}
 blockers = 0
+scope_unknown = 0
 for o in orders:
     if not isinstance(o, dict):
+        scope_unknown = 1
+        print("SCOPE_WARNING worker order entry is not an object")
         continue
-    status = str(o.get("status", "")).lower()
+    status = str(o.get("status", "") or "").lower()
     no = o.get("order_no", "")
+    if not status or status not in known:
+        scope_unknown = 1
+        print(f"SCOPE_WARNING worker order has missing/unknown status: order_no={no}")
     if status not in terminal:
         blockers += 1
         print(f"BLOCKER worker_order no={no} status={status}")
 print(f"TABLE worker_orders total={len(orders)} nonterminal={blockers}")
 print(f"blocker_count={blockers}")
-print("scope_unknown=0")
+print(f"scope_unknown={scope_unknown}")
 PY
   rm -f "$body_file"
 }
 
 # 从管理 URL 推导同源 Origin（scheme://host[:port]）。
+# 允许管理 URL 携带业务前缀/尾斜杠，但绝不保留 userinfo、query 或 fragment。
 derive_origin() {
   local url="$1"
   python3 - "$url" <<'PY'
 import sys
 from urllib.parse import urlparse
-u = urlparse(sys.argv[1])
-if u.scheme not in ("http", "https") or not u.netloc:
+
+try:
+    u = urlparse(sys.argv[1])
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("invalid origin")
+    if u.username is not None or u.password is not None:
+        raise ValueError("userinfo is forbidden")
+    port = u.port
+except Exception:
     sys.exit(2)
-print(f"{u.scheme}://{u.netloc}")
+
+host = u.hostname
+if port and not (1 <= port <= 65535):
+    sys.exit(2)
+print(f"{u.scheme}://{host}" + (f":{port}" if port else ""))
+PY
+}
+
+# 显式 --origin 必须是纯来源：不能带路径、查询、片段或 userinfo。
+validate_explicit_origin() {
+  local url="$1"
+  python3 - "$url" <<'PY'
+import sys
+from urllib.parse import urlparse
+
+try:
+    u = urlparse(sys.argv[1])
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError("invalid origin")
+    if u.username is not None or u.password is not None:
+        raise ValueError("userinfo is forbidden")
+    if u.path not in ("", "/") or u.query or u.fragment:
+        raise ValueError("origin must not contain path/query/fragment")
+    port = u.port
+    if port and not (1 <= port <= 65535):
+        raise ValueError("invalid port")
+except Exception:
+    sys.exit(2)
+
+print(f"{u.scheme}://{u.hostname}" + (f":{port}" if port else ""))
 PY
 }
 
@@ -695,6 +751,13 @@ PY
 # 管理面路径固定在源站根（/__admin/api/*）；若误传带 /api/v1 等业务前缀的
 # URL，先剥离 path/query，避免拼出 /api/v1/__admin/...。URL 可能被误嵌凭据，
 # 错误信息只给通用提示，不回显完整地址。
+if [[ -n "$ORIGIN_OVERRIDE" ]]; then
+  if ! ORIGIN_OVERRIDE=$(validate_explicit_origin "$ORIGIN_OVERRIDE" 2>/dev/null); then
+    err "无法解析 --origin：仅接受 http(s)://host[:port]，不能包含路径、查询、片段或用户名/密码。"
+    exit 2
+  fi
+fi
+
 if [[ -n "$ADMIN_URL" ]]; then
   if ! ADMIN_ORIGIN=$(derive_origin "$ADMIN_URL" 2>/dev/null); then
     err "无法解析 --worker-admin-url：需要合法 http(s) 源（scheme://host[:port]），且不要在 URL 中内嵌密钥。"
@@ -704,7 +767,9 @@ if [[ -n "$ADMIN_URL" ]]; then
 fi
 
 BLOCKER_COUNT=0
-SCOPE_UNKNOWN=0
+# 没有完整本地扫描时，范围默认未知；只有 Python 明确输出 scope_unknown=0，
+# 或后续拿到完整且可解析的 Worker 远端订单清单，才能解除。
+SCOPE_UNKNOWN=1
 REMOTE_RAN=0
 REMOTE_UNKNOWN=1
 REPORT_FILE=""
@@ -715,10 +780,13 @@ if [[ -n "$DB_PATH" ]]; then
   BLOCKER_COUNT=$(sed -n 's/^blocker_count=\([0-9][0-9]*\)$/\1/p' "$REPORT_FILE" | tail -1)
   SCOPE_UNKNOWN=$(sed -n 's/^scope_unknown=\([01]\)$/\1/p' "$REPORT_FILE" | tail -1)
   BLOCKER_COUNT=${BLOCKER_COUNT:-0}
-  SCOPE_UNKNOWN=${SCOPE_UNKNOWN:-0}
+  # 任何无法解析完整范围的本地扫描都保持 fail-closed（初始值为 1）。
+  SCOPE_UNKNOWN=${SCOPE_UNKNOWN:-1}
   rm -f "$REPORT_FILE"
 else
   log "未提供可读取的本地 SQLite（--db/--config）。"
+  warn "Go payments/refunds/cards/tasks were NOT verified; pass --db for full Go-side precondition inventory."
+  warn "未传 --db 时仅能核对 Worker 订单；生产强制 reset 建议显式传 --db，完成 Go 侧支付/退款/卡密/充值任务盘点。"
 fi
 
 # 远端只读盘点：没有本地 DB，或本地库缺少关键表/快照列导致范围未知时，

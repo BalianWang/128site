@@ -232,13 +232,21 @@ Cloudflare 边缘的 WAF 规则、Access 策略、Service Token 绑定或证书/
 
 `scripts/verify-gpt-test-channel-config.sh` 会检查：
 
-- YAML 依赖（`python3-yaml`）、配置文件、`gpt_recharge` 各键与 fail-closed 条件；
-- 真实/Mock 密钥独立、Mock 地址协议与回环限制、账号白名单与日限额；
+- YAML 依赖（`python3-yaml`）、配置文件与 fail-closed 条件；
+- **始终校验已提供的真实商户字段**：`merchant_base_url` 必须为 HTTPS、非回环且不能与
+  Mock 地址同 host；`account_probe_base_url` 已提供时执行同样的协议/回环校验；
+  真实密钥已提供时不打印其值。`mock_merchant_enabled=false` 时，空的真实地址/密钥不会被
+  当作启用态必填项，但只要提供了非法 URL、用户信息或与 Mock 同 host 的地址仍会失败；
+- 仅在 `mock_merchant_enabled=true` 时校验固定测试 SKU、账号白名单、日限额、
+  Mock 地址/密钥/契约版本、Mock 与真实密钥独立性及生产占位密钥；
 - Worker `__health`、`/__admin/api/config` 的 `environment`、`allowed_scenarios`，
   并对照 `scenarios.ts` 判定危险场景是否被误放行；
 - 公开套餐、商品列表/详情、搜索中不得出现 `MOCK001`/`0.01`，`plan=mock001`
-  不得混入真实档位且其价格必须为 `0.01`；
-- 支付渠道 `min_amount`、币种、回调协议；
+  不得混入真实档位且其价格必须为 `0.01`。搜索接口没有任何成功响应（HTTP 400/404、
+  网络错误或业务错误信封）时，只输出人工核验警告，不会误报“搜索已验证无泄露”；
+- 支付渠道 `min_amount`、币种、回调协议；后台地址支持源站根或精确的 SPA 挂载路径
+  （默认 `/dj-admin`，也从 YAML `web.admin_path` 读取），脚本剥离该路径后请求
+  `/api/v1/admin/payment-channels`；
 - 生产环境必须提供 Access JWT 或 Service Token；并输出 WAF/Access/Service Token/回调的
   **人工**核验清单。
 
@@ -267,6 +275,12 @@ bash scripts/verify-gpt-test-channel-config.sh \
   --admin-url 'https://<shop-domain>/dj-admin' \
   --admin-token '<ADMIN_BEARER_TOKEN>'
 ```
+
+`--admin-url` 可传后台源站根，或 SPA 挂载路径；脚本读取 YAML 的 `web.admin_path`
+（未配置时默认 `/dj-admin`），仅在 URL path 精确等于该值（允许尾斜杠）时剥离，然后拼接
+`/api/v1/admin/payment-channels`。若后台实际挂载在其他路径（例如 `/custom-admin`），
+请同步修改 `web.admin_path` 后再传 `https://<shop-domain>/custom-admin`。URL 中禁止包含
+`user:password@host` 形式的用户信息；脚本只输出不含凭据的主机名或通用错误。
 
 若只做本地回环联调，可用 `--expected-worker-env local`；此时 `127.0.0.1`/`localhost`
 的 Worker 本地管理面允许无 Access 凭据（仅 `ENVIRONMENT=local` 且回环主机名时成立）。
@@ -332,8 +346,12 @@ MOCK_CONTRACT_REQUIRED=1 \
 - `card_secrets`：`reserved` 或 `quarantined_at` 非空的占用/隔离卡；
 - `gpt_recharge_tasks`：非终态（`succeeded/closed` 之外）任务。
 
-终态订单集合为 `completed/canceled/refunded/delivered`；表或列缺失时输出
-`NOT_FOUND` 并继续。阻塞明细行以 `BLOCKER ` 开头，汇总使用小写 `blocker_count=`。
+终态订单集合为 `completed/canceled/refunded/delivered`。关键表或阻塞判定列缺失时输出
+`NOT_FOUND`、`SCOPE_WARNING` 并将 `scope_unknown=1`，包括但不限于
+`orders.status`、`order_items.order_id`/SKU 快照列、`payments.order_id/status`、
+`card_secrets.status`、`gpt_recharge_tasks.status` 与订单关联列。退款记录是审计/结果数据，
+其表或 `order_id` 缺失仍会列示告警，但不会被当作“退款中”阻塞状态；退款进行中由
+`gpt_recharge_tasks` 体现。阻塞明细行以 `BLOCKER ` 开头，汇总使用小写 `blocker_count=`。
 
 ```bash
 bash scripts/cleanup-gpt-test-channel.sh \
@@ -356,9 +374,11 @@ Worker 管理面 `POST /__admin/api/reset` 会清空 Worker 的订单、CDK 占�
 1. `--force-reset-worker` 显式开关；
 2. 非空且长度 ≤128 的 `--backup-id`（建议先完成 Worker 数据备份/导出并登记）；
 3. Access 凭据：`--access-jwt`，或成对的 `--access-client-id`/`--access-client-secret`；
-4. `--worker-admin-url`；
-5. 本地 SQLite 盘点**没有未终态测试订单/支付/任务/占用卡密**（脚本在发请求前拦截，
-   退出码 `3`，且不会调用 reset）。
+4. `--worker-admin-url`；URL 只允许 `http(s)://host[:port]` 与可选业务前缀，禁止内嵌
+   userinfo；`--origin` 若显式提供，必须是不带路径/查询/片段的纯来源；
+5. Worker 订单盘点没有未终态订单，且 Worker 响应结构完整、状态可识别。传入 `--db` 时，
+   还应确认本地 Go 订单、支付、卡密、充值任务等阻塞项均已终态，且关键表/列没有导致
+   `scope_unknown=1`；脚本在发请求前拦截，退出码 `3`，且不会调用 reset。
 
 脚本会自动携带同源 `Origin`（由管理 URL 推导，可用 `--origin` 覆盖）与
 `Sec-Fetch-Site: same-origin` 头；请求体固定为
@@ -376,12 +396,29 @@ bash scripts/cleanup-gpt-test-channel.sh \
   --backup-id '<backup-YYYYMMDD-HHMM>'
 ```
 
-没有本地数据库，或本地 SQLite 缺少关键表/快照列导致范围未知时，只要提供了 Worker
-管理 URL 与 Access 凭据，脚本会额外调用 `GET /__admin/api/orders` 做远端只读盘点：
-远端存在非终态订单时拒绝 reset（退出码 `3`）；远端订单清单可正常解析且无阻塞时，
-可作为范围确认的兜底。若本地与远端都无法确认范围（例如远端查询失败、返回结构异常，
-或未提供 Access 凭据），强制 reset 同样被拒绝（参数/网络错误分别为退出码 `2`/`4`，
-范围或阻塞安全闸为 `3`）。
+未提供 `--db` 时，脚本会明确输出：
+
+> `Go payments/refunds/cards/tasks were NOT verified; pass --db for full Go-side precondition inventory.`
+
+此时远端 `GET /__admin/api/orders` 只能核对 **Worker 订单**。Worker reset 不删除 Go
+支付/退款/卡密/充值任务审计数据，因此控制器接受“Worker 订单范围完整且无阻塞”的
+Worker-only reset；但生产强制 reset 仍强烈建议显式传入 `--db`，完成 Go 侧前置盘点并保留
+本地报告。若 `--db` 指向的库缺少 `payments.status`、`card_secrets.status`、
+`gpt_recharge_tasks.status`/关联列、订单快照列等，脚本同样会标记 `scope_unknown=1`；
+除非完整 Worker 订单响应成功兜底，否则不得 POST reset。
+
+没有本地数据库、本地扫描不完整，或远端响应无法证明范围时，只要提供了 Worker 管理 URL
+与 Access 凭据，脚本会尝试远端只读盘点：远端存在可识别的非终态订单时拒绝 reset；远端
+返回合法的 `{"orders": [...]}` 且无阻塞时，才可解除 Worker 订单侧的范围未知。以下情况均按
+失败闭合处理，退出码 `3` 且**不发送 reset POST**：
+
+- 远端 JSON 无法解析；
+- `orders` 不是数组（例如 `{"orders":{}}`）；
+- 订单缺少 `status` 或状态不在 Worker 已知状态集合内；
+- 远端查询网络失败、HTTP 非 200，或未提供 Access 凭据导致无法完成远端盘点。
+
+若本地与远端都无法确认范围（例如远端查询失败、返回结构异常，或未提供 Access 凭据），
+强制 reset 同样被拒绝（参数/网络错误分别为退出码 `2`/`4`，范围或阻塞安全闸为 `3`）。
 
 > 若脚本因“无法确认测试范围”（如缺少 `order_items.sku_snapshot_json` 列）而拒绝
 > 强制 reset，应先补齐只读数据库/快照列，或提供可用的 Worker 远端订单盘点；不要通过

@@ -152,6 +152,9 @@ elif case == "admin_403":
 elif case == "callback_loopback":
     channels[0]["config_json"]["notify_url"] = "http://127.0.0.1:8787/callback"
     channels_body = {"code": 0, "data": {"channels": channels}}
+elif case == "search_error":
+    # 搜索接口对每个常见参数都返回 HTTP 400 业务错误；不能被当成“搜索无结果”。
+    pass
 
 routes = [
     {"method": "GET", "path": "/__health", "status": 200,
@@ -169,6 +172,15 @@ routes = [
     {"method": "GET", "path": "/api/v1/admin/payment-channels",
      "status": 200, "body": channels_body},
 ]
+if case == "search_error":
+    for param in ("keyword", "q", "search"):
+        routes.append({
+            "method": "GET",
+            "path": "/api/v1/products",
+            "query": {param: ["MOCK001"]},
+            "status": 400,
+            "body": {"code": 40000, "message": "invalid search query"},
+        })
 with open(out_path, "w", encoding="utf-8") as handle:
     json.dump({"routes": routes, "default": {"status": 404, "body": {"code": 40404}}},
               handle, ensure_ascii=False)
@@ -451,6 +463,100 @@ if grep -q '"/api/v1/products"' "$dir/requests.jsonl" 2>/dev/null; then
   pass "停用回归仍请求公开商品接口"
 else
   fail "停用后未执行公开商品检查"
+fi
+
+# 16. Mock 关闭时，仍必须校验“已提供”的真实商户地址：不能指向 Mock host。
+dir="$TMP_ROOT/disabled-real-mock-host"
+mkdir -p "$dir"
+write_config "$dir/config.yml" "secret-real-key-xyz" "secret-mock-key-abc" false
+sed -i.bak \
+  -e 's#https://merchant.example.test/api/v1#https://mock-merchant.example.test/api/v1#' \
+  "$dir/config.yml" && rm -f "$dir/config.yml.bak"
+start_stub normal "$dir"
+DISABLED_REAL_ARG="--shop-url ${BASE} --merchant-worker-url ${BASE} \
+  --expected-worker-env production --access-client-id cid \
+  --access-client-secret sec --admin-url ${BASE} --admin-token tok"
+rc=$(run_verify "$dir/config.yml" "$dir" $DISABLED_REAL_ARG)
+stop_stub
+assert_fail "Mock 关闭但真实商户地址指向 Mock host 时仍失败" "$rc" "$dir/verify.err"
+if grep -qiE '同一 host|mock.*host|host.*mock' "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
+  pass "命中真实/Mock 同 host 拒绝原因"
+else
+  fail "未命中真实商户 host 校验：$(tail -n 12 "$dir/verify.err" | tr '\n' '|')"
+fi
+
+# 17. 后台 URL 带配置中的 SPA 路径（默认 /dj-admin-test）时，应剥离后拼 API。
+dir="$TMP_ROOT/admin-spa-path"
+mkdir -p "$dir"
+write_config "$dir/config.yml" "secret-real-key-xyz" "secret-mock-key-abc"
+start_stub normal "$dir"
+common_args "$dir" >"$dir/args"
+rc=$(run_verify "$dir/config.yml" "$dir" $(cat "$dir/args") \
+  --admin-url "${BASE}/dj-admin-test")
+stop_stub
+assert_pass "带 /dj-admin-test SPA 前缀的后台地址可正确访问支付 API" "$rc" "$dir/verify.err"
+if grep -q '"/api/v1/admin/payment-channels"' "$dir/requests.jsonl" 2>/dev/null; then
+  pass "支付渠道请求使用剥离 SPA 路径后的 /api/v1/admin 路径"
+else
+  fail "未命中支付 API：$(grep -o '"path": "[^"]*payment[^"]*"' "$dir/requests.jsonl" 2>/dev/null | tail -3)"
+fi
+if grep -q '/dj-admin-test/api/v1' "$dir/requests.jsonl" 2>/dev/null; then
+  fail "错误保留了 SPA 前缀拼接 API"
+else
+  pass "未出现 /dj-admin-test/api/v1 错误拼接"
+fi
+
+# 18. 自定义 web.admin_path 同样生效；末尾斜杠可接受。
+dir="$TMP_ROOT/admin-custom-path"
+mkdir -p "$dir"
+write_config "$dir/config.yml" "secret-real-key-xyz" "secret-mock-key-abc"
+sed -i.bak -e 's#/dj-admin-test#/custom-admin#' "$dir/config.yml" && rm -f "$dir/config.yml.bak"
+start_stub normal "$dir"
+common_args "$dir" >"$dir/args"
+rc=$(run_verify "$dir/config.yml" "$dir" $(cat "$dir/args") \
+  --admin-url "${BASE}/custom-admin/")
+stop_stub
+assert_pass "自定义后台 SPA 路径可正确剥离" "$rc" "$dir/verify.err"
+if grep -q '"/api/v1/admin/payment-channels"' "$dir/requests.jsonl" 2>/dev/null; then
+  pass "自定义 admin_path 剥离成功"
+else
+  fail "自定义路径未正确剥离"
+fi
+
+# 19. 搜索接口返回 400/404 JSON 错误体时，不能报告“搜索无泄露”的已验证通过。
+dir="$TMP_ROOT/search-error"
+mkdir -p "$dir"
+write_config "$dir/config.yml" "secret-real-key-xyz" "secret-mock-key-abc"
+start_stub search_error "$dir"
+common_args "$dir" >"$dir/args"
+rc=$(run_verify "$dir/config.yml" "$dir" $(cat "$dir/args"))
+stop_stub
+if grep -q 'PASS: 公开搜索未返回' "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
+  fail "搜索全部为业务错误时不应输出已验证无泄露的 PASS"
+else
+  pass "搜索错误未被误报为验证通过"
+fi
+if grep -qiE '未能自动验证公开搜索|人工搜索' "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
+  pass "搜索不可用时给出人工核验警告"
+else
+  fail "缺少搜索不可用警告"
+fi
+
+# 20. URL userinfo 不得进入脚本输出；origin 只保留 scheme/host/port。
+dir="$TMP_ROOT/url-userinfo"
+mkdir -p "$dir"
+write_config "$dir/config.yml" "secret-real-key-xyz" "secret-mock-key-abc"
+set +e
+bash "$VERIFY_SCRIPT" --config "$dir/config.yml" \
+  --merchant-worker-url 'http://user:userinfo-secret-token@127.0.0.1:9999' \
+  --expected-worker-env local >"$dir/out" 2>"$dir/err"
+rc_userinfo=$?
+set -e
+if [[ $rc_userinfo -eq 2 ]]; then pass "含 userinfo 的 Worker URL 以参数错误退出 (rc=2)"; else fail "应拒绝 userinfo URL，实际 rc=$rc_userinfo"; fi
+if grep -q 'userinfo-secret-token' "$dir/out" "$dir/err" 2>/dev/null; then
+  fail "脚本输出泄露 URL 密码"
+else
+  pass "输出未包含 URL 密码"
 fi
 
 echo

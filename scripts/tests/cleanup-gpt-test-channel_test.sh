@@ -406,6 +406,167 @@ else
 fi
 stop_stub
 
+# 12. 无本地 DB 时，远端订单响应结构异常/空状态必须 fail-closed：
+#     即使有备份、Access、同源头且无已知阻塞，也不得 POST reset。
+start_orders_stub() {
+  local dir="$1" mode="$2" payload="$3"
+  python3 - "$dir/routes.json" "$mode" "$payload" <<'PY'
+import json, sys
+out_path, mode, payload = sys.argv[1], sys.argv[2], sys.argv[3]
+order_route = {
+    "method": "GET",
+    "path": "/__admin/api/orders",
+    "status": 200,
+}
+if mode == "raw":
+    order_route["body"] = {"raw": payload}
+else:
+    order_route["body"] = json.loads(payload)
+reset_route = {
+    "method": "POST",
+    "path": "/__admin/api/reset",
+    "status": 200,
+    "body": {"ok": True},
+}
+json.dump({
+    "routes": [order_route, reset_route],
+    "default": {"status": 404, "body": {"code": 40404}},
+}, open(out_path, "w", encoding="utf-8"), ensure_ascii=False)
+PY
+  REQUEST_LOG="$dir/requests.jsonl"; : >"$REQUEST_LOG"
+  python3 "$STUB" "$dir/routes.json" "$REQUEST_LOG" >"$dir/stub.out" 2>&1 &
+  SERVER_PID=$!
+  for _ in $(seq 1 50); do grep -q '^PORT=' "$dir/stub.out" 2>/dev/null && break; sleep 0.1; done
+  PORT=$(sed -n 's/^PORT=//p' "$dir/stub.out" | head -1)
+  ADMIN_URL="http://127.0.0.1:${PORT}"
+}
+
+while IFS='|' read -r case_name mode payload; do
+  dir="$TMP_ROOT/remote-scope-${case_name}"
+  mkdir -p "$dir"
+  start_orders_stub "$dir" "$mode" "$payload"
+  set +e
+  bash "$CLEANUP_SCRIPT" --force-reset-worker \
+    --worker-admin-url "$ADMIN_URL" \
+    --access-client-id cid --access-client-secret sec \
+    --backup-id "bk-${case_name}" >"$dir/out" 2>"$dir/err"
+  rc_bad_remote=$?
+  set -e
+  if [[ $rc_bad_remote -eq 3 ]]; then
+    pass "远端范围不可确认（${case_name}）时退出码 3"
+  else
+    fail "远端异常响应（${case_name}）应退出 3，实际 ${rc_bad_remote}：$(cat "$dir/err")"
+  fi
+  if grep -q '"path": "/__admin/api/reset"' "$REQUEST_LOG" 2>/dev/null; then
+    fail "远端范围未知（${case_name}）时不得 POST reset"
+  else
+    pass "远端范围未知（${case_name}）未调用 reset"
+  fi
+  stop_stub
+done <<'CASES'
+object|json|{"orders":{}}
+empty-status|json|{"orders":[{"status":""}]}
+invalid-json|raw|{not-valid-json
+CASES
+
+# 12b. 无 --db 时，完整且合法的空 Worker 订单清单可作为 Worker reset 范围确认；
+#      但必须明确 Go 侧 payments/refunds/cards/tasks 未核验。
+dir="$TMP_ROOT/remote-empty-known"
+mkdir -p "$dir"
+start_orders_stub "$dir" json '{"orders":[]}'
+set +e
+bash "$CLEANUP_SCRIPT" --force-reset-worker \
+  --worker-admin-url "$ADMIN_URL" \
+  --access-client-id cid --access-client-secret sec \
+  --backup-id bk-empty-known >"$dir/out" 2>"$dir/err"
+rc_empty_remote=$?
+set -e
+if [[ $rc_empty_remote -eq 0 ]]; then
+  pass "完整空 Worker 订单清单允许受控 Worker reset (rc=0)"
+else
+  fail "合法空远端清单不应被拒绝：rc=${rc_empty_remote} err=$(cat "$dir/err")"
+fi
+if grep -q '"path": "/__admin/api/reset"' "$REQUEST_LOG" 2>/dev/null; then
+  pass "合法空远端清单后实际调用 reset"
+else
+  fail "合法空远端清单未调用 reset：$(cat "$dir/err")"
+fi
+if grep -q 'Go payments/refunds/cards/tasks were NOT verified' "$dir/out" "$dir/err" 2>/dev/null; then
+  pass "明确提示 Go 侧支付/退款/卡密/任务未核验"
+else
+  fail "缺少 Go 侧未核验范围提示"
+fi
+stop_stub
+
+# 13. 阻塞型表缺少关键列（如 payments.status）也必须标记 scope_unknown。
+dir="$TMP_ROOT/missing-blocker-column"
+mkdir -p "$dir"; db="$dir/dujiao.db"
+build_db "$db" blockers
+python3 - "$db" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("ALTER TABLE payments DROP COLUMN status")
+con.commit(); con.close()
+PY
+set +e
+bash "$CLEANUP_SCRIPT" --db "$db" >"$dir/out" 2>"$dir/err"
+rc_missing_col=$?
+set -e
+if [[ $rc_missing_col -eq 0 ]] && grep -q '^scope_unknown=1' "$dir/out"; then
+  pass "缺少 payments.status 时标记 scope_unknown=1"
+else
+  fail "缺少阻塞列未正确标记范围：rc=$rc_missing_col out=$(cat "$dir/out") err=$(cat "$dir/err")"
+fi
+if grep -qi 'payments.*status' "$dir/out"; then
+  pass "输出 payments.status 缺失明细"
+else
+  fail "未输出 payments.status 缺失明细"
+fi
+
+# 14. worker 管理 URL 含 userinfo 时拒绝；任何输出都不得包含密码。
+dir="$TMP_ROOT/cleanup-userinfo"
+mkdir -p "$dir"
+set +e
+bash "$CLEANUP_SCRIPT" --force-reset-worker \
+  --worker-admin-url 'http://user:cleanup-secret-token@127.0.0.1:9999' \
+  --access-client-id cid --access-client-secret sec \
+  --backup-id bk >"$dir/out" 2>"$dir/err"
+rc_cleanup_userinfo=$?
+set -e
+if [[ $rc_cleanup_userinfo -eq 2 ]]; then
+  pass "cleanup 拒绝含 userinfo 的管理 URL (rc=2)"
+else
+  fail "cleanup userinfo URL 应参数错误退出，实际 $rc_cleanup_userinfo"
+fi
+if grep -q 'cleanup-secret-token' "$dir/out" "$dir/err" 2>/dev/null; then
+  fail "cleanup 输出泄露 URL 密码"
+else
+  pass "cleanup 输出未包含 URL 密码"
+fi
+
+# 15. 显式 --origin 必须是纯来源；带路径或 userinfo 都在发请求前拒绝。
+for bad_origin in 'https://shop.example/dj-admin' 'https://user:origin-secret@shop.example'; do
+  dir="$TMP_ROOT/bad-origin-$(printf '%s' "$bad_origin" | shasum | cut -c1-8)"
+  mkdir -p "$dir"
+  set +e
+  bash "$CLEANUP_SCRIPT" --force-reset-worker \
+    --worker-admin-url 'http://127.0.0.1:9999' \
+    --access-client-id cid --access-client-secret sec \
+    --backup-id bk --origin "$bad_origin" >"$dir/out" 2>"$dir/err"
+  rc_bad_origin=$?
+  set -e
+  if [[ $rc_bad_origin -eq 2 ]]; then
+    pass "非法 --origin 被拒绝 (rc=2)"
+  else
+    fail "非法 --origin 应退出 2，实际 ${rc_bad_origin}"
+  fi
+  if grep -q 'origin-secret' "$dir/out" "$dir/err" 2>/dev/null; then
+    fail "非法 --origin 输出泄露密码"
+  else
+    pass "非法 --origin 未泄露凭据"
+  fi
+done
+
 echo
 echo "cleanup shell tests: $passed passed, $failed failed"
 if [[ $failed -ne 0 ]]; then exit 1; fi
