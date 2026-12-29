@@ -300,7 +300,17 @@ import RechargePlanSelect from '@/components/RechargePlanSelect.vue'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
-import { PLAN_SKU_CODES, parsePlanQuery, planAvailability, resolvePlanSelection } from '../constants/plans'
+import {
+  PLAN_SKU_CODES,
+  TEST_PLAN_KEY,
+  TEST_SKU_CODE,
+  parseRechargePlanQuery,
+  planAvailability,
+  planRequestOptions,
+  resolvePlanSelection,
+  type RechargePlanMode,
+} from '../constants/plans'
+import { formatMoney } from '../utils/money'
 import { SESSION_SAMPLE_PREVIEW } from '../constants/sessionSample'
 import { inspectSessionCredential } from '../utils/sessionCredential'
 import { usePageSeo } from '../composables/usePageSeo'
@@ -313,7 +323,7 @@ import {
   type RechargeCheckoutKey,
 } from '../utils/rechargeStage'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const router = useRouter()
 const route = useRoute()
 
@@ -672,40 +682,117 @@ const classifyProbeFailure = (err: any): 'rejected' | 'failed' => {
 }
 
 /**
+ * 当前路由指名的档位：四档 key 或内部测试档 mock001；无法识别为 null。
+ * 测试模式只由 ?plan=mock001 进入，普通模式的目录与预选口径保持原样。
+ */
+const requestedPlanKey = computed(() => parseRechargePlanQuery(route.query.plan))
+const rechargeMode = computed<RechargePlanMode>(
+  () => (requestedPlanKey.value === TEST_PLAN_KEY ? 'mock' : 'normal'),
+)
+
+const isTestSku = (plan: RechargePlanItem): boolean =>
+  typeof plan.sku_code === 'string' &&
+  plan.sku_code.trim().toUpperCase() === TEST_SKU_CODE
+
+/**
+ * 目录按模式收口：
+ * - mock 模式只保留 MOCK001（后端在测试渠道就绪时本就只回它，这里再防一层串档）；
+ * - 普通模式绝不渲染内部测试 SKU（默认目录由后端排除，前端同样兜底）。
+ * 测试模式下若 MOCK001 不可售/未就绪，结果是空或单条停售项，
+ * 预选决策不会下沉到任何真实四档。
+ */
+const catalogForMode = (
+  items: RechargePlanItem[],
+  mode: RechargePlanMode,
+): RechargePlanItem[] =>
+  mode === 'mock'
+    ? items.filter(isTestSku)
+    : items.filter((item) => !isTestSku(item))
+
+/**
+ * 测试档价格是元小数串（如 "0.01"），用保留两位小数的货币格式化补出 ¥ 符号。
+ * 不能用 formatPlanPrice：它面向整额套餐、maximumFractionDigits=0，
+ * 会把 0.01 直接抹成 0。格式化后币种已并入符号，清空 currency 避免选择器
+ * 在金额后再追加一个 "CNY" 代码；真实四档的原始 price/currency 完全不动。
+ */
+const normalizeDisplayPrices = (
+  items: RechargePlanItem[],
+  mode: RechargePlanMode,
+): RechargePlanItem[] => {
+  if (mode !== 'mock') return items
+  return items.map((item) =>
+    isTestSku(item)
+      ? {
+          ...item,
+          price: formatMoney(item.price, item.currency, locale.value),
+          currency: '',
+        }
+      : item,
+  )
+}
+
+/**
  * 按当前 URL 里的 ?plan= 决定预选。目录已经拿到手时只重算不重取：
  * 首页「订阅」带的档位在站内是同一路由换 query，不需要为了换个档再打一次接口。
  */
 const applyPlanSelection = () => {
-  const requestedPlan = parsePlanQuery(route.query.plan)
-  // 目录通常只含可售档；指名档缺货时可能整条都不返回。两种情况都由决策函数统一处理：
-  // 不预选 + 提示，绝不下沉到别的档。
-  const selection = resolvePlanSelection(plans.value, requestedPlan ? PLAN_SKU_CODES[requestedPlan] : '')
+  const requestedPlan = requestedPlanKey.value
+  // mock001 对应内部 SKU 编码；真实档位走四档映射；未指定时传空串走「第一个可售档」。
+  const requestedSkuCode =
+    requestedPlan === TEST_PLAN_KEY
+      ? TEST_SKU_CODE
+      : requestedPlan
+        ? PLAN_SKU_CODES[requestedPlan]
+        : ''
+  // 目录通常只含可售档；指名档缺货/未就绪时可能整条都不返回。两种情况都由决策函数统一处理：
+  // 不预选 + 提示，绝不下沉到别的档（测试模式尤其不能回落到真实四档）。
+  const selection = resolvePlanSelection(plans.value, requestedSkuCode)
   selectedId.value = selection.selectedId
   planUnavailable.value = selection.requestedUnavailable
   notice.value = selection.requestedUnavailable ? t('gptRecharge.planUnavailable') : ''
 }
 
+/** 递增的目录请求序号：模式快速来回切换时，迟到的旧响应一律丢弃，不得覆盖新目录。 */
+let catalogSeq = 0
+
 const loadPlans = async () => {
+  const seq = ++catalogSeq
+  const mode = rechargeMode.value
   loading.value = true
   error.value = ''
   try {
     await gptRechargeAPI.establishBrowser()
-    const response = await gptRechargeAPI.plans()
-    plans.value = parsePlanCatalog(response.data?.data)
+    const response = await gptRechargeAPI.plans(planRequestOptions(mode))
+    if (seq !== catalogSeq) return
+    const catalog = catalogForMode(parsePlanCatalog(response.data?.data), mode)
+    plans.value = normalizeDisplayPrices(catalog, mode)
     applyPlanSelection()
   } catch (err: any) {
+    if (seq !== catalogSeq) return
     error.value = resolveErrorMessage(err)
   } finally {
-    loading.value = false
+    // 只有最新一次请求能结束骨架态；过期请求的 finally 不能把新请求的 loading 提前关掉。
+    if (seq === catalogSeq) loading.value = false
   }
 }
 
-// 同一路由只换 ?plan=（首页四张卡的「订阅」都指向 /recharge）：就地按新档重算，
-// 不重新挂载、不重取目录，因此不会闪一次骨架屏。
+// 同一路由换 query 分两种情况：
+// - 模式切换（mock001 ↔ 真实档，或从空目录的 mock 切到普通档）：后端过滤条件变了，
+//   必须按新模式重新拉目录——即使旧目录为空也不能跳过；
+// - 同一模式内切换真实档位（如 plus→pro100）：目录不变，就地重算预选，不闪骨架、不发请求。
+let lastMode: RechargePlanMode = rechargeMode.value
 watch(
   () => route.query.plan,
   () => {
-    if (!plans.value.length) return
+    // 支付成功等场景会跳到 /recharge/orders/:no，query 随之清空；那不是一次
+    // 充值档模式切换，组件也即将卸载，不能再触发目录请求。
+    if (route.path !== '/recharge') return
+    const nextMode = rechargeMode.value
+    if (nextMode !== lastMode) {
+      lastMode = nextMode
+      void loadPlans()
+      return
+    }
     applyPlanSelection()
   },
 )
@@ -976,7 +1063,7 @@ const runPayFlow = async () => {
     let livePlan: RechargePlanItem | undefined
     try {
       const liveResponse = await gptRechargeAPI.plans({
-        credentials: 'same-origin',
+        ...planRequestOptions(rechargeMode.value),
         headers: { 'Cache-Control': 'no-store' },
       })
       livePlan = parsePlanCatalog(liveResponse.data?.data).find((p) => p.sku_id === planId)

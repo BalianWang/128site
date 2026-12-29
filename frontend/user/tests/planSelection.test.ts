@@ -7,13 +7,18 @@ import {
   PLAN_PRICES_CENTS,
   PLAN_SKU_CODES,
   POPULAR_PLAN,
+  TEST_PLAN_KEY,
+  TEST_SKU_CODE,
   formatPlanPrice,
   parsePlanQuery,
+  parseRechargePlanQuery,
   planAvailability,
   planKeyOfSkuCode,
+  planRequestOptions,
   planStockFromCatalog,
   planSubscribeTarget,
   resolvePlanSelection,
+  type RechargePlanMode,
 } from '../src/constants/plans.ts'
 
 const read = (rel: string) => readFileSync(new URL(rel, import.meta.url), 'utf8')
@@ -210,6 +215,84 @@ test('?plan= parses leniently but never guesses a tier', () => {
   for (const junk of [undefined, null, '', '   ', 'pro', 'pro20', 'plus10', 'PRO5', 42, {}, ['']]) {
     assert.equal(parsePlanQuery(junk), null, `should reject ${JSON.stringify(junk)}`)
   }
+})
+
+test('内部测试 SKU：常量、宽松解析与四档真实 key 互不污染', () => {
+  assert.equal(TEST_PLAN_KEY, 'mock001')
+  assert.equal(TEST_SKU_CODE, 'MOCK001')
+
+  // 需求给定的带空格大写输入：trim + 小写后命中测试档。
+  assert.equal(parseRechargePlanQuery(' MOCK001 '), TEST_PLAN_KEY)
+  assert.equal(parseRechargePlanQuery('mock001'), TEST_PLAN_KEY)
+  assert.equal(parseRechargePlanQuery('MOCK001'), TEST_PLAN_KEY)
+  assert.equal(parseRechargePlanQuery([' MOCK001 ', 'plus']), TEST_PLAN_KEY, '数组取首项')
+
+  // 四档真实 key 原样可解析（大小写不敏感、带空格）。
+  for (const key of PLAN_KEYS) {
+    assert.equal(parseRechargePlanQuery(` ${key.toUpperCase()} `), key)
+  }
+  assert.equal(parseRechargePlanQuery('pro200'), 'pro200')
+
+  // 不是测试档也不是四档的垃圾值一律 null，不许猜成测试入口。
+  for (const junk of [
+    undefined,
+    null,
+    '',
+    '   ',
+    'mock',
+    'MOCK',
+    'mock-1',
+    'mock002',
+    'PRO20',
+    'plus,pro100',
+    42,
+    {},
+    [''],
+  ]) {
+    assert.equal(parseRechargePlanQuery(junk), null, `should reject ${JSON.stringify(junk)}`)
+  }
+})
+
+test('内部测试 SKU 不属于四档 SKU 反查，也不改写四档映射', () => {
+  assert.equal(planKeyOfSkuCode(TEST_SKU_CODE), null)
+  assert.equal(planKeyOfSkuCode(' mock001 '), null, 'SKU 反查只认真实四档编码')
+  assert.deepEqual(
+    { ...PLAN_SKU_CODES },
+    { plus: 'PLUS', pro100: 'PRO5', pro200: 'PRO20', pro500: 'PRO50' },
+  )
+})
+
+test('充值目录请求按模式统一拼装：mock 带 plan 过滤，普通模式不带 plan', () => {
+  const modes: RechargePlanMode[] = ['normal', 'mock']
+  assert.deepEqual(planRequestOptions('mock'), {
+    plan: TEST_PLAN_KEY,
+    credentials: 'same-origin',
+  })
+  assert.deepEqual(planRequestOptions('normal'), { credentials: 'same-origin' })
+  const normalOptions = planRequestOptions(modes[0])
+  assert.equal('plan' in normalOptions, false, '普通模式的选项对象不得残留 plan 键')
+  // 凭据语义与既有 SAME_ORIGIN 完全一致。
+  assert.equal(normalOptions.credentials, 'same-origin')
+  assert.equal(planRequestOptions('mock').credentials, 'same-origin')
+})
+
+test('首页与导航没有静态的 mock001 充值入口，充值页仍保持 noindex', () => {
+  const home = read('../src/views/Home.vue')
+  assert.ok(!/mock001/i.test(home), '首页不得硬编码内部测试档入口')
+  assert.ok(!/plan=mock/i.test(home), '首页不得静态拼出 plan=mock 查询串')
+  // 首页订阅只允许四档 key：planSubscribeTarget 的入参类型在编译期就排除了 mock001。
+  for (const key of PLAN_KEYS) {
+    assert.deepEqual(planSubscribeTarget(key).query, { plan: key })
+  }
+
+  const recharge = read('../src/views/Recharge.vue')
+  assert.match(
+    recharge,
+    /noindex:\s*\(\s*\)\s*=>\s*true/,
+    '充值页必须继续 noindex',
+  )
+  // 测试档只能由路由 query 动态进入，不能在充值页写死成默认目录。
+  assert.ok(!recharge.includes("plans()"), '初始目录请求必须带模式参数，而不是无参调用')
 })
 
 test('the unavailable-tier notice exists in every locale', () => {

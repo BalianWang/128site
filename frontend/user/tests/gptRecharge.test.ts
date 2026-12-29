@@ -17,7 +17,7 @@ import {
   GPT_RECHARGE_BIZ_TYPE,
   WALLET_RECHARGE_BIZ_TYPE,
 } from '../src/utils/rechargeStage.ts'
-import { createGptRechargeAPI, type RechargeHttp } from '../src/api/gptRecharge.ts'
+import { createGptRechargeAPI, type RechargeHttp, type RechargeHttpOptions } from '../src/api/gptRecharge.ts'
 import { useRechargeOrder } from '../src/composables/useRechargeOrder.ts'
 
 const srcRoot = fileURLToPath(new URL('../src', import.meta.url))
@@ -162,6 +162,8 @@ interface RecordedCall {
   credentials: string | undefined
   headers: Record<string, string>
   body: any
+  /** 透传给 http.get 的完整 options（断言 plan 已被剥离时用）。 */
+  options?: RechargeHttpOptions
 }
 
 interface FakeHttpOptions {
@@ -200,6 +202,7 @@ const makeFakeHttp = (opts: FakeHttpOptions = {}) => {
         credentials: options?.credentials,
         headers: options?.headers || {},
         body: undefined,
+        options,
       })
       if (opts.orderError && path.startsWith('/gpt-recharge/orders/')) {
         throw opts.orderError
@@ -305,6 +308,42 @@ test('API：套餐列表与浏览器凭证建立的方法/路径/凭据', async 
   ])
   assert.deepEqual(calls[1].body, {})
   assert.ok(calls.every((c) => c.credentials === 'same-origin'))
+})
+
+test('API：套餐目录的 plan 过滤编码进 query，且 plan 不会作为 http options 透传', async () => {
+  const { api, calls } = makeFakeHttp()
+  await api.plans({ plan: 'mock001', credentials: 'same-origin' })
+  const call = calls[0]
+  assert.equal(call.path, '/gpt-recharge/plans?plan=mock001')
+  assert.equal(call.credentials, 'same-origin')
+  assert.ok(call.options, '必须保留完整 options 以断言剥离结果')
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(call.options, 'plan'),
+    false,
+    'plan 只能出现在 URL query 上，不能再透传给 http.get',
+  )
+  assert.deepEqual(call.options, { credentials: 'same-origin' })
+})
+
+test('API：plan 含特殊字符时走 encodeURIComponent；空白/缺失 plan 不拼 query，其它选项保留', async () => {
+  const { api, calls } = makeFakeHttp()
+  await api.plans({ plan: 'a&b=c', credentials: 'same-origin' })
+  assert.equal(calls[0].path, '/gpt-recharge/plans?plan=a%26b%3Dc')
+
+  await api.plans({ plan: '   ', headers: { 'Cache-Control': 'no-store' } })
+  assert.equal(calls[1].path, '/gpt-recharge/plans', '纯空白 plan 视为无过滤条件')
+  assert.deepEqual(calls[1].options, { headers: { 'Cache-Control': 'no-store' } })
+  assert.equal(calls[1].credentials, undefined)
+  assert.equal(calls[1].headers['Cache-Control'], 'no-store')
+
+  await api.plans({ credentials: 'same-origin' })
+  assert.equal(calls[2].path, '/gpt-recharge/plans')
+  assert.deepEqual(calls[2].options, { credentials: 'same-origin' })
+
+  await api.plans()
+  assert.equal(calls[3].path, '/gpt-recharge/plans')
+  // 无参调用仍走原有 SAME_ORIGIN 缺省对象（credentials 同站），不是 undefined。
+  assert.deepEqual(calls[3].options, { credentials: 'same-origin' })
 })
 
 test('API：查单 / 找回码的方法与路径；均为空体', async () => {

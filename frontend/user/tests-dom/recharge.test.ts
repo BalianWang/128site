@@ -43,6 +43,7 @@ vi.mock('../src/composables/usePageSeo', () => ({ usePageSeo: () => {} }))
 
 import Recharge from '../src/views/Recharge.vue'
 import { SESSION_SAMPLE_JSON, SESSION_SAMPLE_PREVIEW } from '../src/constants/sessionSample'
+import { TEST_PLAN_KEY, TEST_SKU_CODE } from '../src/constants/plans'
 
 const PLUS_ONLY = {
   data: {
@@ -76,6 +77,33 @@ const FOUR_TIERS = {
     },
   },
 }
+
+const MOCK_PLAN = {
+  sku_id: 'mock-sku-1',
+  sku_code: TEST_SKU_CODE,
+  // 与真实四档夹具一致：目录名即 SKU 编码（后端后台配置的套餐名）。
+  name: TEST_SKU_CODE,
+  price: '0.01',
+  currency: 'CNY',
+  saleable: true,
+  available: 99,
+}
+
+/** 测试模式就绪时后端只回 MOCK001 一条（Task 8 契约）。 */
+const MOCK_ONLY = {
+  data: { data: { plans: [MOCK_PLAN] } },
+}
+
+/** MOCK001 停售/无库存：条目仍在，但不可选成可购买状态。 */
+const MOCK_UNSALEABLE = {
+  data: {
+    data: {
+      plans: [{ ...MOCK_PLAN, saleable: false, available: 0 }],
+    },
+  },
+}
+
+const EMPTY_CATALOG = { data: { data: { plans: [] } } }
 
 // 目录响应按用例切换：首次加载与点击时的实时库存闸可分别返回不同结果。
 let plansResponse: any = PLUS_ONLY
@@ -202,6 +230,18 @@ const rechargeableAccount = (overrides: Record<string, unknown> = {}) => ({
   check_status: 'ok',
   ...overrides,
 })
+
+/** 填联系方式 + 一段能通过本地校验、并让探测返回 free 账号的会话。 */
+const fillContactAndSession = async (
+  wrapper: any,
+  account: Record<string, unknown> | null = rechargeableAccount(),
+) => {
+  hoisted.submitSession.mockResolvedValue(sessionResponse(account))
+  await wrapper.find('input[type="text"]').setValue('buyer@example.com')
+  await wrapper.find('textarea').setValue(validSession())
+  vi.advanceTimersByTime(400)
+  await flushPromises()
+}
 
 let storageSpy: ReturnType<typeof vi.spyOn>
 let openSpy: ReturnType<typeof vi.spyOn>
@@ -1422,17 +1462,6 @@ describe('充值页：付款按钮的支付宝标记', () => {
 })
 
 describe('充值页：一条直线（库存闸 → 建单 → 直跳收银台）', () => {
-  const fillContactAndSession = async (
-    wrapper: any,
-    account: Record<string, unknown> | null = rechargeableAccount(),
-  ) => {
-    hoisted.submitSession.mockResolvedValue(sessionResponse(account))
-    await wrapper.find('input[type="text"]').setValue('buyer@example.com')
-    await wrapper.find('textarea').setValue(validSession())
-    vi.advanceTimersByTime(400)
-    await flushPromises()
-  }
-
   it('目录售罄条目：可以选中、带「暂时无库存」徽标，选中后按钮换成不可点的「联系客服补货」', async () => {
     plansResponse = SOLD_OUT
     const { wrapper } = await mountPage('/recharge?plan=plus')
@@ -2217,5 +2246,170 @@ describe('充值页：收银台新标签页与原地面板', () => {
     expect(router.currentRoute.value.path).toBe('/recharge/orders/R2026001')
     wrapper.unmount()
     vi.useRealTimers()
+  })
+})
+
+describe('充值页：内部测试档 mock001 直连入口', () => {
+  const lastPlansOptions = () => hoisted.plans.mock.calls.at(-1)?.[0] as
+    | { plan?: string; credentials?: string; headers?: Record<string, string> }
+    | undefined
+
+  it('普通模式：目录请求不带 plan，且即使后端混入 MOCK001 也不展示', async () => {
+    plansResponse = {
+      data: {
+        data: {
+          plans: [
+            { ...MOCK_PLAN, sku_id: 'mock-leak' },
+            { sku_id: '3', sku_code: 'PLUS', name: 'PLUS', price: '128.00', currency: 'CNY', saleable: true, available: 5 },
+          ],
+        },
+      },
+    }
+    const { wrapper } = await mountPage('/recharge?plan=plus')
+
+    expect(lastPlansOptions()).toEqual({ credentials: 'same-origin' })
+    expect(wrapper.text()).not.toContain(TEST_SKU_CODE)
+    await openPlanPanel(wrapper)
+    const codes = planOptions(wrapper).map((o: any) => o.text())
+    expect(codes).toHaveLength(1)
+    expect(codes[0]).toContain('PLUS')
+    wrapper.unmount()
+  })
+
+  it('测试模式：只展示并预选 MOCK001，价格保留两位小数显示为 ¥0.01，请求带 plan=mock001', async () => {
+    // 即使后端误返回真实档，前端也只保留测试 SKU，绝不回落真实四档。
+    plansResponse = {
+      data: {
+        data: {
+          plans: [
+            { sku_id: '3', sku_code: 'PLUS', name: 'PLUS', price: '128.00', currency: 'CNY', saleable: true, available: 5 },
+            MOCK_PLAN,
+          ],
+        },
+      },
+    }
+    const { wrapper } = await mountPage(`/recharge?plan=${TEST_PLAN_KEY}`)
+
+    expect(lastPlansOptions()).toEqual({
+      plan: TEST_PLAN_KEY,
+      credentials: 'same-origin',
+    })
+    expect(triggerText(wrapper)).toContain(TEST_SKU_CODE)
+    expect(triggerText(wrapper)).toContain('¥0.01')
+    expect(triggerText(wrapper)).not.toContain('128.00')
+
+    await openPlanPanel(wrapper)
+    const options = planOptions(wrapper)
+    expect(options).toHaveLength(1)
+    expect(options[0].text()).toContain(TEST_SKU_CODE)
+    expect(selectedOption(wrapper).text()).toContain(TEST_SKU_CODE)
+    wrapper.unmount()
+  })
+
+  it('测试模式目录为空：不预选任何真实档，给出不可售提示且付款不可用', async () => {
+    plansResponse = EMPTY_CATALOG
+    const { wrapper } = await mountPage(`/recharge?plan=${TEST_PLAN_KEY}`)
+
+    expect(planTrigger(wrapper).exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('PLUS')
+    expect(wrapper.text()).toContain(zhCN.gptRecharge.planUnavailable)
+    expect(buyButton(wrapper)?.attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('测试档停售/售罄：条目与不可售提示都在，但不回落真实档', async () => {
+    plansResponse = MOCK_UNSALEABLE
+    const { wrapper } = await mountPage(`/recharge?plan=${TEST_PLAN_KEY}`)
+
+    expect(wrapper.text()).toContain(zhCN.gptRecharge.planUnavailable)
+    await openPlanPanel(wrapper)
+    const options = planOptions(wrapper)
+    expect(options).toHaveLength(1)
+    expect(options[0].text()).toContain(TEST_SKU_CODE)
+    expect(options[0].text()).toContain(zhCN.gptRecharge.stockSoldOut)
+    expect(wrapper.text()).not.toContain('PLUS')
+    expect(buyButton(wrapper)?.attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('支付前实时库存闸同样按测试模式带 plan=mock001 与 no-store 头', async () => {
+    vi.useFakeTimers()
+    plansResponse = MOCK_ONLY
+    hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R-MOCK-1' } } })
+    hoisted.pay.mockResolvedValue({ data: { data: {} } })
+    const { wrapper } = await mountPage(`/recharge?plan=${TEST_PLAN_KEY}`)
+    await fillContactAndSession(wrapper)
+
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    expect(hoisted.plans).toHaveBeenCalledTimes(2)
+    expect(lastPlansOptions()).toEqual({
+      plan: TEST_PLAN_KEY,
+      credentials: 'same-origin',
+      headers: { 'Cache-Control': 'no-store' },
+    })
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('快速切换 mock001→plus→mock001：过期目录响应被 seq 丢弃，最终只保留最新测试目录', async () => {
+    const deferreds: Array<{ resolve: (value: unknown) => void }> = []
+    hoisted.plans.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deferreds.push({ resolve: resolve as (value: unknown) => void })
+        }),
+    )
+
+    const { wrapper, router } = await mountPage(`/recharge?plan=${TEST_PLAN_KEY}`)
+    await router.push('/recharge?plan=plus')
+    await flushPromises()
+    await router.push(`/recharge?plan=${TEST_PLAN_KEY}`)
+    await flushPromises()
+
+    expect(hoisted.plans).toHaveBeenCalledTimes(3)
+    expect(hoisted.plans.mock.calls.map((c) => c[0]?.plan ?? null)).toEqual([
+      TEST_PLAN_KEY,
+      null,
+      TEST_PLAN_KEY,
+    ])
+
+    // 前两次是已过期的旧模式响应：加载态不应提前结束，选择器也不应出现。
+    deferreds[0].resolve(MOCK_ONLY)
+    await flushPromises()
+    expect(planTrigger(wrapper).exists()).toBe(false)
+    deferreds[1].resolve(PLUS_ONLY)
+    await flushPromises()
+    expect(planTrigger(wrapper).exists()).toBe(false)
+
+    deferreds[2].resolve(MOCK_ONLY)
+    await flushPromises()
+    await openPlanPanel(wrapper)
+    expect(planOptions(wrapper)).toHaveLength(1)
+    expect(triggerText(wrapper)).toContain(TEST_SKU_CODE)
+    expect(triggerText(wrapper)).not.toContain('PLUS')
+    wrapper.unmount()
+  })
+
+  it('模式切换即使旧目录为空也重新拉取；同模式切换真实档位不重新请求', async () => {
+    plansResponse = EMPTY_CATALOG
+    const { wrapper, router } = await mountPage(`/recharge?plan=${TEST_PLAN_KEY}`)
+    expect(hoisted.plans).toHaveBeenCalledTimes(1)
+    expect(lastPlansOptions()?.plan).toBe(TEST_PLAN_KEY)
+
+    // mock → 普通：模式变化，空目录也要重新请求。
+    await router.push('/recharge?plan=plus')
+    await flushPromises()
+    expect(hoisted.plans).toHaveBeenCalledTimes(2)
+    expect(lastPlansOptions()).toEqual({ credentials: 'same-origin' })
+
+    // 普通模式内 plus → pro100：目录不变，只就地重算预选，不重载。
+    await router.push('/recharge?plan=pro100')
+    await flushPromises()
+    expect(hoisted.plans).toHaveBeenCalledTimes(2)
+    // 空目录下指名档不可售的提示随 query 重算仍然成立。
+    expect(wrapper.text()).toContain(zhCN.gptRecharge.planUnavailable)
+    wrapper.unmount()
   })
 })
