@@ -511,9 +511,13 @@ func (s *WriteService) ensureRechargeTypeSwitchLocked(
 	return productcontract.ErrProductRechargeBindingLocked
 }
 
-// ensureRechargeBindingSafe 充值商品存在内部库存或在途订单时，禁止改绑 SKU 集合或编码：
-// 本次保留下来的行必须与既有行一一对应（ID 与编码均不变），删除、改名、新增规格一律拒绝。
-// 库存与在途订单均为空，或商品不是充值商品时放行。
+// ensureRechargeBindingSafe 充值商品存在内部库存或在途订单时，保护 SKU 与 CDK/订单之间的
+// 绑定关系：既有行的 ID、归一化编码及相对顺序必须保持，删除、改名、调整既有行集合一律拒绝。
+//
+// 唯一例外是纯追加一条尚未存在的 MOCK001 内部测试行：必须恰好新增一行，且所有既有行仍按原
+// 顺序保留。MOCK001 已存在时，它和真实档一样可以修改价格、成本、启用状态等非绑定展示/履约
+// 属性；规格值、返利、库存等字段也沿用既有 Update 路径。商品级充值履约类型由
+// ensureRechargeTypeSwitchLocked 单独保护。库存与在途订单均为空，或商品不是充值商品时放行。
 func (s *WriteService) ensureRechargeBindingSafe(
 	orderRepo RechargeOrderRepository,
 	cardSecretRepo CardSecretStockRepository,
@@ -546,21 +550,44 @@ func (s *WriteService) ensureRechargeBindingSafe(
 		existingByID[row.ID] = row
 		existingByCode[strings.ToLower(strings.TrimSpace(row.SKUCode))] = row
 	}
-	kept := make(map[uint]struct{}, len(rows))
+	kept := make(map[uint]struct{}, len(existingRows))
+	matchedOrder := make([]uint, 0, len(existingRows))
+	newRowCount := 0
 	for _, row := range rows {
+		normalizedCode := strings.ToLower(strings.TrimSpace(row.SKUCode))
 		if row.ID > 0 {
 			existing, ok := existingByID[row.ID]
 			if !ok || !strings.EqualFold(existing.SKUCode, row.SKUCode) {
 				return productcontract.ErrProductRechargeBindingLocked
 			}
 			kept[existing.ID] = struct{}{}
+			matchedOrder = append(matchedOrder, existing.ID)
 			continue
 		}
-		existing, ok := existingByCode[strings.ToLower(strings.TrimSpace(row.SKUCode))]
-		if !ok {
+
+		existing, ok := existingByCode[normalizedCode]
+		if ok {
+			kept[existing.ID] = struct{}{}
+			matchedOrder = append(matchedOrder, existing.ID)
+			continue
+		}
+
+		// 仅允许在已有真实/内部 SKU 之外纯追加一条 MOCK001。若请求同时包含其他新行、
+		// 多条新行，或通过该入口新增非测试编码，仍按既有绑定锁拒绝。
+		newRowCount++
+		if newRowCount != 1 || len(rows) != len(existingRows)+1 ||
+			!gptcontract.IsInternalTestSKU(row.SKUCode) {
 			return productcontract.ErrProductRechargeBindingLocked
 		}
-		kept[existing.ID] = struct{}{}
+	}
+
+	if len(matchedOrder) != len(existingRows) {
+		return productcontract.ErrProductRechargeBindingLocked
+	}
+	for index, existing := range existingRows {
+		if matchedOrder[index] != existing.ID {
+			return productcontract.ErrProductRechargeBindingLocked
+		}
 	}
 	for _, existing := range existingRows {
 		if _, ok := kept[existing.ID]; !ok {

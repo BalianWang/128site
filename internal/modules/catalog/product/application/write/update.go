@@ -30,6 +30,7 @@ func (s *WriteService) Update(id string, input CreateProductInput) (*productdoma
 	// 规范价仅在存在公开可见活跃 SKU 时由聚合结果覆盖；若只剩内部测试档或全部停用，
 	// 保留加载时的原规范价，避免把测试档 0.01 或零值写入商品主表。
 	originalCanonicalPrice := product.PriceAmount
+	originalCanonicalCostPrice := product.CostPriceAmount
 	if err := productdomain.ValidateCategoryAssignment(s.categories, input.CategoryID, product.CategoryID, productcontract.ErrProductCategoryInvalid); err != nil {
 		return nil, err
 	}
@@ -155,7 +156,11 @@ func (s *WriteService) Update(id string, input CreateProductInput) (*productdoma
 	} else {
 		product.PriceAmount = money.FromDecimal(priceAmount)
 	}
-	if len(normalizedSKUs) > 0 {
+	if len(normalizedSKUs) > 0 && !hasVisibleActive {
+		// 没有面向公众的活跃 SKU（例如真实档全部停用、仅保留内部测试档）时，成本与规范价
+		// 一样沿用上一次保存的商品级聚合值，避免内部测试档使成本被清零。
+		product.CostPriceAmount = originalCanonicalCostPrice
+	} else if len(normalizedSKUs) > 0 {
 		product.CostPriceAmount = money.FromDecimal(minActiveCostPrice(normalizedSKUs))
 	} else {
 		product.CostPriceAmount = money.FromDecimal(input.CostPriceAmount.Round(2))

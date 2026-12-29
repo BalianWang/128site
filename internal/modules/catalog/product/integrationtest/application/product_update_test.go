@@ -343,6 +343,9 @@ func TestRechargeDisabledRealSKUDoesNotAggregateOrOverrideCanonical(t *testing.T
 	if !updated.PriceAmount.Decimal.Equal(decimal.RequireFromString("199.00")) {
 		t.Fatalf("canonical price must be preserved when no visible active SKU, got %s", updated.PriceAmount.String())
 	}
+	if !updated.CostPriceAmount.Decimal.Equal(decimal.RequireFromString("100.00")) {
+		t.Fatalf("canonical cost must be preserved when only internal MOCK001 remains active, got %s", updated.CostPriceAmount.String())
+	}
 
 	// 公开列表/详情的活跃 SKU 预载都不含 MOCK001 或停用的 PLUS。
 	list, total, err := svc.Read.ListPublic("", "", 1, 20)
