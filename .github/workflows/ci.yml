@@ -36,14 +36,21 @@ jobs:
           bash -n scripts/verify-deploy-state.sh
           bash -n scripts/backup-sqlite-daily.sh
           bash -n scripts/verify-acceptance-matrix.sh
+          bash -n scripts/verify-gpt-test-channel-config.sh
+          bash -n scripts/cleanup-gpt-test-channel.sh
           bash -n scripts/tests/dujiao-next-manager_test.sh
           bash -n scripts/tests/verify-deploy-state_test.sh
           bash -n scripts/tests/verify-acceptance-matrix_test.sh
+          bash -n scripts/tests/verify-gpt-test-channel-config_test.sh
+          bash -n scripts/tests/cleanup-gpt-test-channel_test.sh
           shellcheck -x -S warning scripts/dujiao-next-manager.sh scripts/verify-deploy-state.sh \
             scripts/backup-sqlite-daily.sh scripts/verify-acceptance-matrix.sh \
+            scripts/verify-gpt-test-channel-config.sh scripts/cleanup-gpt-test-channel.sh \
             scripts/tests/dujiao-next-manager_test.sh \
             scripts/tests/verify-deploy-state_test.sh \
-            scripts/tests/verify-acceptance-matrix_test.sh
+            scripts/tests/verify-acceptance-matrix_test.sh \
+            scripts/tests/verify-gpt-test-channel-config_test.sh \
+            scripts/tests/cleanup-gpt-test-channel_test.sh
 
       - name: Run installer tests
         run: sudo bash scripts/tests/dujiao-next-manager_test.sh
@@ -53,6 +60,12 @@ jobs:
 
       - name: Run acceptance matrix gate self-tests
         run: bash scripts/tests/verify-acceptance-matrix_test.sh
+
+      - name: Run GPT test-channel config verifier self-tests
+        run: bash scripts/tests/verify-gpt-test-channel-config_test.sh
+
+      - name: Run GPT test-channel cleanup self-tests
+        run: bash scripts/tests/cleanup-gpt-test-channel_test.sh
 
       - name: Check release archive includes installer
         run: |
@@ -219,3 +232,88 @@ jobs:
             pnpm test && \
             pnpm typecheck && \
             pnpm build)
+
+  # 真实契约测试：本地启动 Worker（wrangler dev），Go 侧用回环 HTTP 客户端
+  # 跑 TestMockContract。缺少 Worker 或密钥时该测试默认 skip，只有本 job 显式
+  # 设置 MOCK_CONTRACT_REQUIRED=1 才会在环境不满足时失败。
+  mock-contract:
+    name: Merchant mock contract tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download Go dependencies
+        run: go mod download
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.1'
+          cache: pnpm
+
+      - name: Install merchant mock dependencies
+        run: pnpm --dir tools/merchant-mock install --frozen-lockfile
+
+      - name: Start local Worker and run Go contract tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/merchant-mock
+
+          # 仅为本地契约测试写入测试值；.dev.vars 已被 .gitignore 忽略，不会提交。
+          cat > .dev.vars <<'EOF'
+          ENVIRONMENT=local
+          MOCK_API_KEY=test-mock-key
+          HMAC_PEPPER=test-pepper
+          EOF
+
+          WRANGLER_LOG="${RUNNER_TEMP:-/tmp}/wrangler-dev.log"
+          : > "$WRANGLER_LOG"
+          pnpm exec wrangler dev --ip 127.0.0.1 --port 8787 \
+            >"$WRANGLER_LOG" 2>&1 &
+          wrangler_pid=$!
+          cleanup() {
+            kill "$wrangler_pid" 2>/dev/null || true
+            wait "$wrangler_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -fsS --max-time 2 http://127.0.0.1:8787/__health >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$wrangler_pid" 2>/dev/null; then
+              echo "::error::wrangler dev exited before becoming ready"
+              cat "$WRANGLER_LOG"
+              exit 1
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::Worker did not become healthy within 60s"
+            cat "$WRANGLER_LOG"
+            exit 1
+          fi
+
+          cd "$GITHUB_WORKSPACE"
+          MOCK_MERCHANT_URL=http://127.0.0.1:8787 \
+          MOCK_MERCHANT_API_KEY=test-mock-key \
+          MOCK_CONTRACT_REQUIRED=1 \
+            go test ./internal/modules/gptrecharge/infrastructure/merchant \
+              -run TestMockContract -count=1 -v
