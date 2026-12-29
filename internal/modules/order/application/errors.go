@@ -48,9 +48,18 @@ var (
 	ErrRechargeSKUUnsupported       = errors.New("recharge sku code unsupported")
 	ErrRechargePlanMismatch         = errors.New("recharge sku plan mismatch")
 	ErrRechargeSlotConflict         = errors.New("recharge pending slot conflict")
-	ErrRechargeTxAdapterMissing     = errors.New("recharge transaction adapter missing")
-	ErrRechargeTaskMissing          = errors.New("recharge task missing")
-	ErrRechargeFrozen               = errors.New("recharge order frozen: purpose inconsistent")
+	// ErrRechargeOrderAlreadyPaid 新下单意图替代旧待付单时，发现旧单已支付或已进入后续履约态：
+	// 不能再取消旧单，也不能重复创建新单；由上层映射为明确的已支付冲突提示。
+	ErrRechargeOrderAlreadyPaid = errors.New("recharge pending order already paid")
+	// ErrRechargeRecheckUnavailable 替代旧待付单前向支付网关查证失败（超时/未知状态/配置缺失）：
+	// fail-closed 保留旧单，不释放卡密，也不重复开单；可由买家稍后重试。
+	ErrRechargeRecheckUnavailable = errors.New("recharge supersede recheck unavailable")
+	// errRechargeSupersedeRace 事务内发现并发新写入的同浏览器同联系方式待付单不在
+	// 已核实的替代清单里：用于触发一次完整重读+重查，不直接对外暴露。
+	errRechargeSupersedeRace    = errors.New("recharge supersede race")
+	ErrRechargeTxAdapterMissing = errors.New("recharge transaction adapter missing")
+	ErrRechargeTaskMissing      = errors.New("recharge task missing")
+	ErrRechargeFrozen           = errors.New("recharge order frozen: purpose inconsistent")
 	// ErrRechargeSessionRequired 下单未携带会话引用（session_ref）。
 	ErrRechargeSessionRequired = errors.New("recharge session ref required")
 	// ErrRechargeSessionUnusable 会话不可用：不存在、已过期、已消费、已绑定别的订单、

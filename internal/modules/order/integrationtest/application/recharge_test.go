@@ -462,6 +462,37 @@ func TestRechargeCheckout(t *testing.T) {
 		}
 	})
 
+	t.Run("other_browser_same_contact_does_not_cancel_pending_order", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-browser-a")
+		f.addInternalCard(t, "PLUS", "fp-browser-b")
+		seedSession(t, f.db, seedSessionRef2, "browser-digest-002")
+
+		first, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-browser-own-1", "buyer@example.com"))
+		if err != nil {
+			t.Fatalf("first checkout failed: %v", err)
+		}
+		secondInput := f.checkoutInput("PLUS", "req-browser-own-2", "buyer@example.com")
+		secondInput.BrowserDigest = "browser-digest-002"
+		secondInput.SessionRef = seedSessionRef2
+		second, err := f.svc.CreateRechargeOrder(secondInput)
+		if err != nil {
+			t.Fatalf("second browser checkout failed: %v", err)
+		}
+		if reloaded := f.reloadOrder(t, first.ID); reloaded.Status != constants.OrderStatusPendingPayment {
+			t.Fatalf("other browser must not cancel pending order, status=%s", reloaded.Status)
+		}
+		if reloaded := f.reloadOrder(t, second.ID); reloaded.Status != constants.OrderStatusPendingPayment {
+			t.Fatalf("second browser order status=%s, want pending_payment", reloaded.Status)
+		}
+		if f.countTasks(t) != 2 {
+			t.Fatalf("each browser keeps its own pending task, tasks=%d", f.countTasks(t))
+		}
+		if cards := f.reservedCards(t); len(cards) != 2 {
+			t.Fatalf("each browser keeps its reserved card, got %d", len(cards))
+		}
+	})
+
 	// 同键换套餐是另一次购买意图：不能把原套餐的单当成这次的结果返回。
 	t.Run("same_key_plan_switch_rejected", func(t *testing.T) {
 		f := newRechargeFixture(t, 15, nil, nil)
@@ -1503,5 +1534,79 @@ func TestRechargeCheckoutChecksLimitAgainstLockedPrice(t *testing.T) {
 	}
 	if cards := f.reservedCards(t); len(cards) != 0 {
 		t.Fatalf("reserved cards=%d, want 0", len(cards))
+	}
+}
+
+// injectSecondTxStore 在订单服务的第 2 次事务（真正建单事务）开始前注入一笔并发待付单，
+// 用来确定性复现"准备阶段快照之后又出现同联系方式新单"的竞态。
+type injectSecondTxStore struct {
+	ordercontract.Store
+	calls    int
+	onSecond func()
+}
+
+func (s *injectSecondTxStore) WithinTransaction(fn func(ordercontract.Transaction) error) error {
+	s.calls++
+	if s.calls == 2 && s.onSecond != nil {
+		cb := s.onSecond
+		s.onSecond = nil
+		cb()
+	}
+	return s.Store.WithinTransaction(fn)
+}
+
+// TestRechargeCheckoutRetriesWhenConcurrentPendingOrderAppears 守住联系方式级替代的并发收敛：
+// 准备阶段之后若另一请求抢先写入同联系方式+同浏览器的待付单，本请求必须回滚重读、
+// 重新查证并取消该并发待付单，最终只保留最新一笔活动单与一张预占卡。
+func TestRechargeCheckoutRetriesWhenConcurrentPendingOrderAppears(t *testing.T) {
+	f := newRechargeFixture(t, 15, nil, nil)
+	f.addInternalCard(t, "PLUS", "fp-race-plus")
+	f.addInternalCard(t, "PRO5", "fp-race-pro5")
+	seedSession(t, f.db, seedSessionRef2, "browser-digest-001")
+
+	otherSvc := recheckTestService(t, f, nil, nil, 5)
+	store := &injectSecondTxStore{Store: ordergormstore.New(f.db, "test-guest-credential-secret-with-32-bytes")}
+	store.onSecond = func() {
+		input := f.checkoutInput("PRO5", "req-race-other", "buyer@example.com")
+		input.SessionRef = seedSessionRef2
+		if _, err := otherSvc.CreateRechargeOrder(input); err != nil {
+			t.Fatalf("concurrent checkout failed: %v", err)
+		}
+	}
+	svc := NewOrderService(OrderServiceOptions{
+		OrderStore:          store,
+		ProductStore:        productgormstore.NewProductStore(f.db),
+		ProductSKUStore:     productgormstore.NewSKUStore(f.db),
+		PromotionRepo:       noopPromotionRepo{},
+		Queue:               f.queue,
+		ExpireMinutes:       15,
+		RechargeProductID:   f.product.ID,
+		RecheckFailureLimit: 5,
+	})
+	svc.SetRechargeCollectability(allowRechargeCollectability{})
+
+	latest, err := svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-race-mine", "buyer@example.com"))
+	if err != nil {
+		t.Fatalf("checkout should converge after retry, got %v", err)
+	}
+	var tasks []gptdomain.Task
+	if err := f.db.Where("status = ?", gptdomain.StatusPendingPayment).Find(&tasks).Error; err != nil {
+		t.Fatalf("list pending tasks failed: %v", err)
+	}
+	if len(tasks) != 1 || tasks[0].ParentOrderID == nil || *tasks[0].ParentOrderID != latest.ID {
+		t.Fatalf("want exactly latest pending task, got %+v", tasks)
+	}
+	var parents []orderdomain.Order
+	if err := f.db.Where("parent_id IS NULL AND status = ?", constants.OrderStatusPendingPayment).Find(&parents).Error; err != nil {
+		t.Fatalf("list pending parents failed: %v", err)
+	}
+	if len(parents) != 1 || parents[0].ID != latest.ID {
+		t.Fatalf("want exactly latest pending parent, got %+v", parents)
+	}
+	if cards := f.reservedCards(t); len(cards) != 1 {
+		t.Fatalf("want one reserved card, got %d", len(cards))
+	}
+	if store.calls < 4 {
+		t.Fatalf("expected retry (prepare + create twice), transaction calls=%d", store.calls)
 	}
 }

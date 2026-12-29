@@ -380,6 +380,12 @@ func (h *StorefrontHandler) mapOrderError(c *gin.Context, err error) {
 		ginutil.RespondStatusError(c, http.StatusServiceUnavailable,
 			response.CodeServiceUnavailable, "error.recharge_account_check_unavailable", nil)
 		return
+	case errors.Is(err, orderapplication.ErrRechargeOrderAlreadyPaid):
+		ginutil.RespondError(c, response.CodeConflict, "error.recharge_order_already_paid", nil)
+		return
+	case errors.Is(err, orderapplication.ErrRechargeRecheckUnavailable):
+		ginutil.RespondError(c, response.CodeConflict, "error.recharge_recheck_unavailable", nil)
+		return
 	case errors.Is(err, gptcontract.ErrAccountActiveSubscription):
 		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_account_active_subscription", nil)
 		return

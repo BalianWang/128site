@@ -384,6 +384,12 @@ type rechargeSecretsTx interface {
 // CreateRechargeOrder 专用充值下单：固定一父一子、一 SKU、数量 1。
 // 父子订单与订单项用途均为 gpt_recharge；失败整体回滚，含已预占的内部卡。
 func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*orderdomain.Order, error) {
+	return s.createRechargeOrder(input, 1)
+}
+
+// createRechargeOrder 的单次尝试可因并发替代冲突重入一次：第一次事务内若发现同联系方式
+// 同浏览器又出现了未核实的待付单，回滚后整体重读并重新查证，让最新请求稳定收敛。
+func (s *OrderService) createRechargeOrder(input gptcontract.CheckoutInput, supersedeRetry int) (*orderdomain.Order, error) {
 	if s.queueClient == nil || !s.queueClient.Enabled() {
 		return nil, ErrQueueUnavailable
 	}
@@ -567,6 +573,35 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			return ErrRechargeSessionUnusable
 		}
 
+		// 2c-b) 并发保护：锁内重查同联系方式 + 同浏览器的待付任务。若出现事务外准备阶段
+		// 没看到的并发新单（不同请求键），不能无查证地取消它，也不能再插入第二笔活动单；
+		// 返回内部竞态信号，由外层回滚后重新走一遍查证与替代。
+		contactIndexForGuard, err := rechargeStore.ContactIndex(req.Contact)
+		if err != nil {
+			return err
+		}
+		preparedOldIDs := make(map[uint]struct{}, len(supersedeOrderIDs))
+		for _, orderID := range supersedeOrderIDs {
+			preparedOldIDs[orderID] = struct{}{}
+		}
+		liveTasks, err := rechargeStore.ListTasksByContactIndex(req.SiteID, contactIndexForGuard)
+		if err != nil {
+			return err
+		}
+		for _, liveTask := range liveTasks {
+			if liveTask == nil || liveTask.ParentOrderID == nil || *liveTask.ParentOrderID == 0 {
+				continue
+			}
+			if liveTask.Status != gptdomain.StatusPendingPayment ||
+				liveTask.BrowserDigest != req.BrowserDigest {
+				continue
+			}
+			if _, ok := preparedOldIDs[*liveTask.ParentOrderID]; ok {
+				continue
+			}
+			return errRechargeSupersedeRace
+		}
+
 		// 2d) 同一联系方式的旧待付单已在事务外核实未付：在创建新单的同一事务内取消旧单，
 		// 释放其占位与预占卡密。后续任何一步失败都会整体回滚，旧单仍可继续支付。
 		for _, oldOrderID := range supersedeOrderIDs {
@@ -577,10 +612,12 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 			if oldParent == nil || oldParent.Status == constants.OrderStatusCanceled {
 				continue
 			}
-			if oldParent.BizType != constants.FulfillmentTypeGPTRecharge ||
-				oldParent.Status != constants.OrderStatusPendingPayment {
+			if oldParent.BizType != constants.FulfillmentTypeGPTRecharge {
+				return ErrRechargeFrozen
+			}
+			if oldParent.Status != constants.OrderStatusPendingPayment {
 				// 事务外查证后旧单状态发生变化（例如支付回调先到）：不能取消，整单回滚。
-				return ErrRechargeSlotConflict
+				return ErrRechargeOrderAlreadyPaid
 			}
 			if err := s.cancelRechargeOrderInTx(tx, oldParent, now); err != nil {
 				if errors.Is(err, ErrOrderCancelNotAllowed) || errors.Is(err, ErrRechargeFrozen) {
@@ -745,6 +782,13 @@ func (s *OrderService) CreateRechargeOrder(input gptcontract.CheckoutInput) (*or
 		return nil
 	})
 	if err != nil {
+		if supersedeRetry > 0 &&
+			(errors.Is(err, errRechargeSupersedeRace) || errors.Is(err, ErrRechargeSlotConflict)) {
+			return s.createRechargeOrder(input, supersedeRetry-1)
+		}
+		if errors.Is(err, errRechargeSupersedeRace) {
+			return nil, ErrRechargeSlotConflict
+		}
 		return nil, err
 	}
 
@@ -816,7 +860,8 @@ func (s *OrderService) prepareSupersededRechargeOrders(ctx context.Context, req 
 		hasPending := false
 		for _, task := range tasks {
 			if task != nil && task.ParentOrderID != nil && *task.ParentOrderID != 0 &&
-				task.Status == gptdomain.StatusPendingPayment {
+				task.Status == gptdomain.StatusPendingPayment &&
+				task.BrowserDigest == req.BrowserDigest {
 				hasPending = true
 				break
 			}
@@ -845,7 +890,10 @@ func (s *OrderService) prepareSupersededRechargeOrders(ctx context.Context, req 
 			if task == nil || task.ParentOrderID == nil || *task.ParentOrderID == 0 {
 				continue
 			}
-			if task.Status == gptdomain.StatusPendingPayment {
+			// 联系方式只是找回与售后线索，不是跨设备授权凭证：只替代同一浏览器凭证下
+			// 的同联系方式旧待付单，防止知道邮箱/手机号的人从别的设备取消他人订单。
+			if task.Status == gptdomain.StatusPendingPayment &&
+				task.BrowserDigest == req.BrowserDigest {
 				candidates = append(candidates, *task.ParentOrderID)
 			}
 		}
@@ -867,14 +915,14 @@ func (s *OrderService) prepareSupersededRechargeOrders(ctx context.Context, req 
 		}
 		_, outcome, err := s.recheckRechargeExpiry(ctx, order)
 		if err != nil {
-			// 查证失败：不取消旧单，也不放卡；沿用占位冲突提示，等待网关恢复或旧单过期。
+			// 查证失败：不取消旧单，也不放卡；返回可重试的独立错误，等待网关恢复或旧单过期。
 			logger.Warnw("recharge_supersede_recheck_inconclusive",
 				"old_order_id", order.ID, "error", err)
-			return nil, ErrRechargeSlotConflict
+			return nil, ErrRechargeRecheckUnavailable
 		}
 		if outcome == recheckPaid {
 			logger.Infow("recharge_supersede_blocked_by_paid_order", "old_order_id", order.ID)
-			return nil, ErrRechargeSlotConflict
+			return nil, ErrRechargeOrderAlreadyPaid
 		}
 		ready = append(ready, orderID)
 	}

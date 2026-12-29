@@ -37,6 +37,8 @@ func TestMapOrderErrorClassification(t *testing.T) {
 		{"tx_adapter_missing", orderapplication.ErrRechargeTxAdapterMissing, 500},
 		{"unknown", errors.New("unexpected boom"), 500},
 		{"wrapped_slot_conflict", fmt.Errorf("wrap: %w", orderapplication.ErrRechargeSlotConflict), 400},
+		{"order_already_paid", orderapplication.ErrRechargeOrderAlreadyPaid, 409},
+		{"recheck_unavailable", orderapplication.ErrRechargeRecheckUnavailable, 409},
 	}
 
 	for _, tc := range cases {

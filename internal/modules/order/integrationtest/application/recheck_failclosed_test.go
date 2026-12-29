@@ -274,9 +274,10 @@ func TestSupersedeBlockedWhenOldOrderPaidOrRecheckInconclusive(t *testing.T) {
 	cases := []struct {
 		name    string
 		checker *fakeRecheckChecker
+		wantErr error
 	}{
-		{name: "paid", checker: &fakeRecheckChecker{paid: true}},
-		{name: "inconclusive", checker: &fakeRecheckChecker{err: errors.New("gateway down")}},
+		{name: "paid", checker: &fakeRecheckChecker{paid: true}, wantErr: ErrRechargeOrderAlreadyPaid},
+		{name: "inconclusive", checker: &fakeRecheckChecker{err: errors.New("gateway down")}, wantErr: ErrRechargeRecheckUnavailable},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -292,8 +293,8 @@ func TestSupersedeBlockedWhenOldOrderPaidOrRecheckInconclusive(t *testing.T) {
 			svc := recheckTestService(t, f, tc.checker, nil, 5)
 			secondInput := f.checkoutInput("PLUS", "req-supersede-second", "buyer@example.com")
 			secondInput.SessionRef = seedSessionRef2
-			if _, err := svc.CreateRechargeOrder(secondInput); !errors.Is(err, ErrRechargeSlotConflict) {
-				t.Fatalf("err=%v, want ErrRechargeSlotConflict", err)
+			if _, err := svc.CreateRechargeOrder(secondInput); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err=%v, want %v", err, tc.wantErr)
 			}
 			if reloaded := f.reloadOrder(t, first.ID); reloaded.Status != constants.OrderStatusPendingPayment {
 				t.Fatalf("old order status = %s, want pending_payment", reloaded.Status)
