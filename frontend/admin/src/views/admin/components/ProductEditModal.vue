@@ -4,7 +4,17 @@ import { useI18n } from 'vue-i18n'
 import { adminAPI } from '@/api/admin'
 import type { AdminProduct, AdminCategory, AdminProductSKU, AdminPaymentChannel, LocalizedText } from '@/api/types'
 import MediaPicker from '@/components/admin/MediaPicker.vue'
-import { FULFILLMENT_TYPE_VALUES, RECHARGE_FULFILLMENT_TYPE, normalizeRechargeSKUCode } from '@/utils/fulfillment'
+import {
+  FULFILLMENT_TYPE_VALUES,
+  RECHARGE_FULFILLMENT_TYPE,
+  SKUValidationError,
+  hasAddedInternalTestSKU,
+  isValidAffiliateRate,
+  normalizeSKUsForSubmit,
+  parseOptionalRate,
+  toSafeStockTotal,
+  type NormalizedSKUPayload,
+} from '@/utils/fulfillment'
 import RichEditor from '@/components/RichEditor.vue'
 // image utils removed - MediaPicker handles image display
 import { Button } from '@/components/ui/button'
@@ -95,6 +105,10 @@ const isProductCategorySelectable = (categoryID: number | null | undefined) => {
 type SKUFormItem = {
   id: number
   sku_code: string
+  // 打开编辑框时持久化的原始 SKU 编码（加载时原样保存，不做 trim/大写归一）。
+  // 用于区分“保留的既有 SKU”“本次新增行”和“把真实档改码为内部测试码”；
+  // 仅作前端判定，不进入提交 payload。
+  original_sku_code: string
   spec_values: Record<string, string>
   price_amount: number
   cost_price_amount: number
@@ -110,19 +124,12 @@ type SKUFormItem = {
 type AffiliateMode = 'inherit' | 'disabled' | 'custom'
 
 // 后端用 NULL 表示继承、0 表示不参与，接口以两位小数字符串返回，缺省/null 都视为继承。
-const parseOptionalRate = (raw: unknown): number | '' => {
-  if (raw === null || raw === undefined || raw === '') return ''
-  const value = Number(raw)
-  return Number.isFinite(value) ? value : ''
-}
-
+// 归一化实现见 @/utils/fulfillment 的 parseOptionalRate。
 const resolveAffiliateMode = (raw: unknown): AffiliateMode => {
   const rate = parseOptionalRate(raw)
   if (rate === '') return 'inherit'
   return rate === 0 ? 'disabled' : 'custom'
 }
-
-const isValidAffiliateRate = (value: number) => Number.isFinite(value) && value >= 0 && value <= 100
 
 type ManualFormField = {
   key: string
@@ -159,6 +166,9 @@ const resolveEditableSKURows = (product: AdminProduct): SKUFormItem[] => {
 const createSKUFormItem = (raw?: Partial<AdminProductSKU>): SKUFormItem => ({
   id: Number(raw?.id || 0),
   sku_code: String(raw?.sku_code || '').trim(),
+  // 原始编码在任何 trim/大写归一之前原样保留；仅持久化行（有 id）才记录，
+  // 新增行保持空串，供提交时区分“新增 MOCK001”与“真实档改码”。
+  original_sku_code: raw?.id ? String(raw?.sku_code ?? '') : '',
   spec_values: {
     ...createEmptyLocaleText(),
     ...Object.keys(raw?.spec_values || {}).reduce((result: Record<string, string>, key) => {
@@ -296,13 +306,7 @@ const toSafeInt = (value: unknown) => {
   return Math.max(Math.floor(num), 0)
 }
 
-const toSafeStockTotal = (value: unknown) => {
-  const num = Number(value)
-  if (!Number.isFinite(num)) return 0
-  const integer = Math.floor(num)
-  if (integer === -1) return -1
-  return Math.max(integer, 0)
-}
+// 库存整数归一（含 -1 无限库存）见 @/utils/fulfillment 的 toSafeStockTotal。
 
 const isNotifiedError = (error: unknown) => {
   return Boolean((error as { __notified?: boolean } | null)?.__notified)
@@ -368,21 +372,6 @@ const normalizeLocaleText = (value: unknown) => {
       result[code] = text
     }
   }
-  return result
-}
-
-const normalizeSpecValues = (value: unknown) => {
-  const result: Record<string, string> = {}
-  if (!value || typeof value !== 'object') {
-    return result
-  }
-  const obj = value as Record<string, unknown>
-  Object.keys(obj).forEach((key) => {
-    const text = String(obj[key] ?? '').trim()
-    if (text) {
-      result[key] = text
-    }
-  })
   return result
 }
 
@@ -514,62 +503,6 @@ const resolveAffiliateRateForSubmit = (): number | null => {
   return rate
 }
 
-const normalizeSKUsForSubmit = () => {
-  if (!form.skus.length) {
-    return [] as Array<Record<string, unknown>>
-  }
-
-  const seenCode = new Set<string>()
-  const normalized = form.skus.map((item, index) => {
-    const rawSkuCode = String(item.sku_code || '').trim()
-    if (!rawSkuCode) {
-      throw new Error(t('admin.products.errors.skuCodeRequired', { index: index + 1 }))
-    }
-    // 充值商品仅允许 PLUS/PRO5/PRO20/PRO50 四个套餐编码（与后端编码白名单及卡密前缀
-    // 一一绑定），在提交前拦下，避免运营填错编码后只拿到 400（缺陷 29）。
-    const skuCode = form.fulfillment_type === RECHARGE_FULFILLMENT_TYPE ? normalizeRechargeSKUCode(rawSkuCode) : rawSkuCode
-    if (!skuCode) {
-      throw new Error(t('admin.products.errors.skuCodeUnsupported', { code: rawSkuCode }))
-    }
-    const codeKey = skuCode.toLowerCase()
-    if (seenCode.has(codeKey)) {
-      throw new Error(t('admin.products.errors.skuCodeDuplicate', { code: skuCode }))
-    }
-    seenCode.add(codeKey)
-
-    const priceAmount = Number(item.price_amount)
-    if (!Number.isFinite(priceAmount) || priceAmount <= 0) {
-      throw new Error(t('admin.products.errors.skuPriceInvalid', { index: index + 1 }))
-    }
-
-    const isActive = Boolean(item.is_active)
-    const manualStockTotal = form.fulfillment_type === 'manual' ? toSafeStockTotal(item.manual_stock_total) : 0
-    const stockUnchanged = item.id > 0 && form.fulfillment_type === 'manual' && manualStockTotal === item.original_manual_stock_total
-    const specValues = normalizeSpecValues(item.spec_values)
-    const skuAffiliateRate = parseOptionalRate(item.affiliate_rate_percent)
-    if (skuAffiliateRate !== '' && !isValidAffiliateRate(skuAffiliateRate)) {
-      throw new Error(t('admin.products.errors.skuAffiliateRateInvalid', { index: index + 1 }))
-    }
-
-    return {
-      id: item.id > 0 ? item.id : undefined,
-      sku_code: skuCode,
-      spec_values: specValues,
-      price_amount: priceAmount,
-      cost_price_amount: Number(item.cost_price_amount) || 0,
-      manual_stock_total: stockUnchanged ? undefined : manualStockTotal,
-      affiliate_rate_percent: skuAffiliateRate === '' ? null : skuAffiliateRate,
-      is_active: isActive,
-      sort_order: Number(item.sort_order) || 0,
-    }
-  })
-
-  if (!normalized.some((item) => item.is_active)) {
-    throw new Error(t('admin.products.errors.skuNeedActive'))
-  }
-  return normalized
-}
-
 const isTextLikeField = (fieldType: string) => {
   return fieldType === 'text' || fieldType === 'textarea' || fieldType === 'phone' || fieldType === 'email'
 }
@@ -671,7 +604,20 @@ const handleSubmit = async () => {
       throw new Error(getCategoryLeafTip())
     }
 
-    const normalizedSKUs = normalizeSKUsForSubmit()
+    // 仅编辑已存在的 gpt_recharge 商品时允许新增 MOCK001；新建商品为 false。
+    // 真实档改码为 MOCK001 与“新建携带 MOCK001”由序列化直接拒绝。
+    const allowNewInternalTestSKU =
+      isEditing.value && form.fulfillment_type === RECHARGE_FULFILLMENT_TYPE
+
+    let normalizedSKUs: NormalizedSKUPayload[]
+    try {
+      normalizedSKUs = normalizeSKUsForSubmit(form, { allowNewInternalTestSKU })
+    } catch (error) {
+      if (error instanceof SKUValidationError) {
+        throw new Error(t(`admin.products.errors.${error.code}`, error.params ?? {}))
+      }
+      throw error
+    }
     const activeSKU = normalizedSKUs.find((item) => item.is_active)
     let effectivePrice = Number(form.price_amount)
     let effectiveCostPrice = Number(form.cost_price_amount)
@@ -728,6 +674,23 @@ const handleSubmit = async () => {
       is_active: form.is_active,
       sort_order: Number(form.sort_order) || 0,
       manual_form_schema: normalizeManualFormSchemaForSubmit(),
+    }
+
+    // 所有同步校验通过、payload 组装完成后，再就“本次新增 MOCK001”二次确认；
+    // 已存在的 MOCK001 行保留提交不重复打断，取消则不发请求。
+    if (
+      allowNewInternalTestSKU &&
+      hasAddedInternalTestSKU(form, { allowNewInternalTestSKU: true })
+    ) {
+      const confirmed = await confirmAction({
+        title: t('admin.products.confirmAddInternalTestSKUTitle'),
+        description: t('admin.products.confirmAddInternalTestSKUDescription'),
+        confirmText: t('admin.products.confirmAddInternalTestSKUConfirm'),
+        variant: 'default',
+      })
+      if (!confirmed) {
+        return
+      }
     }
 
     if (isEditing.value) {

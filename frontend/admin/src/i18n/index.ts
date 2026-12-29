@@ -2038,6 +2038,9 @@ export const messages = {
           activeNow: '立即上架',
         },
         confirmDelete: '确认删除商品 “{name}”？',
+        confirmAddInternalTestSKUTitle: '确认新增内部测试 SKU？',
+        confirmAddInternalTestSKUDescription: '编辑已有充值商品可新增 MOCK001，需确认。该编码仅用于内部测试，不会出现在公开商品目录及真实套餐的价格、库存聚合中。是否继续新增？',
+        confirmAddInternalTestSKUConfirm: '确认新增 MOCK001',
         errors: {
           operationFailed: '操作失败：{message}',
           deleteFailed: '删除失败：{message}',
@@ -2050,6 +2053,8 @@ export const messages = {
           skuNeedActive: '至少需要启用一个 SKU',
           affiliateRateInvalid: '返利比例必须在 0-100 之间',
           skuAffiliateRateInvalid: '第 {index} 个 SKU 的返利比例必须在 0-100 之间',
+          skuInternalTestNotAllowed: '新建充值商品不能包含内部测试编码 MOCK001；仅在编辑已有充值商品时可保留或新增。',
+          skuInternalTestRecodeRejected: '不能把已有真实套餐编码 {code} 改为内部测试编码 MOCK001；如需测试编码，请新增独立的 SKU 行。',
         },
         batch: {
           selected: '已选 {count} 个商品',
@@ -6970,6 +6975,9 @@ export const messages = {
           activeNow: '立即上架',
         },
         confirmDelete: '確認刪除商品 “{name}”？',
+        confirmAddInternalTestSKUTitle: '確認新增內部測試 SKU？',
+        confirmAddInternalTestSKUDescription: '編輯既有儲值商品可新增 MOCK001，需確認。此編碼僅用於內部測試，不會出現在公開商品目錄及真實套餐的價格、庫存聚合中。是否繼續新增？',
+        confirmAddInternalTestSKUConfirm: '確認新增 MOCK001',
         errors: {
           operationFailed: '操作失敗：{message}',
           deleteFailed: '刪除失敗：{message}',
@@ -6982,6 +6990,8 @@ export const messages = {
           skuNeedActive: '至少需要啟用一個 SKU',
           affiliateRateInvalid: '返利比例必須在 0-100 之間',
           skuAffiliateRateInvalid: '第 {index} 個 SKU 的返利比例必須在 0-100 之間',
+          skuInternalTestNotAllowed: '新建儲值商品不能包含內部測試編碼 MOCK001；僅在編輯既有儲值商品時可保留或新增。',
+          skuInternalTestRecodeRejected: '不能將既有真實套餐編碼 {code} 改為內部測試編碼 MOCK001；如需測試編碼，請新增獨立的 SKU 列。',
         },
         batch: {
           selected: '已選 {count} 個商品',
@@ -11902,6 +11912,9 @@ export const messages = {
           activeNow: 'Publish immediately',
         },
         confirmDelete: 'Delete product \"{name}\"?',
+        confirmAddInternalTestSKUTitle: 'Add the internal test SKU?',
+        confirmAddInternalTestSKUDescription: 'When editing an existing recharge product, you can add MOCK001, but confirmation is required. This code is for internal testing only and is excluded from the public catalog and real-tier price/stock aggregation. Continue?',
+        confirmAddInternalTestSKUConfirm: 'Confirm adding MOCK001',
         errors: {
           operationFailed: 'Operation failed: {message}',
           deleteFailed: 'Delete failed: {message}',
@@ -11914,6 +11927,8 @@ export const messages = {
           skuNeedActive: 'At least one SKU must be active',
           affiliateRateInvalid: 'Commission rate must be between 0 and 100',
           skuAffiliateRateInvalid: 'SKU #{index}: commission rate must be between 0 and 100',
+          skuInternalTestNotAllowed: 'A new recharge product cannot include the internal test code MOCK001. It can only be kept or added when editing an existing recharge product.',
+          skuInternalTestRecodeRejected: 'The existing real tier code {code} cannot be changed to the internal test code MOCK001. Add a separate SKU row if you need the test code.',
         },
         batch: {
           selected: '{count} selected',
