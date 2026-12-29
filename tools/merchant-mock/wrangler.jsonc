@@ -1,0 +1,34 @@
+{
+  "name": "dujiao-merchant-mock",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-01-03",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    {
+      "pattern": "merchant-mock.example.com",
+      "custom_domain": true
+    }
+  ],
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "MerchantMockDO"
+      ]
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MERCHANT_MOCK",
+        "class_name": "MerchantMockDO"
+      }
+    ]
+  },
+  "vars": {
+    "ENVIRONMENT": "local",
+    "MOCK_API_KEY": "local-test-only-key-not-a-secret",
+    "HMAC_PEPPER": "local-test-only-pepper-not-a-secret"
+  }
+}
