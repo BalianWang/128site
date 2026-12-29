@@ -395,6 +395,34 @@ func TestQueryMockUnavailableErrorsBeforeCallingReal(t *testing.T) {
 		require.Empty(t, mock.queryBatches)
 		require.Empty(t, real.queryBatches)
 	})
+
+	t.Run("malformed prefix-bearing id fails closed without real call", func(t *testing.T) {
+		// 12 位大写 hex 属于非规范后缀：路由识别只看保留前缀，因此仍归 mock。
+		// mock 未配置时必须整体报错，绝不能把该 ID 发到真实上游。
+		malformed := gptcontract.MockOrderUUIDPrefix + "ABCDEF012345"
+		real := &fakeMerchant{}
+		mock := &fakeMerchant{}
+		router := New(real, nil, &fakeTestChannel{ready: true})
+
+		_, err := router.Query(context.Background(), []string{realID, malformed})
+		require.ErrorIs(t, err, gptcontract.ErrMerchantNotConfigured)
+		require.Empty(t, real.queryBatches, "带 mock 前缀的异常 ID 不得落入真实通道")
+		require.Empty(t, mock.queryBatches)
+	})
+
+	t.Run("malformed prefix-bearing id routes to mock when available", func(t *testing.T) {
+		malformed := gptcontract.MockOrderUUIDPrefix + "ABCDEF012345"
+		real := &fakeMerchant{}
+		mock := &fakeMerchant{}
+		router := New(real, mock, &fakeTestChannel{ready: true})
+
+		results, err := router.Query(context.Background(), []string{malformed})
+		require.NoError(t, err)
+		require.Len(t, mock.queryBatches, 1)
+		require.Equal(t, []string{malformed}, flattenBatches(mock.queryBatches))
+		require.Empty(t, real.queryBatches)
+		require.Equal(t, malformed, results[0].UpstreamUUID)
+	})
 }
 
 func TestQueryRealUnavailableErrorsBeforeCallingReal(t *testing.T) {

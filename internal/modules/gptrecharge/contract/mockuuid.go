@@ -3,33 +3,25 @@ package contract
 import "strings"
 
 // MockOrderUUIDPrefix 是内部测试 SKU（MOCK001）模拟商户订单号的固定保留前缀。
-// 模拟订单号完整形态为：
+// 模拟订单号的生成格式为：
 //
 //	00000000-0000-4000-8000-<12 位小写 hex>
 //
-// 路由只把该前缀作为纵深防御的分流依据；管理筛选与清理仍以订单项 SKU 快照 /
-// plan 为准，UUID 前缀不是唯一识别口径（见设计文档 §4.4）。
-const MockOrderUUIDPrefix = "00000000-0000-4000-8000-"
+// 其中 MockOrderUUIDHexSuffixLen 是生成格式要求的后缀长度；它描述“新生成的合法文本”，
+// 但不是路由识别条件。路由只按保留前缀分区（设计文档 §4.4：Query 按保留 UUID 前缀分批），
+// 任何去空白后带该前缀的 ID（包括大写 hex、长度不符或含非 hex 字符的非规范值）都归入 mock
+// 通道——mock 未配置时必须整体报错，绝不把带前缀的异常 ID 误发真实上游。
+//
+// 路由前缀只是纵深防御；管理筛选与清理仍以订单项 SKU 快照 / plan 为准，UUID 前缀不是
+// 唯一识别口径（见设计文档 §4.4）。
+const (
+	MockOrderUUIDPrefix = "00000000-0000-4000-8000-"
+	// MockOrderUUIDHexSuffixLen 是 Mock 订单号生成格式中后缀的固定长度（12 位小写 hex）。
+	MockOrderUUIDHexSuffixLen = 12
+)
 
-// mockOrderUUIDHexSuffixLen 是前缀之后的固定小写 hex 位数（12 位）。
-const mockOrderUUIDHexSuffixLen = 12
-
-// IsMockOrderUUID 判断订单号是否为合法的保留模拟 UUID 文本：
-// 去首尾空白后长度恰为前缀 + 12 位，前缀逐字匹配，且后缀全部为小写十六进制。
-// 大写 hex、缺/多位、其它变体位均不识别（fail-closed 路由到真实通道或按未知跳过，
-// 绝不把异常输入当成 Mock 单）。
+// IsMockOrderUUID 按保留前缀识别 Mock 订单号：仅去除首尾空白后做前缀匹配，
+// 不校验后缀长度、hex 大小写或字符集。空串、纯空白以及不含该前缀的真实 UUID 返回 false。
 func IsMockOrderUUID(id string) bool {
-	id = strings.TrimSpace(id)
-	if len(id) != len(MockOrderUUIDPrefix)+mockOrderUUIDHexSuffixLen ||
-		!strings.HasPrefix(id, MockOrderUUIDPrefix) {
-		return false
-	}
-	suffix := id[len(MockOrderUUIDPrefix):]
-	for i := 0; i < len(suffix); i++ {
-		c := suffix[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
+	return strings.HasPrefix(strings.TrimSpace(id), MockOrderUUIDPrefix)
 }
