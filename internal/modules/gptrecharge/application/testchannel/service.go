@@ -240,6 +240,11 @@ func (e *testChannelError) Unwrap() error {
 	return e.sentinel
 }
 
+// Reason 返回不含账号、会话、令牌或上游原文的固定受控原因令牌。
+func (e *testChannelError) Reason() string {
+	return e.reason
+}
+
 func (s *Service) alert(kind, detail string) {
 	if s.alerts == nil {
 		return

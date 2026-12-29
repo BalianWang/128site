@@ -95,6 +95,7 @@ import (
 type GptRechargeAccountGate interface {
 	gptcontract.SessionAccountChecker
 	gptcontract.SessionAccountSnapshotter
+	gptcontract.AccountVerifier
 }
 
 type Container struct {

@@ -9,7 +9,10 @@ import (
 	"github.com/dujiao-next/internal/app/container"
 	"github.com/dujiao-next/internal/config"
 	"github.com/dujiao-next/internal/constants"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	orderapp "github.com/dujiao-next/internal/modules/order/application"
+	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
+	ordergormstore "github.com/dujiao-next/internal/modules/order/infrastructure/gormstore"
 	rechargepaymentapp "github.com/dujiao-next/internal/modules/payment/application/gptrecharge"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	"github.com/dujiao-next/internal/modules/payment/infrastructure/gateway/provider"
@@ -193,4 +196,25 @@ func TestWiringAccountGateAlwaysInjected(t *testing.T) {
 	require.Greater(t, injectAt, assembleAt, "注入语句必须在两分支汇合之后")
 	between := src[assembleAt:injectAt]
 	require.Contains(t, between, "} else {", "真核验与拒售闸门应是同一处 if/else 的两个分支")
+}
+
+type unsupportedDailyCounterOrderStore struct {
+	ordercontract.Store
+}
+
+func TestBuildRechargeTestChannelFallsBackWhenCounterUnsupported(t *testing.T) {
+	c := &container.Container{OrderStore: unsupportedDailyCounterOrderStore{}}
+	channel := buildRechargeTestChannel(c, config.GptRechargeConfig{}, nil, nil)
+	require.NotNil(t, channel)
+	require.False(t, channel.Ready())
+}
+
+func TestBuildRechargeTestChannelAssemblesCounterAndConfig(t *testing.T) {
+	c := &container.Container{
+		OrderStore: ordergormstore.New(nil, "test-guest-credential-secret-with-32-bytes"),
+	}
+	channel := buildRechargeTestChannel(c, config.GptRechargeConfig{}, nil, nil)
+	require.NotNil(t, channel)
+	require.True(t, channel.IsTestSKU(gptcontract.TestSKUCode))
+	require.False(t, channel.Ready(), "mock client readiness is explicitly false until Task 9")
 }

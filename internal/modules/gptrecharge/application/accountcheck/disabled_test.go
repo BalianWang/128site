@@ -18,6 +18,14 @@ func TestDisabledGateAlwaysRejects(t *testing.T) {
 		t.Fatalf("err = %v, want ErrAccountCheckUnavailable", err)
 	}
 
+	identity, verifyErr := gate.VerifySessionRechargeable(context.Background(), "site-1", "browser-1", "ref-1")
+	if !errors.Is(verifyErr, gptcontract.ErrAccountCheckUnavailable) {
+		t.Fatalf("verifyErr = %v, want ErrAccountCheckUnavailable", verifyErr)
+	}
+	if identity != (gptcontract.AccountIdentity{}) {
+		t.Fatalf("identity = %+v, want zero identity when disabled", identity)
+	}
+
 	snap := gate.SnapshotBySession(context.Background(), "site-1", "browser-1", "ref-1")
 	if snap.CheckStatus != gptcontract.AccountCheckUnavailable {
 		t.Fatalf("CheckStatus = %q", snap.CheckStatus)

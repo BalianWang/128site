@@ -218,6 +218,55 @@ func TestSnapshotMapsProfile(t *testing.T) {
 }
 
 // 无到期时间的快照必须省略 active_until 键。
+func TestVerifyRechargeableReturnsAccountIdentity(t *testing.T) {
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	profile := gptcontract.AccountProfile{
+		AccountID: "upstream-account-1",
+		Email:     "buyer@example.test",
+		PlanType:  "free",
+		CheckedAt: now,
+	}
+	probe := &fakeProbe{script: []probeResult{{profile: profile}}}
+	svc := newTestService(probe, now, defaultTTL)
+
+	got, err := svc.VerifyRechargeable(context.Background(), "tenant-1", "ref-1", "tok-1")
+	if err != nil {
+		t.Fatalf("VerifyRechargeable returned error: %v", err)
+	}
+	if got.AccountID != profile.AccountID || got.Email != profile.Email {
+		t.Fatalf("identity = %+v, want account/email from probe profile", got)
+	}
+
+	// EnsureRechargeable 必须继续复用同一核验路径，不能出现第二套判定。
+	if err := svc.EnsureRechargeable(context.Background(), "tenant-1", "ref-1", "tok-1"); err != nil {
+		t.Fatalf("EnsureRechargeable returned error: %v", err)
+	}
+	if probe.calls != 1 {
+		t.Fatalf("probe calls = %d, want cached second Ensure call", probe.calls)
+	}
+}
+
+func TestVerifyRechargeableKeepsDecisionErrorAndProfile(t *testing.T) {
+	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	profile := gptcontract.AccountProfile{
+		AccountID:          "upstream-account-2",
+		Email:              "paid@example.test",
+		PlanType:           "plus",
+		SubscriptionLookup: gptcontract.SubscriptionLookupRecords,
+		ActiveUntil:        now.Add(time.Hour),
+	}
+	probe := &fakeProbe{script: []probeResult{{profile: profile}}}
+	svc := newTestService(probe, now, defaultTTL)
+
+	got, err := svc.VerifyRechargeable(context.Background(), "tenant-1", "ref-1", "tok-1")
+	if !errors.Is(err, gptcontract.ErrAccountActiveSubscription) {
+		t.Fatalf("err = %v, want ErrAccountActiveSubscription", err)
+	}
+	if got.AccountID != profile.AccountID || got.Email != profile.Email {
+		t.Fatalf("profile must remain available to the shared lookup/decide path, got %+v", got)
+	}
+}
+
 func TestSnapshotOmitsActiveUntilWhenZero(t *testing.T) {
 	now := time.Date(2026, 12, 27, 13, 0, 0, 0, time.UTC)
 	probe := &fakeProbe{script: []probeResult{

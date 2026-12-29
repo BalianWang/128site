@@ -35,7 +35,10 @@ type Store struct {
 	paymentTxStore func(*gorm.DB) ordercontract.PaymentReader
 }
 
-var _ ordercontract.Store = (*Store)(nil)
+var (
+	_ ordercontract.Store           = (*Store)(nil)
+	_ gptcontract.DailyOrderCounter = (*Store)(nil)
+)
 
 const guestCredentialHashPrefix = "hmac-sha256:"
 
@@ -62,6 +65,39 @@ func (r *Store) WithPaymentTxStore(factory func(*gorm.DB) ordercontract.PaymentR
 	clone := *r
 	clone.paymentTxStore = factory
 	return &clone
+}
+
+// CountOrdersBySKUSince 按订单创建时间统计含指定 SKU 快照的去重订单数。
+// 充值父子单中商品行位于子单，JOIN 后用 DISTINCT 防止同一订单多条商品/重复快照被重复计数；
+// 不按订单状态过滤，因为配额口径是“当日新建订单”，取消/失败单仍占用创建配额。
+func (r *Store) CountOrdersBySKUSince(skuCode string, since time.Time) (int64, error) {
+	skuCode = strings.TrimSpace(skuCode)
+	if skuCode == "" || since.IsZero() {
+		return 0, fmt.Errorf("order quota count requires sku_code and since")
+	}
+
+	var count int64
+	skuJSON := skuCodeJSONCondition(r.db.Dialector.Name(), "oi")
+	err := r.db.
+		Model(&orderdomain.Order{}).
+		Joins("JOIN order_items oi ON oi.order_id = orders.id AND oi.deleted_at IS NULL").
+		Where("orders.deleted_at IS NULL").
+		Where("orders.created_at >= ?", since).
+		Where(skuJSON, skuCode).
+		Select("COUNT(DISTINCT orders.id)").
+		Scan(&count).Error
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func skuCodeJSONCondition(dialect, itemAlias string) string {
+	column := itemAlias + ".sku_snapshot_json"
+	if dialect == "postgres" {
+		return column + "::jsonb->>'sku_code' = ?"
+	}
+	return "json_extract(" + column + ", '$.sku_code') = ?"
 }
 
 func (r *Store) withChildren(query *gorm.DB) *gorm.DB {

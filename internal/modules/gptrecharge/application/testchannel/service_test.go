@@ -420,3 +420,15 @@ func TestDenialReasonsAreControlledTokens(t *testing.T) {
 		require.NotEmpty(t, reason)
 	}
 }
+
+func TestTestChannelErrorExposesReasonWithoutCause(t *testing.T) {
+	s, _, _, _ := newReadyService(t, func(o *Options) {
+		o.Counter = &fakeCounter{err: errors.New("count query failed: table orders token=secret")}
+	})
+	err := s.AllowCreate(contract.AccountIdentity{AccountID: "1001"})
+
+	var reasoner interface{ Reason() string }
+	require.True(t, errors.As(err, &reasoner))
+	require.Equal(t, contract.ReasonCountUnavailable, reasoner.Reason())
+	require.NotContains(t, err.Error(), "count query failed")
+}

@@ -1,15 +1,18 @@
 package application
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
+	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	productgormstore "github.com/dujiao-next/internal/modules/catalog/product/store/gormstore"
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
+	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
@@ -547,3 +550,90 @@ func (q *fakeOrderTimeoutQueue) EnqueueStatusEmail(_ uint, status string) error 
 	q.statusEmails = append(q.statusEmails, status)
 	return nil
 }
+
+func TestRechargeTestCandidateDefensiveBranches(t *testing.T) {
+	svc := &OrderService{}
+	if svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "not-a-number"}) {
+		t.Fatal("invalid numeric SKU ID must fall through to transaction validation")
+	}
+	if svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "123"}) {
+		t.Fatal("missing product repository must not classify a numeric ID as test SKU")
+	}
+	svc.productSKURepo = failingRechargeSKURepo{err: errors.New("catalog unavailable")}
+	if svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "123"}) {
+		t.Fatal("catalog lookup failure must fall through to transaction validation")
+	}
+
+	svc.productSKURepo = nil
+	svc.rechargeTestChannel = alternateCandidateChannel{}
+	if !svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKU: "custom-test-code"}) {
+		t.Fatal("channel metadata must be able to recognize an alternate test SKU encoding")
+	}
+
+	var nilService *OrderService
+	nilService.SetRechargeTestChannel(nil)
+	nilService.SetRechargeTaskLookup(nil)
+
+	svc.rechargeTestChannel = nil
+	if err := svc.authorizeNewTestOrder(gptcontract.AccountIdentity{AccountID: "acct"}); !errors.Is(err, ErrRechargeSKUUnsupported) {
+		t.Fatalf("nil channel authorization err=%v, want ErrRechargeSKUUnsupported", err)
+	}
+	reasonCases := []struct {
+		err      error
+		fallback string
+		want     string
+	}{
+		{nil, "fallback_reason", "fallback_reason"},
+		{errors.New("unclassified"), "fallback_reason", "fallback_reason"},
+		{errors.New("unclassified"), "", "test_order_rejected"},
+		{rechargeReasonError{reason: " controlled_reason "}, "fallback", "controlled_reason"},
+		{gptcontract.ErrTestChannelUnavailable, "fallback", "channel_unavailable"},
+		{gptcontract.ErrTestAccountNotAllowed, "fallback", "account_not_allowed"},
+		{gptcontract.ErrTestDailyLimitExceeded, "fallback", "daily_limit_exceeded"},
+		{gptcontract.ErrTestOrderCountUnavailable, "fallback", "order_count_unavailable"},
+		{gptcontract.ErrTestAccountVerifyFailed, "fallback", "account_verify_failed"},
+		{gptcontract.ErrAccountCheckUnavailable, "fallback", "account_verify_failed"},
+	}
+	for _, tc := range reasonCases {
+		if got := testOrderRejectionReason(tc.err, tc.fallback); got != tc.want {
+			t.Fatalf("reason for %v: got %q want %q", tc.err, got, tc.want)
+		}
+	}
+
+	svc.rechargeTaskLookup = noopRechargeTaskLookup{}
+	_, _, err := svc.prepareRechargeTestCandidate(context.Background(), gptapplication.CheckoutRequest{
+		SiteID:     "site-1",
+		RequestKey: "request-key-1",
+	})
+	if !errors.Is(err, ErrRechargeSKUUnsupported) {
+		t.Fatalf("nil test channel err=%v", err)
+	}
+}
+
+type noopRechargeTaskLookup struct{}
+
+func (noopRechargeTaskLookup) GetTaskByRequestKey(string, string) (*gptdomain.Task, error) {
+	return nil, nil
+}
+
+type failingRechargeSKURepo struct {
+	productcontract.SKURepository
+	err error
+}
+
+type alternateCandidateChannel struct {
+	gptcontract.RechargeTestChannel
+}
+
+func (alternateCandidateChannel) IsTestSKU(string) bool { return true }
+
+func (r failingRechargeSKURepo) GetByID(uint) (*productdomain.ProductSKU, error) {
+	return nil, r.err
+}
+
+type rechargeReasonError struct {
+	reason string
+}
+
+func (e rechargeReasonError) Error() string  { return "redacted upstream error" }
+func (e rechargeReasonError) Reason() string { return e.reason }

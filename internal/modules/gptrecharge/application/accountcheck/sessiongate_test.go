@@ -33,7 +33,12 @@ func (p *fakePeeker) PeekByRef(_ context.Context, tenantID, _, ref string) (gptc
 type fakeChecker struct {
 	ensureCalls int
 	snapCalls   int
+	verifyCalls int
 	gotToken    string
+
+	verifyProfile gptcontract.AccountProfile
+	verifyErr     error
+	verifyOK      bool
 }
 
 func (c *fakeChecker) Snapshot(_ context.Context, _, _, accessToken string) gptcontract.AccountSnapshot {
@@ -51,6 +56,18 @@ func (c *fakeChecker) EnsureRechargeable(_ context.Context, _, _, accessToken st
 	c.ensureCalls++
 	c.gotToken = accessToken
 	return gptcontract.ErrAccountActiveSubscription
+}
+
+func (c *fakeChecker) VerifyRechargeable(_ context.Context, _, _, accessToken string) (gptcontract.AccountProfile, error) {
+	c.verifyCalls++
+	c.gotToken = accessToken
+	if c.verifyErr != nil {
+		return c.verifyProfile, c.verifyErr
+	}
+	if c.verifyOK {
+		return c.verifyProfile, nil
+	}
+	return c.verifyProfile, gptcontract.ErrAccountActiveSubscription
 }
 
 func TestSessionGateEnsureForwardsPeekFailure(t *testing.T) {
@@ -80,6 +97,72 @@ func TestSessionGateEnsurePassesTokenToChecker(t *testing.T) {
 	if checker.gotToken != "tok-1" {
 		t.Fatalf("checker 收到的 token = %q", checker.gotToken)
 	}
+}
+
+func TestSessionGateVerifyReturnsIdentityAndCachesBySession(t *testing.T) {
+	peeker := &fakePeeker{result: peekResult{cred: gptcontract.Credential{AccessToken: "tok-1"}}}
+	checker := &fakeChecker{
+		verifyOK: true,
+		verifyProfile: gptcontract.AccountProfile{
+			AccountID: "account-1",
+			Email:     "buyer@example.test",
+			PlanType:  "free",
+		},
+	}
+	gate := NewSessionGate(peeker, checker)
+
+	identity, err := gate.VerifySessionRechargeable(context.Background(), "site-1", "browser-1", "ref-1")
+	if err != nil {
+		t.Fatalf("VerifySessionRechargeable returned error: %v", err)
+	}
+	if identity != (gptcontract.AccountIdentity{AccountID: "account-1", Email: "buyer@example.test"}) {
+		t.Fatalf("identity = %+v", identity)
+	}
+
+	if _, err := gate.VerifySessionRechargeable(context.Background(), "site-1", "browser-1", "ref-1"); err != nil {
+		t.Fatalf("cached verify returned error: %v", err)
+	}
+	if checker.verifyCalls != 2 || peeker.calls != 2 {
+		t.Fatalf("calls: verify=%d peek=%d, want 2/2; profile caching is owned by account service", checker.verifyCalls, peeker.calls)
+	}
+}
+
+func TestSessionGateVerifyFailsClosedOnPeekAndDecisionErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		peekErr    error
+		verifyErr  error
+		wantErr    error
+		wantVerify bool
+	}{
+		{name: "credential peek", peekErr: gptcontract.ErrSessionNotFound, wantErr: gptcontract.ErrSessionNotFound},
+		{name: "probe unavailable", verifyErr: gptcontract.ErrAccountCheckUnavailable, wantErr: gptcontract.ErrAccountCheckUnavailable, wantVerify: true},
+		{name: "unknown status", verifyErr: gptcontract.ErrAccountStatusUnknown, wantErr: gptcontract.ErrAccountStatusUnknown, wantVerify: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peeker := &fakePeeker{result: peekResult{err: tc.peekErr, cred: gptcontract.Credential{AccessToken: "tok"}}}
+			checker := &fakeChecker{verifyErr: tc.verifyErr}
+			gate := NewSessionGate(peeker, checker)
+
+			identity, err := gate.VerifySessionRechargeable(context.Background(), "site-1", "browser-1", "ref-1")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if identity != (gptcontract.AccountIdentity{}) {
+				t.Fatalf("identity = %+v, want zero on failure", identity)
+			}
+			if checker.verifyCalls != boolToInt(tc.wantVerify) {
+				t.Fatalf("verifyCalls = %d, want %d", checker.verifyCalls, boolToInt(tc.wantVerify))
+			}
+		})
+	}
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 func TestSessionGateSnapshotDegradesOnPeekFailure(t *testing.T) {

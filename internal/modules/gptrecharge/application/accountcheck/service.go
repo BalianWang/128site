@@ -157,14 +157,21 @@ func unavailableSnapshot(profile gptcontract.AccountProfile, now time.Time) gptc
 	return snap
 }
 
-// EnsureRechargeable fail-closed 闸门：核验不可用或账号不可充值一律返回哨兵错误。
-func (s *Service) EnsureRechargeable(ctx context.Context, tenantID, sessionRef, accessToken string) error {
+// VerifyRechargeable 执行账号探测与订阅裁决，并把探测到的账号身份交给测试通道。
+// 即使裁决拒绝，也返回已取得的 profile；调用方必须同时检查 error，不能仅凭身份非空放行。
+func (s *Service) VerifyRechargeable(ctx context.Context, tenantID, sessionRef, accessToken string) (gptcontract.AccountProfile, error) {
 	profile, err := s.lookup(ctx, tenantID, sessionRef, accessToken)
 	if err != nil {
 		// lookup 的错误已包裹 ErrAccountCheckUnavailable；原样上抛，保留类别。
-		return err
+		return profile, err
 	}
-	_, err = Decide(profile, s.now())
+	_, decideErr := Decide(profile, s.now())
+	return profile, decideErr
+}
+
+// EnsureRechargeable fail-closed 闸门：核验不可用或账号不可充值一律返回哨兵错误。
+func (s *Service) EnsureRechargeable(ctx context.Context, tenantID, sessionRef, accessToken string) error {
+	_, err := s.VerifyRechargeable(ctx, tenantID, sessionRef, accessToken)
 	return err
 }
 

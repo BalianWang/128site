@@ -146,3 +146,114 @@ func TestRiskGateSerializesConcurrentGuestQuotaChecks(t *testing.T) {
 }
 
 var errQuotaReached = errors.New("quota reached")
+
+func TestCountOrdersBySKUSinceUsesOrderCreatedAtAndDistinctOrder(t *testing.T) {
+	db := setupRiskGateDB(t)
+	store := New(db, "risk-gate-test-secret")
+	// 2026-12-29 00:00:00 UTC+8 == 2026-12-28 16:00:00 UTC。
+	since := time.Date(2026, 12, 28, 16, 0, 0, 0, time.UTC)
+	createSKUCountFamily(t, db, "old", since.Add(-time.Second), nil, "MOCK001")
+	createSKUCountFamily(t, db, "boundary", since, nil, "MOCK001")
+	laterParent := createSKUCountOrder(t, db, "later-parent", since.Add(time.Hour), nil)
+	createSKUCountOrder(t, db, "later-child", since.Add(time.Hour+time.Minute), &laterParent.ID)
+	createSKUCountItem(t, db, laterParent.ID, "MOCK001", since.Add(time.Hour+time.Minute))
+	createSKUCountItem(t, db, laterParent.ID, "MOCK001", since.Add(time.Hour+time.Minute))
+	createSKUCountFamily(t, db, "real", since.Add(30*time.Minute), nil, "PLUS")
+
+	got, err := store.CountOrdersBySKUSince("MOCK001", since)
+	if err != nil {
+		t.Fatalf("CountOrdersBySKUSince failed: %v", err)
+	}
+	if got != 2 {
+		t.Fatalf("count = %d, want boundary order and later order with duplicate items (old/real excluded)", got)
+	}
+
+	allDay, err := store.CountOrdersBySKUSince("MOCK001", since.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatalf("count all day failed: %v", err)
+	}
+	if allDay != 3 {
+		t.Fatalf("all-day count = %d, want old+boundary+later", allDay)
+	}
+
+	realCount, err := store.CountOrdersBySKUSince("PLUS", since)
+	if err != nil {
+		t.Fatalf("count real sku failed: %v", err)
+	}
+	if realCount != 1 {
+		t.Fatalf("real SKU count = %d, want 1", realCount)
+	}
+}
+
+func TestCountOrdersBySKUSinceRejectsInvalidArgumentsAndClosedDB(t *testing.T) {
+	db := setupRiskGateDB(t)
+	store := New(db, "risk-gate-test-secret")
+	if count, err := store.CountOrdersBySKUSince("", time.Now()); err == nil || count != 0 {
+		t.Fatalf("empty sku: count=%d err=%v", count, err)
+	}
+	if count, err := store.CountOrdersBySKUSince("MOCK001", time.Time{}); err == nil || count != 0 {
+		t.Fatalf("zero since: count=%d err=%v", count, err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CountOrdersBySKUSince("MOCK001", time.Now()); err == nil {
+		t.Fatal("closed database must return a query error")
+	}
+}
+
+func TestSKUCodeJSONConditionSupportsSQLiteAndPostgres(t *testing.T) {
+	sqlite := skuCodeJSONCondition("sqlite", "oi")
+	if sqlite != "json_extract(oi.sku_snapshot_json, '$.sku_code') = ?" {
+		t.Fatalf("sqlite expression = %q", sqlite)
+	}
+	postgres := skuCodeJSONCondition("postgres", "oi")
+	if postgres != "oi.sku_snapshot_json::jsonb->>'sku_code' = ?" {
+		t.Fatalf("postgres expression = %q", postgres)
+	}
+}
+
+func createSKUCountFamily(t *testing.T, db *gorm.DB, label string, createdAt time.Time, parentID *uint, skuCode string) {
+	t.Helper()
+	parent := createSKUCountOrder(t, db, label+"-parent", createdAt, parentID)
+	child := createSKUCountOrder(t, db, label+"-child", createdAt, &parent.ID)
+	createSKUCountItem(t, db, child.ID, skuCode, createdAt)
+}
+
+func createSKUCountOrder(t *testing.T, db *gorm.DB, orderNo string, createdAt time.Time, parentID *uint) orderdomain.Order {
+	t.Helper()
+	order := orderdomain.Order{
+		OrderNo:   orderNo,
+		ParentID:  parentID,
+		Status:    constants.OrderStatusPendingPayment,
+		Currency:  "CNY",
+		BizType:   "gpt_recharge",
+		CreatedAt: createdAt,
+		UpdatedAt: createdAt,
+	}
+	if err := db.Create(&order).Error; err != nil {
+		t.Fatalf("create order %s: %v", orderNo, err)
+	}
+	return order
+}
+
+func createSKUCountItem(t *testing.T, db *gorm.DB, orderID uint, skuCode string, createdAt time.Time) {
+	t.Helper()
+	item := orderdomain.OrderItem{
+		OrderID:         orderID,
+		ProductID:       1,
+		SKUID:           1,
+		TitleJSON:       jsonmap.JSON{"zh-CN": "充值套餐"},
+		SKUSnapshotJSON: jsonmap.JSON{"sku_code": skuCode},
+		FulfillmentType: "gpt_recharge",
+		CreatedAt:       createdAt,
+		UpdatedAt:       createdAt,
+	}
+	if err := db.Create(&item).Error; err != nil {
+		t.Fatalf("create item for order %d: %v", orderID, err)
+	}
+}

@@ -24,6 +24,7 @@ type SessionGate struct {
 var (
 	_ gptcontract.SessionAccountChecker     = (*SessionGate)(nil)
 	_ gptcontract.SessionAccountSnapshotter = (*SessionGate)(nil)
+	_ gptcontract.AccountVerifier           = (*SessionGate)(nil)
 )
 
 // NewSessionGate 构造适配器；peeker / checker 缺失时 fail-closed panic。
@@ -40,11 +41,22 @@ func NewSessionGate(peeker CredentialPeeker, checker gptcontract.AccountChecker)
 // EnsureSessionRechargeable 解凭据后交核验用例 fail-closed 判定；解凭据失败原样上抛
 // （ErrSessionNotFound），不做放行兜底。
 func (g *SessionGate) EnsureSessionRechargeable(ctx context.Context, tenantID, browserDigest, ref string) error {
+	_, err := g.VerifySessionRechargeable(ctx, tenantID, browserDigest, ref)
+	return err
+}
+
+// VerifySessionRechargeable 解凭据、核验订阅并返回测试通道需要的最小账号身份。
+// 任何解凭据或裁决错误都返回零身份；账号邮箱/ID 不写入日志。
+func (g *SessionGate) VerifySessionRechargeable(ctx context.Context, tenantID, browserDigest, ref string) (gptcontract.AccountIdentity, error) {
 	cred, err := g.peeker.PeekByRef(ctx, tenantID, browserDigest, ref)
 	if err != nil {
-		return err
+		return gptcontract.AccountIdentity{}, err
 	}
-	return g.checker.EnsureRechargeable(ctx, tenantID, ref, cred.AccessToken)
+	profile, err := g.checker.VerifyRechargeable(ctx, tenantID, ref, cred.AccessToken)
+	if err != nil {
+		return gptcontract.AccountIdentity{}, err
+	}
+	return gptcontract.AccountIdentity{AccountID: profile.AccountID, Email: profile.Email}, nil
 }
 
 // SnapshotBySession 解凭据后产出受控快照；解凭据失败回 unavailable 视图，不报错、

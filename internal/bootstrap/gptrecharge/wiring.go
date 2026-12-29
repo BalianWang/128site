@@ -23,6 +23,7 @@ import (
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptaccountcheck "github.com/dujiao-next/internal/modules/gptrecharge/application/accountcheck"
 	gptcredential "github.com/dujiao-next/internal/modules/gptrecharge/application/credential"
+	gpttestchannel "github.com/dujiao-next/internal/modules/gptrecharge/application/testchannel"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptaccountprobe "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/accountprobe"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
@@ -155,6 +156,8 @@ func Assemble(c *container.Container) error {
 		return fmt.Errorf("%w: order service required by account gate", errWiringConfigMissing)
 	}
 	c.OrderService.SetRechargeAccountChecker(accountGate)
+	testChannel := buildRechargeTestChannel(c, cfg, accountGate, alerts)
+	c.OrderService.SetRechargeTestChannel(testChannel)
 
 	// 确认即投建单、受理即投查询：两条即时通道复用同一个协调器，省掉一次分钟级空档，
 	// 短授权窗口才赶得上（缺陷 38）。
@@ -235,6 +238,7 @@ func Assemble(c *container.Container) error {
 	}
 
 	c.GptRechargeStore = store
+	c.OrderService.SetRechargeTaskLookup(store)
 	c.GptRechargeCoordinator = coordinator
 	c.GptRechargeAccess = access
 	c.GptRechargeSession = sessionSvc
@@ -246,6 +250,36 @@ func Assemble(c *container.Container) error {
 	c.GptRechargeSaleSwitch = saleSwitch
 
 	return nil
+}
+
+// buildRechargeTestChannel 装配 MOCK001 测试通道。每日计数依赖订单 GORM 仓储的
+// 专属 SQL 实现；若当前订单仓储不满足计数端口，只把测试通道降级为关闭，不影响真实四档。
+// Mock 商户客户端在后续任务接入前明确视为未就绪，避免把未验证的外部调用当成可下单。
+func buildRechargeTestChannel(
+	c *container.Container,
+	cfg config.GptRechargeConfig,
+	verifier gptcontract.AccountVerifier,
+	alerts gptcontract.AlertSink,
+) gptcontract.RechargeTestChannel {
+	counter, ok := c.OrderStore.(gptcontract.DailyOrderCounter)
+	if !ok {
+		logger.Warnw("gpt_recharge_test_channels_unavailable",
+			"reason", "daily_order_counter_unavailable")
+		return gpttestchannel.NewDisabled()
+	}
+
+	channel := gpttestchannel.New(gpttestchannel.Options{
+		Config:          cfg,
+		MockClientReady: false,
+		Verifier:        verifier,
+		Counter:         counter,
+		Alerts:          alerts,
+	})
+	if !channel.Ready() {
+		logger.Warnw("gpt_recharge_test_channel_disabled",
+			"reason", "test_channel_not_ready")
+	}
+	return channel
 }
 
 // assemblyBlocker 汇总装配期必需的配置与能力；返回 nil 表示可以装配。

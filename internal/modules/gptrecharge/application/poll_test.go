@@ -889,7 +889,8 @@ func TestUpstreamFreeTextStaysOutOfPersistedFacts(t *testing.T) {
 			Status:        gptcontract.MerchantStatusFailed,
 			FailureReason: secretReason,
 		}}}
-		svc, alerts := newPollServiceWithAlerts(db, merchant, &fakePollCards{})
+		cards := &fakePollCards{card: gptcontract.ReservedCard{CardID: 7}}
+		svc, alerts := newPollServiceWithAlerts(db, merchant, cards)
 
 		if err := svc.Poll(context.Background(), task.ID, 0); err != nil {
 			t.Fatalf("poll returned error: %v", err)
@@ -899,6 +900,9 @@ func TestUpstreamFreeTextStaysOutOfPersistedFacts(t *testing.T) {
 		if got.Status != gptdomain.StatusManualReview || !strings.HasPrefix(got.FrozenReason, prefix) ||
 			len(got.FrozenReason) != len(prefix)+12 {
 			t.Fatalf("failure reason must keep only a controlled code plus fingerprint, got status=%q frozen=%q", got.Status, got.FrozenReason)
+		}
+		if len(cards.isolated) != 0 {
+			t.Fatalf("unclassified failure must not isolate the reserved card; isolated=%+v", cards.isolated)
 		}
 		for _, fragment := range []string{"4111", "buyer@example.com", "card"} {
 			if strings.Contains(got.FrozenReason, fragment) {
