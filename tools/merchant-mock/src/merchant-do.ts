@@ -33,6 +33,13 @@ import {
   type QueryScenarioEvaluation,
   type ScenarioOrder,
 } from "./scenarios";
+import {
+  ADMIN_API_PREFIX,
+  AdminHttpError,
+  adminErrorResponse,
+  adminJsonResponse,
+  executeAdminCommand,
+} from "./admin-api";
 
 export const SCHEMA_VERSION = 2;
 export const REQUEST_LOG_LIMIT = 500;
@@ -1326,9 +1333,16 @@ export class MerchantMockDO extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     await this.ready;
 
+    // Admin commands own their audit transaction and response envelope, and
+    // are intentionally excluded from the merchant request_logs summary.
+    const requestPath = new URL(request.url).pathname;
+    if (requestPath.startsWith(ADMIN_API_PREFIX)) {
+      return this.handleAdmin(request);
+    }
+
     const startedAt = Date.now();
     const requestId = request.headers.get("x-request-id") ?? "";
-    const routeName = routeNameFromPath(new URL(request.url).pathname);
+    const routeName = routeNameFromPath(requestPath);
 
     let outcome: RouteOutcome;
     try {
@@ -1396,6 +1410,79 @@ export class MerchantMockDO extends DurableObject<Env> {
       },
       outcome.headers,
     );
+  }
+
+  /**
+   * Admin API entry. The JSON body is parsed before the synchronous
+   * transaction; all SQL and admin_actions writes happen inside
+   * `transactionSync`. The Worker authenticates and strips spoofed actor
+   * headers, so a missing actor is a defense-in-depth 401.
+   */
+  private async handleAdmin(request: Request): Promise<Response> {
+    const actor = request.headers.get("x-admin-actor")?.trim();
+    const requestId = request.headers.get("x-request-id") ?? "";
+
+    if (!actor) {
+      return adminErrorResponse(
+        401,
+        40101,
+        "缺少管理身份校验",
+        requestId,
+      );
+    }
+
+    let body: unknown = null;
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      let text = "";
+      try {
+        text = await request.text();
+      } catch {
+        text = "";
+      }
+      if (text.trim().length > 0) {
+        try {
+          body = JSON.parse(text);
+        } catch {
+          return adminErrorResponse(
+            400,
+            40001,
+            "请求体不是合法 JSON",
+            requestId,
+          );
+        }
+      }
+    }
+
+    const url = new URL(request.url);
+    try {
+      const data = this.ctx.storage.transactionSync(() =>
+        executeAdminCommand(this.ctx.storage.sql, this.env, {
+          method: request.method.toUpperCase(),
+          pathname: url.pathname,
+          query: url.searchParams,
+          body,
+          actor,
+          requestId,
+          ifMatch: request.headers.get("if-match"),
+        }),
+      );
+      return adminJsonResponse(200, data, requestId);
+    } catch (error) {
+      if (error instanceof AdminHttpError) {
+        return adminErrorResponse(
+          error.status,
+          error.code,
+          error.message,
+          requestId,
+        );
+      }
+      return adminErrorResponse(
+        500,
+        50001,
+        errorMessage(50001),
+        requestId,
+      );
+    }
   }
 
   /**

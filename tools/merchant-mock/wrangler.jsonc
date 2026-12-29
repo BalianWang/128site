@@ -29,6 +29,10 @@
   "vars": {
     "ENVIRONMENT": "local",
     "MOCK_API_KEY": "local-test-only-key-not-a-secret",
-    "HMAC_PEPPER": "local-test-only-pepper-not-a-secret"
+    "HMAC_PEPPER": "local-test-only-pepper-not-a-secret",
+    "TEAM_DOMAIN": "",
+    "POLICY_AUD": "",
+    "ADMIN_EMAILS": "",
+    "ADMIN_SERVICE_TOKEN_IDS": ""
   }
 }

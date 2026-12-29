@@ -190,3 +190,32 @@ jobs:
           export JWT_SECRET="$(openssl rand -hex 32)"
           export USER_JWT_SECRET="$(openssl rand -hex 32)"
           ./server check-config -c config.yml.example
+
+  # 商户模拟 Worker 是独立的 Cloudflare Workers 子项目（tools/merchant-mock），
+  # 不依赖 Go 服务或前端构建；这里只验证它自身的测试、类型检查与打包。
+  worker:
+    name: Verify merchant mock Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.1'
+
+      - name: Install, test, typecheck and build merchant mock
+        run: |
+          (cd tools/merchant-mock && \
+            pnpm install --frozen-lockfile && \
+            pnpm test && \
+            pnpm typecheck && \
+            pnpm build)

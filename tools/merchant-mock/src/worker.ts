@@ -1,5 +1,15 @@
 import { MerchantMockDO } from "./merchant-do";
 import { hasDangerousRequestInjection } from "./scenarios";
+import {
+  authenticateAdmin,
+  checkAdminWriteSecurity,
+} from "./admin-auth";
+import {
+  ADMIN_API_PREFIX,
+  ADMIN_CONSOLE_PATH,
+  adminErrorResponse,
+} from "./admin-api";
+import { adminConsoleHeaders, renderAdminConsole } from "./admin-html";
 
 // Wrangler resolves the SQLite DO class from the worker entry module.
 export { MerchantMockDO };
@@ -106,6 +116,16 @@ function isJsonContentType(request: Request): boolean {
   return mediaType === "application/json";
 }
 
+/** Per-response CSP nonce: 32 random bytes as unpadded base64url. */
+function generateNonce(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
 // The local scaffold ships obviously-fake defaults with this prefix. They
 // must never be used in production, and empty/missing secrets are rejected too.
 const LOCAL_TEST_SECRET_PREFIX = "local-test-only-";
@@ -209,6 +229,94 @@ async function handleRequest(
       MESSAGES.internal,
       requestId,
     );
+  }
+
+  const isConsole =
+    pathname === ADMIN_CONSOLE_PATH ||
+    pathname === `${ADMIN_CONSOLE_PATH}/`;
+  const isAdminApi =
+    pathname === ADMIN_API_PREFIX ||
+    pathname.startsWith(`${ADMIN_API_PREFIX}/`);
+
+  if (isConsole || isAdminApi) {
+    // Authentication runs before any admin handling, body parsing or DO
+    // access. Local loopback bypass is the only dev exception.
+    const auth = await authenticateAdmin(request, env);
+    if (!auth.ok) {
+      route.name = "admin_auth_failed";
+      return adminErrorResponse(
+        auth.status,
+        auth.code,
+        auth.message,
+        requestId,
+      );
+    }
+
+    if (isConsole) {
+      route.name = "admin_console";
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return adminErrorResponse(
+          405,
+          40500,
+          MESSAGES.methodNotAllowed,
+          requestId,
+        );
+      }
+
+      const nonce = generateNonce();
+      const html = renderAdminConsole({
+        nonce,
+        actor: auth.actor,
+        environment: env.ENVIRONMENT,
+      });
+      const headers = adminConsoleHeaders(nonce);
+      headers["x-request-id"] = requestId;
+      return new Response(html, {
+        status: 200,
+        headers,
+      });
+    }
+
+    route.name = "admin_api";
+
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      if (!(await isWithinBodyLimit(request.clone()))) {
+        return adminErrorResponse(
+          413,
+          41300,
+          MESSAGES.tooLarge,
+          requestId,
+        );
+      }
+
+      const writeGuard = checkAdminWriteSecurity(request, auth.kind);
+      if (writeGuard) {
+        return adminErrorResponse(
+          writeGuard.status,
+          writeGuard.code,
+          writeGuard.message,
+          requestId,
+        );
+      }
+    }
+
+    const adminId = env.MERCHANT_MOCK.idFromName("global");
+    const forwardHeaders = new Headers(request.headers);
+    forwardHeaders.set("x-request-id", requestId);
+    // Never trust a client-supplied identity: the Worker is the sole caller
+    // of the DO and overwrites these after successful verification.
+    forwardHeaders.delete("x-admin-actor");
+    forwardHeaders.delete("x-admin-auth-kind");
+    forwardHeaders.set("x-admin-actor", auth.actor);
+    forwardHeaders.set("x-admin-auth-kind", auth.kind);
+
+    const forward = new Request(request, {
+      headers: forwardHeaders,
+    });
+    const upstream = await env.MERCHANT_MOCK
+      .get(adminId)
+      .fetch(forward);
+    return finalizeUpstream(upstream, requestId);
   }
 
   const isDirect = pathname === DIRECT_PATH;

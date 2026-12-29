@@ -2,6 +2,10 @@ import { defineWorkersConfig } from "@cloudflare/vitest-pool-workers/config";
 
 export default defineWorkersConfig({
   test: {
+    // The admin reset endpoint wipes shared test data. The Workers pool uses
+    // one shared SQLite store (isolatedStorage:false); run files serially so
+    // a reset cannot delete another file's in-flight orders.
+    fileParallelism: false,
     poolOptions: {
       workers: {
         wrangler: {
