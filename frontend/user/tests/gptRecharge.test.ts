@@ -174,6 +174,8 @@ interface FakeHttpOptions {
   writeFailures?: Array<Error | undefined>
   /** 浏览器会话令牌；缺省按调用序号签发，模拟服务端重签。 */
   csrfTokens?: string[]
+  /** 发起支付接口 POST /gpt-recharge/orders/:order_no/pay 的响应 data。 */
+  payData?: any
   /**
    * 按端点注入写失败（缺陷 N21）：传入的对象按引用读取，
    * 用例中途 delete 某个键即可模拟"重试时后端恢复"。
@@ -233,6 +235,7 @@ const makeFakeHttp = (opts: FakeHttpOptions = {}) => {
       if (pathFailure) throw pathFailure
       if (opts.recoverError && path === '/gpt-recharge/recover') throw opts.recoverError
       if (path === '/gpt-recharge/recover') return { data: { data: opts.recoverData ?? {} } }
+      if (path.endsWith('/pay')) return { data: { data: opts.payData ?? {} } }
       if (path.endsWith('/recovery-code')) return { data: { data: { recovery_code: 'RC-128' } } }
       if (path === '/gpt-recharge/sessions') return { data: { data: { session_ref: 'sess-1', expires_at: '2026-12-26T09:00:00Z', email: 'a***@example.com', account_id: 'acc***', account: { email: 'a***@example.com', name: 'A', plan_type: 'free', plan_label: 'Free', subscription_status: 'none', check_status: 'ok', checked_at: '2026-12-26T08:55:00Z' } } } }
       return { data: { data: {} } }
@@ -397,6 +400,8 @@ const makeOrderStore = (opts: {
   recoverData?: any
   recoverError?: any
   pathWriteErrors?: Record<string, any>
+  payData?: any
+  deviceKind?: 'desktop' | 'mobile'
 } = {}) => {
   const intervalCalls: Array<{ ms: number }> = []
   const { api, calls } = makeFakeHttp({
@@ -405,6 +410,7 @@ const makeOrderStore = (opts: {
     recoverData: opts.recoverData,
     recoverError: opts.recoverError,
     pathWriteErrors: opts.pathWriteErrors,
+    payData: opts.payData,
   })
   const timers = {
     setInterval: (cb: () => void, ms: number) => {
@@ -414,6 +420,7 @@ const makeOrderStore = (opts: {
     clearInterval: () => undefined,
   }
   const replaced: string[] = []
+  const opened: string[] = []
   const store = useRechargeOrder({
     api,
     t: (key: string) => key,
@@ -421,8 +428,10 @@ const makeOrderStore = (opts: {
     params: opts.params ?? {},
     timers,
     replaceUrl: (orderNo: string) => replaced.push(orderNo),
+    openUrl: (url: string) => opened.push(url),
+    deviceKind: () => opts.deviceKind ?? 'desktop',
   })
-  return { store, calls, intervalCalls, replaced }
+  return { store, calls, intervalCalls, replaced, opened }
 }
 
 test('回跳①：无参数落到找回入口，不发起无凭据的订单查询', async () => {
@@ -1026,4 +1035,49 @@ test('缺陷 N17：响应只有内部 order_id 时既不查单也不换地址', 
   await store.handleRecover()
   assert.deepEqual(replaced, [])
   assert.equal(store.order.value, null)
+})
+
+test('充值单详情：桌面发起支付选择 qr 模式并本页展示二维码，不自动打开收银台', async () => {
+  const payData = {
+    interaction_mode: 'qr',
+    qr_code: 'https://qr.example/abc',
+    pay_url: 'https://cashier.example/pay',
+    created_at: '2026-12-29T04:34:55Z',
+  }
+  const { store, calls } = makeOrderStore({
+    query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
+    orderData: { ...SUMMARY, stage: 'pending_payment', allowed_actions: ['pay'] },
+    payData,
+  })
+  store.init()
+  await tick()
+  await store.handlePay()
+  const payCall = calls.find((c) => c.path === '/gpt-recharge/orders/R2026001/pay')
+  assert.ok(payCall)
+  assert.deepEqual(payCall!.body, { interaction_mode: 'qr' })
+  assert.equal(store.payQRCode.value, 'https://qr.example/abc')
+  assert.equal(store.payCreatedAt.value, '2026-12-29T04:34:55Z')
+  assert.equal(store.payPayUrl.value, 'https://cashier.example/pay')
+
+  await store.handleRefreshQR()
+  const payCalls = calls.filter((c) => c.path === '/gpt-recharge/orders/R2026001/pay')
+  assert.equal(payCalls.length, 2)
+  assert.deepEqual(payCalls[1].body, { interaction_mode: 'qr', force_new: true })
+})
+
+test('充值单详情：移动端不请求扫码模式，保持跳转收银台', async () => {
+  const { store, calls, opened } = makeOrderStore({
+    query: { biz_type: 'gpt_recharge', order_no: 'R2026001' },
+    orderData: SUMMARY,
+    payData: { pay_url: 'https://cashier.example/pay' },
+    deviceKind: 'mobile',
+  })
+  store.init()
+  await tick()
+  await store.handlePay()
+  const payCall = calls.find((c) => c.path === '/gpt-recharge/orders/R2026001/pay')
+  assert.ok(payCall)
+  assert.deepEqual(payCall!.body, {})
+  assert.deepEqual(opened, ['https://cashier.example/pay'])
+  assert.equal(store.payQRCode.value, '')
 })

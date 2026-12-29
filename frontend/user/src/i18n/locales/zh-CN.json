@@ -1901,7 +1901,7 @@
       "viewProgress": "查看订单进度",
       "reopen": "重新打开收银台",
       "continuePay": "继续付款",
-      "newTabHint": "将在新标签页打开支付宝收银台"
+      "newTabHint": "桌面端优先展示支付宝付款二维码；需要时将在新标签页打开支付宝收银台"
     },
     "openSessionButton": "进入 ChatGPT 会话页",
     "sessionRequired": "请粘贴会话页全部内容（JSON）",

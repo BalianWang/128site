@@ -1,6 +1,8 @@
 package contract
 
 import (
+	"time"
+
 	"context"
 	"errors"
 
@@ -100,10 +102,12 @@ type RechargeCreateInput struct {
 }
 
 type PaymentStart struct {
-	PaymentID      uint   `json:"payment_id"`
-	GatewayOrderNo string `json:"gateway_order_no"`
-	Status         string `json:"status"`
-	PayURL         string `json:"pay_url"`
-	QRCode         string `json:"qr_code"`
-	Processing     bool   `json:"processing"`
+	PaymentID       uint       `json:"payment_id"`
+	GatewayOrderNo  string     `json:"gateway_order_no"`
+	Status          string     `json:"status"`
+	PayURL          string     `json:"pay_url"`
+	QRCode          string     `json:"qr_code"`
+	Processing      bool       `json:"processing"`
+	InteractionMode string     `json:"interaction_mode,omitempty"`
+	CreatedAt       *time.Time `json:"created_at,omitempty"`
 }

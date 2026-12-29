@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	"github.com/dujiao-next/internal/logger"
 	cardsecretcontract "github.com/dujiao-next/internal/modules/cardsecret/contract"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
@@ -132,6 +133,21 @@ var newRechargeGatewayOrderNo = func() string { return serial.Generate("RGP") }
 // 任务 CAS 版本（task.Version，提交代次）当访问版本比对，既拦不住越权，也会把
 // 合法持单人挡在门外。
 func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browserDigest []byte) (paymentcontract.PaymentStart, error) {
+	return s.startRechargePayment(ctx, orderID, browserDigest, "", false)
+}
+
+// StartRechargePaymentWithMode 允许前端按设备选择交互模式（PC 扫码 / 移动跳转），
+// 并在二维码展示窗口到期后强制创建新的支付尝试（forceNew=true）。
+// 渠道仍由服务端按充值收款规则筛选，客户端只能传交互模式，不能指定商户参数。
+func (s *Service) StartRechargePaymentWithMode(ctx context.Context, orderID uint, browserDigest []byte, interactionMode string, forceNew bool) (paymentcontract.PaymentStart, error) {
+	return s.startRechargePayment(ctx, orderID, browserDigest, interactionMode, forceNew)
+}
+
+func (s *Service) startRechargePayment(ctx context.Context, orderID uint, browserDigest []byte, interactionMode string, forceNew bool) (paymentcontract.PaymentStart, error) {
+	requestedMode := strings.ToLower(strings.TrimSpace(interactionMode))
+	if requestedMode != "" && requestedMode != constants.PaymentInteractionQR && requestedMode != constants.PaymentInteractionRedirect {
+		return paymentcontract.PaymentStart{}, ErrRechargeInvalid
+	}
 	if !s.cfg.Enabled {
 		return paymentcontract.PaymentStart{}, ErrRechargeDisabled
 	}
@@ -147,6 +163,7 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 	var attempt *paymentdomain.Payment
 	var lockedOrder *orderdomain.Order
 	reused := false
+	createdNew := false
 
 	err := s.paymentStore.WithinTransaction(func(tx paymentcontract.Transaction) error {
 		rechargePort, ok := any(tx).(gptcontract.RechargeTx)
@@ -285,6 +302,14 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 				if p.ExpiredAt != nil && !p.ExpiredAt.After(now) {
 					continue
 				}
+				// 客户端要求刷新二维码时不复用旧尝试；切换设备模式时也不复用
+				// 交互模式不匹配的旧尝试，避免 PC 打开手机尝试时仍被带到跳转收银台。
+				if forceNew {
+					continue
+				}
+				if requestedMode != "" && !strings.EqualFold(strings.TrimSpace(p.InteractionMode), requestedMode) {
+					continue
+				}
 				pending = append(pending, p)
 			}
 		}
@@ -295,7 +320,7 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 					latest = p
 				}
 			}
-			channel, err := s.resolveChannel(tx, onlineAmount)
+			channel, err := s.resolveChannelForMode(tx, onlineAmount, requestedMode)
 			if err != nil {
 				return err
 			}
@@ -308,7 +333,7 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 			return nil
 		}
 
-		channel, err := s.resolveChannel(tx, onlineAmount)
+		channel, err := s.resolveChannelForMode(tx, onlineAmount, requestedMode)
 		if err != nil {
 			return err
 		}
@@ -347,6 +372,7 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 			return ErrRechargeAttemptConflict
 		}
 		lockedOrder = locked
+		createdNew = true
 		return nil
 	})
 	if err != nil {
@@ -404,7 +430,36 @@ func (s *Service) StartRechargePayment(ctx context.Context, orderID uint, browse
 			start.QRCode = strings.TrimSpace(created.QRCode)
 		}
 	}
+	if createdNew && isUndecidedStatus(reloaded.Status) {
+		// 新尝试已在网关建单成功，旧的待决尝试作废，避免旧二维码继续被展示/误付。
+		if err := s.supersedeOtherPendingAttempts(lockedOrder.ID, reloaded.ID); err != nil {
+			logger.Warnw("gpt_recharge_supersede_previous_failed",
+				"order_id", lockedOrder.ID, "payment_id", reloaded.ID, "error", err)
+		}
+	}
 	return start, nil
+}
+
+// supersedeOtherPendingAttempts 在新支付尝试建单成功后作废同订单的其它待决尝试。
+func (s *Service) supersedeOtherPendingAttempts(orderID, replacementPaymentID uint) error {
+	return s.paymentStore.WithinTransaction(func(tx paymentcontract.Transaction) error {
+		lockedOrder, err := tx.Orders().GetByIDForUpdate(orderID)
+		if err != nil {
+			return err
+		}
+		if lockedOrder == nil || lockedOrder.Status != constants.OrderStatusPendingPayment {
+			return nil
+		}
+		current, err := tx.Payments().GetByIDForUpdate(replacementPaymentID)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.OrderID != orderID || !isUndecidedStatus(current.Status) || current.SupersededAt != nil {
+			return nil
+		}
+		_, err = tx.Payments().SupersedePendingByOrderID(orderID, replacementPaymentID, time.Now())
+		return err
+	})
 }
 
 // isUndecidedStatus 尝试是否仍未终态（还能给出可支付入口的状态）。
@@ -458,10 +513,57 @@ func validateBoundChannel(p *paymentdomain.Payment, channel *paymentdomain.Payme
 // resolveChannel 在事务内读取并校验固定易支付支付宝渠道；渠道条件与前台资格判定
 // 共用 validateRechargeChannelForPayment（缺陷 N20），这里只额外补金额限额。
 func (s *Service) resolveChannel(tx paymentcontract.Transaction, onlineAmount decimal.Decimal) (*paymentdomain.PaymentChannel, error) {
+	return s.resolveChannelForMode(tx, onlineAmount, "")
+}
+
+// resolveChannelForMode 按客户端请求的交互模式选择充值收款渠道。空模式保持原固定配置
+// 行为；指定 qr/redirect 时优先找匹配模式且通过同一套充值渠道校验的渠道，找不到再
+// 回落到固定配置渠道，避免扫码渠道未启用时 PC 端无法发起支付。
+func (s *Service) resolveChannelForMode(tx paymentcontract.Transaction, onlineAmount decimal.Decimal, requestedMode string) (*paymentdomain.PaymentChannel, error) {
 	if s.cfg.EpayChannelID == 0 {
 		return nil, ErrRechargeChannel
 	}
-	channel, err := tx.PaymentChannels().GetByID(s.cfg.EpayChannelID)
+	configured, configuredErr := s.validRechargeChannel(tx, s.cfg.EpayChannelID, onlineAmount)
+	if requestedMode == "" || strings.EqualFold(strings.TrimSpace(configuredInteractionMode(configured)), requestedMode) {
+		if configuredErr != nil {
+			return nil, configuredErr
+		}
+		return configured, nil
+	}
+	channels, _, err := tx.PaymentChannels().List(paymentcontract.ChannelListFilter{
+		Page:         1,
+		PageSize:     100,
+		ProviderType: constants.PaymentProviderEpay,
+		ChannelType:  constants.PaymentChannelTypeAlipay,
+		ActiveOnly:   true,
+	})
+	if err == nil {
+		for i := range channels {
+			candidate := &channels[i]
+			if !strings.EqualFold(strings.TrimSpace(candidate.InteractionMode), requestedMode) {
+				continue
+			}
+			validated, validateErr := s.validRechargeChannel(tx, candidate.ID, onlineAmount)
+			if validateErr == nil {
+				return validated, nil
+			}
+		}
+	}
+	if configuredErr == nil {
+		return configured, nil
+	}
+	return nil, configuredErr
+}
+
+func configuredInteractionMode(channel *paymentdomain.PaymentChannel) string {
+	if channel == nil {
+		return ""
+	}
+	return channel.InteractionMode
+}
+
+func (s *Service) validRechargeChannel(tx paymentcontract.Transaction, channelID uint, onlineAmount decimal.Decimal) (*paymentdomain.PaymentChannel, error) {
+	channel, err := tx.PaymentChannels().GetByID(channelID)
 	if err != nil || channel == nil {
 		return nil, ErrRechargeChannel
 	}
@@ -518,12 +620,18 @@ func (s *Service) recoverAmbiguous(ctx context.Context, attempt *paymentdomain.P
 }
 
 func toPaymentStart(p *paymentdomain.Payment, processing bool) paymentcontract.PaymentStart {
-	return paymentcontract.PaymentStart{
-		PaymentID:      p.ID,
-		GatewayOrderNo: p.GatewayOrderNo,
-		Status:         p.Status,
-		PayURL:         p.PayURL,
-		QRCode:         p.QRCode,
-		Processing:     processing,
+	start := paymentcontract.PaymentStart{
+		PaymentID:       p.ID,
+		GatewayOrderNo:  p.GatewayOrderNo,
+		Status:          p.Status,
+		PayURL:          p.PayURL,
+		QRCode:          p.QRCode,
+		Processing:      processing,
+		InteractionMode: p.InteractionMode,
 	}
+	if !p.CreatedAt.IsZero() {
+		createdAt := p.CreatedAt
+		start.CreatedAt = &createdAt
+	}
+	return start
 }

@@ -3,9 +3,11 @@ package gpthttp
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
+	"github.com/dujiao-next/internal/constants"
 	"github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	orderapplication "github.com/dujiao-next/internal/modules/order/application"
@@ -32,6 +34,12 @@ type RechargePaymentService interface {
 	StartRechargePayment(ctx context.Context, orderID uint, browserDigest []byte) (paymentcontract.PaymentStart, error)
 	RecheckRechargePayment(ctx context.Context, paymentID uint) error
 	RecheckRechargePaymentByOrder(ctx context.Context, orderID uint, browserDigest []byte) error
+}
+
+// RechargePaymentModeService 支持按设备交互模式发起支付 / 刷新二维码的扩展端口。
+// 独立于 RechargePaymentService，避免破坏既有桩实现与旧调用方。
+type RechargePaymentModeService interface {
+	StartRechargePaymentWithMode(ctx context.Context, orderID uint, browserDigest []byte, interactionMode string, forceNew bool) (paymentcontract.PaymentStart, error)
 }
 
 // SaleGate 开售闸门；下单 / 发起支付前必须通过。
@@ -218,8 +226,15 @@ func (h *StorefrontHandler) CreateOrder(c *gin.Context) {
 	})
 }
 
+type rechargePayRequest struct {
+	InteractionMode string `json:"interaction_mode"`
+	ForceNew        bool   `json:"force_new"`
+}
+
 // Pay 为充值父单发起（或复用）支付尝试。停售时停止一切新收款，
 // 包括为既有未付订单发起支付；回调 / 查单 / 退款不过此闸。
+// 可选 body 指定 interaction_mode（qr/redirect）和 force_new（刷新二维码）：
+// 渠道仍由服务端按充值收款规则筛选，客户端不能指定渠道/金额/支付状态。
 func (h *StorefrontHandler) Pay(c *gin.Context) {
 	if h.payments == nil || h.gate == nil {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_disabled", nil)
@@ -227,6 +242,18 @@ func (h *StorefrontHandler) Pay(c *gin.Context) {
 	}
 	if err := h.gate.ReadyForSale(c.Request.Context()); err != nil {
 		h.mapSaleGateError(c, 409, err)
+		return
+	}
+	var req rechargePayRequest
+	if c.Request.Body != nil {
+		if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+			ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
+			return
+		}
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.InteractionMode))
+	if mode != "" && mode != constants.PaymentInteractionQR && mode != constants.PaymentInteractionRedirect {
+		ginutil.RespondError(c, response.CodeBadRequest, "error.recharge_invalid_request", nil)
 		return
 	}
 	order, ok := h.resolveOrder(c)
@@ -237,7 +264,17 @@ func (h *StorefrontHandler) Pay(c *gin.Context) {
 	if !ok {
 		return
 	}
-	start, err := h.payments.StartRechargePayment(c.Request.Context(), order.ID, []byte(actor.BrowserDigest))
+	var start paymentcontract.PaymentStart
+	var err error
+	if mode != "" || req.ForceNew {
+		if modeService, ok := h.payments.(RechargePaymentModeService); ok {
+			start, err = modeService.StartRechargePaymentWithMode(c.Request.Context(), order.ID, []byte(actor.BrowserDigest), mode, req.ForceNew)
+		} else {
+			start, err = h.payments.StartRechargePayment(c.Request.Context(), order.ID, []byte(actor.BrowserDigest))
+		}
+	} else {
+		start, err = h.payments.StartRechargePayment(c.Request.Context(), order.ID, []byte(actor.BrowserDigest))
+	}
 	if err != nil {
 		h.mapPaymentError(c, err)
 		return

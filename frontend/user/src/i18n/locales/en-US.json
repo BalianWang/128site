@@ -1901,7 +1901,7 @@
       "viewProgress": "View order progress",
       "reopen": "Reopen checkout",
       "continuePay": "Continue payment",
-      "newTabHint": "The Alipay checkout will open in a new tab"
+      "newTabHint": "Desktop shows an Alipay QR code first; the Alipay checkout opens in a new tab when needed"
     },
     "openSessionButton": "Go to ChatGPT session page",
     "sessionRequired": "Please paste the entire session page content (JSON)",

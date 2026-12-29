@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/dujiao-next/internal/constants"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
@@ -521,5 +523,83 @@ func TestStorefrontRoutesDropLegacyGrantChain(t *testing.T) {
 		if !got[route] {
 			t.Fatalf("retained new-chain route missing: %s; all=%v", route, routes)
 		}
+	}
+}
+
+type payModeStub struct {
+	start    paymentcontract.PaymentStart
+	called   bool
+	mode     string
+	forceNew bool
+}
+
+func (f *payModeStub) StartRechargePayment(context.Context, uint, []byte) (paymentcontract.PaymentStart, error) {
+	return f.start, nil
+}
+
+func (f *payModeStub) StartRechargePaymentWithMode(_ context.Context, _ uint, _ []byte, mode string, forceNew bool) (paymentcontract.PaymentStart, error) {
+	f.called = true
+	f.mode = mode
+	f.forceNew = forceNew
+	return f.start, nil
+}
+
+func (f *payModeStub) RecheckRechargePayment(context.Context, uint) error { return nil }
+
+func (f *payModeStub) RecheckRechargePaymentByOrder(context.Context, uint, []byte) error { return nil }
+
+func TestPayForwardsInteractionModeAndForceNew(t *testing.T) {
+	order := &orderdomain.Order{ID: 7002, OrderNo: "RG-7002"}
+	createdAt := time.Now().UTC()
+	stub := &payModeStub{start: paymentcontract.PaymentStart{
+		PaymentID:       21,
+		GatewayOrderNo:  "GW-21",
+		Status:          "pending",
+		PayURL:          "https://epay.example.com/pay/21",
+		QRCode:          "https://epay.example.com/qr/21",
+		InteractionMode: constants.PaymentInteractionQR,
+		CreatedAt:       &createdAt,
+	}}
+	router := newStorefrontRouter(stub, &fakeOrderResolver{order: order}, &fakeSaleGate{})
+	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/"+order.OrderNo+"/pay", strings.NewReader(`{"interaction_mode":"qr","force_new":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !stub.called || stub.mode != constants.PaymentInteractionQR || !stub.forceNew {
+		t.Fatalf("mode call=%v mode=%q forceNew=%v", stub.called, stub.mode, stub.forceNew)
+	}
+	data := decodeContractBody(t, rec)
+	if got, _ := data["interaction_mode"].(string); got != constants.PaymentInteractionQR {
+		t.Fatalf("interaction_mode=%#v", data["interaction_mode"])
+	}
+	if got, _ := data["created_at"].(string); got == "" {
+		t.Fatalf("created_at missing from pay response: %v", data)
+	}
+}
+
+func TestPayRejectsUnknownInteractionMode(t *testing.T) {
+	order := &orderdomain.Order{ID: 7003, OrderNo: "RG-7003"}
+	stub := &payModeStub{}
+	router := newStorefrontRouter(stub, &fakeOrderResolver{order: order}, &fakeSaleGate{})
+	req := httptest.NewRequest(http.MethodPost, "/gpt-recharge/orders/"+order.OrderNo+"/pay", strings.NewReader(`{"interaction_mode":"bogus"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: AccessCookieName, Value: testCookieValue(testBrowserRawA)})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	var body struct {
+		StatusCode int `json:"status_code"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v body=%s", err, rec.Body.String())
+	}
+	if body.StatusCode != 400 {
+		t.Fatalf("status_code=%d body=%s, want 400", body.StatusCode, rec.Body.String())
+	}
+	if stub.called {
+		t.Fatal("invalid mode must not reach payment service")
 	}
 }

@@ -21,6 +21,7 @@ const hoisted = vi.hoisted(() => ({
   submitSession: vi.fn(),
   createOrder: vi.fn(),
   pay: vi.fn(),
+  getOrder: vi.fn(),
   destroySession: vi.fn(),
 }))
 
@@ -31,6 +32,7 @@ vi.mock('../src/api', () => ({
     submitSession: hoisted.submitSession,
     createOrder: hoisted.createOrder,
     pay: hoisted.pay,
+    getOrder: hoisted.getOrder,
     destroySession: hoisted.destroySession,
   },
   parsePlanCatalog: (raw: unknown) => ((raw as { plans?: unknown })?.plans ?? []) as unknown[],
@@ -2153,6 +2155,67 @@ describe('充值页：收银台新标签页与原地面板', () => {
     expect(blank.replace).not.toHaveBeenCalled()
     expect(router.currentRoute.value.path).toBe('/recharge/orders/R2026001')
     expect(router.currentRoute.value.query.pay_failed).toBe('1')
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
+
+  it('桌面扫码模式：留在本页展示二维码、3 分钟窗口与订单倒计时，不跳转易支付收银台', async () => {
+    vi.useFakeTimers()
+    setPointerEnv(1440)
+    const blank = fakeBlankWindow()
+    vi.spyOn(window, 'open').mockImplementation(() => blank.handle)
+    hoisted.createOrder.mockResolvedValue({ data: { data: { order_no: 'R2026001' } } })
+    hoisted.pay.mockResolvedValue({
+      data: {
+        data: {
+          interaction_mode: 'qr',
+          qr_code: 'https://qr.example/abc',
+          pay_url: PAY_URL,
+          created_at: new Date().toISOString(),
+        },
+      },
+    })
+    hoisted.getOrder.mockResolvedValue({
+      data: { data: { expires_at: new Date(Date.now() + 5 * 60_000).toISOString() } },
+    })
+    const assignSpy = vi.spyOn(window.location, 'assign').mockImplementation(() => {})
+    const { wrapper, router } = await mountPage('/recharge?plan=plus')
+    await fillReady(wrapper)
+    await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
+    await flushPromises()
+
+    expect(blank.close).toHaveBeenCalledTimes(1)
+    expect(blank.replace).not.toHaveBeenCalled()
+    expect(assignSpy).not.toHaveBeenCalled()
+    expect(router.currentRoute.value.path).toBe('/recharge')
+    expect(hoisted.pay).toHaveBeenCalledWith('R2026001', { interaction_mode: 'qr' })
+    const panel = checkoutPanel(wrapper)
+    expect(panel.exists()).toBe(true)
+    expect(panel.find('img').exists()).toBe(true)
+    expect(panel.text()).toMatch(/\d{2}:\d{2}/)
+    expect(panel.text()).toContain('3')
+
+    // 3 分钟展示窗口到期：二维码移出 DOM，出现刷新入口；刷新强制新建尝试。
+    vi.advanceTimersByTime(181_000)
+    await flushPromises()
+    expect(panel.find('img').exists()).toBe(false)
+    const refresh = panel.findAll('button').find((b: any) => b.text().includes(zhCN.payment.qrRefreshAction))
+    expect(refresh).toBeTruthy()
+    hoisted.pay.mockClear()
+    hoisted.pay.mockResolvedValue({
+      data: {
+        data: {
+          interaction_mode: 'qr',
+          qr_code: 'https://qr.example/new',
+          pay_url: PAY_URL,
+          created_at: new Date().toISOString(),
+        },
+      },
+    })
+    await refresh!.trigger('click')
+    await flushPromises()
+    expect(hoisted.pay).toHaveBeenCalledWith('R2026001', { interaction_mode: 'qr', force_new: true })
+    expect(panel.find('img').exists()).toBe(true)
     wrapper.unmount()
     vi.useRealTimers()
   })

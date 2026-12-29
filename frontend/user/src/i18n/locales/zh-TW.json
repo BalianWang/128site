@@ -1901,7 +1901,7 @@
       "viewProgress": "查看訂單進度",
       "reopen": "重新開啟收銀台",
       "continuePay": "繼續付款",
-      "newTabHint": "將在新分頁開啟支付寶收銀台"
+      "newTabHint": "桌面端優先展示支付寶付款二維碼；需要時將在新分頁開啟支付寶收銀台"
     },
     "openSessionButton": "進入 ChatGPT 會話頁",
     "sessionRequired": "請貼上會話頁全部內容（JSON）",

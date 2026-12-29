@@ -198,9 +198,13 @@ export function createGptRechargeAPI(http: RechargeHttp) {
         getOrder: (orderNo: string) =>
             http.get(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}`, SAME_ORIGIN),
 
-        /** 发起指定易支付支付宝收款；不接收客户端金额、商户或支付成功状态。 */
-        pay: (orderNo: string) =>
-            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/pay`),
+        /** 发起指定易支付支付宝收款；不接收客户端金额、商户或支付成功状态。
+         *  可选 interaction_mode 指定交互模式（qr / redirect），force_new 用于刷新二维码时新建尝试。 */
+        pay: (
+            orderNo: string,
+            body: { interaction_mode?: string; force_new?: boolean } = {},
+        ) =>
+            write(`/gpt-recharge/orders/${encodeOrderNo(orderNo)}/pay`, body),
 
         /** 限流查原支付尝试，不新建第二条支付链接。 */
         recheck: (orderNo: string) =>

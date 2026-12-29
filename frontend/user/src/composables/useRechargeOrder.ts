@@ -13,6 +13,7 @@ import {
   type RechargeStageKey,
 } from '../utils/rechargeStage.ts'
 import { formatMoneyOrDash } from '../utils/money.ts'
+import { resolvePaymentDeviceKind, type PaymentDeviceKind } from '../utils/paymentDevice.ts'
 
 export type RechargeViewState = 'loading' | 'recover' | 'detail' | 'empty' | 'error'
 
@@ -54,6 +55,8 @@ export interface RechargeOrderDeps {
     clearInterval: typeof clearInterval
   }
   openUrl?: (url: string) => void
+  /** 设备类型；默认按浏览器信号判定。桌面请求扫码模式，移动端保持跳转模式。 */
+  deviceKind?: () => PaymentDeviceKind
   /**
    * 找回成功、公开单号拿到后把地址换成正式详情地址。
    * 不换地址的话，买家刷新页面会退回找回表单，而一次性找回码此时已被消费，
@@ -78,6 +81,7 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     clearInterval: globalThis.clearInterval.bind(globalThis),
   }
   const openUrl = deps.openUrl ?? ((url: string) => window.open(url, '_blank', 'noopener'))
+  const resolveDeviceKind = deps.deviceKind ?? resolvePaymentDeviceKind
   const replaceUrl = deps.replaceUrl
 
   const viewState = ref<RechargeViewState>('loading')
@@ -101,6 +105,10 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   const sessionRef = ref('')
   /** 网关只给二维码时展示的支付码内容；空串表示当前没有二维码入口。 */
   const payQRCode = ref('')
+  const payInteractionMode = ref('')
+  const payCreatedAt = ref('')
+  const payPayUrl = ref('')
+  const payRefreshing = ref(false)
   /** 发起支付后的中性提示（如"处理中"）。与订单级 error 分离：刷新订单会清 error。 */
   const payNotice = ref('')
   /**
@@ -113,6 +121,10 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
   /** 二维码 / 支付提示只在同一张待支付订单上有效，换单或不再待支付时立即失效。 */
   const resetPayEntry = () => {
     payQRCode.value = ''
+    payInteractionMode.value = ''
+    payCreatedAt.value = ''
+    payPayUrl.value = ''
+    payRefreshing.value = false
     payNotice.value = ''
   }
   let pollTimer: ReturnType<typeof setInterval> | null = null
@@ -278,33 +290,109 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     }
   }
 
+  type ParsedRechargePayStart = {
+    interactionMode: string
+    payUrl: string
+    qrCode: string
+    isQr: boolean
+    qrContent: string
+    createdAt: string
+    processing: boolean
+  }
+
+  const parsePayStart = (data: any): ParsedRechargePayStart => {
+    const interactionMode = String(data?.interaction_mode || '').trim().toLowerCase()
+    const payUrl = String(data?.pay_url || data?.pay_link || '')
+    const qrCode = String(data?.qr_code || '').trim()
+    const createdAt = String(data?.created_at || '')
+    const isQrMode = interactionMode === 'qr'
+      || (interactionMode === '' && Boolean(qrCode) && !payUrl)
+    const qrContent = qrCode || (isQrMode ? payUrl : '')
+    return {
+      interactionMode,
+      payUrl,
+      qrCode,
+      isQr: isQrMode && Boolean(qrContent),
+      qrContent,
+      createdAt,
+      processing: Boolean(data?.processing),
+    }
+  }
+
+  const applyPayStart = (parsed: ParsedRechargePayStart) => {
+    if (parsed.isQr) {
+      payInteractionMode.value = parsed.interactionMode || 'qr'
+      payCreatedAt.value = parsed.createdAt
+      payQRCode.value = parsed.qrContent
+      payPayUrl.value = parsed.payUrl
+      return true
+    }
+    return false
+  }
+
+  const requestPayment = async (forceNew: boolean) => {
+    if (!order.value) return
+    const orderNo = order.value.order_no
+    const wantsQR = resolveDeviceKind() === 'desktop'
+    const body = wantsQR || forceNew
+      ? {
+          ...(wantsQR ? { interaction_mode: 'qr' } : {}),
+          ...(forceNew ? { force_new: true } : {}),
+        }
+      : {}
+    const response = await api.pay(orderNo, body)
+    const data = response.data.data || {}
+    const parsed = parsePayStart(data)
+    if (applyPayStart(parsed)) {
+      // 扫码模式：留在本页展示二维码与倒计时，不自动跳转收银台。
+      return
+    }
+    // 支付入口只作跳转 / 扫码入口；付款事实以服务端订单状态为准，不从跳转参数解锁。
+    if (parsed.payUrl) {
+      openUrl(parsed.payUrl)
+    } else if (parsed.qrCode) {
+      // 旧后端未返回 interaction_mode 时仍按二维码展示。
+      payInteractionMode.value = 'qr'
+      payQRCode.value = parsed.qrCode
+    } else if (parsed.processing) {
+      // 网关尚未返回可用入口：明确提示处理中，不生成第二条链接。
+      payNotice.value = t('gptRecharge.payProcessingTip')
+    }
+  }
+
   const handlePay = async () => {
     if (!order.value) return
     acting.value = true
     beginAction()
     resetPayEntry()
     try {
-      const response = await api.pay(order.value.order_no)
-      const data = response.data.data || {}
-      const payUrl: string = String(data.pay_url || data.pay_link || '')
-      const qrCode: string = String(data.qr_code || '').trim()
-      const processing = Boolean(data.processing)
-      // 支付入口只作跳转 / 扫码入口；付款事实以服务端订单状态为准，不从跳转参数解锁。
-      if (payUrl) {
-        openUrl(payUrl)
-      } else if (qrCode) {
-        // 网关只返回二维码：留在本页展示，由用户扫码支付。
-        payQRCode.value = qrCode
-      } else if (processing) {
-        // 网关尚未返回可用入口：明确提示处理中，不生成第二条链接。
-        payNotice.value = t('gptRecharge.payProcessingTip')
-      }
+      await requestPayment(false)
       await reloadCurrent()
     } catch (err: any) {
       failAction('pay', err)
     } finally {
       acting.value = false
     }
+  }
+
+  /** 二维码展示窗口到期后强制新建支付尝试（旧尝试由服务端作废），重新计 3 分钟。 */
+  const handleRefreshQR = async () => {
+    if (!order.value || payRefreshing.value) return
+    beginAction()
+    payRefreshing.value = true
+    try {
+      await requestPayment(true)
+      await reloadCurrent()
+    } catch (err: any) {
+      failAction('pay', err)
+    } finally {
+      payRefreshing.value = false
+    }
+  }
+
+  const openPayLink = () => {
+    if (!payPayUrl.value) return
+    openUrl(payPayUrl.value)
   }
 
   const handleRecheck = async () => {
@@ -433,6 +521,10 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     sessionRef,
     canDestroy,
     payQRCode,
+    payInteractionMode,
+    payCreatedAt,
+    payPayUrl,
+    payRefreshing,
     payNotice,
     payFailedNotice,
     isPaid,
@@ -447,6 +539,8 @@ export function useRechargeOrder(deps: RechargeOrderDeps) {
     loadOrder,
     handleRecover,
     handlePay,
+    handleRefreshQR,
+    openPayLink,
     handleRecheck,
     handleIssueRecoveryCode,
     handleAttach,

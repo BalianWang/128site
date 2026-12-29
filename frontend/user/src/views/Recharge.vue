@@ -181,34 +181,55 @@
             <div class="flex items-center gap-2">
               <span
                 class="h-1.5 w-1.5 rounded-full"
-                :class="createdCheckout.opened ? 'bg-success' : 'bg-muted-foreground'"
+                :class="createdCheckout.mode === 'qr' || createdCheckout.opened ? 'bg-success' : 'bg-muted-foreground'"
                 aria-hidden="true"
               />
               <span id="recharge-checkout-title" class="text-sm font-semibold">
-                {{ createdCheckout.opened ? t('gptRecharge.checkoutPanel.openedTitle') : t('gptRecharge.checkoutPanel.blockedTitle') }}
+                {{ createdCheckout.mode === 'qr' ? t('gptRecharge.checkoutPanel.openedTitle') : createdCheckout.opened ? t('gptRecharge.checkoutPanel.openedTitle') : t('gptRecharge.checkoutPanel.blockedTitle') }}
               </span>
             </div>
             <p class="mt-2 flex flex-wrap items-baseline gap-x-2 text-sm text-muted-foreground">
               <span>{{ t('gptRecharge.checkoutPanel.orderNoLabel') }}</span>
               <span class="tabular-nums text-foreground">{{ createdCheckout.orderNo }}</span>
             </p>
-            <p id="recharge-checkout-hint" class="mt-1 text-sm text-muted-foreground">
-              {{ createdCheckout.opened ? t('gptRecharge.checkoutPanel.openedHint') : t('gptRecharge.checkoutPanel.blockedHint') }}
-            </p>
-            <div class="mt-4 flex flex-wrap items-center gap-3">
-              <Button v-if="createdCheckout.opened" class="font-bold" @click="viewOrderProgress">
-                {{ t('gptRecharge.checkoutPanel.viewProgress') }}
-              </Button>
-              <Button v-else class="font-bold" @click="continueCheckout">
-                {{ t('gptRecharge.checkoutPanel.continuePay') }}
-              </Button>
-              <Button v-if="createdCheckout.opened" variant="outline" @click="reopenCheckout">
-                {{ t('gptRecharge.checkoutPanel.reopen') }}
-              </Button>
-              <Button v-else variant="outline" @click="viewOrderProgress">
-                {{ t('gptRecharge.checkoutPanel.viewProgress') }}
-              </Button>
-            </div>
+            <template v-if="createdCheckout.mode === 'qr'">
+              <div class="mt-4">
+                <RechargePaymentQR
+                  :qr-content="createdCheckout.qrContent"
+                  :pay-url="createdCheckout.payUrl"
+                  :payment-created-at="createdCheckout.paymentCreatedAt"
+                  :order-expires-at="createdCheckout.orderExpiresAt"
+                  :refreshing="createdCheckout.refreshing"
+                  @refresh="refreshQRCode"
+                  @open-link="openQRPayLink"
+                  @reorder="reorderAfterExpiry"
+                />
+              </div>
+              <div class="mt-4 flex flex-wrap items-center gap-3">
+                <Button class="font-bold" @click="viewOrderProgress">
+                  {{ t('gptRecharge.checkoutPanel.viewProgress') }}
+                </Button>
+              </div>
+            </template>
+            <template v-else>
+              <p id="recharge-checkout-hint" class="mt-1 text-sm text-muted-foreground">
+                {{ createdCheckout.opened ? t('gptRecharge.checkoutPanel.openedHint') : t('gptRecharge.checkoutPanel.blockedHint') }}
+              </p>
+              <div class="mt-4 flex flex-wrap items-center gap-3">
+                <Button v-if="createdCheckout.opened" class="font-bold" @click="viewOrderProgress">
+                  {{ t('gptRecharge.checkoutPanel.viewProgress') }}
+                </Button>
+                <Button v-else class="font-bold" @click="continueCheckout">
+                  {{ t('gptRecharge.checkoutPanel.continuePay') }}
+                </Button>
+                <Button v-if="createdCheckout.opened" variant="outline" @click="reopenCheckout">
+                  {{ t('gptRecharge.checkoutPanel.reopen') }}
+                </Button>
+                <Button v-else variant="outline" @click="viewOrderProgress">
+                  {{ t('gptRecharge.checkoutPanel.viewProgress') }}
+                </Button>
+              </div>
+            </template>
           </div>
 
           <div v-else class="mt-5 flex flex-wrap items-center gap-3">
@@ -283,7 +304,9 @@ import { PLAN_SKU_CODES, parsePlanQuery, planAvailability, resolvePlanSelection 
 import { SESSION_SAMPLE_PREVIEW } from '../constants/sessionSample'
 import { inspectSessionCredential } from '../utils/sessionCredential'
 import { usePageSeo } from '../composables/usePageSeo'
+import RechargePaymentQR from '../components/RechargePaymentQR.vue'
 import { gptRechargeAPI, parsePlanCatalog, type RechargePlanItem, type RechargeAccountSnapshot } from '../api'
+import { resolvePaymentDeviceKind } from '../utils/paymentDevice'
 import {
   rechargeIntentFingerprint,
   resolveCheckoutRequestKey,
@@ -319,8 +342,19 @@ const opensCheckoutInNewTab = computed(
  * `opened` 为 true 表示收银台已在另一个标签页打开；false 表示新窗口被拦截，
  * 等买家点面板上的「继续付款」——两条路都只有这一张单，点几次都不会新建订单。
  */
-type CreatedCheckout = { orderNo: string; payUrl: string; opened: boolean }
+type CreatedCheckout =
+  | { mode: 'redirect'; orderNo: string; payUrl: string; opened: boolean }
+  | {
+      mode: 'qr'
+      orderNo: string
+      payUrl: string
+      qrContent: string
+      paymentCreatedAt: string
+      orderExpiresAt: string | null
+      refreshing: boolean
+    }
 const createdCheckout = ref<CreatedCheckout | null>(null)
+const paymentDeviceKind = resolvePaymentDeviceKind()
 
 usePageSeo({
   title: () => t('gptRecharge.title'),
@@ -833,6 +867,74 @@ watch(sessionText, (newVal) => {
  */
 const payFlowLock = ref(false)
 
+type ParsedPayStart = {
+  interactionMode: string
+  payUrl: string
+  qrCode: string
+  isQr: boolean
+  qrContent: string
+  createdAt: string
+}
+
+const parsePayStart = (data: any): ParsedPayStart => {
+  const interactionMode = String(data?.interaction_mode || '').trim().toLowerCase()
+  const payUrl = String(data?.pay_url || data?.pay_link || '')
+  const qrCode = String(data?.qr_code || '').trim()
+  const createdAt = String(data?.created_at || '')
+  const isQrMode = interactionMode === 'qr'
+  const qrContent = qrCode || (isQrMode ? payUrl : '')
+  return {
+    interactionMode,
+    payUrl,
+    qrCode,
+    isQr: isQrMode && Boolean(qrContent),
+    qrContent,
+    createdAt,
+  }
+}
+
+const refreshQRCode = async () => {
+  const current = createdCheckout.value
+  if (!current || current.mode !== 'qr' || current.refreshing) return
+  current.refreshing = true
+  const snapshot = current
+  try {
+    const response = await gptRechargeAPI.pay(snapshot.orderNo, {
+      interaction_mode: 'qr',
+      force_new: true,
+    })
+    const parsed = parsePayStart(response.data?.data || {})
+    if (parsed.isQr) {
+      createdCheckout.value = {
+        ...snapshot,
+        qrContent: parsed.qrContent,
+        payUrl: parsed.payUrl || snapshot.payUrl,
+        paymentCreatedAt: parsed.createdAt || snapshot.paymentCreatedAt,
+        refreshing: false,
+      }
+      return
+    }
+    if (parsed.payUrl) {
+      window.open(parsed.payUrl, '_blank', 'noopener')
+    }
+    createdCheckout.value = { ...snapshot, refreshing: false }
+  } catch (err: any) {
+    createdCheckout.value = { ...snapshot, refreshing: false }
+    error.value = resolveErrorMessage(err)
+  }
+}
+
+const openQRPayLink = () => {
+  const current = createdCheckout.value
+  if (!current || !current.payUrl) return
+  window.open(current.payUrl, '_blank', 'noopener')
+}
+
+const reorderAfterExpiry = () => {
+  const plan = route.query.plan
+  void router.push(plan ? { path: '/recharge', query: { plan } } : '/recharge')
+}
+
 const handlePay = async () => {
   if (payFlowLock.value) return
   // 面板已经出现（本单已创建）：主按钮本该禁用，这里再兜一次，绝不第二次建单。
@@ -953,9 +1055,33 @@ const runPayFlow = async (blankWindow: Window | null) => {
     // 1) 预开的空白页还在 → replace 过去（跨域只能这样，replace 是为了别让 about:blank 留在历史里）；
     // 2) 桌面但新窗口被拦截 → 不顶掉当前页，交给面板上的「继续付款」，订单已落地不会重复建单；
     // 3) 移动端 → 维持旧行为，当前标签页直跳收银台。
-    const payResponse = await gptRechargeAPI.pay(orderNo)
+    const payOptions = paymentDeviceKind === 'desktop' ? { interaction_mode: 'qr' } : {}
+    const payResponse = await gptRechargeAPI.pay(orderNo, payOptions)
     const payData = payResponse.data.data || {}
-    const payUrl = String(payData.pay_url || payData.pay_link || '')
+    const parsedPay = parsePayStart(payData)
+    const payUrl = parsedPay.payUrl
+    if (parsedPay.isQr) {
+      // 桌面扫码：关闭预开的空白页，留在本页展示自绘二维码、倒计时与刷新入口。
+      dropWindow()
+      const qrCheckout: CreatedCheckout = {
+        mode: 'qr',
+        orderNo,
+        payUrl,
+        qrContent: parsedPay.qrContent,
+        paymentCreatedAt: parsedPay.createdAt,
+        orderExpiresAt: null,
+        refreshing: false,
+      }
+      createdCheckout.value = qrCheckout
+      // 订单摘要只用于补订单过期的封顶时间；失败不阻塞二维码展示。
+      void gptRechargeAPI.getOrder(orderNo).then((orderResponse) => {
+        const expiresRaw = String(orderResponse.data?.data?.expires_at || '')
+        if (expiresRaw && createdCheckout.value === qrCheckout) {
+          createdCheckout.value = { ...qrCheckout, orderExpiresAt: expiresRaw }
+        }
+      }).catch(() => {})
+      return
+    }
     if (payUrl) {
       if (win) {
         const opened = win
@@ -968,11 +1094,11 @@ const runPayFlow = async (blankWindow: Window | null) => {
           /* 个别浏览器只读，断不掉也不影响跳转 */
         }
         opened.location.replace(payUrl)
-        createdCheckout.value = { orderNo, payUrl, opened: true }
+        createdCheckout.value = { mode: 'redirect', orderNo, payUrl, opened: true }
         return
       }
       if (opensCheckoutInNewTab.value) {
-        createdCheckout.value = { orderNo, payUrl, opened: false }
+        createdCheckout.value = { mode: 'redirect', orderNo, payUrl, opened: false }
         return
       }
       window.location.assign(payUrl)
@@ -1020,7 +1146,7 @@ const viewOrderProgress = () => {
  */
 const continueCheckout = () => {
   const checkout = createdCheckout.value
-  if (!checkout) return
+  if (!checkout || checkout.mode !== 'redirect') return
   window.location.assign(checkout.payUrl)
 }
 
@@ -1030,7 +1156,7 @@ const continueCheckout = () => {
  */
 const reopenCheckout = () => {
   const checkout = createdCheckout.value
-  if (!checkout) return
+  if (!checkout || checkout.mode !== 'redirect') return
   // 注意：不能用第三参 'noopener' —— 那样 window.open 会返回 null，和"被拦截"分不开，
   // 面板就没法判断到底开没开。改成拿到句柄再手动断开 opener，效果等价。
   const win = window.open(checkout.payUrl, '_blank')

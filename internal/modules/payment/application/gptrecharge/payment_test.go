@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -254,17 +255,18 @@ func seedRechargeOrder(t *testing.T, db *gorm.DB, opts rechargeOrderOpts) uint {
 }
 
 type channelOpts struct {
-	ProviderType   string
-	ChannelType    string
-	Active         bool
-	Version        string
-	MerchantID     string
-	TargetCurrency string
-	ExchangeRate   string
-	MinAmount      decimal.Decimal
-	MaxAmount      decimal.Decimal
-	FeeRate        decimal.Decimal
-	FixedFee       decimal.Decimal
+	ProviderType    string
+	ChannelType     string
+	InteractionMode string
+	Active          bool
+	Version         string
+	MerchantID      string
+	TargetCurrency  string
+	ExchangeRate    string
+	MinAmount       decimal.Decimal
+	MaxAmount       decimal.Decimal
+	FeeRate         decimal.Decimal
+	FixedFee        decimal.Decimal
 }
 
 func seedChannel(t *testing.T, db *gorm.DB, opts channelOpts) uint {
@@ -288,11 +290,15 @@ func seedChannel(t *testing.T, db *gorm.DB, opts channelOpts) uint {
 	if opts.ExchangeRate != "" {
 		configJSON["exchange_rate"] = opts.ExchangeRate
 	}
+	interactionMode := strings.TrimSpace(opts.InteractionMode)
+	if interactionMode == "" {
+		interactionMode = constants.PaymentInteractionRedirect
+	}
 	channel := &paymentdomain.PaymentChannel{
 		Name:            "易支付支付宝",
 		ProviderType:    opts.ProviderType,
 		ChannelType:     opts.ChannelType,
-		InteractionMode: constants.PaymentInteractionRedirect,
+		InteractionMode: interactionMode,
 		ConfigJSON:      configJSON,
 		MinAmount:       money.FromDecimal(opts.MinAmount),
 		MaxAmount:       money.FromDecimal(opts.MaxAmount),
@@ -1712,4 +1718,109 @@ func TestStartRechargePaymentReservedGate(t *testing.T) {
 			t.Fatalf("creator calls=%d, want 1", creator.calls)
 		}
 	})
+}
+
+func TestStartRechargePaymentWithInteractionModeAndForceNew(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	redirectID := seedChannel(t, db, channelOpts{
+		ProviderType:    constants.PaymentProviderEpay,
+		ChannelType:     constants.PaymentChannelTypeAlipay,
+		InteractionMode: constants.PaymentInteractionRedirect,
+		Active:          true,
+	})
+	qrID := seedChannel(t, db, channelOpts{
+		ProviderType:    constants.PaymentProviderEpay,
+		ChannelType:     constants.PaymentChannelTypeAlipay,
+		InteractionMode: constants.PaymentInteractionQR,
+		Active:          true,
+	})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{
+		BizType: constants.FulfillmentTypeGPTRecharge, Version: 0,
+		ExpiresAt: time.Now().Add(time.Hour), ProductID: 1,
+	})
+	creator := &fakeCreator{payURL: "https://epay.example.com/pay/qr"}
+	svc := newTestService(db, defaultConfig(redirectID), creator, nil)
+
+	first, err := svc.StartRechargePaymentWithMode(context.Background(), orderID, []byte(testRechargeDigest), constants.PaymentInteractionQR, false)
+	if err != nil {
+		t.Fatalf("qr start failed: %v", err)
+	}
+	if creator.lastChannel != qrID {
+		t.Fatalf("channel=%d, want qr channel %d", creator.lastChannel, qrID)
+	}
+	if first.InteractionMode != constants.PaymentInteractionQR {
+		t.Fatalf("interaction_mode=%q, want qr", first.InteractionMode)
+	}
+	if first.CreatedAt == nil {
+		t.Fatal("created_at must be returned for QR window countdown")
+	}
+	if first.GatewayOrderNo == "" {
+		t.Fatal("gateway order no missing")
+	}
+
+	// 同模式再次发起应复用原待决尝试，不再外呼。
+	second, err := svc.StartRechargePaymentWithMode(context.Background(), orderID, []byte(testRechargeDigest), constants.PaymentInteractionQR, false)
+	if err != nil {
+		t.Fatalf("qr reuse failed: %v", err)
+	}
+	if second.GatewayOrderNo != first.GatewayOrderNo || creator.calls != 1 {
+		t.Fatalf("expected reuse: first=%s second=%s calls=%d", first.GatewayOrderNo, second.GatewayOrderNo, creator.calls)
+	}
+
+	// 强制刷新必须新建尝试，并作废旧尝试。
+	refreshed, err := svc.StartRechargePaymentWithMode(context.Background(), orderID, []byte(testRechargeDigest), constants.PaymentInteractionQR, true)
+	if err != nil {
+		t.Fatalf("qr refresh failed: %v", err)
+	}
+	if refreshed.GatewayOrderNo == first.GatewayOrderNo {
+		t.Fatal("force_new must create a new gateway order")
+	}
+	if creator.calls != 2 {
+		t.Fatalf("creator calls=%d, want 2", creator.calls)
+	}
+	payments, err := paymentgormstore.New(db, testRechargeSecret).ListByOrderID(orderID)
+	if err != nil {
+		t.Fatalf("list payments failed: %v", err)
+	}
+	oldSuperseded := false
+	for _, p := range payments {
+		if p.GatewayOrderNo == first.GatewayOrderNo {
+			oldSuperseded = p.SupersededAt != nil
+		}
+	}
+	if !oldSuperseded {
+		t.Fatal("force_new must supersede previous pending attempt")
+	}
+
+	// 切换设备模式：从 redirect 发起不应复用已有 qr 尝试，而要新建 redirect 尝试。
+	redirectStart, err := svc.StartRechargePaymentWithMode(context.Background(), orderID, []byte(testRechargeDigest), constants.PaymentInteractionRedirect, false)
+	if err != nil {
+		t.Fatalf("redirect start failed: %v", err)
+	}
+	if creator.lastChannel != redirectID || redirectStart.GatewayOrderNo == refreshed.GatewayOrderNo {
+		t.Fatalf("redirect start did not create redirect attempt: channel=%d gw=%s", creator.lastChannel, redirectStart.GatewayOrderNo)
+	}
+}
+
+func TestStartRechargePaymentWithModeFallsBackToConfiguredChannel(t *testing.T) {
+	db := setupRechargePaymentDB(t)
+	redirectID := seedChannel(t, db, channelOpts{
+		ProviderType:    constants.PaymentProviderEpay,
+		ChannelType:     constants.PaymentChannelTypeAlipay,
+		InteractionMode: constants.PaymentInteractionRedirect,
+		Active:          true,
+	})
+	orderID := seedRechargeOrder(t, db, rechargeOrderOpts{
+		BizType: constants.FulfillmentTypeGPTRecharge, Version: 0,
+		ExpiresAt: time.Now().Add(time.Hour), ProductID: 1,
+	})
+	creator := &fakeCreator{payURL: "https://epay.example.com/pay/redirect"}
+	svc := newTestService(db, defaultConfig(redirectID), creator, nil)
+	start, err := svc.StartRechargePaymentWithMode(context.Background(), orderID, []byte(testRechargeDigest), constants.PaymentInteractionQR, false)
+	if err != nil {
+		t.Fatalf("fallback start failed: %v", err)
+	}
+	if creator.lastChannel != redirectID || start.InteractionMode != constants.PaymentInteractionRedirect {
+		t.Fatalf("fallback channel=%d mode=%q, want redirect channel %d", creator.lastChannel, start.InteractionMode, redirectID)
+	}
 }
