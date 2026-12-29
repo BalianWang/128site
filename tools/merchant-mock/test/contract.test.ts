@@ -14,14 +14,18 @@ import {
   createRejectionFor,
   derivePlanType,
   ERROR_CODES,
+  formatBeijingTime,
   generateOrderNo,
   HMAC_DOMAINS,
   maskEmail,
+  nextStateVersion,
   normalizeRequestHash,
+  parseJsonColumn,
   parseScenarioQueue,
   scenarioFromCdk,
   validateIdempotencyKey,
   validateCreateBody,
+  validateQueryBody,
 } from "../src/contract";
 import wranglerConfigRaw from "../wrangler.jsonc?raw";
 import vitestConfigRaw from "../vitest.config.ts?raw";
@@ -384,13 +388,17 @@ describe("routing and methods", () => {
     expect(res.headers.get("allow")).toBe("GET");
   });
 
-  it("routes the query endpoint through the DO", async () => {
+  it("rejects an empty query body with 42200 once Task 3 validation lands", async () => {
+    // Task 1's placeholder returned a schema-version envelope for `{}`.
+    // Task 3 makes `order_no` mandatory, so the same request is now a
+    // field-validation failure (no order advancement).
     const res = await SELF.fetch(
       post(QUERY_PATH, {}, { "x-api-key": API_KEY }),
     );
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(422);
     const body = await jsonBody(res);
-    expect(body.code).toBe(0);
+    expect(body.code).toBe(42200);
+    expect(body.data).toBeNull();
   });
 });
 
@@ -1558,5 +1566,757 @@ describe("configuration files", () => {
     expect(packageJson.devDependencies["@vitest/coverage-istanbul"]).toBe(
       "3.2.7",
     );
+  });
+});
+
+describe("query order contract (Task 3)", () => {
+  beforeAll(async () => {
+    await t2DrainQueue();
+  });
+
+  afterEach(async () => {
+    await t2DrainQueue();
+  });
+
+  const FIXED_CREATED = "2026-09-27T04:00:00.000Z";
+  const FIXED_UPDATED = "2026-09-27T04:01:00.000Z";
+  const FIXED_FINISHED = "2026-09-27T04:01:30.000Z";
+  const OLD_UPDATED = "2026-01-01T00:00:00.000Z";
+  const BEIJING_TIME_RE =
+    /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+
+  interface CreatedOrder {
+    orderNo: string;
+    cdk: string;
+    email: string;
+    accessToken: string;
+    sessionToken: string;
+  }
+
+  async function t3Create(
+    options: { email?: string; cdk?: string } = {},
+  ): Promise<CreatedOrder> {
+    const email = options.email ?? "t3buyer@example.com";
+    const cdk = options.cdk ?? t2UniqueCdk("MOCK001");
+    const accessToken = t2Jwt();
+    const sessionToken = `t3-session-secret-${t2Counter++}`;
+    const idempotencyKey = `t3-k-${t2Counter++}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+
+    const res = await t2Create(
+      t2ValidBody({
+        cardKey: cdk,
+        token: {
+          user: { email },
+          accessToken,
+          sessionToken,
+        },
+      }),
+      {
+        idempotencyKey,
+        requestId: t2RequestId("create"),
+      },
+    );
+    expect(res.status).toBe(201);
+    const envelope = await jsonBody(res);
+    return {
+      orderNo: (envelope.data as { order_no: string }).order_no,
+      cdk,
+      email,
+      accessToken,
+      sessionToken,
+    };
+  }
+
+  async function t3Query(
+    body: unknown,
+    requestId?: string,
+  ): Promise<Response> {
+    const headers: Record<string, string> = {
+      "x-api-key": API_KEY,
+    };
+    if (requestId) headers["x-request-id"] = requestId;
+    return SELF.fetch(post(QUERY_PATH, body, headers));
+  }
+
+  async function t3OrderRow(
+    orderNo: string,
+  ): Promise<Record<string, unknown>> {
+    const rows = await t2GlobalSql<Record<string, unknown>>(
+      `SELECT * FROM orders WHERE order_no = ?`,
+      orderNo,
+    );
+    expect(rows).toHaveLength(1);
+    return rows[0];
+  }
+
+  /** Apply a simulated upstream/admin key-state transition. The writer
+   *  (Task 4 evaluator / Task 5 admin API) is responsible for bumping
+   *  state_version; the query endpoint itself never changes status. */
+  async function t3Transition(
+    orderNo: string,
+    columns: Record<string, unknown>,
+  ): Promise<void> {
+    const entries = Object.entries(columns);
+    const setClause = entries.map(([key]) => `${key} = ?`).join(", ");
+    await t2GlobalSql(
+      `UPDATE orders
+       SET ${setClause}, state_version = state_version + 1
+       WHERE order_no = ?`,
+      ...entries.map(([, value]) => value),
+      orderNo,
+    );
+  }
+
+  async function t3Logs(
+    requestId: string,
+  ): Promise<Record<string, unknown>[]> {
+    return t2GlobalSql<Record<string, unknown>>(
+      `SELECT * FROM request_logs WHERE request_id = ?`,
+      requestId,
+    );
+  }
+
+  it("validates missing/empty/over-long/non-string orders and batches with 42200", async () => {
+    const badBodies: unknown[] = [
+      {},
+      { order_no: null },
+      { order_no: undefined },
+      { order_no: "" },
+      { order_no: "   " },
+      { order_no: 123 },
+      { order_no: true },
+      { order_no: { value: "x" } },
+      { order_no: ["ok", 123] },
+      { order_no: ["ok", null] },
+      { order_no: ["ok", {}] },
+      { order_no: [] },
+      { order_no: [""] },
+      { order_no: ["   "] },
+      { order_no: "a".repeat(101) },
+      { order_no: ["a".repeat(101)] },
+      { order_no: Array.from({ length: 101 }, () => "00000000-0000-4000-8000-000000000000") },
+    ];
+
+    for (const body of badBodies) {
+      const res = await t3Query(body, t2RequestId("bad-query"));
+      expect(res.status, JSON.stringify(body)).toBe(422);
+      const envelope = await jsonBody(res);
+      expect(envelope.code).toBe(42200);
+      expect(envelope.data).toBeNull();
+      expect(envelope.message).toBe(
+        "请求字段类型、必填项或格式无效",
+      );
+    }
+
+    // Boundary values are accepted by validation (a 100-char scalar is a
+    // lookup miss -> 40403; a 100-item batch of unknown UUIDs -> []).
+    const longScalar = "a".repeat(100);
+    const singleMiss = await t3Query({ order_no: longScalar });
+    expect(singleMiss.status).toBe(404);
+    expect((await jsonBody(singleMiss)).code).toBe(40403);
+
+    const batch100 = Array.from(
+      { length: 100 },
+      (_, i) =>
+        `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+    );
+    const batchRes = await t3Query({ order_no: batch100 });
+    expect(batchRes.status).toBe(200);
+    const batchBody = await jsonBody(batchRes);
+    expect(batchBody.code).toBe(0);
+    expect(batchBody.data).toEqual([]);
+  });
+
+  it("accepts a whitespace-padded UUID and returns the single object shape", async () => {
+    const order = await t3Create();
+    const res = await t3Query({ order_no: `  ${order.orderNo}  ` });
+    expect(res.status).toBe(200);
+    const envelope = await jsonBody(res);
+    expect(envelope.code).toBe(0);
+    expect(Array.isArray(envelope.data)).toBe(false);
+    expect(
+      (envelope.data as { order_no: string }).order_no,
+    ).toBe(order.orderNo);
+  });
+
+  it("returns every §8.2 response field with booleans, parsed payment_result and Beijing times", async () => {
+    const order = await t3Create({ email: "t3fields@example.com" });
+    await t3Transition(order.orderNo, {
+      status: "success",
+      payment_confirmed: 1,
+      country: "PH",
+      pay_link: null,
+      payment_amount: "15.75",
+      payment_currency: "USD",
+      is_subscription_cancelled: 1,
+      failure_reason: null,
+      verification_state: null,
+      verification_reason: null,
+      payment_result_json: JSON.stringify({
+        success: true,
+        failure_detail: null,
+      }),
+      created_at: FIXED_CREATED,
+      updated_at: FIXED_UPDATED,
+      finished_at: FIXED_FINISHED,
+    });
+
+    const res = await t3Query(
+      { order_no: order.orderNo },
+      t2RequestId("fields"),
+    );
+    expect(res.status).toBe(200);
+    const envelope = await jsonBody(res);
+    expect(envelope.code).toBe(0);
+    expect(envelope.message).toBe("success");
+    expect(envelope.data).toEqual({
+      order_no: order.orderNo,
+      order_type: "card_key",
+      country: "PH",
+      plan_type: "mock001",
+      card_key: order.cdk,
+      email: "t3fields@example.com",
+      pay_link: null,
+      payment_amount: "15.75",
+      payment_currency: "USD",
+      is_subscription_cancelled: true,
+      retry_batch_no: order.orderNo,
+      retry_attempt: 1,
+      status: "success",
+      failure_reason: null,
+      payment_confirmed: true,
+      subscription_verification_state: null,
+      subscription_verification_reason: null,
+      payment_result: { success: true, failure_detail: null },
+      finished_at: "2026-09-27 12:01:30",
+      created_at: "2026-09-27 12:00:00",
+      // A successful query is a normal step and refreshes updated_at even
+      // for a terminal order; only finished_at stays fixed.
+      updated_at: expect.stringMatching(BEIJING_TIME_RE),
+    });
+  });
+
+  it("returns null payment_result for malformed JSON instead of failing the query", async () => {
+    const order = await t3Create();
+    await t3Transition(order.orderNo, {
+      payment_result_json: "not-valid-json",
+      updated_at: FIXED_UPDATED,
+    });
+
+    const res = await t3Query({ order_no: order.orderNo });
+    expect(res.status).toBe(200);
+    const data = (await jsonBody(res)).data as {
+      payment_result: unknown;
+    };
+    expect(data.payment_result).toBeNull();
+  });
+
+  it("preserves batch order and duplicates, and advances each distinct order only once", async () => {
+    const a = await t3Create();
+    const b = await t3Create();
+    await t2GlobalSql(
+      `UPDATE orders SET updated_at = ? WHERE order_no IN (?, ?)`,
+      OLD_UPDATED,
+      a.orderNo,
+      b.orderNo,
+    );
+
+    const res = await t3Query(
+      { order_no: [a.orderNo, b.orderNo, a.orderNo] },
+      t2RequestId("batch-dup"),
+    );
+    expect(res.status).toBe(200);
+    const envelope = await jsonBody(res);
+    expect(envelope.code).toBe(0);
+    const data = envelope.data as Array<{
+      order_no: string;
+      updated_at: string;
+      step_index?: number;
+    }>;
+    expect(data).toHaveLength(3);
+    expect(data.map((row) => row.order_no)).toEqual([
+      a.orderNo,
+      b.orderNo,
+      a.orderNo,
+    ]);
+    // The two duplicate positions reuse the same post-advance snapshot.
+    expect(data[0]).toEqual(data[2]);
+    expect(data[0].updated_at).not.toBe(OLD_UPDATED);
+
+    const rows = await t2GlobalSql<{
+      order_no: string;
+      step_index: number;
+      state_version: number;
+    }>(
+      `SELECT order_no, step_index, state_version FROM orders
+       WHERE order_no IN (?, ?) ORDER BY order_no`,
+      a.orderNo,
+      b.orderNo,
+    );
+    const byNo = new Map(rows.map((row) => [row.order_no ?? "", row]));
+    expect(byNo.get(a.orderNo)?.step_index).toBe(1);
+    expect(byNo.get(b.orderNo)?.step_index).toBe(1);
+    // Pure pending advancement does not increment state_version.
+    expect(byNo.get(a.orderNo)?.state_version).toBe(0);
+    expect(byNo.get(b.orderNo)?.state_version).toBe(0);
+  });
+
+  it("skips missing batch entries, returns [] when none match, and 40403 for a single miss", async () => {
+    const a = await t3Create();
+    const b = await t3Create();
+    const missingOne =
+      "00000000-0000-4000-8000-000000000001";
+    const missingTwo =
+      "00000000-0000-4000-8000-000000000002";
+
+    const mixed = await t3Query({
+      order_no: [a.orderNo, missingOne, b.orderNo, a.orderNo],
+    });
+    expect(mixed.status).toBe(200);
+    const mixedData = (await jsonBody(mixed)).data as Array<{
+      order_no: string;
+    }>;
+    expect(mixedData.map((row) => row.order_no)).toEqual([
+      a.orderNo,
+      b.orderNo,
+      a.orderNo,
+    ]);
+
+    const allMissing = await t3Query({
+      order_no: [missingOne, missingTwo],
+    });
+    expect(allMissing.status).toBe(200);
+    const allBody = await jsonBody(allMissing);
+    expect(allBody.code).toBe(0);
+    expect(allBody.data).toEqual([]);
+
+    const singleMissing = await t3Query({ order_no: missingOne });
+    expect(singleMissing.status).toBe(404);
+    const singleBody = await jsonBody(singleMissing);
+    expect(singleBody.code).toBe(40403);
+    expect(singleBody.data).toBeNull();
+    expect(singleBody.message).toBe("订单不存在");
+
+    // Missing UUIDs never advance any real order.
+    const aRow = await t3OrderRow(a.orderNo);
+    expect(aRow.step_index).toBe(1);
+  });
+
+  it("advances step_index/updated_at for pending queries without bumping state_version", async () => {
+    const order = await t3Create();
+    await t2GlobalSql(
+      `UPDATE orders
+       SET updated_at = ?, state_version = 0, step_index = 0
+       WHERE order_no = ?`,
+      OLD_UPDATED,
+      order.orderNo,
+    );
+
+    for (const expectedStep of [1, 2]) {
+      const res = await t3Query({ order_no: order.orderNo });
+      expect(res.status).toBe(200);
+      const data = (await jsonBody(res)).data as {
+        updated_at: string;
+      };
+      expect(data.updated_at).not.toBe(OLD_UPDATED);
+
+      const row = await t3OrderRow(order.orderNo);
+      expect(row.step_index).toBe(expectedStep);
+      expect(row.state_version).toBe(0);
+      expect(row.updated_at).not.toBe(OLD_UPDATED);
+    }
+  });
+
+  it("increments state_version when a key state transition is applied and stays stable at terminal", async () => {
+    const cases = [
+      {
+        name: "success",
+        columns: {
+          status: "success",
+          payment_confirmed: 1,
+          finished_at: FIXED_FINISHED,
+        },
+        expectedStatus: "success",
+        expectedVerification: null,
+      },
+      {
+        name: "failed",
+        columns: {
+          status: "failed",
+          failure_reason: "upstream_failed:unclassified:deadbeef",
+          finished_at: FIXED_FINISHED,
+        },
+        expectedStatus: "failed",
+        expectedVerification: null,
+      },
+      {
+        name: "verification",
+        columns: {
+          status: "pending_verification",
+          payment_confirmed: 1,
+          verification_state: "needs_attention",
+          verification_reason: "支付已成功，首次核验未确认目标订阅，请人工核实。",
+        },
+        expectedStatus: "pending_verification",
+        expectedVerification: "needs_attention",
+      },
+    ] as const;
+
+    for (const testCase of cases) {
+      const order = await t3Create();
+      await t3Transition(order.orderNo, {
+        ...testCase.columns,
+        created_at: FIXED_CREATED,
+        updated_at: FIXED_UPDATED,
+      });
+      const before = await t3OrderRow(order.orderNo);
+      expect(before.state_version).toBe(1);
+      const stepBefore = Number(before.step_index);
+
+      const first = await t3Query({ order_no: order.orderNo });
+      expect(first.status).toBe(200);
+      const data = (await jsonBody(first)).data as Record<string, unknown>;
+      expect(data.status).toBe(testCase.expectedStatus);
+      expect(data.subscription_verification_state).toBe(
+        testCase.expectedVerification,
+      );
+
+      const afterFirst = await t3OrderRow(order.orderNo);
+      expect(afterFirst.state_version).toBe(1);
+
+      const second = await t3Query({ order_no: order.orderNo });
+      expect(second.status).toBe(200);
+      const afterSecond = await t3OrderRow(order.orderNo);
+      expect(afterSecond.state_version).toBe(1);
+
+      // Every normal query counts a step and refreshes updated_at, including
+      // repeated terminal queries; state_version never moves without a key
+      // transition (asserted above).
+      expect(Number(afterSecond.step_index)).toBe(stepBefore + 2);
+      expect(afterSecond.updated_at).not.toBe(FIXED_UPDATED);
+
+      if (testCase.name === "verification") {
+        // Verification polling is still active and has no finished timestamp.
+        expect(afterSecond.finished_at).toBeNull();
+      } else {
+        // Terminal business state is stable: finished_at does not change on
+        // repeated queries even though the query step counter advances.
+        expect(afterSecond.finished_at).toBe(FIXED_FINISHED);
+      }
+    }
+  });
+
+  it("stamps finished_at and increments version once if a terminal row lacks it", async () => {
+    const order = await t3Create();
+    // Simulate a terminal status transition whose finished timestamp was
+    // missing (the Task 4/5 writers normally set both atomically).
+    await t3Transition(order.orderNo, {
+      status: "success",
+      payment_confirmed: 1,
+      created_at: FIXED_CREATED,
+      updated_at: FIXED_UPDATED,
+    });
+    const before = await t3OrderRow(order.orderNo);
+    expect(before.finished_at).toBeNull();
+    expect(before.state_version).toBe(1);
+
+    const res = await t3Query({ order_no: order.orderNo });
+    expect(res.status).toBe(200);
+    const data = (await jsonBody(res)).data as {
+      finished_at: string | null;
+      updated_at: string;
+    };
+    expect(data.finished_at).toMatch(BEIJING_TIME_RE);
+    expect(data.updated_at).toMatch(BEIJING_TIME_RE);
+
+    const after = await t3OrderRow(order.orderNo);
+    expect(formatBeijingTime(after.finished_at as string)).toBe(
+      data.finished_at,
+    );
+    expect(after.state_version).toBe(2);
+
+    // A second terminal query does not stamp again or bump version.
+    await t3Query({ order_no: order.orderNo });
+    const second = await t3OrderRow(order.orderNo);
+    expect(second.finished_at).toBe(after.finished_at);
+    expect(second.state_version).toBe(2);
+  });
+
+  it("returns stored verification values verbatim, including the scenario-only succeeded state", async () => {
+    const order = await t3Create();
+    await t3Transition(order.orderNo, {
+      status: "pending_verification",
+      verification_state: "succeeded",
+      verification_reason: null,
+    });
+
+    const res = await t3Query({ order_no: order.orderNo });
+    expect(res.status).toBe(200);
+    const data = (await jsonBody(res)).data as {
+      status: string;
+      subscription_verification_state: string | null;
+      subscription_verification_reason: string | null;
+    };
+    // The Worker does not map/filter verification states: `succeeded` is a
+    // scenario-injected value and the local Go client treats it as
+    // unrecognized. It must be returned exactly as stored.
+    expect(data.status).toBe("pending_verification");
+    expect(data.subscription_verification_state).toBe("succeeded");
+    expect(data.subscription_verification_reason).toBeNull();
+  });
+
+  it("writes raw duplicate count, first order and duplicate-inclusive hash to request_logs", async () => {
+    const a = await t3Create({
+      email: "t3log@example.com",
+    });
+    const b = await t3Create();
+    const failureSentinel =
+      "failure-reason-secret-sentinel-9f3a2b";
+    await t3Transition(a.orderNo, {
+      status: "failed",
+      failure_reason: failureSentinel,
+      finished_at: FIXED_FINISHED,
+    });
+
+    const requestId = t2RequestId("batch-log");
+    const res = await t3Query(
+      { order_no: [a.orderNo, a.orderNo, b.orderNo] },
+      requestId,
+    );
+    expect(res.status).toBe(200);
+
+    const logs = await t3Logs(requestId);
+    expect(logs).toHaveLength(1);
+    const log = logs[0];
+    expect(log.route_name).toBe("query");
+    expect(log.http_status).toBe(200);
+    expect(log.biz_code).toBe(0);
+    expect(log.order_no).toBe(a.orderNo);
+    expect(log.first_order_no).toBe(a.orderNo);
+    expect(log.order_count).toBe(3);
+    expect(log.order_nos_hash).toBe(
+      await normalizeRequestHash([
+        a.orderNo,
+        a.orderNo,
+        b.orderNo,
+      ]),
+    );
+    expect(log.order_nos_hash).toMatch(/^[0-9a-f]{64}$/);
+    // The hash includes duplicates: it differs from the deduplicated list.
+    expect(log.order_nos_hash).not.toBe(
+      await normalizeRequestHash([a.orderNo, b.orderNo]),
+    );
+
+    const serialized = JSON.stringify(log);
+    expect(serialized).not.toContain(a.cdk);
+    expect(serialized).not.toContain(a.email);
+    expect(serialized).not.toContain(a.accessToken);
+    expect(serialized).not.toContain(a.sessionToken);
+    expect(serialized).not.toContain(failureSentinel);
+  });
+
+  it("logs single-miss and batch-empty summaries and validation categories without order values", async () => {
+    const missing =
+      "00000000-0000-4000-8000-000000000077";
+    const missId = t2RequestId("single-miss-log");
+    const missRes = await t3Query({ order_no: missing }, missId);
+    expect(missRes.status).toBe(404);
+    const missLogs = await t3Logs(missId);
+    expect(missLogs).toHaveLength(1);
+    expect(missLogs[0].http_status).toBe(404);
+    expect(missLogs[0].biz_code).toBe(40403);
+    expect(missLogs[0].error_category).toBe("order_not_found");
+    expect(missLogs[0].order_count).toBe(1);
+    expect(missLogs[0].first_order_no).toBe(missing);
+    expect(missLogs[0].order_nos_hash).toBe(
+      await normalizeRequestHash([missing]),
+    );
+
+    const batchId = t2RequestId("empty-batch-log");
+    const batchRes = await t3Query(
+      { order_no: [missing, "00000000-0000-4000-8000-000000000088"] },
+      batchId,
+    );
+    expect(batchRes.status).toBe(200);
+    const batchLogs = await t3Logs(batchId);
+    expect(batchLogs[0].order_count).toBe(2);
+    expect(batchLogs[0].first_order_no).toBe(missing);
+
+    const invalidId = t2RequestId("invalid-query-log");
+    const invalidRes = await t3Query({ order_no: [] }, invalidId);
+    expect(invalidRes.status).toBe(422);
+    const invalidLogs = await t3Logs(invalidId);
+    expect(invalidLogs).toHaveLength(1);
+    expect(invalidLogs[0].http_status).toBe(422);
+    expect(invalidLogs[0].biz_code).toBe(42200);
+    expect(invalidLogs[0].error_category).toBe("validation");
+    expect(invalidLogs[0].order_count).toBeNull();
+    expect(invalidLogs[0].first_order_no).toBeNull();
+    expect(invalidLogs[0].order_nos_hash).toBeNull();
+  });
+
+  it("does not write request summaries from a malformed JSON body", async () => {
+    const requestId = t2RequestId("malformed-query");
+    const res = await SELF.fetch(
+      new Request(
+        `https://merchant-mock.test${QUERY_PATH}`,
+        {
+          method: "POST",
+          headers: {
+            "x-api-key": API_KEY,
+            "content-type": "application/json",
+            "x-request-id": requestId,
+          },
+          body: "{not json",
+        },
+      ),
+    );
+    expect(res.status).toBe(422);
+    const logs = await t3Logs(requestId);
+    expect(logs).toHaveLength(1);
+    expect(logs[0].biz_code).toBe(42200);
+    expect(logs[0].order_count).toBeNull();
+    expect(logs[0].order_nos_hash).toBeNull();
+  });
+});
+
+describe("query contract pure helpers (Task 3)", () => {
+  it("validates scalar and array order_no shapes, trimming and preserving duplicates", () => {
+    const scalar = validateQueryBody({ order_no: "  abc-123  " });
+    expect(scalar.ok).toBe(true);
+    if (scalar.ok) {
+      expect(scalar.value.mode).toBe("single");
+      expect(scalar.value.orderNos).toEqual(["abc-123"]);
+    }
+
+    const batch = validateQueryBody({
+      order_no: ["a", "b", "a"],
+    });
+    expect(batch.ok).toBe(true);
+    if (batch.ok) {
+      expect(batch.value.mode).toBe("batch");
+      expect(batch.value.orderNos).toEqual(["a", "b", "a"]);
+    }
+
+    for (const bad of [
+      undefined,
+      null,
+      {},
+      { order_no: "" },
+      { order_no: "   " },
+      { order_no: 1 },
+      { order_no: true },
+      { order_no: {} },
+      { order_no: [] },
+      { order_no: [""] },
+      { order_no: [1] },
+      { order_no: "x".repeat(101) },
+      { order_no: ["x".repeat(101)] },
+      { order_no: Array(101).fill("x") },
+    ]) {
+      expect(validateQueryBody(bad).ok, JSON.stringify(bad)).toBe(false);
+    }
+
+    expect(
+      validateQueryBody({ order_no: "x".repeat(100) }).ok,
+    ).toBe(true);
+    expect(
+      validateQueryBody({ order_no: Array(100).fill("x") }).ok,
+    ).toBe(true);
+  });
+
+  it("formats UTC ISO timestamps as Beijing time YYYY-MM-DD HH:mm:ss", () => {
+    expect(formatBeijingTime("2026-09-27T04:00:00.000Z")).toBe(
+      "2026-09-27 12:00:00",
+    );
+    expect(formatBeijingTime("2026-09-27T04:01:30Z")).toBe(
+      "2026-09-27 12:01:30",
+    );
+    expect(formatBeijingTime("2026-01-01T23:59:59.999Z")).toBe(
+      "2026-01-02 07:59:59",
+    );
+    expect(formatBeijingTime(null)).toBeNull();
+    expect(formatBeijingTime(undefined)).toBeNull();
+    expect(formatBeijingTime("not-a-date")).toBeNull();
+  });
+
+  it("parses JSON text columns defensively and preserves structured values", () => {
+    expect(parseJsonColumn('{"success":true}')).toEqual({
+      success: true,
+    });
+    expect(parseJsonColumn(null)).toBeNull();
+    expect(parseJsonColumn(undefined)).toBeNull();
+    expect(parseJsonColumn("not-json")).toBeNull();
+    expect(parseJsonColumn({ already: "an object" })).toEqual({
+      already: "an object",
+    });
+  });
+
+  it("bumps state_version only for key state changes, not step/updated_at advances", () => {
+    const before = {
+      status: "pending",
+      verificationState: null as string | null,
+      verificationReason: null as string | null,
+      paymentConfirmed: 0,
+      manualOverride: 0,
+      finishedAt: null as string | null,
+      stepIndex: 0,
+      updatedAt: "2026-09-27T04:00:00.000Z",
+    };
+
+    // Pure query advancement.
+    expect(
+      nextStateVersion(0, before, {
+        stepIndex: 1,
+        updatedAt: "2026-09-27T04:00:01.000Z",
+      }),
+    ).toBe(0);
+
+    // Pending -> success (terminal finalization).
+    expect(
+      nextStateVersion(0, before, {
+        status: "success",
+        paymentConfirmed: true,
+        finishedAt: "2026-09-27T04:01:00.000Z",
+      }),
+    ).toBe(1);
+
+    // Pending -> failed.
+    expect(
+      nextStateVersion(0, before, {
+        status: "failed",
+        finishedAt: "2026-09-27T04:01:00.000Z",
+      }),
+    ).toBe(1);
+
+    // Pending -> pending_verification with verification fields.
+    expect(
+      nextStateVersion(0, before, {
+        status: "pending_verification",
+        verificationState: "needs_attention",
+        verificationReason: "请人工核实",
+      }),
+    ).toBe(1);
+
+    // Manual override / payment confirmation are key changes too.
+    expect(
+      nextStateVersion(0, before, { manualOverride: 1 }),
+    ).toBe(1);
+    expect(
+      nextStateVersion(0, before, { paymentConfirmed: 1 }),
+    ).toBe(1);
+
+    // Same values (including a terminal row queried repeatedly) do not bump.
+    expect(
+      nextStateVersion(1, { ...before, status: "success" }, {
+        stepIndex: 3,
+        updatedAt: "2026-09-27T04:05:00.000Z",
+      }),
+    ).toBe(1);
+    expect(
+      nextStateVersion(2, before, { status: "pending" }),
+    ).toBe(2);
   });
 });

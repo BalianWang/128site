@@ -459,6 +459,177 @@ export function validateCreateBody(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Query contract (Task 3). `order_no` is a single UUID string or an array of
+// 1–100 UUID strings. Validation is deliberately structural (the merchant
+// contract does not impose a UUID regex on the query field).
+// ---------------------------------------------------------------------------
+
+export const MAX_QUERY_BATCH = 100;
+export const MAX_QUERY_ORDER_NO_LENGTH = 100;
+
+export type QueryMode = "single" | "batch";
+
+export interface ValidatedQueryOrderNos {
+  mode: QueryMode;
+  /** Trimmed order numbers in request order; duplicates are preserved. */
+  orderNos: string[];
+}
+
+export type QueryValidationResult =
+  | { ok: true; value: ValidatedQueryOrderNos }
+  | { ok: false };
+
+function isValidOrderNoString(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return (
+    trimmed.length > 0 &&
+    trimmed.length <= MAX_QUERY_ORDER_NO_LENGTH
+  );
+}
+
+/**
+ * Validate the parsed `POST /orders/query` body. A scalar string is a
+ * single-order request (the response is an object); an array is a batch
+ * (the response is always an array). Empty arrays, batches over 100 entries,
+ * empty/over-long/non-string values and a missing `order_no` field are all
+ * 42200. Duplicates are kept in `orderNos` so the caller can hash the raw
+ * request and assemble positional responses.
+ */
+export function validateQueryBody(body: unknown): QueryValidationResult {
+  if (!isPlainObject(body)) return { ok: false };
+  if (!Object.prototype.hasOwnProperty.call(body, "order_no")) {
+    return { ok: false };
+  }
+
+  const raw = body.order_no;
+
+  if (typeof raw === "string") {
+    if (!isValidOrderNoString(raw)) return { ok: false };
+    return {
+      ok: true,
+      value: { mode: "single", orderNos: [raw.trim()] },
+    };
+  }
+
+  if (Array.isArray(raw)) {
+    if (raw.length === 0 || raw.length > MAX_QUERY_BATCH) {
+      return { ok: false };
+    }
+    const orderNos: string[] = [];
+    for (const item of raw) {
+      if (!isValidOrderNoString(item)) return { ok: false };
+      orderNos.push(item.trim());
+    }
+    return { ok: true, value: { mode: "batch", orderNos } };
+  }
+
+  return { ok: false };
+}
+
+const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+/**
+ * Format a stored UTC timestamp as merchant-facing Beijing time
+ * `YYYY-MM-DD HH:mm:ss`. Null/undefined/empty/unparseable values become null
+ * (the schema timestamps are always ISO-8601 UTC). A timezone-less value is
+ * interpreted as UTC, matching the `strftime('%Y-%m-%dT%H:%M:%fZ')` default.
+ */
+export function formatBeijingTime(
+  value: string | null | undefined,
+): string | null {
+  if (value === null || value === undefined || value === "") {
+    return null;
+  }
+  let iso = value;
+  if (!/[zZ]|[+-]\d{2}:?\d{2}$/.test(iso)) {
+    iso = `${iso.replace(" ", "T")}Z`;
+  }
+  const time = Date.parse(iso);
+  if (Number.isNaN(time)) return null;
+
+  const shifted = new Date(time + BEIJING_OFFSET_MS);
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return (
+    `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-` +
+    `${pad(shifted.getUTCDate())} ` +
+    `${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:` +
+    `${pad(shifted.getUTCSeconds())}`
+  );
+}
+
+/** Parse a JSON TEXT column; null/invalid JSON becomes null. */
+export function parseJsonColumn(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The subset of an order row that participates in optimistic state
+ * versioning. Pure `step_index`/`updated_at` advancement and retry metadata
+ * deliberately do **not** bump `state_version`; only status, verification
+ * state/reason, payment confirmation, terminal finalization and manual
+ * override do.
+ */
+export interface QueryStateFields {
+  status: string;
+  verificationState: string | null;
+  verificationReason: string | null;
+  paymentConfirmed: boolean | number;
+  manualOverride: boolean | number;
+  finishedAt: string | null;
+}
+
+export interface QueryStatePatch extends Partial<QueryStateFields> {
+  /** Accepted for call-site convenience but excluded from the version rule. */
+  stepIndex?: number;
+  updatedAt?: string;
+}
+
+const VERSIONED_STATE_KEYS: ReadonlyArray<keyof QueryStateFields> = [
+  "status",
+  "verificationState",
+  "verificationReason",
+  "paymentConfirmed",
+  "manualOverride",
+  "finishedAt",
+];
+
+function normalizeVersionedValue(
+  value: unknown,
+): string | number | null {
+  if (value === true) return 1;
+  if (value === false) return 0;
+  if (value === undefined) return null;
+  return value as string | number | null;
+}
+
+/**
+ * Return `currentVersion + 1` when the patch changes a versioned key,
+ * otherwise the unchanged version. `stepIndex` and `updatedAt` are ignored
+ * even when present. This is the single rule shared by query advancement
+ * (Task 3), the scenario evaluator (Task 4) and admin writes (Task 5).
+ */
+export function nextStateVersion(
+  currentVersion: number,
+  before: QueryStateFields,
+  patch: QueryStatePatch,
+): number {
+  for (const key of VERSIONED_STATE_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
+    const next = normalizeVersionedValue(patch[key]);
+    const previous = normalizeVersionedValue(before[key]);
+    if (next !== previous) return currentVersion + 1;
+  }
+  return currentVersion;
+}
+
 /** Map a CDK first segment (the plan prefix) to the internal plan code. */
 export function derivePlanType(cardKey: string): PlanType | null {
   const prefix = cardKey.trim().split("-")[0]?.toUpperCase();

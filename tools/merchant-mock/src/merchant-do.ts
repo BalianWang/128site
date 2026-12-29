@@ -6,25 +6,120 @@ import {
   createRejectionFor,
   derivePlanType,
   errorMessage,
+  formatBeijingTime,
   generateOrderNo,
   HMAC_DOMAINS,
   httpStatusFor,
   maskEmail,
+  nextStateVersion,
   normalizeRequestHash,
   ORDER_TYPE_CARD_KEY,
+  parseJsonColumn,
   parseScenarioQueue,
   scenarioFromCdk,
   sha256Hex,
   validateCreateBody,
   validateIdempotencyKey,
+  validateQueryBody,
 } from "./contract";
-import type { ScenarioSelection } from "./contract";
+import type {
+  QueryStateFields,
+  QueryStatePatch,
+  ScenarioSelection,
+} from "./contract";
 
 export const SCHEMA_VERSION = 1;
 export const REQUEST_LOG_LIMIT = 500;
 
 const DIRECT_PATH = "/api/v1/third-party/orders/direct";
 const QUERY_PATH = "/api/v1/third-party/orders/query";
+
+/** Orders that never advance again via normal polling queries. */
+const TERMINAL_ORDER_STATUSES = new Set(["success", "failed"]);
+
+/**
+ * Raw `orders` row selected by the query handler. Column names are the
+ * physical snake_case names; `step_index`/`state_version`/`manual_override`
+ * are used for the advancement rule but are not part of the merchant-facing
+ * response (see design §8.2).
+ */
+type QueryOrderRow = {
+  order_no: string;
+  order_type: string;
+  country: string | null;
+  plan_type: string | null;
+  card_key: string | null;
+  email: string | null;
+  pay_link: string | null;
+  payment_amount: string | null;
+  payment_currency: string | null;
+  is_subscription_cancelled: number;
+  retry_batch_no: string | null;
+  retry_attempt: number;
+  status: string;
+  failure_reason: string | null;
+  payment_confirmed: number;
+  verification_state: string | null;
+  verification_reason: string | null;
+  payment_result_json: string | null;
+  finished_at: string | null;
+  created_at: string;
+  updated_at: string;
+  step_index: number;
+  state_version: number;
+  manual_override: number;
+};
+
+const QUERY_SELECT_COLUMNS = `
+  order_no, order_type, country, plan_type, card_key, email, pay_link,
+  payment_amount, payment_currency, is_subscription_cancelled,
+  retry_batch_no, retry_attempt, status, failure_reason,
+  payment_confirmed, verification_state, verification_reason,
+  payment_result_json, finished_at, created_at, updated_at,
+  step_index, state_version, manual_override
+`;
+
+/** Map a physical order row to the §8.2 query response shape. */
+function serializeQueryOrder(row: QueryOrderRow): Record<string, unknown> {
+  return {
+    order_no: row.order_no,
+    order_type: row.order_type,
+    country: row.country,
+    plan_type: row.plan_type,
+    card_key: row.card_key,
+    email: row.email,
+    pay_link: row.pay_link,
+    payment_amount: row.payment_amount,
+    payment_currency: row.payment_currency,
+    is_subscription_cancelled: Number(row.is_subscription_cancelled) === 1,
+    retry_batch_no: row.retry_batch_no,
+    retry_attempt: Number(row.retry_attempt),
+    status: row.status,
+    failure_reason: row.failure_reason,
+    payment_confirmed: Number(row.payment_confirmed) === 1,
+    // The physical column is `verification_state`; the merchant contract
+    // exposes it as `subscription_verification_state`. The stored value is
+    // returned verbatim (including the scenario-only `succeeded` marker);
+    // local Go clients decide whether a value is trusted.
+    subscription_verification_state: row.verification_state,
+    subscription_verification_reason: row.verification_reason,
+    payment_result: parseJsonColumn(row.payment_result_json),
+    finished_at: formatBeijingTime(row.finished_at),
+    created_at: formatBeijingTime(row.created_at),
+    updated_at: formatBeijingTime(row.updated_at),
+  };
+}
+
+function queryStateFields(row: QueryOrderRow): QueryStateFields {
+  return {
+    status: row.status,
+    verificationState: row.verification_state,
+    verificationReason: row.verification_reason,
+    paymentConfirmed: Number(row.payment_confirmed),
+    manualOverride: Number(row.manual_override),
+    finishedAt: row.finished_at,
+  };
+}
 
 /**
  * v1 schema. Every statement is idempotent so a DO that was created by an
@@ -184,6 +279,9 @@ interface RouteOutcome {
   data: unknown;
   headers?: Record<string, string>;
   orderNo?: string | null;
+  firstOrderNo?: string | null;
+  orderCount?: number | null;
+  orderNosHash?: string | null;
   scenario?: string | null;
   errorCategory?: string | null;
 }
@@ -686,8 +784,21 @@ export class MerchantMockDO extends DurableObject<Env> {
   }
 
   /**
-   * Query endpoint. Task 3 replaces this placeholder with batch/order lookup
-   * semantics; until then the Task 1 envelope and 422 behavior remain.
+   * Query endpoint (design §8.2).
+   *
+   * - A scalar `order_no` returns one object; a missing order is 40403.
+   * - An array returns positional records: missing UUIDs are skipped,
+   *   duplicates are retained, and an all-missing batch is `[]` with 200.
+   * - Within one HTTP request each distinct UUID advances `step_index` and
+   *   `updated_at` at most once; duplicate positions reuse one snapshot.
+   * - Terminal orders (`success`/`failed`) keep their status, finished time
+   *   and `state_version` stable on repeat queries; the query counter still
+   *   advances. `state_version` is unchanged by pure step advancement and is
+   *   only bumped when a key state field changes (the actual transition
+   *   writer is the Task 4 scenario evaluator / Task 5 admin API).
+   *
+   * The request hash is async and computed before the synchronous
+   * transaction; no `await` happens inside `transactionSync`.
    */
   private async handleQuery(request: Request): Promise<RouteOutcome> {
     let text: string;
@@ -696,27 +807,152 @@ export class MerchantMockDO extends DurableObject<Env> {
     } catch {
       return this.validationFailure(42200);
     }
+
+    let parsed: unknown;
     try {
-      const parsed: unknown = text.length > 0 ? JSON.parse(text) : null;
-      if (
-        typeof parsed !== "object" ||
-        parsed === null ||
-        Array.isArray(parsed)
-      ) {
-        return this.validationFailure(42200);
-      }
+      parsed = text.length > 0 ? JSON.parse(text) : null;
     } catch {
       return this.validationFailure(42200);
     }
+
+    const validation = validateQueryBody(parsed);
+    if (!validation.ok) {
+      return this.validationFailure(42200);
+    }
+
+    const { mode, orderNos } = validation.value;
+
+    // Hash the raw normalized input including duplicates. The digest is a
+    // summary column only; request bodies are never persisted.
+    const orderNosHash = await normalizeRequestHash(orderNos);
+    const now = new Date().toISOString();
+
+    interface QueryTxResult {
+      rows: Map<string, QueryOrderRow>;
+    }
+
+    const { rows } = this.ctx.storage.transactionSync<QueryTxResult>(() => {
+      const sql = this.ctx.storage.sql;
+      const found = new Map<string, QueryOrderRow>();
+
+      // `Set` keeps the first occurrence; duplicates advance once while the
+      // assembly below still emits one record per request position.
+      for (const orderNo of new Set(orderNos)) {
+        const row = sql
+          .exec<QueryOrderRow>(
+            `SELECT ${QUERY_SELECT_COLUMNS}
+             FROM orders
+             WHERE order_no = ?`,
+            orderNo,
+          )
+          .toArray()[0];
+
+        if (!row) continue;
+
+        // Every successful query counts as a query step, including repeats
+        // of a terminal order (design §7.1/§8.2). A terminal repeat does not
+        // change status/finished_at/state_version; only step_index and
+        // updated_at move. The only terminal-field write here is the
+        // defensive first-finalization stamp for a terminal row that is
+        // still missing finished_at (the normal transition writer in
+        // Task 4/5 sets it atomically with the status).
+        const nextStepIndex = Number(row.step_index) + 1;
+        const patch: QueryStatePatch = {
+          stepIndex: nextStepIndex,
+          updatedAt: now,
+        };
+        if (
+          TERMINAL_ORDER_STATUSES.has(row.status) &&
+          row.finished_at === null
+        ) {
+          patch.finishedAt = now;
+        }
+
+        const nextVersion = nextStateVersion(
+          Number(row.state_version),
+          queryStateFields(row),
+          patch,
+        );
+
+        const setClauses = [
+          "step_index = ?",
+          "updated_at = ?",
+          "state_version = ?",
+        ];
+        const params: unknown[] = [
+          nextStepIndex,
+          now,
+          nextVersion,
+        ];
+        if (patch.finishedAt !== undefined) {
+          setClauses.push("finished_at = ?");
+          params.push(patch.finishedAt);
+        }
+        params.push(orderNo);
+
+        sql.exec(
+          `UPDATE orders
+           SET ${setClauses.join(", ")}
+           WHERE order_no = ?`,
+          ...params,
+        );
+
+        row.step_index = nextStepIndex;
+        row.updated_at = now;
+        row.state_version = nextVersion;
+        if (patch.finishedAt !== undefined) {
+          row.finished_at = patch.finishedAt;
+        }
+
+        found.set(orderNo, row);
+      }
+
+      return { rows: found };
+    });
+
+    const firstOrderNo = orderNos[0] ?? null;
+    const logSummary = {
+      orderNo: firstOrderNo,
+      firstOrderNo,
+      orderCount: orderNos.length,
+      orderNosHash,
+    };
+
+    if (mode === "single") {
+      const orderNo = orderNos[0] as string;
+      const row = rows.get(orderNo);
+      if (!row) {
+        return {
+          ...this.validationFailure(40403),
+          ...logSummary,
+        };
+      }
+      return {
+        status: 200,
+        code: 0,
+        message: "success",
+        data: serializeQueryOrder(row),
+        scenario: null,
+        errorCategory: null,
+        ...logSummary,
+      };
+    }
+
+    // Batch: preserve every input position (duplicates included), skip
+    // missing entries. An all-missing batch is an empty array, not 40403.
+    const data = orderNos
+      .map((orderNo) => rows.get(orderNo))
+      .filter((row): row is QueryOrderRow => row !== undefined)
+      .map(serializeQueryOrder);
 
     return {
       status: 200,
       code: 0,
       message: "success",
-      data: { schema_version: SCHEMA_VERSION },
-      orderNo: null,
+      data,
       scenario: null,
       errorCategory: null,
+      ...logSummary,
     };
   }
 
@@ -760,9 +996,14 @@ export class MerchantMockDO extends DurableObject<Env> {
       httpStatus: outcome.status,
       bizCode: outcome.code,
       durationMs: Date.now() - startedAt,
-      orderNo: outcome.orderNo,
-      firstOrderNo: outcome.orderNo,
-      orderCount: outcome.orderNo ? 1 : null,
+      orderNo: outcome.orderNo ?? null,
+      firstOrderNo:
+        outcome.firstOrderNo ?? outcome.orderNo ?? null,
+      // Create responses carry one order; query outcomes carry the raw
+      // requested count (including duplicates).
+      orderCount:
+        outcome.orderCount ?? (outcome.orderNo ? 1 : null),
+      orderNosHash: outcome.orderNosHash ?? null,
       scenario: outcome.scenario,
       stepIndex: null,
       errorCategory: outcome.errorCategory,
