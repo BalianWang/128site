@@ -8,7 +8,8 @@ import {
   FULFILLMENT_TYPE_VALUES,
   RECHARGE_FULFILLMENT_TYPE,
   SKUValidationError,
-  hasAddedInternalTestSKU,
+  backfillOriginalSkuCodes,
+  hasInternalTestSKU,
   isValidAffiliateRate,
   normalizeSKUsForSubmit,
   parseOptionalRate,
@@ -223,7 +224,14 @@ const productDraft = useFormDraft({
   key: () => (props.modelValue ? productDraftKey(props.productId) : ''),
   snapshot: () => JSON.parse(JSON.stringify(form)) as typeof form,
   apply: (draft) => {
+    // Object.assign 不会经过 createSKUFormItem。恢复前先保留本次从服务端加载的
+    // SKU 行（按 id 携带原始编码），用于给缺少 original_sku_code 的旧草稿回填，
+    // 避免“真实档改成 MOCK001”的旧草稿被误当成新增测试行而绕过改码拒绝。
+    const loadedSkus = form.skus
     Object.assign(form, draft)
+    if (Array.isArray(draft.skus)) {
+      form.skus = backfillOriginalSkuCodes(draft.skus, loadedSkus)
+    }
   },
   hasContent: (draft) =>
     Object.values(draft.title || {}).some((value) => String(value || '').trim() !== '') ||
@@ -604,8 +612,8 @@ const handleSubmit = async () => {
       throw new Error(getCategoryLeafTip())
     }
 
-    // 仅编辑已存在的 gpt_recharge 商品时允许新增 MOCK001；新建商品为 false。
-    // 真实档改码为 MOCK001 与“新建携带 MOCK001”由序列化直接拒绝。
+    // 仅编辑已存在的 gpt_recharge 商品时允许提交 MOCK001；新建商品为 false。
+    // 真实档改码为 MOCK001 与“新建携带 MOCK001”由序列化直接拒绝（先于确认弹窗）。
     const allowNewInternalTestSKU =
       isEditing.value && form.fulfillment_type === RECHARGE_FULFILLMENT_TYPE
 
@@ -676,16 +684,15 @@ const handleSubmit = async () => {
       manual_form_schema: normalizeManualFormSchemaForSubmit(),
     }
 
-    // 所有同步校验通过、payload 组装完成后，再就“本次新增 MOCK001”二次确认；
-    // 已存在的 MOCK001 行保留提交不重复打断，取消则不发请求。
-    if (
-      allowNewInternalTestSKU &&
-      hasAddedInternalTestSKU(form, { allowNewInternalTestSKU: true })
-    ) {
+    // 所有同步校验通过、payload 组装完成后，只要最终提交的 SKU 中仍含 MOCK001
+    // （无论是本次新增还是保留的既有行），编辑已有充值商品时都需二次确认；
+    // 真实档改码为 MOCK001 等硬错误已在 normalizeSKUsForSubmit 阶段抛出，不会弹窗。
+    // 取消则不发请求。
+    if (allowNewInternalTestSKU && hasInternalTestSKU(normalizedSKUs)) {
       const confirmed = await confirmAction({
-        title: t('admin.products.confirmAddInternalTestSKUTitle'),
-        description: t('admin.products.confirmAddInternalTestSKUDescription'),
-        confirmText: t('admin.products.confirmAddInternalTestSKUConfirm'),
+        title: t('admin.products.confirmInternalTestSKUTitle'),
+        description: t('admin.products.confirmInternalTestSKUDescription'),
+        confirmText: t('admin.products.confirmInternalTestSKUConfirm'),
         variant: 'default',
       })
       if (!confirmed) {

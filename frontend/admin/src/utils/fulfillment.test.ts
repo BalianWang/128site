@@ -6,14 +6,16 @@ import {
   RECHARGE_FULFILLMENT_TYPE,
   RECHARGE_SKU_CODES,
   SKUValidationError,
+  backfillOriginalSkuCodes,
   fulfillmentTypeLabel,
-  hasAddedInternalTestSKU,
+  hasInternalTestSKU,
   normalizeRechargeSKUCode,
   normalizeSKUsForSubmit,
   usesCardSecretStock,
   usesRechargeCardSecrets,
   type NormalizedSKUForm,
   type NormalizedSKUFormItem,
+  type NormalizedSKUPayload,
 } from './fulfillment'
 
 const mockSkuRow = (overrides: Partial<NormalizedSKUFormItem> = {}): NormalizedSKUFormItem => ({
@@ -243,33 +245,126 @@ describe('normalizeSKUsForSubmit 保留内部测试 SKU 与既有字段（Task 1
     expect(result[0]?.sku_code).toBe('MOCK001')
   })
 
-  it('仅“全新新增的 MOCK001 行”需要二次确认；保留既有 MOCK 与真实档改码不重复弹确认', () => {
+  it('二次确认只看最终 payload：新增行与保留的既有 MOCK001 都算，真实档改码已在序列化阶段拒绝', () => {
+    const payloadWithNew: NormalizedSKUPayload[] = [
+      {
+        id: 11,
+        sku_code: 'PLUS',
+        spec_values: {},
+        price_amount: 199,
+        cost_price_amount: 100,
+        manual_stock_total: 0,
+        affiliate_rate_percent: null,
+        is_active: true,
+        sort_order: 0,
+      },
+      {
+        id: undefined,
+        sku_code: 'MOCK001',
+        spec_values: {},
+        price_amount: 0.01,
+        cost_price_amount: 0.01,
+        manual_stock_total: 0,
+        affiliate_rate_percent: null,
+        is_active: true,
+        sort_order: 1,
+      },
+    ]
+    // 新增 MOCK001：需要二次确认。
+    expect(hasInternalTestSKU(payloadWithNew)).toBe(true)
+
+    const payloadWithRetained: NormalizedSKUPayload[] = [
+      {
+        id: 12,
+        sku_code: 'MOCK001',
+        spec_values: {},
+        price_amount: 0.01,
+        cost_price_amount: 0.01,
+        manual_stock_total: 0,
+        affiliate_rate_percent: null,
+        is_active: true,
+        sort_order: 0,
+      },
+    ]
+    // 保留的既有 MOCK001（即使本次只改了其它档价格）同样需要二次确认。
+    expect(hasInternalTestSKU(payloadWithRetained)).toBe(true)
+
+    expect(hasInternalTestSKU([])).toBe(false)
+    expect(hasInternalTestSKU(undefined)).toBe(false)
+    expect(
+      hasInternalTestSKU([
+        {
+          id: 11,
+          sku_code: 'PLUS',
+          spec_values: {},
+          price_amount: 199,
+          cost_price_amount: 100,
+          manual_stock_total: 0,
+          affiliate_rate_percent: null,
+          is_active: true,
+          sort_order: 0,
+        },
+      ])
+    ).toBe(false)
+  })
+})
+
+describe('backfillOriginalSkuCodes 恢复旧草稿（Task 13 fix round 1）', () => {
+  it('旧格式草稿中 id 行被改成 MOCK001 且缺 original_sku_code 时，按已加载 SKU id 回填真实原码，随后按真实档改码拒绝', () => {
+    const loadedSkus = [
+      { id: 11, sku_code: 'PLUS' },
+      { id: 12, sku_code: 'MOCK001' },
+    ]
+    // 模拟 feature 上线前持久化的草稿：有 id、当前编码已被改成 MOCK001、没有原始码字段。
+    const legacyDraftRow = mockSkuRow({
+      id: 11,
+      sku_code: 'MOCK001',
+      price_amount: 199,
+    })
+    delete (legacyDraftRow as { original_sku_code?: string }).original_sku_code
+
+    const backfilled = backfillOriginalSkuCodes([legacyDraftRow], loadedSkus)
+    expect(backfilled[0]?.original_sku_code).toBe('PLUS')
+
     const form: NormalizedSKUForm = {
       fulfillment_type: RECHARGE_FULFILLMENT_TYPE,
-      skus: [
-        // 既有 MOCK001：保留，无需确认。
-        mockSkuRow({ id: 12, sku_code: 'MOCK001', original_sku_code: 'MOCK001', sort_order: 0 }),
-        // 本次新填的 MOCK001：需要确认。
-        mockSkuRow({ id: 0, sku_code: 'mock001', original_sku_code: '', sort_order: 1 }),
-        // 真实档改码为 MOCK001：由序列化硬拒绝，不进入新增确认流程。
-        mockSkuRow({ id: 11, sku_code: 'MOCK001', original_sku_code: 'PLUS', sort_order: 2 }),
-      ],
+      skus: backfilled,
     }
+    expectSkuErrorCode(
+      () => normalizeSKUsForSubmit(form, { allowNewInternalTestSKU: true }),
+      'skuInternalTestRecodeRejected'
+    )
+  })
 
-    expect(hasAddedInternalTestSKU(form, { allowNewInternalTestSKU: true })).toBe(true)
-    // 非编辑/非充值场景不弹确认。
-    expect(hasAddedInternalTestSKU(form, { allowNewInternalTestSKU: false })).toBe(false)
-    expect(
-      hasAddedInternalTestSKU(
-        { ...form, fulfillment_type: 'manual' },
-        { allowNewInternalTestSKU: true }
-      )
-    ).toBe(false)
+  it('草稿已带 original_sku_code 时不被服务端快照覆盖（保留编辑期间的原始判定）', () => {
+    const draft = [
+      mockSkuRow({
+        id: 11,
+        sku_code: 'PRO5',
+        original_sku_code: 'PLUS',
+      }),
+    ]
+    const loaded = [{ id: 11, sku_code: 'PLUS' }]
 
-    const keepOnly: NormalizedSKUForm = {
-      fulfillment_type: RECHARGE_FULFILLMENT_TYPE,
-      skus: [mockSkuRow({ id: 12, sku_code: 'MOCK001', original_sku_code: 'MOCK001' })],
-    }
-    expect(hasAddedInternalTestSKU(keepOnly, { allowNewInternalTestSKU: true })).toBe(false)
+    const [row] = backfillOriginalSkuCodes(draft, loaded)
+    expect(row?.original_sku_code).toBe('PLUS')
+
+    // 若草稿记录的是另一真实档（例如服务端快照滞后），也以草稿自身为准。
+    const draftOther = [
+      mockSkuRow({ id: 11, sku_code: 'MOCK001', original_sku_code: 'PRO5' }),
+    ]
+    expect(backfillOriginalSkuCodes(draftOther, loaded)[0]?.original_sku_code).toBe('PRO5')
+  })
+
+  it('新增行（id<=0）始终为空串；服务端已不存在的 id 无法映射时清空原始码', () => {
+    const draft = [
+      mockSkuRow({ id: 0, sku_code: 'MOCK001', original_sku_code: 'PLUS' }),
+      mockSkuRow({ id: 999, sku_code: 'MOCK001', original_sku_code: '' }),
+    ]
+    const loaded = [{ id: 11, sku_code: 'PLUS' }]
+
+    const [newRow, orphanRow] = backfillOriginalSkuCodes(draft, loaded)
+    expect(newRow?.original_sku_code).toBe('')
+    expect(orphanRow?.original_sku_code).toBe('')
   })
 })

@@ -20,8 +20,9 @@ export const RECHARGE_FULFILLMENT_TYPE = 'gpt_recharge'
  * 充值商品面向真实在售套餐的四档编码，与卡密前缀一一绑定；顺序即后台建品时建议的填写顺序。
  *
  * 内部测试码 MOCK001 不属于真实套餐，刻意不放进本列表（不进入建品建议/下拉候选）；
- * 它的提交准入（仅编辑已有充值商品时新增/保留、禁止真实档改码）由
- * normalizeSKUsForSubmit 与 hasAddedInternalTestSKU 单独控制。
+ * 它的提交准入（仅编辑已有充值商品时新增/保留、禁止真实档改码）与保存前确认由
+ * normalizeSKUsForSubmit、hasInternalTestSKU 及组件提交逻辑单独控制；旧草稿原始码
+ * 由 backfillOriginalSkuCodes 按 id 回填。
  * 与后端 gptcontract 的真实档白名单对应；后端 TestSKUCode 为 MOCK001。
  */
 export const RECHARGE_SKU_CODES = ['PLUS', 'PRO5', 'PRO20', 'PRO50'] as const
@@ -160,31 +161,63 @@ export const isValidAffiliateRate = (value: number): boolean =>
   Number.isFinite(value) && value >= 0 && value <= 100
 
 /**
- * 编辑充值商品时，是否存在本次“新填写”的 MOCK001 行，需要在保存前二次确认。
+ * 最终提交 payload 中是否包含内部测试码 MOCK001。
  *
- * - 既有 MOCK001（加载时 original_sku_code 也是 MOCK001）属于保留，不重复弹确认；
- * - 真实档（PLUS/PRO5/PRO20/PRO50）改码为 MOCK001 属于硬拒绝，也不进入新增确认；
- * - 仅全新行（original 为空或非已知编码）的 MOCK001 才需要确认。
- *
- * 非充值商品不套用充值白名单，因此不返回 true；allowNewInternalTestSKU 为 false
- * （新建商品）时同样不弹“可新增”确认。
+ * 调用方应在 normalizeSKUsForSubmit 成功之后使用：真实档改码、新建携带 MOCK001
+ * 等硬错误已经抛出，此时只剩可提交的行。编辑已有充值商品时，无论是本次新增的
+ * MOCK001 还是保留的既有 MOCK001，保存前都需要二次确认（brief 原文：
+ * “允许新增/保留 MOCK001 行但需二次确认”）。
  */
-export const hasAddedInternalTestSKU = (
-  form: NormalizedSKUForm,
-  options: NormalizeSKUsOptions = {},
-): boolean => {
-  if (!options.allowNewInternalTestSKU) return false
-  if (form.fulfillment_type !== RECHARGE_FULFILLMENT_TYPE) return false
+export const hasInternalTestSKU = <T extends { sku_code?: string }>(
+  skus: readonly T[] | null | undefined,
+): boolean =>
+  Array.isArray(skus) && skus.some((sku) => sku?.sku_code === INTERNAL_TEST_SKU_CODE)
 
-  return (Array.isArray(form.skus) ? form.skus : []).some((item) => {
-    if (normalizeRechargeSKUCode(item.sku_code) !== INTERNAL_TEST_SKU_CODE) {
-      return false
+/** 草稿恢复时用于按 id 回填原始编码的最小行结构。 */
+export interface OriginalSkuBackfillRow {
+  id?: number
+  sku_code?: string
+  original_sku_code?: string
+}
+
+/**
+ * 恢复旧版本草稿时回填 `original_sku_code`。
+ *
+ * 特性上线前持久化的草稿可能只有当前 `sku_code`（例如已把 PLUS 改成 MOCK001）而没有
+ * 原始编码，直接 Object.assign 会让序列化把“真实档改码”误判成“新增测试行”。
+ * 这里用当前已加载商品的 SKU 快照按正 id 找回服务端原始编码：
+ *
+ * - id<=0 的新增行：强制为空串（新增行没有服务端原码）；
+ * - id>0 且草稿已有非空 original_sku_code：保留草稿值（不被滞后的服务端快照覆盖）；
+ * - id>0 但缺原始码：按 id 从 loadedSkus 取 `sku_code`（trim/大写归一之前的原值）；
+ *   找不到对应行（SKU 已删除或草稿版本不兼容）时清空，避免猜测出错误的改码判定。
+ *
+ * 纯函数、不修改入参数组，返回带回填结果的新数组。
+ */
+export const backfillOriginalSkuCodes = <T extends OriginalSkuBackfillRow>(
+  draftSkus: readonly T[] | null | undefined,
+  loadedSkus: readonly OriginalSkuBackfillRow[] | null | undefined,
+): T[] => {
+  const originalById = new Map<number, string>()
+  for (const row of loadedSkus ?? []) {
+    const id = Number(row?.id)
+    if (id > 0 && row?.sku_code != null) {
+      originalById.set(id, String(row.sku_code))
     }
-    const originalCode = normalizeRechargeSKUCode(item.original_sku_code)
-    return (
-      originalCode !== INTERNAL_TEST_SKU_CODE &&
-      !(RECHARGE_SKU_CODES as readonly string[]).includes(originalCode)
-    )
+  }
+
+  return (draftSkus ?? []).map((row) => {
+    const id = Number(row?.id)
+    if (!(id > 0)) {
+      return { ...row, original_sku_code: '' }
+    }
+
+    const existing = String(row.original_sku_code ?? '')
+    if (existing.trim()) {
+      return row
+    }
+
+    return { ...row, original_sku_code: originalById.get(id) ?? '' }
   })
 }
 
@@ -197,8 +230,8 @@ export const hasAddedInternalTestSKU = (
  *
  * MOCK001 准入：
  * - 新建充值商品（allowNewInternalTestSKU=false 且非既有 MOCK 行）拒绝；
- * - 真实四档改码为 MOCK001 始终拒绝（即使允许新增）；
- * - 编辑已有充值商品时，全新 MOCK001 行由调用方在保存前完成二次确认，
+ * - 真实四档改码为 MOCK001 始终拒绝（即使允许新增，且优先于二次确认抛出）；
+ * - 编辑已有充值商品时，可提交的 MOCK001（新增或保留行）由调用方在保存前统一二次确认；
  *   本函数只负责最终序列化与上述硬校验。
  */
 export const normalizeSKUsForSubmit = (
