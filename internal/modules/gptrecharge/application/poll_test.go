@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -114,13 +115,24 @@ type fakePollGate struct {
 	enabled bool
 	slot    bool
 	takeN   int
+	mu      sync.Mutex
+	egress  []string
 }
 
 func (g *fakePollGate) SubmissionAllowed() bool { return g.enabled }
 
-func (g *fakePollGate) TakeMerchantSlot(_ context.Context, _ string) (bool, error) {
+func (g *fakePollGate) TakeMerchantSlot(_ context.Context, egress string) (bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.takeN++
+	g.egress = append(g.egress, egress)
 	return g.slot, nil
+}
+
+func (g *fakePollGate) egressKeys() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]string(nil), g.egress...)
 }
 
 func (g *fakePollGate) ReleaseMerchantSlot(_ context.Context) {}
@@ -1740,3 +1752,117 @@ func TestLingeringCiphertextErasedOnQuery(t *testing.T) {
 type saleSwitchOpen struct{}
 
 func (saleSwitchOpen) SaleEnabled() (bool, error) { return true, nil }
+
+func TestPollEgressByResolvedChannel(t *testing.T) {
+	mockUUID := gptcontract.MockOrderUUIDPrefix + "poll-mock-0001"
+	realUUID := "22222222-2222-4222-8222-000000000002"
+
+	cases := []struct {
+		name       string
+		uuid       string
+		sku        string
+		readerErr  error
+		readerNil  bool
+		parentSet  bool
+		merchantID *uint
+		wantEgress string
+		wantAlert  bool
+	}{
+		{
+			name:       "mock prefix wins even without reader or parent",
+			uuid:       mockUUID,
+			readerNil:  true,
+			parentSet:  false,
+			merchantID: task10PollUint(7),
+			wantEgress: "mock-merchant-7",
+		},
+		{
+			name:       "internal sku routes real uuid to mock slot",
+			uuid:       realUUID,
+			sku:        gptcontract.TestSKUCode,
+			parentSet:  true,
+			merchantID: task10PollUint(8),
+			wantEgress: "mock-merchant-8",
+		},
+		{
+			name:       "nil reader real uuid is unknown slot",
+			uuid:       realUUID,
+			readerNil:  true,
+			parentSet:  true,
+			merchantID: task10PollUint(9),
+			wantEgress: "unknown-merchant-9",
+			wantAlert:  true,
+		},
+		{
+			name:       "snapshot failure real uuid is unknown slot and alerts",
+			uuid:       realUUID,
+			sku:        "PLUS",
+			readerErr:  errors.New("snapshot down"),
+			parentSet:  true,
+			merchantID: task10PollUint(10),
+			wantEgress: "unknown-merchant-10",
+			wantAlert:  true,
+		},
+		{
+			name:       "real sku uses legacy merchant slot and default key",
+			uuid:       realUUID,
+			sku:        "PLUS",
+			parentSet:  true,
+			merchantID: nil,
+			wantEgress: "merchant-default",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupPollDB(t)
+			gate := &fakePollGate{enabled: true, slot: true}
+			alerts := &fakePollAlerts{}
+			var reader gptcontract.OrderSnapshotReader
+			if !tc.readerNil {
+				reader = &task10SubmitReader{sku: tc.sku, err: tc.readerErr}
+			}
+			svc := gptapplication.NewPollService(gptapplication.PollOptions{
+				Store:    gptgormstore.New(db, testSubmitSecret),
+				Merchant: &fakePollMerchant{},
+				Cards:    &fakePollCards{},
+				Gate:     gate,
+				Alerts:   alerts,
+				Reader:   reader,
+				Now:      time.Now,
+			})
+
+			task := seedPollTask(t, db, gptdomain.StatusProcessing, tc.uuid)
+			if tc.parentSet {
+				parent := uint(5000 + task.ID)
+				task.ParentOrderID = &parent
+			}
+			if tc.merchantID != nil {
+				id := *tc.merchantID
+				task.MerchantID = &id
+			}
+			if err := db.Save(task).Error; err != nil {
+				t.Fatalf("save task routing fields: %v", err)
+			}
+
+			if err := svc.Poll(context.Background(), task.ID, 0); err != nil {
+				t.Fatalf("poll: %v", err)
+			}
+			egress := gate.egressKeys()
+			if len(egress) != 1 || egress[0] != tc.wantEgress {
+				t.Fatalf("egress=%v want [%s]", egress, tc.wantEgress)
+			}
+			alerted := false
+			for _, kind := range alerts.kinds {
+				if kind == "task_channel_unavailable" {
+					alerted = true
+				}
+			}
+			if alerted != tc.wantAlert {
+				t.Fatalf("channel alert=%v want %v; kinds=%v", alerted, tc.wantAlert, alerts.kinds)
+			}
+		})
+	}
+}
+
+func task10PollUint(v uint) *uint { return &v }

@@ -283,14 +283,28 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		s.deferPreClaim(task, now, "submit_disabled")
 		return ErrSubmitDisabled
 	}
-	// 熔断外呼前复核：熔断开或状态不可用都不领取、不外呼，任务保持排队。
-	if s.breaker != nil {
-		if err := s.breaker.Open(ctx); errors.Is(err, ErrSaleBreakerOpen) || errors.Is(err, ErrSaleBreakerUnavailable) {
+	// 父单校验先于取槽：没有归属订单的任务无法解析 SKU / 通道，也不应消耗商户槽。
+	if task.ParentOrderID == nil {
+		return ErrSubmitInvalid
+	}
+	// 取槽前一次性解析路由通道（MOCK001 走 mock 槽与 mock 熔断；其余真实档走真实
+	// 槽 / 真实熔断）。快照读取失败按 unknown 受控告警并 fail-closed 返回：不取槽、
+	// 不写任何熔断计数，避免故障订单误触真实限额或真实熔断。
+	channel, snapshot, err := resolveTaskChannel(s.reader, task.ParentOrderID, "")
+	if err != nil {
+		s.alert(alertTaskChannelUnavailable, task.ID, task.AttemptNo,
+			"channel=unknown;reason=order_snapshot_unavailable")
+		return ErrSubmitInvalid
+	}
+	// 真实开售熔断只拦截真实通道；mock 通道的连续故障写独立键，且 mock 下单另有
+	// 测试通道就绪 / 账号 / 配额门禁，不被真实熔断状态连带停售（设计 §4.7）。
+	if channel == gptcontract.ChannelReal && s.breaker != nil {
+		if openErr := s.breaker.Open(ctx); errors.Is(openErr, ErrSaleBreakerOpen) || errors.Is(openErr, ErrSaleBreakerUnavailable) {
 			s.deferPreClaim(task, now, "breaker_blocked")
 			return ErrSubmitDisabled
 		}
 	}
-	slot, err := s.gate.TakeMerchantSlot(ctx, s.egress(task))
+	slot, err := s.gate.TakeMerchantSlot(ctx, merchantEgress(channel, task.MerchantID))
 	if err != nil {
 		s.deferPreClaim(task, now, "submit_quota_unavailable")
 		return ErrSubmitBusy
@@ -300,16 +314,13 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 		return ErrSubmitBusy
 	}
 	defer s.gate.ReleaseMerchantSlot(ctx)
-	if task.ParentOrderID == nil {
-		return ErrSubmitInvalid
-	}
 	// 授权 / 会话链路不完整（目标被清空 / 授权引用被清空 / 授权过期，或会话缺失 / 过期）：
 	// 多数来自找回转移、安全换号或会话 TTL 到期，受控退回待授权并推进代次，让买家重新
 	// 授权 / 补交；否则任务会永远停在 queued 被反复重试，自动推进彻底停摆（缺陷 07）。
 	if err := s.guardAvailability(task, now); err != nil {
 		return err
 	}
-	if err := s.requireAttributed(*task.ParentOrderID); err != nil {
+	if err := s.requireAttributed(*task.ParentOrderID, snapshot); err != nil {
 		return err
 	}
 	card, err := s.reservedCard(task.ChildOrderID)
@@ -390,7 +401,7 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 
 	accepted, err := s.merchant.Create(ctx, input)
 	if err != nil {
-		breakerErr := s.handleCreateFailure(ctx, task, card, err, now)
+		breakerErr := s.handleCreateFailure(ctx, task, card, err, now, channel)
 		if breakerErr != nil {
 			return breakerErr
 		}
@@ -427,14 +438,16 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 	// 受理成功（submit_accepted 口径）是唯一清零连续计数的事实：一次受理成功同时清零
 	// 三类信号与限流计数；查询 / 对账 / 复审 / 退款成功都不写熔断状态。
 	if s.breaker != nil {
-		if err := s.breaker.ClearAllStreaks(); err != nil {
+		if err := s.breaker.ClearAllStreaksFor(channel); err != nil {
 			// 受理事实已落库：计数清理写失败不回滚受理，仅按不可用告警，等待人工核查。
-			s.alert("breaker_unavailable", task.ID, task.AttemptNo, "clear streaks write failed")
+			s.alert("breaker_unavailable", task.ID, task.AttemptNo,
+				"channel="+string(channel)+";clear streaks write failed")
 		}
 	}
 	logger.Infow(eventSubmitAccepted,
 		"task_id", task.ID,
 		"attempt_no", task.AttemptNo,
+		"channel", string(channel),
 		"upstream_uuid", accepted.UpstreamUUID)
 	// 受理已落库（明确结局）：擦除会话凭据本体（consumed）。擦除幂等，已擦除行 no-op；
 	// 失败只告警，不回滚受理事实。legacy 授权路径无会话行，不消费本端口。
@@ -464,7 +477,7 @@ func (s *SubmitService) Submit(ctx context.Context, taskID uint, attempt uint64)
 //   - 结果不明（超时 / 无响应 / 5xx / 未识别码）：冻结转人工，保持占用并擦除凭据。
 //
 // 履约侧不产生 refund_pending、不自动换卡；卡的释放只能由订单结束事务按未耗证据独立判断。
-func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain.Task, card gptcontract.ReservedCard, err error, now time.Time) error {
+func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain.Task, card gptcontract.ReservedCard, err error, now time.Time, channel gptcontract.Channel) error {
 	var failure *gptcontract.MerchantFailure
 	class := gptdomain.FailureUnknown
 	if errors.As(err, &failure) {
@@ -474,7 +487,9 @@ func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain
 	// 查询、对账、复审、退款等路径一律不写熔断状态。
 	var breakerErr error
 	if signal := BreakerSignalFromFailure(failure); signal != "" && s.breaker != nil {
-		if tripErr := s.breaker.Trip(signal); tripErr != nil {
+		// 按任务通道写独立熔断行：mock 失败只增 mock 计数，真实失败才动真实键；
+		// 单信号 / 全量清零同样按通道（全量清零发生在受理成功分支）。
+		if tripErr := s.breaker.TripFor(channel, signal); tripErr != nil {
 			// 熔断写结果不确定：下方失败证据与人工待办照常落地，错误向上传播按不可用处置，
 			// 不得把旧行可读当作未熔断放行。
 			breakerErr = tripErr
@@ -708,7 +723,10 @@ func (s *SubmitService) RecordLateEvidence(_ context.Context, taskID uint, attem
 	return nil
 }
 
-func (s *SubmitService) requireAttributed(parentOrderID uint) error {
+// requireAttributed 校验父单归属与业务类型。订单快照已在取槽前由
+// resolveTaskChannel 读取一次并复用（snapshot），这里不再重复调用读取端口；
+// 归属收据仍在本阶段查询（与历史顺序一致）。
+func (s *SubmitService) requireAttributed(parentOrderID uint, snapshot gptcontract.OrderSnapshot) error {
 	if s.reader == nil {
 		return ErrSubmitInvalid
 	}
@@ -716,8 +734,7 @@ func (s *SubmitService) requireAttributed(parentOrderID uint) error {
 	if err != nil || receipt == nil {
 		return ErrSubmitInvalid
 	}
-	snapshot, err := s.reader.GetRechargeOrderSnapshot(parentOrderID)
-	if err != nil || snapshot.BizType != constants.FulfillmentTypeGPTRecharge {
+	if snapshot.BizType != constants.FulfillmentTypeGPTRecharge {
 		return ErrSubmitInvalid
 	}
 	return nil
@@ -869,13 +886,6 @@ func (s *SubmitService) idempotencyKey(task *gptdomain.Task) string {
 	}
 	fmt.Fprintf(mac, "%s|%d|%d", strings.TrimSpace(task.TenantID), orderID, task.AttemptNo)
 	return hex.EncodeToString(mac.Sum(nil))
-}
-
-func (s *SubmitService) egress(task *gptdomain.Task) string {
-	if task.MerchantID != nil {
-		return fmt.Sprintf("merchant-%d", *task.MerchantID)
-	}
-	return "merchant-default"
 }
 
 func merchantID(id *uint) string {

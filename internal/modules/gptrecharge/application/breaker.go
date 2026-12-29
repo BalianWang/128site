@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,7 +18,8 @@ import (
 // 设置 API 直写放行。状态只记类别与计数，不含 token / session 原文、邮箱、卡密或
 // 上游自由文本；upstream_5xx 只记类别与计数，不记响应体。
 const (
-	breakerSettingsKey = constants.SettingKeyGptRechargeSubmitBreaker
+	breakerSettingsKey     = constants.SettingKeyGptRechargeSubmitBreaker
+	breakerMockSettingsKey = constants.SettingKeyGptRechargeSubmitBreakerMock
 	// breakerStreakThreshold 三类信号（40022 / 40012 / upstream_5xx）点亮熔断的连续次数。
 	breakerStreakThreshold = 5
 	// breakerThrottleStreakThreshold 42902 限流独立计数点亮熔断的连续次数。
@@ -31,13 +33,25 @@ const (
 	alertThrottle42902           = "submit_throttle_42902"
 )
 
-// 写不确定原因类别（只记类别，不记仓储错误原文 / 凭据）。
-const (
-	uncertainReasonTrip        = "trip_write"
-	uncertainReasonClearStreak = "clear_streak_write"
-	uncertainReasonClearAll    = "clear_all_streaks_write"
-	uncertainReasonRecover     = "recover_write"
-)
+// breakerKeyFor 返回通道对应的持久化设置行键。Mock 使用独立键；真实通道、空通道
+// 与未知通道沿用历史真实键（未知通道在提交链路会因快照失败提前返回，不会写熔断）。
+// 这样既保证存量调用与旧数据兼容，也让 mock 的连续失败 / 成功清零物理上不碰真实行。
+func breakerKeyFor(channel gptcontract.Channel) string {
+	if channel == gptcontract.ChannelMock {
+		return breakerMockSettingsKey
+	}
+	return breakerSettingsKey
+}
+
+// breakerChannelState 是一条熔断设置行对应的进程内写不确定状态。键与持久化行一一
+// 对应（real / mock）；不同通道的 uncertain 标记与最近不确定事实完全隔离，mock 写
+// 失败不会让真实 Open/Status 进入不可用。重启即失的语义与历史实现一致（durable 依据
+// 是写失败当时的告警 / 日志与持久行留痕字段）。
+type breakerChannelState struct {
+	key           string
+	uncertain     atomic.Bool
+	uncertainMeta atomic.Value // uncertainFact
+}
 
 // uncertainFact 是进程内记录的「最近一次熔断写入结果不确定」事实；重启即失，
 // durable 依据是写失败当时的 breaker_unavailable 告警 / 日志与持久行上的留痕字段。
@@ -45,6 +59,14 @@ type uncertainFact struct {
 	Reason string
 	At     time.Time
 }
+
+// 写不确定原因类别（只记类别，不记仓储错误原文 / 凭据）。
+const (
+	uncertainReasonTrip        = "trip_write"
+	uncertainReasonClearStreak = "clear_streak_write"
+	uncertainReasonClearAll    = "clear_all_streaks_write"
+	uncertainReasonRecover     = "recover_write"
+)
 
 // breakerSignals 是持久化计数覆盖的全部类别；恢复清零时按此集合归零。
 var breakerSignals = []string{
@@ -76,11 +98,9 @@ type Breaker struct {
 	alerts gptcontract.AlertSink
 	now    func() time.Time
 
-	// uncertain 标记上一次熔断写入结果不确定（写是否落地未证实）。该期间 Open /
-	// Status / 健康门一律按不可用停售；解除只能靠后续一次成功写入或受权 Recover
-	// 成功，再读一次旧行不构成解除依据。
-	uncertain     atomic.Bool
-	uncertainMeta atomic.Value // uncertainFact
+	// channels 按持久化设置键持有各通道（real/mock）的写不确定进程内状态。
+	// sync.Map 保证并发建单下懒初始化无锁竞争；不确定标记不跨通道共享。
+	channels sync.Map // map[string]*breakerChannelState
 }
 
 // NewBreaker 构造熔断；缺省时钟取 UTC 当前时间。
@@ -91,28 +111,52 @@ func NewBreaker(store gptcontract.BreakerSettingsStore, alerts gptcontract.Alert
 	return &Breaker{store: store, alerts: alerts, now: now}
 }
 
-// markUncertain 记录一次写入结果不确定：置进程内标记并保存类别 / 时间。持久行的
-// 本次写已失败，事实先落内存与告警，不回写旧行。
-func (b *Breaker) markUncertain(reason string) {
-	b.uncertainMeta.Store(uncertainFact{Reason: reason, At: b.now().UTC()})
-	b.uncertain.Store(true)
+// stateFor 返回通道对应的进程内状态；首次访问时按设置键懒创建。
+func (b *Breaker) stateFor(channel gptcontract.Channel) *breakerChannelState {
+	key := breakerKeyFor(channel)
+	if v, ok := b.channels.Load(key); ok {
+		return v.(*breakerChannelState)
+	}
+	st := &breakerChannelState{key: key}
+	actual, _ := b.channels.LoadOrStore(key, st)
+	return actual.(*breakerChannelState)
 }
 
-// resolveUncertain 在一次成功写入之后解除进程内不确定标记。只有成功写入才能解除；
-// 再读旧行不构成解除依据。调用方必须已在同一 Mutate 内把不确定事实并入持久行留痕。
-func (b *Breaker) resolveUncertain() {
-	if b.uncertain.CompareAndSwap(true, false) {
-		b.alert(alertBreakerUncertainCleared, "breaker write uncertainty cleared")
+// markUncertain 记录一次写入结果不确定：置该通道进程内标记并保存类别 / 时间。
+// 持久行的本次写已失败，事实先落内存与告警，不回写旧行。
+func (b *Breaker) markUncertain(st *breakerChannelState, reason string) {
+	st.uncertainMeta.Store(uncertainFact{Reason: reason, At: b.now().UTC()})
+	st.uncertain.Store(true)
+}
+
+// resolveUncertain 在一次成功写入之后解除该通道的进程内不确定标记。只有成功写入
+// 才能解除；再读旧行不构成解除依据。调用方必须已在同一 Mutate 内把不确定事实并入
+// 持久行留痕。
+func (b *Breaker) resolveUncertain(st *breakerChannelState) {
+	if st.uncertain.CompareAndSwap(true, false) {
+		b.alert(alertBreakerUncertainCleared, fmt.Sprintf("channel=%s breaker write uncertainty cleared", channelLabel(st.key)))
 	}
 }
 
 // applyUncertainTrace 把最近一次不确定事件的类别 / 时间与本次解除时间写进新行状态；
 // 仅审计留痕，不参与当前停售判读。
-func (b *Breaker) applyUncertainTrace(state *breakerState) {
-	fact, _ := b.uncertainMeta.Load().(uncertainFact)
+func (b *Breaker) applyUncertainTrace(st *breakerChannelState, state *breakerState) {
+	fact, _ := st.uncertainMeta.Load().(uncertainFact)
 	state.UncertainAt = fact.At.Format(time.RFC3339)
 	state.UncertainReason = fact.Reason
 	state.UncertainClearedAt = b.now().UTC().Format(time.RFC3339)
+}
+
+// channelLabel 把设置键还原为日志 / 告警使用的固定通道令牌；未知键归为 unknown，
+// 不输出任何仓储错误原文。
+func channelLabel(key string) gptcontract.Channel {
+	if key == breakerMockSettingsKey {
+		return gptcontract.ChannelMock
+	}
+	if key == breakerSettingsKey {
+		return gptcontract.ChannelReal
+	}
+	return gptcontract.ChannelUnknown
 }
 
 // Open 实现 gptcontract.BreakerGate：熔断打开返回 ErrSaleBreakerOpen；写不确定、
@@ -120,13 +164,15 @@ func (b *Breaker) applyUncertainTrace(state *breakerState) {
 // 或旧行可读当作未熔断放行）。Open 只读：熔断行由部署迁移一次性种下，运行时不得
 // 在缺行时回写默认态。
 func (b *Breaker) Open(_ context.Context) error {
-	if b.uncertain.Load() {
-		b.alert(alertBreakerUnavailable, "breaker write state uncertain")
+	// 开售闸门只读真实通道：mock 行的计数 / 不确定状态绝不影响真实销售判定。
+	st := b.stateFor(gptcontract.ChannelReal)
+	if st.uncertain.Load() {
+		b.alert(alertBreakerUnavailable, "channel=real breaker write state uncertain")
 		return ErrSaleBreakerUnavailable
 	}
-	state, _, err := b.readState()
+	state, _, err := b.readState(st.key)
 	if err != nil {
-		b.alert(alertBreakerUnavailable, "breaker state unavailable")
+		b.alert(alertBreakerUnavailable, "channel=real breaker state unavailable")
 		return ErrSaleBreakerUnavailable
 	}
 	if state.Open {
@@ -135,17 +181,26 @@ func (b *Breaker) Open(_ context.Context) error {
 	return nil
 }
 
-// Trip 记录一次建单失败信号并按阈值点亮熔断。同一 Mutate 内读改写，计数并发不丢。
-// 写失败（含坏行导致 fn 报错）置进程内写不确定标记并返回 ErrSaleBreakerUnavailable：
-// 写结果不确定期间 Open / Status / 健康门一律停售，不得把旧行可读当作未熔断放行。
+// Trip 记录真实通道一次建单失败信号；历史调用方等价于 TripFor(ChannelReal, signal)。
 func (b *Breaker) Trip(signal string) error {
+	return b.TripFor(gptcontract.ChannelReal, signal)
+}
+
+// TripFor 记录指定通道一次建单失败信号并按阈值点亮该通道熔断。同一 Mutate 内
+// 读改写，计数并发不丢。写失败（含坏行导致 fn 报错）只置该通道的进程内不确定标记
+// 并返回 ErrSaleBreakerUnavailable：写结果不确定期间该通道 Open / Status 按不可用
+// 处理（真实开售闸门只看 real 行），不得把旧行可读当作未熔断放行；mock 写失败不影响
+// 真实通道。
+func (b *Breaker) TripFor(channel gptcontract.Channel, signal string) error {
 	if b.store == nil || !isKnownSignal(signal) {
 		return nil
 	}
+	st := b.stateFor(channel)
+	key := st.key
 	var tripped bool
 	var streak int
-	wasUncertain := b.uncertain.Load()
-	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
+	wasUncertain := st.uncertain.Load()
+	_, err := b.store.Mutate(key, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
 		state, err := breakerStateFromCurrent(current, found)
 		if err != nil {
 			return nil, err
@@ -162,66 +217,86 @@ func (b *Breaker) Trip(signal string) error {
 			tripped = true
 		}
 		if wasUncertain {
-			b.applyUncertainTrace(&state)
+			b.applyUncertainTrace(st, &state)
 		}
 		return state.toJSON(), nil
 	})
 	if err != nil {
-		b.markUncertain(uncertainReasonTrip)
-		b.alert(alertBreakerUnavailable, "breaker trip state write failed")
+		b.markUncertain(st, uncertainReasonTrip)
+		b.alert(alertBreakerUnavailable, fmt.Sprintf("channel=%s breaker trip state write failed", channelLabel(key)))
 		return ErrSaleBreakerUnavailable
 	}
 	if wasUncertain {
-		b.resolveUncertain()
+		b.resolveUncertain(st)
 	}
 	if signal == gptcontract.SignalThrottle42902 {
 		// 单次 42902 只告警，不计三类阈值；第三次连续 42902 才点亮熔断。
-		b.alert(alertThrottle42902, fmt.Sprintf("signal=%s streak=%d", signal, streak))
+		b.alert(alertThrottle42902, fmt.Sprintf("channel=%s signal=%s streak=%d", channel, signal, streak))
 	}
 	if tripped {
-		logger.Warnw(eventBreakerTripped, "signal", signal, "streak", streak)
-		b.alert(alertBreakerTripped, fmt.Sprintf("signal=%s streak=%d", signal, streak))
+		logger.Warnw(eventBreakerTripped,
+			"channel", string(channel),
+			"signal", signal,
+			"streak", streak)
+		b.alert(alertBreakerTripped, fmt.Sprintf("channel=%s signal=%s streak=%d", channel, signal, streak))
 	}
 	return nil
 }
 
-// ClearStreak 清零单个信号的连续计数；不触碰 open 与恢复留痕。写失败置不确定标记并
-// 返回错误并告警，期间停售。
+// ClearStreak 清零真实通道单个信号的连续计数；历史调用方等价于
+// ClearStreakFor(ChannelReal, signal)。不触碰 open 与恢复留痕。写失败置该通道不确定
+// 标记并返回错误和告警，期间该通道停售。
 func (b *Breaker) ClearStreak(signal string) error {
+	return b.ClearStreakFor(gptcontract.ChannelReal, signal)
+}
+
+// ClearStreakFor 清零指定通道单个信号的连续计数；mock 成功清零不会影响真实计数。
+func (b *Breaker) ClearStreakFor(channel gptcontract.Channel, signal string) error {
 	if b.store == nil || !isKnownSignal(signal) {
 		return nil
 	}
-	wasUncertain := b.uncertain.Load()
-	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
+	st := b.stateFor(channel)
+	key := st.key
+	wasUncertain := st.uncertain.Load()
+	_, err := b.store.Mutate(key, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
 		state, err := breakerStateFromCurrent(current, found)
 		if err != nil {
 			return nil, err
 		}
 		state.Streak[signal] = 0
 		if wasUncertain {
-			b.applyUncertainTrace(&state)
+			b.applyUncertainTrace(st, &state)
 		}
 		return state.toJSON(), nil
 	})
 	if err != nil {
-		b.markUncertain(uncertainReasonClearStreak)
-		b.alert(alertBreakerUnavailable, "breaker clear streak write failed")
+		b.markUncertain(st, uncertainReasonClearStreak)
+		b.alert(alertBreakerUnavailable, fmt.Sprintf("channel=%s breaker clear streak write failed", channelLabel(key)))
 		return ErrSaleBreakerUnavailable
 	}
 	if wasUncertain {
-		b.resolveUncertain()
+		b.resolveUncertain(st)
 	}
 	return nil
 }
 
-// ClearAllStreaks 一次受理成功后清零全部信号计数；不解闸、不改恢复留痕。
-// 历史成功 / 迟到成功都不会关闭已点亮的熔断。写失败置不确定标记并返回错误并告警。
+// ClearAllStreaks 一次受理成功后清零真实通道全部信号计数；历史调用方等价于
+// ClearAllStreaksFor(ChannelReal)。不解闸、不改恢复留痕。历史成功 / 迟到成功都不会
+// 关闭已点亮的熔断。写失败置不确定标记并返回错误并告警。
 func (b *Breaker) ClearAllStreaks() error {
+	return b.ClearAllStreaksFor(gptcontract.ChannelReal)
+}
+
+// ClearAllStreaksFor 清零指定通道全部信号计数；Mock 受理成功只清 mock 行，绝不
+// 清空真实故障计数。
+func (b *Breaker) ClearAllStreaksFor(channel gptcontract.Channel) error {
 	if b.store == nil {
 		return nil
 	}
-	wasUncertain := b.uncertain.Load()
-	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
+	st := b.stateFor(channel)
+	key := st.key
+	wasUncertain := st.uncertain.Load()
+	_, err := b.store.Mutate(key, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
 		state, err := breakerStateFromCurrent(current, found)
 		if err != nil {
 			return nil, err
@@ -230,17 +305,17 @@ func (b *Breaker) ClearAllStreaks() error {
 			state.Streak[signal] = 0
 		}
 		if wasUncertain {
-			b.applyUncertainTrace(&state)
+			b.applyUncertainTrace(st, &state)
 		}
 		return state.toJSON(), nil
 	})
 	if err != nil {
-		b.markUncertain(uncertainReasonClearAll)
-		b.alert(alertBreakerUnavailable, "breaker clear all streaks write failed")
+		b.markUncertain(st, uncertainReasonClearAll)
+		b.alert(alertBreakerUnavailable, fmt.Sprintf("channel=%s breaker clear all streaks write failed", channelLabel(key)))
 		return ErrSaleBreakerUnavailable
 	}
 	if wasUncertain {
-		b.resolveUncertain()
+		b.resolveUncertain(st)
 	}
 	return nil
 }
@@ -252,9 +327,12 @@ func (b *Breaker) Recover(adminID uint, reason string) (gptcontract.BreakerView,
 	if b.store == nil {
 		return gptcontract.BreakerView{}, ErrSaleBreakerUnavailable
 	}
+	// 人工恢复只作用真实开售熔断；mock 行的计数 / 留痕不被真实恢复动作改写。
+	st := b.stateFor(gptcontract.ChannelReal)
+	key := st.key
 	var view gptcontract.BreakerView
-	wasUncertain := b.uncertain.Load()
-	_, err := b.store.Mutate(breakerSettingsKey, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
+	wasUncertain := st.uncertain.Load()
+	_, err := b.store.Mutate(key, func(current jsonmap.JSON, found bool) (jsonmap.JSON, error) {
 		state, err := breakerStateFromCurrent(current, found)
 		if err != nil {
 			return nil, err
@@ -267,28 +345,30 @@ func (b *Breaker) Recover(adminID uint, reason string) (gptcontract.BreakerView,
 		state.RecoveredBy = fmt.Sprintf("admin:%d", adminID)
 		state.RecoverReason = reason
 		if wasUncertain {
-			b.applyUncertainTrace(&state)
+			b.applyUncertainTrace(st, &state)
 		}
 		view = state.view()
 		return state.toJSON(), nil
 	})
 	if err != nil {
-		b.markUncertain(uncertainReasonRecover)
-		b.alert(alertBreakerUnavailable, "breaker recover write failed")
+		b.markUncertain(st, uncertainReasonRecover)
+		b.alert(alertBreakerUnavailable, "channel=real breaker recover write failed")
 		return gptcontract.BreakerView{}, ErrSaleBreakerUnavailable
 	}
 	if wasUncertain {
-		b.resolveUncertain()
+		b.resolveUncertain(st)
 	}
 	return view, nil
 }
 
-// Status 读取只读状态快照；写不确定、缺行 / 损坏 / 读取失败一律返回不可用错误（fail-closed）。
+// Status 读取真实通道只读状态快照；mock 的写不确定 / 计数不影响该视图。写不确定、
+// 缺行 / 损坏 / 读取失败一律返回不可用错误（fail-closed）。
 func (b *Breaker) Status() (gptcontract.BreakerView, error) {
-	if b.uncertain.Load() {
+	st := b.stateFor(gptcontract.ChannelReal)
+	if st.uncertain.Load() {
 		return gptcontract.BreakerView{}, ErrSaleBreakerUnavailable
 	}
-	state, _, err := b.readState()
+	state, _, err := b.readState(st.key)
 	if err != nil {
 		return gptcontract.BreakerView{}, ErrSaleBreakerUnavailable
 	}
@@ -316,11 +396,11 @@ func BreakerSignalFromFailure(failure *gptcontract.MerchantFailure) string {
 	return ""
 }
 
-func (b *Breaker) readState() (breakerState, bool, error) {
+func (b *Breaker) readState(key string) (breakerState, bool, error) {
 	if b.store == nil {
 		return breakerState{}, false, errors.New("breaker store missing")
 	}
-	value, err := b.store.GetByKey(breakerSettingsKey)
+	value, err := b.store.GetByKey(key)
 	if err != nil {
 		return breakerState{}, false, err
 	}
@@ -496,4 +576,70 @@ func isKnownSignal(signal string) bool {
 		}
 	}
 	return false
+}
+
+// errChannelSnapshotUnavailable 表示订单快照缺失 / 读取失败 / 未注入读取端口，
+// 无法确定真实或测试通道。它只作为受控哨兵：调用方据此 fail-closed 处理并上报固定
+// 原因，错误链不携带底层仓储错误原文（可能含连接串等敏感细节）。
+var errChannelSnapshotUnavailable = errors.New("channel=unknown;reason=order_snapshot_unavailable")
+
+// alertTaskChannelUnavailable 是快照解析失败时的固定告警事件名；detail 只带受控
+// channel/reason 令牌，不含订单号之外的敏感值（订单 ID 由告警参数单独传）。
+const alertTaskChannelUnavailable = "task_channel_unavailable"
+
+// resolveTaskChannel 统一解析充值任务的商户路由通道，并返回读到的订单安全快照
+// （Submit 会复用它做归属 / 业务类型校验，避免同一父单读两次）。
+//
+// 判定优先级：
+//  1. 保留的 Mock UUID 前缀（仅 trim 后前缀匹配，见 contract.IsMockOrderUUID）：
+//     前缀是比 SKU 快照更靠后的纵深防御，即使快照读取失败，只要前缀明确就归 mock；
+//  2. 订单快照 SKU 为内部测试编码 MOCK001（IsInternalTestSKU 已做大小写 / 空白归一）；
+//  3. 其余已归属充值订单归真实通道；
+//  4. 父单缺失、读取端口未注入或快照读取失败：ChannelUnknown + 受控错误。
+//
+// 轮询 / 对账场景允许在快照失败时继续按 unknown 出口查询（UUID 前缀仍可分流到
+// mock），由调用方决定是否告警；提交场景在取槽 / 建单前失败返回，不消耗真实槽位、
+// 不写任何熔断计数。
+func resolveTaskChannel(
+	reader gptcontract.OrderSnapshotReader,
+	parentOrderID *uint,
+	upstreamUUID string,
+) (gptcontract.Channel, gptcontract.OrderSnapshot, error) {
+	if gptcontract.IsMockOrderUUID(upstreamUUID) {
+		// 前缀明确：不依赖订单快照，也不因为快照故障把异常前缀 ID 误判成真实单。
+		return gptcontract.ChannelMock, gptcontract.OrderSnapshot{}, nil
+	}
+	if parentOrderID == nil || reader == nil {
+		return gptcontract.ChannelUnknown, gptcontract.OrderSnapshot{}, errChannelSnapshotUnavailable
+	}
+	snapshot, err := reader.GetRechargeOrderSnapshot(*parentOrderID)
+	if err != nil {
+		// 不包装原始 err：底层错误可能含数据库地址 / 连接信息，只保留固定哨兵。
+		return gptcontract.ChannelUnknown, snapshot, fmt.Errorf("%w", errChannelSnapshotUnavailable)
+	}
+	if gptcontract.IsInternalTestSKU(snapshot.SKUCode) {
+		return gptcontract.ChannelMock, snapshot, nil
+	}
+	return gptcontract.ChannelReal, snapshot, nil
+}
+
+// merchantEgress 返回按通道分区的商户限流槽键：
+//
+//	real    -> merchant-%d / merchant-default（历史键，保持存量槽位与限流计数）
+//	mock    -> mock-merchant-%d / mock-merchant-default
+//	unknown -> unknown-merchant-%d / unknown-merchant-default
+//
+// 未绑定 MerchantID 时统一落到 -default 出口。空通道按 real 兼容。
+func merchantEgress(channel gptcontract.Channel, merchantID *uint) string {
+	prefix := "merchant"
+	switch channel {
+	case gptcontract.ChannelMock:
+		prefix = "mock-merchant"
+	case gptcontract.ChannelUnknown:
+		prefix = "unknown-merchant"
+	}
+	if merchantID != nil {
+		return fmt.Sprintf("%s-%d", prefix, *merchantID)
+	}
+	return prefix + "-default"
 }

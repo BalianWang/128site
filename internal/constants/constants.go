@@ -507,6 +507,11 @@ const (
 	// SettingKeyGptRechargeSubmitBreaker 熔断状态键：只能经受权恢复端点写入，
 	// 通用设置接口不得直写。
 	SettingKeyGptRechargeSubmitBreaker = "gpt_recharge_submit_breaker"
+	// SettingKeyGptRechargeSubmitBreakerMock 内部测试通道（MOCK001）独立熔断行：
+	// 与真实键物理隔离，Mock 连续失败只写本行，成功也只清本行计数；真实开售闸门
+	// （Open/Status/Recover）只读真实键。该行仅由 gptrecharge 熔断按通道写入，
+	// 不提供独立人工恢复端点（人工恢复仍只作用真实熔断）。
+	SettingKeyGptRechargeSubmitBreakerMock = "gpt_recharge_submit_breaker_mock"
 	// SettingKeyGptRechargeSaleSwitch 显式开售开关键：默认关闭，只能经受权开售端点
 	// 写入（带操作者 / 原因 / 时间留痕），通用设置接口不得直写。
 	SettingKeyGptRechargeSaleSwitch  = "gpt_recharge_sale_switch"

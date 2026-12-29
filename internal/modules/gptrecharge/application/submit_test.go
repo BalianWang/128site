@@ -120,14 +120,21 @@ type fakeSubmitGate struct {
 	slotErr  error
 	taken    int
 	released int
+	// egress 记录每次取槽的通道分区键（Task 10）；order 可选记录快照读取 / 取槽先后。
+	egress []string
+	order  *task10CallOrder
 }
 
 func (g *fakeSubmitGate) SubmissionAllowed() bool { return g.enabled }
 
-func (g *fakeSubmitGate) TakeMerchantSlot(_ context.Context, _ string) (bool, error) {
+func (g *fakeSubmitGate) TakeMerchantSlot(_ context.Context, egress string) (bool, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.taken++
+	g.egress = append(g.egress, egress)
+	if g.order != nil {
+		g.order.append("slot:" + egress)
+	}
 	return g.slot, g.slotErr
 }
 
@@ -2442,4 +2449,419 @@ func TestUnknownOutcomeNoRefundNoCardRelease(t *testing.T) {
 		t.Fatalf("结局不明不得新增收款行")
 	}
 	assertNoRefundPending(db, t)
+}
+
+// task10CallOrder 记录快照读取与取槽的先后顺序（同一 goroutine 内追加）。
+type task10CallOrder struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (o *task10CallOrder) append(event string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.events = append(o.events, event)
+}
+
+func (o *task10CallOrder) snapshot() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.events...)
+}
+
+// task10SubmitReader 可配置 SKU / 错误，并记录读取次数、父单 ID 与调用顺序。
+type task10SubmitReader struct {
+	mu     sync.Mutex
+	sku    string
+	err    error
+	calls  int
+	lastID uint
+	order  *task10CallOrder
+}
+
+func (r *task10SubmitReader) GetRechargeOrderSnapshot(orderID uint) (gptcontract.OrderSnapshot, error) {
+	r.mu.Lock()
+	r.calls++
+	r.lastID = orderID
+	sku, err := r.sku, r.err
+	order := r.order
+	r.mu.Unlock()
+	if order != nil {
+		order.append("snapshot")
+	}
+	if err != nil {
+		return gptcontract.OrderSnapshot{}, err
+	}
+	return gptcontract.OrderSnapshot{
+		OrderNo:  fmt.Sprintf("RG-%d", orderID),
+		SKUCode:  sku,
+		BizType:  "gpt_recharge",
+		Amount:   "100.00",
+		Currency: "CNY",
+		Status:   "paid",
+	}, nil
+}
+
+func (r *task10SubmitReader) callCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+// task10SubmitBreakerStore 按键保存熔断行并统计 Mutate 次数；可注入写失败。
+type task10SubmitBreakerStore struct {
+	mu          sync.Mutex
+	rows        map[string]jsonmap.JSON
+	errFor      map[string]error
+	mutateCount map[string]int
+}
+
+func newTask10SubmitBreakerStore() *task10SubmitBreakerStore {
+	zero := func() jsonmap.JSON {
+		return jsonmap.JSON{
+			"open": false,
+			"streak": jsonmap.JSON{
+				gptcontract.Signal40022:         0,
+				gptcontract.Signal40012:         0,
+				gptcontract.SignalUpstream5xx:   0,
+				gptcontract.SignalThrottle42902: 0,
+			},
+		}
+	}
+	return &task10SubmitBreakerStore{
+		rows: map[string]jsonmap.JSON{
+			"gpt_recharge_submit_breaker":      zero(),
+			"gpt_recharge_submit_breaker_mock": zero(),
+		},
+		errFor:      map[string]error{},
+		mutateCount: map[string]int{},
+	}
+}
+
+func (s *task10SubmitBreakerStore) GetByKey(key string) (jsonmap.JSON, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rows[key], nil
+}
+
+func (s *task10SubmitBreakerStore) Mutate(key string, fn func(jsonmap.JSON, bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mutateCount[key]++
+	if err := s.errFor[key]; err != nil {
+		return nil, err
+	}
+	current := s.rows[key]
+	next, err := fn(current, current != nil)
+	if err != nil {
+		return nil, err
+	}
+	s.rows[key] = next
+	return next, nil
+}
+
+func (s *task10SubmitBreakerStore) streak(key, signal string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var streak map[string]any
+	switch v := s.rows[key]["streak"].(type) {
+	case map[string]any:
+		streak = v
+	case jsonmap.JSON:
+		streak = map[string]any(v)
+	}
+	switch v := streak[signal].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	default:
+		return -1
+	}
+}
+
+type task10SubmitHarness struct {
+	db       *gorm.DB
+	merchant *fakeSubmitMerchant
+	gate     *fakeSubmitGate
+	cards    *fakeSubmitCards
+	alerts   *fakeSubmitAlerts
+	reader   *task10SubmitReader
+	store    *task10SubmitBreakerStore
+	breaker  *gptapplication.Breaker
+}
+
+func newTask10SubmitHarness(t *testing.T, sku string) *task10SubmitHarness {
+	t.Helper()
+	db := setupSubmitDB(t)
+	order := &task10CallOrder{}
+	reader := &task10SubmitReader{sku: sku, order: order}
+	store := newTask10SubmitBreakerStore()
+	gate := &fakeSubmitGate{enabled: true, slot: true, order: order}
+	h := &task10SubmitHarness{
+		db:       db,
+		merchant: &fakeSubmitMerchant{},
+		gate:     gate,
+		cards:    &fakeSubmitCards{},
+		alerts:   &fakeSubmitAlerts{},
+		reader:   reader,
+		store:    store,
+		breaker:  gptapplication.NewBreaker(store, nil, time.Now().UTC),
+	}
+	return h
+}
+
+func (h *task10SubmitHarness) service() *gptapplication.SubmitService {
+	return gptapplication.NewSubmitService(gptapplication.SubmitOptions{
+		Store:    gptgormstore.New(h.db, testSubmitSecret),
+		Merchant: h.merchant,
+		Gate:     h.gate,
+		Cards:    h.cards,
+		Alerts:   h.alerts,
+		Reader:   h.reader,
+		Queue:    &fakeSubmitQueue{},
+		Breaker:  h.breaker,
+		Secret:   testSubmitSecret,
+		Now:      time.Now().UTC,
+	})
+}
+
+func (h *task10SubmitHarness) seedTask(t *testing.T, merchantID uint, cardKey string) *gptdomain.Task {
+	t.Helper()
+	task := seedSubmitTask(t, h.db, struct {
+		status    gptdomain.Status
+		attemptNo int
+		parentID  uint
+		childID   uint
+		grant     bool
+		target    bool
+	}{
+		status:    gptdomain.StatusQueued,
+		attemptNo: 0,
+		parentID:  1000 + merchantID,
+		childID:   2000 + merchantID,
+		grant:     true,
+		target:    true,
+	})
+	id := merchantID
+	task.MerchantID = &id
+	if err := h.db.Save(task).Error; err != nil {
+		t.Fatalf("persist merchant id: %v", err)
+	}
+	h.cards.card = gptcontract.ReservedCard{CardID: 3000 + merchantID, SKUID: 21, CardKey: cardKey}
+	return task
+}
+
+// TestSubmitResolvesChannelBeforeSlotAndUsesChannelEgress：
+// 快照在取槽前读取且只读一次；真实 / mock 使用不同 egress 与上游商户 ID。
+func TestSubmitResolvesChannelBeforeSlotAndUsesChannelEgress(t *testing.T) {
+	cases := []struct {
+		name       string
+		sku        string
+		cardKey    string
+		planType   string
+		wantEgress string
+	}{
+		{"real", "PLUS", "PLUS-cdk-channel", "plus", "merchant-77"},
+		{"mock", gptcontract.TestSKUCode, "MOCK001-cdk-channel", gptcontract.TestPlanCode, "mock-merchant-77"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTask10SubmitHarness(t, tc.sku)
+			h.merchant.accepted = gptcontract.Accepted{
+				UpstreamUUID: "UP-" + tc.name,
+				OrderType:    "card_key",
+				PlanType:     tc.planType,
+			}
+			task := h.seedTask(t, 77, tc.cardKey)
+
+			if err := h.service().Submit(context.Background(), task.ID, 0); err != nil {
+				t.Fatalf("submit: %v", err)
+			}
+			if got := h.reader.callCount(); got != 1 {
+				t.Fatalf("snapshot must be read exactly once, got %d", got)
+			}
+			if h.reader.lastID != *task.ParentOrderID {
+				t.Fatalf("snapshot parent id=%d want %d", h.reader.lastID, *task.ParentOrderID)
+			}
+			if len(h.gate.egress) != 1 || h.gate.egress[0] != tc.wantEgress {
+				t.Fatalf("egress=%v want [%s]", h.gate.egress, tc.wantEgress)
+			}
+			events := h.gate.order.snapshot()
+			if len(events) != 2 || events[0] != "snapshot" || events[1] != "slot:"+tc.wantEgress {
+				t.Fatalf("order=%v want snapshot before slot:%s", events, tc.wantEgress)
+			}
+			if h.merchant.last().MerchantID != "77" {
+				t.Fatalf("create input merchant id=%q want 77", h.merchant.last().MerchantID)
+			}
+		})
+	}
+}
+
+// TestSubmitSnapshotFailureSkipsSlotAndBreaker：快照读取失败时不消耗商户槽、
+// 不写任何熔断计数，并上报固定通道告警；任务保持可重试的排队态。
+func TestSubmitSnapshotFailureSkipsSlotAndBreaker(t *testing.T) {
+	h := newTask10SubmitHarness(t, "PLUS")
+	h.reader.err = errors.New("order db unavailable")
+	task := h.seedTask(t, 88, "PLUS-cdk-bad-snapshot")
+
+	err := h.service().Submit(context.Background(), task.ID, 0)
+	if !errors.Is(err, gptapplication.ErrSubmitInvalid) {
+		t.Fatalf("err=%v want ErrSubmitInvalid", err)
+	}
+	if h.gate.taken != 0 {
+		t.Fatalf("must not take merchant slot on snapshot failure, taken=%d", h.gate.taken)
+	}
+	if h.store.mutateCount["gpt_recharge_submit_breaker"] != 0 ||
+		h.store.mutateCount["gpt_recharge_submit_breaker_mock"] != 0 {
+		t.Fatalf("breaker must not be written on snapshot failure: %+v", h.store.mutateCount)
+	}
+	var found bool
+	for _, kind := range h.alerts.kinds() {
+		if kind == "task_channel_unavailable" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected task_channel_unavailable alert, got %v", h.alerts.kinds())
+	}
+	reloaded := reloadSubmitTask(t, h.db, task.ID)
+	if reloaded.Status != gptdomain.StatusQueued {
+		t.Fatalf("task must stay queued without claim, got %s", reloaded.Status)
+	}
+}
+
+// TestSubmitMockFailureWritesMockBreakerOnly：Mock 建单失败的 40012 只增加 mock
+// 熔断计数；真实键保持零，真实 Open 仍放行（本用例真实行 closed）。
+func TestSubmitMockFailureWritesMockBreakerOnly(t *testing.T) {
+	h := newTask10SubmitHarness(t, gptcontract.TestSKUCode)
+	h.merchant.err = &gptcontract.MerchantFailure{
+		Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonNon2xx,
+		HTTPStatus: 400, Code: 40012,
+	}
+	task := h.seedTask(t, 99, "MOCK001-cdk-fail")
+
+	if err := h.service().Submit(context.Background(), task.ID, 0); err == nil {
+		t.Fatal("expected upstream failure error propagation")
+	}
+	if got := h.store.streak("gpt_recharge_submit_breaker_mock", gptcontract.Signal40012); got != 1 {
+		t.Fatalf("mock 40012 streak=%d want 1", got)
+	}
+	if got := h.store.streak("gpt_recharge_submit_breaker", gptcontract.Signal40012); got != 0 {
+		t.Fatalf("real 40012 streak must stay 0, got %d", got)
+	}
+	if len(h.gate.egress) != 1 || h.gate.egress[0] != "mock-merchant-99" {
+		t.Fatalf("mock egress=%v", h.gate.egress)
+	}
+}
+
+// TestSubmitRealFailureWritesRealBreakerOnly：真实失败只写真实键，不触碰 mock。
+func TestSubmitRealFailureWritesRealBreakerOnly(t *testing.T) {
+	h := newTask10SubmitHarness(t, "PRO5")
+	h.merchant.err = &gptcontract.MerchantFailure{
+		Kind: gptcontract.ErrMerchantProtocol, Reason: gptcontract.MerchantReasonNon2xx,
+		HTTPStatus: 429, Code: 42902,
+	}
+	task := h.seedTask(t, 100, "PRO5-cdk-fail")
+
+	if err := h.service().Submit(context.Background(), task.ID, 0); err == nil {
+		t.Fatal("expected upstream failure error")
+	}
+	if got := h.store.streak("gpt_recharge_submit_breaker", gptcontract.SignalThrottle42902); got != 1 {
+		t.Fatalf("real 42902 streak=%d want 1", got)
+	}
+	if got := h.store.streak("gpt_recharge_submit_breaker_mock", gptcontract.SignalThrottle42902); got != 0 {
+		t.Fatalf("mock 42902 streak must stay 0, got %d", got)
+	}
+	if len(h.gate.egress) != 1 || h.gate.egress[0] != "merchant-100" {
+		t.Fatalf("real egress=%v", h.gate.egress)
+	}
+}
+
+// TestSubmitMockSuccessDoesNotClearRealStreak：mock 受理成功只清 mock 计数，
+// 预先累积的真实连续失败计数保留。
+func TestSubmitMockSuccessDoesNotClearRealStreak(t *testing.T) {
+	h := newTask10SubmitHarness(t, gptcontract.TestSKUCode)
+	for i := 0; i < 2; i++ {
+		if err := h.breaker.TripFor(gptcontract.ChannelReal, gptcontract.Signal40012); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.breaker.TripFor(gptcontract.ChannelMock, gptcontract.Signal40012); err != nil {
+		t.Fatal(err)
+	}
+	h.merchant.accepted = gptcontract.Accepted{
+		UpstreamUUID: "UP-MOCK-OK",
+		OrderType:    "card_key",
+		PlanType:     gptcontract.TestPlanCode,
+	}
+	task := h.seedTask(t, 101, "MOCK001-cdk-ok")
+
+	if err := h.service().Submit(context.Background(), task.ID, 0); err != nil {
+		t.Fatalf("mock accepted submit: %v", err)
+	}
+	if got := h.store.streak("gpt_recharge_submit_breaker", gptcontract.Signal40012); got != 2 {
+		t.Fatalf("real streak must survive mock success, got %d", got)
+	}
+	if got := h.store.streak("gpt_recharge_submit_breaker_mock", gptcontract.Signal40012); got != 0 {
+		t.Fatalf("mock streak must be cleared on success, got %d", got)
+	}
+	if len(h.gate.egress) != 1 || h.gate.egress[0] != "mock-merchant-101" {
+		t.Fatalf("mock egress=%v", h.gate.egress)
+	}
+}
+
+// TestSubmitNilParentOrderIDRejectedBeforeSlotAndReader：父单缺失属于任务数据
+// 校验失败，必须在取槽 / 读快照之前返回，不消耗商户槽，也不写熔断。
+func TestSubmitNilParentOrderIDRejectedBeforeSlotAndReader(t *testing.T) {
+	h := newTask10SubmitHarness(t, "PLUS")
+	task := &gptdomain.Task{
+		TenantID:      "test",
+		RequestKey:    "RK-NIL-PARENT",
+		ChildOrderID:  1,
+		Status:        gptdomain.StatusQueued,
+		AttemptNo:     0,
+		BrowserDigest: "digest-nil-parent",
+	}
+	if err := h.db.Create(task).Error; err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+
+	err := h.service().Submit(context.Background(), task.ID, 0)
+	if !errors.Is(err, gptapplication.ErrSubmitInvalid) {
+		t.Fatalf("err=%v want ErrSubmitInvalid", err)
+	}
+	if h.gate.taken != 0 {
+		t.Fatalf("must not take slot without parent id, taken=%d", h.gate.taken)
+	}
+	if h.reader.callCount() != 0 {
+		t.Fatalf("must not read snapshot without parent id, calls=%d", h.reader.callCount())
+	}
+}
+
+// TestSubmitAcceptedClearFailureDoesNotRollbackAcceptance：受理事实已落库后，
+// 通道熔断计数清理写失败只告警、不回滚，Submit 仍返回成功；告警携带 channel。
+func TestSubmitAcceptedClearFailureDoesNotRollbackAcceptance(t *testing.T) {
+	h := newTask10SubmitHarness(t, "PLUS")
+	h.merchant.accepted = gptcontract.Accepted{
+		UpstreamUUID: "UP-CLEAR-FAIL",
+		OrderType:    "card_key",
+		PlanType:     "plus",
+	}
+	task := h.seedTask(t, 102, "PLUS-cdk-clear-fail")
+	h.store.errFor["gpt_recharge_submit_breaker"] = errors.New("breaker mutate down")
+
+	if err := h.service().Submit(context.Background(), task.ID, 0); err != nil {
+		t.Fatalf("accepted submit must succeed despite breaker clear write failure: %v", err)
+	}
+	var sawChannel bool
+	for i, kind := range h.alerts.kinds() {
+		if kind == "breaker_unavailable" && strings.Contains(h.alerts.details[i], "channel=real") {
+			sawChannel = true
+		}
+	}
+	if !sawChannel {
+		t.Fatalf("expected breaker_unavailable alert with channel=real, kinds=%v details=%v",
+			h.alerts.kinds(), h.alerts.details)
+	}
 }

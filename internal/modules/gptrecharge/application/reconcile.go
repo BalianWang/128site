@@ -108,7 +108,11 @@ type ReconcileOptions struct {
 	// SaleSwitch 显式开售开关；nil 表示未装配，一律停售（允许销售需要显式授权，
 	// 因此这里是 fail-closed，而不是"缺省即放行"）。
 	SaleSwitch gptcontract.SaleSwitchGate
-	Now        func() time.Time
+	// Reader 订单快照读取端口，用于按 SKU 解析真实 / Mock 通道。轮询对账的任务多带
+	// 上游 UUID：Mock 前缀可在快照失败时直接定通道；未注入（测试 / 异常装配）且无前缀
+	// 时归 unknown 出口，不阻断只读补偿查询。
+	Reader gptcontract.OrderSnapshotReader
+	Now    func() time.Time
 }
 
 // ReconcileService 周期补偿编排：过期租约回收、卡死转人工、到期任务入队与合并查询。
@@ -127,6 +131,7 @@ type ReconcileService struct {
 	authCap     gptcontract.AuthCapability
 	breaker     gptcontract.BreakerGate
 	saleSwitch  gptcontract.SaleSwitchGate
+	reader      gptcontract.OrderSnapshotReader
 	now         func() time.Time
 	rng         *rand.Rand
 }
@@ -153,6 +158,7 @@ func NewReconcileService(opts ReconcileOptions) *ReconcileService {
 		authCap:     opts.AuthCapability,
 		breaker:     opts.Breaker,
 		saleSwitch:  opts.SaleSwitch,
+		reader:      opts.Reader,
 		now:         now,
 		rng:         rand.New(rand.NewSource(time.Now().UnixNano())),
 	}
@@ -495,24 +501,42 @@ func (s *ReconcileService) ReadyForSale(ctx context.Context) error {
 	return nil
 }
 
-// reconcileQueries 按商户 + 接口版本 + 授权到期窗口分组，每组按 100 个 UUID 分批合并查询。
+// reconcileQueries 先按实际路由通道（Mock 前缀 / MOCK001 快照 / 其余真实）分区，
+// 再按商户 + 接口版本 + 授权到期窗口分组；同组内 UUID 合并到同一批查询，每个
+// 100 条以内的子批独立获取通道专属商户槽并发起一次 Query / ApplyResults。
 // 版本缺失 / 未知的商户 fail-closed：跳过该批外呼，重排下次动作并告警。
+//
+// 快照读取不做跨任务批量预取或缓存：本页最多 reconcilePageSize=100 个任务，逐任务
+// 读取是可接受的额外读放大；Mock UUID 前缀可在快照失败时直接定通道，无需读快照。
 func (s *ReconcileService) reconcileQueries(ctx context.Context, tasks []*gptdomain.Task, now time.Time) {
 	type versionedGroup struct {
-		items []*gptdomain.Task
+		channel gptcontract.Channel
+		items   []*gptdomain.Task
 	}
 	groups := make(map[string]*versionedGroup)
 	for _, task := range tasks {
+		// 通道解析先于批次构造：即使同一 MerchantID / 版本 / 窗口，真实与 Mock 也
+		// 必须拆成不同分组、不同槽位和不同上游调用。
+		upstreamUUID := ""
+		if task.UpstreamUUID != nil {
+			upstreamUUID = *task.UpstreamUUID
+		}
+		channel, _, channelErr := resolveTaskChannel(s.reader, task.ParentOrderID, upstreamUUID)
+		if channelErr != nil {
+			// 前缀明确时不会到这里；其余快照失败按 unknown 继续（只读补偿不阻断），
+			// 固定告警不含底层存储错误。
+			s.alert(alertTaskChannelUnavailable, task, channelErr)
+		}
 		version, err := s.resolveVersion(task)
 		if err != nil || !gptcontract.KnownRechargeVersion(version) {
 			s.alert("merchant_version_unavailable", task, err)
 			s.scheduleNext(task, now, 0)
 			continue
 		}
-		key := s.groupKey(task, version)
+		key := s.groupKey(task, version, channel)
 		group := groups[key]
 		if group == nil {
-			group = &versionedGroup{}
+			group = &versionedGroup{channel: channel}
 			groups[key] = group
 		}
 		group.items = append(group.items, task)
@@ -523,7 +547,7 @@ func (s *ReconcileService) reconcileQueries(ctx context.Context, tasks []*gptdom
 			if end > len(group.items) {
 				end = len(group.items)
 			}
-			s.queryChunk(ctx, group.items[start:end], now)
+			s.queryChunk(ctx, group.items[start:end], now, group.channel)
 		}
 	}
 }
@@ -540,11 +564,13 @@ func (s *ReconcileService) resolveVersion(task *gptdomain.Task) (string, error) 
 	return s.versions.RechargeMerchantVersion(merchantID)
 }
 
-func (s *ReconcileService) queryChunk(ctx context.Context, chunk []*gptdomain.Task, now time.Time) {
+// queryChunk 处理同一通道 + 商户 + 版本 + 窗口分组内的一个查询子批。channel 由
+// reconcileQueries 按任务实际路由解析并保证整批同质；槽位键按 real/mock/unknown 隔离。
+func (s *ReconcileService) queryChunk(ctx context.Context, chunk []*gptdomain.Task, now time.Time, channel gptcontract.Channel) {
 	if len(chunk) == 0 {
 		return
 	}
-	slot, err := s.coordinator.TakeMerchantSlot(ctx, s.egress(chunk[0]))
+	slot, err := s.coordinator.TakeMerchantSlot(ctx, merchantEgress(channel, chunk[0].MerchantID))
 	if err != nil || !slot {
 		// 额度不足或限流不可用：保持在途，下一轮再来；不释放、不对外呼。
 		for _, task := range chunk {
@@ -639,8 +665,10 @@ func (s *ReconcileService) queryDelay(task *gptdomain.Task, now time.Time, retry
 	return delay
 }
 
-// groupKey 按商户 + 接口版本 + 授权到期窗口分组；同组内 UUID 合并到同一批查询。
-func (s *ReconcileService) groupKey(task *gptdomain.Task, version string) string {
+// groupKey 按路由通道 + 商户 + 接口版本 + 授权到期窗口分组；同组内 UUID 合并到
+// 同一批查询。通道是首段分区键：即使真实与 Mock 任务的 MerchantID、版本、到期窗口
+// 完全相同，也会拆成独立分组、独立商户槽与独立上游查询（Task 10 隔离要求）。
+func (s *ReconcileService) groupKey(task *gptdomain.Task, version string, channel gptcontract.Channel) string {
 	merchant := "default"
 	if task.MerchantID != nil {
 		merchant = fmt.Sprintf("%d", *task.MerchantID)
@@ -649,14 +677,7 @@ func (s *ReconcileService) groupKey(task *gptdomain.Task, version string) string
 	if task.GrantExpiresAt != nil {
 		expiry = task.GrantExpiresAt.Truncate(10 * time.Minute).Format(time.RFC3339)
 	}
-	return merchant + "|" + version + "|" + expiry
-}
-
-func (s *ReconcileService) egress(task *gptdomain.Task) string {
-	if task.MerchantID != nil {
-		return fmt.Sprintf("merchant-%d", *task.MerchantID)
-	}
-	return "merchant-default"
+	return string(channel) + "|" + merchant + "|" + version + "|" + expiry
 }
 
 func (s *ReconcileService) alert(kind string, task *gptdomain.Task, detail error) {

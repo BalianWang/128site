@@ -111,6 +111,7 @@ func AutoMigrate() error {
 	if err := ensureRechargeSessionMaskedColumns(db); err != nil {
 		return err
 	}
+	// 真实 + 内部 Mock 两条熔断行一起播种；ON CONFLICT DO NOTHING 兼容存量库补 mock 行。
 	if err := ensureGptRechargeBreakerSeed(); err != nil {
 		return err
 	}

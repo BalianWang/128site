@@ -191,6 +191,8 @@ func Assemble(c *container.Container) error {
 		Gate:     coordinator,
 		Alerts:   alerts,
 		Sessions: sessionSvc,
+		// 轮询按订单 SKU / Mock UUID 前缀选择通道专属商户槽；快照失败降级 unknown。
+		Reader: reader,
 	})
 
 	// 孤儿收款行回收：支付已标记成功但未产生归属收款行的记录（歧义恢复、回调丢失）
@@ -218,6 +220,9 @@ func Assemble(c *container.Container) error {
 		AuthCapability: router,
 		Breaker:        breaker,
 		SaleSwitch:     saleSwitch,
+		// 对账批次在构造前按通道分区：Mock UUID 前缀或 MOCK001 快照决定 real/mock，
+		// 同商户 / 版本 / 窗口的混合批会拆成独立槽位与上游查询。
+		Reader: reader,
 	})
 
 	refund := orderrefund.NewRechargeRefundService(orderrefund.RechargeRefundOptions{

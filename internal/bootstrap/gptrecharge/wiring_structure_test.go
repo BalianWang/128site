@@ -349,3 +349,38 @@ func TestWiringRouterBound(t *testing.T) {
 	require.Greater(t, mockBuildAt, realErrAt,
 		"真实客户端错误处理先于 mock 降级构造：真实缺失必须阻断装配")
 }
+
+// TestWiringChannelReaderInjectedIntoAllTaskServices 验证 Task 10：提交、轮询、
+// 对账三个编排服务都拿到同一个订单快照读取端口；缺失注入时测试侧才允许降级 unknown。
+func TestWiringChannelReaderInjectedIntoAllTaskServices(t *testing.T) {
+	raw, err := os.ReadFile("wiring.go")
+	require.NoError(t, err)
+	src := string(raw)
+
+	submitStart := strings.Index(src, "application.NewSubmitService(")
+	pollStart := strings.Index(src, "application.NewPollService(")
+	reconcileStart := strings.Index(src, "application.NewReconcileService(")
+	afterReconcile := strings.Index(src, "orderrefund.NewRechargeRefundService(")
+	require.GreaterOrEqual(t, submitStart, 0)
+	require.GreaterOrEqual(t, pollStart, 0)
+	require.GreaterOrEqual(t, reconcileStart, 0)
+	require.Greater(t, afterReconcile, reconcileStart)
+
+	submitBlock := src[submitStart:pollStart]
+	pollBlock := src[pollStart:reconcileStart]
+	reconcileBlock := src[reconcileStart:afterReconcile]
+
+	for name, block := range map[string]string{
+		"submit":    submitBlock,
+		"poll":      pollBlock,
+		"reconcile": reconcileBlock,
+	} {
+		// 折叠 gofmt 对齐空格后匹配赋值，避免被字段列宽影响。
+		compact := strings.Join(strings.Fields(block), " ")
+		require.Contains(t, compact, "Reader: reader",
+			"%s options must inject the order snapshot reader for channel resolution", name)
+	}
+
+	// 通道分区 egress 键的具体格式由 application 层单测覆盖；装配层只负责把同一个
+	// 订单快照读取端口注入三个任务编排服务，避免 nil Reader 在生产装配中静默降级。
+}
