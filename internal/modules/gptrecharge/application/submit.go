@@ -487,8 +487,9 @@ func (s *SubmitService) handleCreateFailure(ctx context.Context, task *gptdomain
 	// 查询、对账、复审、退款等路径一律不写熔断状态。
 	var breakerErr error
 	if signal := BreakerSignalFromFailure(failure); signal != "" && s.breaker != nil {
-		// 按任务通道写独立熔断行：mock 失败只增 mock 计数，真实失败才动真实键；
-		// 单信号 / 全量清零同样按通道（全量清零发生在受理成功分支）。
+		// 按任务通道写独立熔断行：mock 失败只增 mock 计数，真实失败才动真实键。
+		// ClearStreakFor 作为按通道的单信号清理 API 已提供；当前受理成功路径只执行
+		// 全量清零 ClearAllStreaksFor(channel)，尚无单信号清零的运行时触发点。
 		if tripErr := s.breaker.TripFor(channel, signal); tripErr != nil {
 			// 熔断写结果不确定：下方失败证据与人工待办照常落地，错误向上传播按不可用处置，
 			// 不得把旧行可读当作未熔断放行。
