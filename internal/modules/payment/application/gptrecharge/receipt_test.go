@@ -767,6 +767,20 @@ func TestEpayRechargeReceipt(t *testing.T) {
 		}
 	})
 
+	t.Run("recheck_treats_explicit_unpaid_as_not_paid", func(t *testing.T) {
+		db := setupRechargePaymentDB(t)
+		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})
+		orderID := seedRechargeOrder(t, db, rechargeOrderOpts{BizType: constants.FulfillmentTypeGPTRecharge, Version: 0, ExpiresAt: time.Now().Add(time.Hour), ProductID: 1})
+		attemptID := seedRechargeAttempt(t, db, orderID, channelID, "RGP-UNPAID", constants.PaymentStatusInitiated, nil)
+		verifier := &fakeVerifier{err: fmt.Errorf("%w: gateway order RGP-UNPAID", paymentcontract.ErrRechargeOrderUnpaid)}
+		svc := newTestService(db, defaultConfig(channelID), &fakeCreator{}, verifier)
+
+		if err := svc.RecheckRechargePayment(context.Background(), attemptID); err != nil {
+			t.Fatalf("explicit unpaid must not be a recheck error: %v", err)
+		}
+		assertPaymentStatus(t, db, attemptID, constants.PaymentStatusInitiated)
+	})
+
 	t.Run("db_failure_rolls_back_entire_transaction", func(t *testing.T) {
 		db := setupRechargePaymentDB(t)
 		channelID := seedChannel(t, db, channelOpts{ProviderType: constants.PaymentProviderEpay, ChannelType: constants.PaymentChannelTypeAlipay, Active: true})

@@ -338,6 +338,37 @@ func TestEpayRechargeEvidence(t *testing.T) {
 		}
 	})
 
+	t.Run("v1 unpaid order without trade_no is explicit unpaid", func(t *testing.T) {
+		server := newV1QueryServer(map[string]interface{}{
+			"code": 1, "msg": "查询订单号成功！", "status": 0, "trade_no": "",
+			"out_trade_no": "G1", "type": "alipay", "pid": 1001, "money": "100.00",
+		})
+		defer server.Close()
+		cfg := cloneRawCfg(v1Cfg)
+		cfg["gateway_url"] = server.URL
+		_, err := queryVerifier(server).QueryRecharge(context.Background(), cfg, "G1")
+		if !errors.Is(err, paymentcontract.ErrRechargeOrderUnpaid) {
+			t.Fatalf("err = %v, want ErrRechargeOrderUnpaid", err)
+		}
+	})
+
+	t.Run("unpaid classification still requires ownership match", func(t *testing.T) {
+		for _, tc := range []map[string]interface{}{
+			{"code": 1, "status": 0, "out_trade_no": "G2", "type": "alipay", "pid": 1001, "money": "100.00"},
+			{"code": 1, "status": 0, "out_trade_no": "G1", "type": "alipay", "pid": 1002, "money": "100.00"},
+			{"code": 1, "status": 0, "out_trade_no": "G1", "type": "wxpay", "pid": 1001, "money": "100.00"},
+		} {
+			server := newV1QueryServer(tc)
+			cfg := cloneRawCfg(v1Cfg)
+			cfg["gateway_url"] = server.URL
+			_, err := queryVerifier(server).QueryRecharge(context.Background(), cfg, "G1")
+			server.Close()
+			if err == nil || errors.Is(err, paymentcontract.ErrRechargeOrderUnpaid) {
+				t.Fatalf("mismatched unpaid response must stay inconclusive, err=%v", err)
+			}
+		}
+	})
+
 	t.Run("query rejects invalid evidence", func(t *testing.T) {
 		t.Run("unknown version rejected", func(t *testing.T) {
 			unknownCfg := cloneRawCfg(v1Cfg)

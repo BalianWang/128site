@@ -26,6 +26,9 @@ const rechargeEvidenceCurrency = "CNY"
 // rechargeQueryStatusPaid 是易支付主动查单返回的已付状态码。
 const rechargeQueryStatusPaid = 1
 
+// rechargeQueryStatusUnpaid 是易支付主动查单明确返回的未付状态码。
+const rechargeQueryStatusUnpaid = 0
+
 // VerifyRecharge 实现 paymentcontract.EpayRechargeVerifier。
 // 版本必须是渠道显式配置且可识别的版本（v1 MD5 / v2 RSA），未知版本拒绝，
 // 不自动探测或降级。字段缺失、通道不符、状态未知、金额非法或存在重复/歧义字段时
@@ -133,10 +136,6 @@ func (a *epayAdapter) QueryRecharge(ctx context.Context, raw jsonmap.JSON, gatew
 		}
 	}
 
-	tradeNo := strings.TrimSpace(res.TradeNo)
-	if tradeNo == "" {
-		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge query missing trade_no", paymentcontract.ErrGatewayResponseInvalid)
-	}
 	if strings.TrimSpace(res.OutTradeNo) != gatewayNo {
 		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge out_trade_no mismatch", paymentcontract.ErrGatewayResponseInvalid)
 	}
@@ -146,8 +145,17 @@ func (a *epayAdapter) QueryRecharge(ctx context.Context, raw jsonmap.JSON, gatew
 	if !strings.EqualFold(res.ChannelType, constants.PaymentChannelTypeAlipay) {
 		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge channel type %q", paymentcontract.ErrGatewayResponseInvalid, res.ChannelType)
 	}
+	// 归属字段全部一致后，status=0 是渠道对"该单未支付"的明确答复（此时 trade_no 为空属正常）。
+	// 关单前查证可据此判定未付；其他未知状态仍按结论不明 fail-closed。
+	if res.Status == rechargeQueryStatusUnpaid {
+		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: gateway order %s", paymentcontract.ErrRechargeOrderUnpaid, gatewayNo)
+	}
 	if res.Status != rechargeQueryStatusPaid {
 		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge query status %d", paymentcontract.ErrGatewayResponseInvalid, res.Status)
+	}
+	tradeNo := strings.TrimSpace(res.TradeNo)
+	if tradeNo == "" {
+		return paymentcontract.EpayEvidence{}, fmt.Errorf("%w: epay recharge query missing trade_no", paymentcontract.ErrGatewayResponseInvalid)
 	}
 	if err := validateRechargeAmount(res.Money); err != nil {
 		return paymentcontract.EpayEvidence{}, err

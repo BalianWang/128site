@@ -307,6 +307,11 @@ func (s *Service) RecheckRechargePayment(ctx context.Context, paymentID uint) er
 	}
 	evidence, err := s.verifier.QueryRecharge(ctx, raw, attempt.GatewayOrderNo)
 	if err != nil {
+		// 渠道明确答复未支付（归属一致、status=0）不是查单失败：返回成功且不入账，
+		// 让过期关单流程可以按"明确未付"继续放卡取消；其他错误仍 fail-closed。
+		if errors.Is(err, paymentcontract.ErrRechargeOrderUnpaid) {
+			return nil
+		}
 		return err
 	}
 	_, err = s.ApplyRechargeReceipt(ctx, evidence)
