@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
@@ -17,6 +18,7 @@ import (
 	userdomain "github.com/dujiao-next/internal/modules/identity/user/domain"
 	orderapp "github.com/dujiao-next/internal/modules/order/application"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
+	walletcontract "github.com/dujiao-next/internal/modules/wallet/contract"
 	walletdomain "github.com/dujiao-next/internal/modules/wallet/domain"
 
 	"github.com/dujiao-next/internal/constants"
@@ -1871,6 +1873,731 @@ func TestCreatePaymentForceNewCreatesNewAttempt(t *testing.T) {
 			}
 			if count != 1 {
 				t.Fatalf("payment count = %d, want 1", count)
+			}
+		})
+	}
+}
+
+type createPaymentCoverageFixture struct {
+	svc     *PaymentService
+	db      *gorm.DB
+	user    *userdomain.User
+	order   *orderdomain.Order
+	channel *paymentdomain.PaymentChannel
+}
+
+func newPaymentCoverageOrder(userID uint, orderNo string, total int64) *orderdomain.Order {
+	now := time.Now()
+	amount := money.FromDecimal(decimal.NewFromInt(total))
+	return &orderdomain.Order{
+		OrderNo:                 orderNo,
+		UserID:                  userID,
+		Status:                  constants.OrderStatusPendingPayment,
+		Currency:                "CNY",
+		OriginalAmount:          amount,
+		TotalAmount:             amount,
+		DiscountAmount:          money.FromDecimal(decimal.Zero),
+		PromotionDiscountAmount: money.FromDecimal(decimal.Zero),
+		WalletPaidAmount:        money.FromDecimal(decimal.Zero),
+		OnlinePaidAmount:        amount,
+		RefundedAmount:          money.FromDecimal(decimal.Zero),
+		ExpiresAt:               func() *time.Time { expires := now.Add(15 * time.Minute); return &expires }(),
+		CreatedAt:               now,
+		UpdatedAt:               now,
+	}
+}
+
+func newCreatePaymentCoverageFixture(t *testing.T) *createPaymentCoverageFixture {
+	t.Helper()
+	svc, db := setupPaymentServiceWalletTest(t)
+	now := time.Now()
+	user := &userdomain.User{
+		Email:        "coverage-member@example.com",
+		PasswordHash: "hash",
+		Status:       constants.UserStatusActive,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := db.Create(user).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	order := newPaymentCoverageOrder(user.ID, "COVERAGE-ORDER-1", 100)
+	if err := db.Create(order).Error; err != nil {
+		t.Fatalf("create order: %v", err)
+	}
+	channel := &paymentdomain.PaymentChannel{
+		Name:            "Coverage Gateway",
+		ProviderType:    constants.PaymentProviderOfficial,
+		ChannelType:     constants.PaymentChannelTypeWechat,
+		InteractionMode: constants.PaymentInteractionQR,
+		IsActive:        true,
+		ConfigJSON:      jsonmap.JSON{},
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	if err := db.Create(channel).Error; err != nil {
+		t.Fatalf("create channel: %v", err)
+	}
+	return &createPaymentCoverageFixture{svc: svc, db: db, user: user, order: order, channel: channel}
+}
+
+func createCoverageWalletAccount(t *testing.T, db *gorm.DB, userID uint, balance int64) {
+	t.Helper()
+	now := time.Now()
+	if err := db.Create(&walletdomain.Account{
+		UserID:    userID,
+		Balance:   money.FromDecimal(decimal.NewFromInt(balance)),
+		CreatedAt: now,
+		UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("create wallet account: %v", err)
+	}
+}
+
+func createCoverageOrderItem(t *testing.T, db *gorm.DB, orderID, productID uint) {
+	t.Helper()
+	amount := money.FromDecimal(decimal.NewFromInt(100))
+	item := &orderdomain.OrderItem{
+		OrderID:            orderID,
+		ProductID:          productID,
+		TitleJSON:          jsonmap.JSON{"zh-CN": "覆盖测试商品"},
+		OriginalUnitPrice:  amount,
+		UnitPrice:          amount,
+		OriginalTotalPrice: amount,
+		TotalPrice:         amount,
+		Quantity:           1,
+		FulfillmentType:    constants.FulfillmentTypeManual,
+		CreatedAt:          time.Now(),
+		UpdatedAt:          time.Now(),
+	}
+	if err := db.Create(item).Error; err != nil {
+		t.Fatalf("create order item: %v", err)
+	}
+}
+
+func execCoverageSQL(t *testing.T, db *gorm.DB, sql string) {
+	t.Helper()
+	if err := db.Exec(sql).Error; err != nil {
+		t.Fatalf("execute coverage SQL %q: %v", sql, err)
+	}
+}
+
+func TestCreatePaymentValidationAndPersistenceErrorBranches(t *testing.T) {
+	tests := []struct {
+		name        string
+		setup       func(t *testing.T, f *createPaymentCoverageFixture)
+		input       func(input *CreatePaymentInput, f *createPaymentCoverageFixture)
+		wantErr     error
+		wantAnyErr  bool
+		assertAfter func(t *testing.T, f *createPaymentCoverageFixture, result *CreatePaymentResult)
+	}{
+		{
+			name: "zero order id",
+			input: func(input *CreatePaymentInput, _ *createPaymentCoverageFixture) {
+				input.OrderID = 0
+			},
+			wantErr: ErrPaymentInvalid,
+		},
+		{
+			name: "wallet only rejects online channel",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				if _, err := f.svc.settingService.Update(
+					constants.SettingKeyWalletConfig,
+					jsonmap.JSON{constants.SettingFieldWalletOnlyPayment: true},
+				); err != nil {
+					t.Fatalf("enable wallet-only: %v", err)
+				}
+			},
+			wantErr: walletcontract.ErrOnlyPaymentRequired,
+		},
+		{
+			name: "partial wallet leaves online amount without channel",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				createCoverageWalletAccount(t, f.db, f.user.ID, 40)
+				if _, err := f.svc.settingService.Update(
+					constants.SettingKeyWalletConfig,
+					jsonmap.JSON{constants.SettingFieldWalletOnlyPayment: true},
+				); err != nil {
+					t.Fatalf("enable wallet-only: %v", err)
+				}
+			},
+			input: func(input *CreatePaymentInput, _ *createPaymentCoverageFixture) {
+				input.ChannelID = 0
+			},
+			wantErr: walletcontract.ErrOnlyPaymentRequired,
+			assertAfter: func(t *testing.T, f *createPaymentCoverageFixture, _ *CreatePaymentResult) {
+				if got := walletBalance(t, f.db, f.user.ID); got != "40.00" {
+					t.Fatalf("rolled-back wallet balance = %s, want 40.00", got)
+				}
+				var order orderdomain.Order
+				if err := f.db.First(&order, f.order.ID).Error; err != nil {
+					t.Fatalf("reload order: %v", err)
+				}
+				if order.WalletPaidAmount.StringFixed(2) != "0.00" {
+					t.Fatalf("rolled-back wallet paid amount = %s, want 0.00", order.WalletPaidAmount.StringFixed(2))
+				}
+			},
+		},
+		{
+			name: "guest cannot use wallet balance",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				f.order.UserID = 0
+				if err := f.db.Save(f.order).Error; err != nil {
+					t.Fatalf("make order guest: %v", err)
+				}
+			},
+			input: func(input *CreatePaymentInput, _ *createPaymentCoverageFixture) {
+				input.UseBalance = true
+			},
+			wantErr: walletcontract.ErrNotSupportedForGuest,
+		},
+		{
+			name: "order lookup database failure",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				sqlDB, err := f.db.DB()
+				if err != nil {
+					t.Fatalf("get sql db: %v", err)
+				}
+				sqlDB.SetMaxOpenConns(1)
+				t.Cleanup(func() { _ = sqlDB.Close() })
+				if err := sqlDB.Close(); err != nil {
+					t.Fatalf("close db: %v", err)
+				}
+			},
+			wantAnyErr: true,
+		},
+		{
+			name: "missing order",
+			input: func(input *CreatePaymentInput, _ *createPaymentCoverageFixture) {
+				input.OrderID = 999999
+			},
+			wantErr: orderapp.ErrOrderNotFound,
+		},
+		{
+			name: "child order cannot be paid directly",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				parentID := f.order.ID
+				child := newPaymentCoverageOrder(f.user.ID, "COVERAGE-CHILD-1", 100)
+				child.ParentID = &parentID
+				if err := f.db.Create(child).Error; err != nil {
+					t.Fatalf("create child order: %v", err)
+				}
+				f.order = child
+			},
+			wantErr: ErrPaymentInvalid,
+		},
+		{
+			name: "gpt recharge biz type rejected",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				f.order.BizType = "gpt_recharge"
+				if err := f.db.Save(f.order).Error; err != nil {
+					t.Fatalf("set biz type: %v", err)
+				}
+			},
+			wantErr: ErrPaymentInvalid,
+		},
+		{
+			name: "non pending status rejected",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				f.order.Status = constants.OrderStatusPaid
+				if err := f.db.Save(f.order).Error; err != nil {
+					t.Fatalf("set status: %v", err)
+				}
+			},
+			wantErr: orderapp.ErrOrderStatusInvalid,
+		},
+		{
+			name: "expired order rejected",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				expired := time.Now().Add(-time.Minute)
+				f.order.ExpiresAt = &expired
+				if err := f.db.Save(f.order).Error; err != nil {
+					t.Fatalf("set expiry: %v", err)
+				}
+			},
+			wantErr: orderapp.ErrOrderStatusInvalid,
+		},
+		{
+			name: "channel lookup failure",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				if err := f.db.Migrator().DropTable(&paymentdomain.PaymentChannel{}); err != nil {
+					t.Fatalf("drop channels: %v", err)
+				}
+			},
+			wantAnyErr: true,
+		},
+		{
+			name: "channel not found",
+			input: func(input *CreatePaymentInput, _ *createPaymentCoverageFixture) {
+				input.ChannelID = 999999
+			},
+			wantErr: ErrPaymentChannelNotFound,
+		},
+		{
+			name: "inactive channel",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				f.channel.IsActive = false
+				if err := f.db.Save(f.channel).Error; err != nil {
+					t.Fatalf("deactivate channel: %v", err)
+				}
+			},
+			wantErr: ErrPaymentChannelInactive,
+		},
+		{
+			name: "negative fee rate rejected",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				f.channel.FeeRate = money.FromDecimal(decimal.NewFromInt(-1))
+				if err := f.db.Save(f.channel).Error; err != nil {
+					t.Fatalf("set negative fee: %v", err)
+				}
+			},
+			wantErr: ErrPaymentChannelConfigInvalid,
+		},
+		{
+			name: "fee rate above one hundred rejected",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				f.channel.FeeRate = money.FromDecimal(decimal.NewFromInt(101))
+				if err := f.db.Save(f.channel).Error; err != nil {
+					t.Fatalf("set excessive fee: %v", err)
+				}
+			},
+			wantErr: ErrPaymentChannelConfigInvalid,
+		},
+		{
+			name: "member level eligibility rejected",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				levelID := uint(3)
+				f.order.MemberLevelID = &levelID
+				f.channel.PaymentRoles = jsonslice.Strings{constants.PaymentRoleMember}
+				f.channel.MemberLevels = jsonslice.Uints{2}
+				if err := f.db.Save(f.order).Error; err != nil {
+					t.Fatalf("update order level: %v", err)
+				}
+				if err := f.db.Save(f.channel).Error; err != nil {
+					t.Fatalf("update channel rules: %v", err)
+				}
+			},
+			wantErr: ErrPaymentChannelNotAllowedForProduct,
+		},
+		{
+			name: "product payment whitelist rejected",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				now := time.Now()
+				product := &productdomain.Product{
+					Slug:              "coverage-whitelist-product",
+					TitleJSON:         jsonmap.JSON{"zh-CN": "白名单商品"},
+					PriceAmount:       money.FromDecimal(decimal.NewFromInt(100)),
+					FulfillmentType:   constants.FulfillmentTypeManual,
+					IsActive:          true,
+					PaymentChannelIDs: productdomain.EncodePaymentChannelIDs([]uint{999}),
+					CreatedAt:         now,
+					UpdatedAt:         now,
+				}
+				if err := f.db.Create(product).Error; err != nil {
+					t.Fatalf("create product: %v", err)
+				}
+				createCoverageOrderItem(t, f.db, f.order.ID, product.ID)
+			},
+			wantErr: ErrPaymentChannelNotAllowedForProduct,
+		},
+		{
+			name: "currency mismatch rejected",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				f.order.Currency = "USD"
+				if err := f.db.Save(f.order).Error; err != nil {
+					t.Fatalf("set order currency: %v", err)
+				}
+			},
+			wantErr: ErrPaymentCurrencyMismatch,
+		},
+		{
+			name: "online amount below channel minimum",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				f.channel.MinAmount = money.FromDecimal(decimal.NewFromInt(1000))
+				if err := f.db.Save(f.channel).Error; err != nil {
+					t.Fatalf("set channel minimum: %v", err)
+				}
+			},
+			wantErr: ErrPaymentAmountTooSmall,
+		},
+		{
+			name: "missing channel after wallet release",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				f.order.WalletPaidAmount = money.FromDecimal(decimal.NewFromInt(40))
+				if err := f.db.Save(f.order).Error; err != nil {
+					t.Fatalf("set allocated wallet amount: %v", err)
+				}
+				createCoverageWalletAccount(t, f.db, f.user.ID, 100)
+			},
+			input: func(input *CreatePaymentInput, _ *createPaymentCoverageFixture) {
+				input.ChannelID = 0
+			},
+			wantErr: ErrPaymentInvalid,
+		},
+		{
+			name: "pending payment lookup error",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				if err := f.db.Migrator().DropTable(&paymentdomain.Payment{}); err != nil {
+					t.Fatalf("drop payments: %v", err)
+				}
+			},
+			wantErr: ErrPaymentCreateFailed,
+		},
+		{
+			name: "supersede pending payment error",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				now := time.Now()
+				expiresAt := now.Add(time.Minute)
+				old := &paymentdomain.Payment{
+					OrderID: f.order.ID, ChannelID: f.channel.ID,
+					ProviderType: f.channel.ProviderType, ChannelType: f.channel.ChannelType,
+					InteractionMode: f.channel.InteractionMode,
+					Amount:          money.FromDecimal(decimal.NewFromInt(100)), Currency: "CNY",
+					Status: constants.PaymentStatusPending, QRCode: "coverage-old-qr",
+					ExpiredAt: &expiresAt, CreatedAt: now, UpdatedAt: now,
+				}
+				if err := f.db.Create(old).Error; err != nil {
+					t.Fatalf("create latest payment: %v", err)
+				}
+				previous := *old
+				previous.ID = 0
+				previous.QRCode = "coverage-previous-qr"
+				previous.CreatedAt = now.Add(-time.Minute)
+				previous.UpdatedAt = now.Add(-time.Minute)
+				if err := f.db.Create(&previous).Error; err != nil {
+					t.Fatalf("create previous payment: %v", err)
+				}
+				execCoverageSQL(t, f.db, `
+					CREATE TRIGGER fail_payment_supersede
+					BEFORE UPDATE ON payments
+					BEGIN
+						SELECT RAISE(ABORT, 'coverage supersede failure');
+					END;
+				`)
+			},
+			wantErr: ErrPaymentCreateFailed,
+		},
+		{
+			name: "new payment create error",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				if err := f.db.Migrator().DropTable(&paymentdomain.Payment{}); err != nil {
+					t.Fatalf("drop payments: %v", err)
+				}
+			},
+			input: func(input *CreatePaymentInput, _ *createPaymentCoverageFixture) {
+				input.ForceNew = true
+			},
+			wantErr: ErrPaymentCreateFailed,
+		},
+		{
+			name: "online order update error",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				execCoverageSQL(t, f.db, `
+					CREATE TRIGGER fail_online_order_update
+					BEFORE UPDATE ON orders
+					BEGIN
+						SELECT RAISE(ABORT, 'coverage order update failure');
+					END;
+				`)
+			},
+			input: func(input *CreatePaymentInput, _ *createPaymentCoverageFixture) {
+				input.ForceNew = true
+			},
+			wantErr: orderapp.ErrOrderUpdateFailed,
+		},
+		{
+			name: "wallet balance release error before online payment",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				f.order.WalletPaidAmount = money.FromDecimal(decimal.NewFromInt(40))
+				if err := f.db.Save(f.order).Error; err != nil {
+					t.Fatalf("set allocated wallet amount: %v", err)
+				}
+				execCoverageSQL(t, f.db, `
+					CREATE TRIGGER fail_initial_wallet_release
+					BEFORE UPDATE ON orders
+					WHEN NEW.wallet_paid_amount = 0 AND OLD.wallet_paid_amount > 0
+					BEGIN
+						SELECT RAISE(ABORT, 'coverage initial wallet release failed');
+					END;
+				`)
+			},
+			input: func(input *CreatePaymentInput, _ *createPaymentCoverageFixture) {
+				input.UseBalance = false
+			},
+			wantAnyErr: true,
+		},
+		{
+			name: "wallet full payment create error",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				createCoverageWalletAccount(t, f.db, f.user.ID, 100)
+				if err := f.db.Migrator().DropTable(&paymentdomain.Payment{}); err != nil {
+					t.Fatalf("drop payments: %v", err)
+				}
+			},
+			input: func(input *CreatePaymentInput, _ *createPaymentCoverageFixture) {
+				input.UseBalance = true
+				input.ForceNew = true
+			},
+			wantErr: ErrPaymentCreateFailed,
+		},
+		{
+			name: "wallet full payment supersede error",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				createCoverageWalletAccount(t, f.db, f.user.ID, 100)
+				now := time.Now()
+				expiresAt := now.Add(time.Minute)
+				old := &paymentdomain.Payment{
+					OrderID: f.order.ID, ChannelID: f.channel.ID,
+					ProviderType: f.channel.ProviderType, ChannelType: f.channel.ChannelType,
+					InteractionMode: f.channel.InteractionMode,
+					Amount:          money.FromDecimal(decimal.NewFromInt(100)), Currency: "CNY",
+					Status: constants.PaymentStatusPending, QRCode: "coverage-wallet-old-qr",
+					ExpiredAt: &expiresAt, CreatedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute),
+				}
+				if err := f.db.Create(old).Error; err != nil {
+					t.Fatalf("create old payment: %v", err)
+				}
+				execCoverageSQL(t, f.db, `
+					CREATE TRIGGER fail_wallet_supersede
+					BEFORE UPDATE ON payments
+					WHEN NEW.status = 'expired'
+					BEGIN
+						SELECT RAISE(ABORT, 'coverage wallet supersede failed');
+					END;
+				`)
+			},
+			input: func(input *CreatePaymentInput, _ *createPaymentCoverageFixture) {
+				input.UseBalance = true
+				input.ForceNew = true
+			},
+			wantErr: ErrPaymentCreateFailed,
+		},
+		{
+			name: "wallet paid order marking error",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				createCoverageWalletAccount(t, f.db, f.user.ID, 100)
+				execCoverageSQL(t, f.db, `
+					CREATE TRIGGER fail_wallet_order_paid_update
+					BEFORE UPDATE ON orders
+					WHEN NEW.paid_at IS NOT NULL
+					BEGIN
+						SELECT RAISE(ABORT, 'coverage paid order update failure');
+					END;
+				`)
+			},
+			input: func(input *CreatePaymentInput, _ *createPaymentCoverageFixture) {
+				input.UseBalance = true
+			},
+			wantErr: orderapp.ErrOrderUpdateFailed,
+		},
+		{
+			name: "parent child items are collected before payment creation",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				child := newPaymentCoverageOrder(f.user.ID, "COVERAGE-CHILD-ITEMS", 100)
+				child.ParentID = &f.order.ID
+				if err := f.db.Create(child).Error; err != nil {
+					t.Fatalf("create child order: %v", err)
+				}
+				product := &productdomain.Product{
+					Slug:            "coverage-child-product",
+					TitleJSON:       jsonmap.JSON{"zh-CN": "子单商品"},
+					PriceAmount:     money.FromDecimal(decimal.NewFromInt(100)),
+					FulfillmentType: constants.FulfillmentTypeManual,
+					IsActive:        true,
+					CreatedAt:       time.Now(),
+					UpdatedAt:       time.Now(),
+				}
+				if err := f.db.Create(product).Error; err != nil {
+					t.Fatalf("create product: %v", err)
+				}
+				createCoverageOrderItem(t, f.db, child.ID, product.ID)
+				if err := f.db.Migrator().DropTable(&paymentdomain.Payment{}); err != nil {
+					t.Fatalf("drop payments: %v", err)
+				}
+			},
+			wantErr: ErrPaymentCreateFailed,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newCreatePaymentCoverageFixture(t)
+			if tt.setup != nil {
+				tt.setup(t, f)
+			}
+			input := CreatePaymentInput{
+				OrderID:   f.order.ID,
+				ChannelID: f.channel.ID,
+				Context:   context.Background(),
+			}
+			if tt.input != nil {
+				tt.input(&input, f)
+			}
+
+			result, err := f.svc.CreatePayment(input)
+			if tt.wantAnyErr && err == nil {
+				t.Fatalf("expected error, got result=%+v", result)
+			}
+			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
+				t.Fatalf("error = %v, want %v", err, tt.wantErr)
+			}
+			if err != nil {
+				if result != nil {
+					t.Fatalf("error result = %+v, want nil", result)
+				}
+			}
+			if tt.assertAfter != nil {
+				tt.assertAfter(t, f, result)
+			}
+		})
+	}
+}
+
+func TestHasProviderResult(t *testing.T) {
+	if hasProviderResult(nil) {
+		t.Fatal("nil payment should be false")
+	}
+	if hasProviderResult(&paymentdomain.Payment{}) {
+		t.Fatal("blank provider fields should be false")
+	}
+	if !hasProviderResult(&paymentdomain.Payment{PayURL: "  https://example.com/pay  "}) {
+		t.Fatal("non-blank pay URL should be true")
+	}
+	if !hasProviderResult(&paymentdomain.Payment{QRCode: "weixin://qr"}) {
+		t.Fatal("non-blank QR code should be true")
+	}
+}
+
+func TestCreatePaymentProviderFailureRollbackBranches(t *testing.T) {
+	gatewayErr := errors.New("simulated gateway failure")
+	tests := []struct {
+		name          string
+		setup         func(t *testing.T, f *createPaymentCoverageFixture)
+		beforeGateway func(t *testing.T, f *createPaymentCoverageFixture)
+		useWallet     bool
+		success       bool
+		wantErr       error
+		assert        func(t *testing.T, f *createPaymentCoverageFixture)
+	}{
+		{
+			name: "order lock failure preserves gateway error",
+			beforeGateway: func(t *testing.T, f *createPaymentCoverageFixture) {
+				execCoverageSQL(t, f.db, "DROP TABLE orders")
+			},
+			wantErr: gatewayErr,
+		},
+		{
+			name: "failed payment update failure preserves gateway error",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				execCoverageSQL(t, f.db, `
+					CREATE TRIGGER fail_rollback_payment_update
+					BEFORE UPDATE ON payments
+					WHEN NEW.status = 'failed'
+					BEGIN
+						SELECT RAISE(ABORT, 'coverage rollback payment update failed');
+					END;
+				`)
+			},
+			wantErr: gatewayErr,
+		},
+		{
+			name: "wallet refund failure preserves gateway error and allocation",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				createCoverageWalletAccount(t, f.db, f.user.ID, 40)
+				execCoverageSQL(t, f.db, `
+					CREATE TRIGGER fail_wallet_release_order_update
+					BEFORE UPDATE ON orders
+					WHEN NEW.wallet_paid_amount = 0 AND OLD.wallet_paid_amount > 0
+					BEGIN
+						SELECT RAISE(ABORT, 'coverage wallet release failed');
+					END;
+				`)
+			},
+			useWallet: true,
+			wantErr:   gatewayErr,
+			assert: func(t *testing.T, f *createPaymentCoverageFixture) {
+				if got := walletBalance(t, f.db, f.user.ID); got != "0.00" {
+					t.Fatalf("wallet balance after failed release = %s, want 0.00", got)
+				}
+				var order orderdomain.Order
+				if err := f.db.First(&order, f.order.ID).Error; err != nil {
+					t.Fatalf("reload order: %v", err)
+				}
+				if order.WalletPaidAmount.StringFixed(2) != "40.00" {
+					t.Fatalf("wallet allocation after failed release = %s, want 40.00", order.WalletPaidAmount.StringFixed(2))
+				}
+			},
+		},
+		{
+			name: "successful provider result with order lock failure returns create failure",
+			beforeGateway: func(t *testing.T, f *createPaymentCoverageFixture) {
+				execCoverageSQL(t, f.db, "DROP TABLE orders")
+			},
+			success: true,
+			wantErr: ErrPaymentCreateFailed,
+		},
+		{
+			name: "successful provider result fails superseding previous payment",
+			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
+				now := time.Now()
+				expiresAt := now.Add(time.Minute)
+				previous := &paymentdomain.Payment{
+					OrderID: f.order.ID, ChannelID: f.channel.ID,
+					ProviderType: f.channel.ProviderType, ChannelType: f.channel.ChannelType,
+					InteractionMode: f.channel.InteractionMode,
+					Amount:          money.FromDecimal(decimal.NewFromInt(100)), Currency: "CNY",
+					Status: constants.PaymentStatusPending, QRCode: "coverage-previous-qr",
+					ExpiredAt: &expiresAt, CreatedAt: now.Add(-time.Minute), UpdatedAt: now.Add(-time.Minute),
+				}
+				if err := f.db.Create(previous).Error; err != nil {
+					t.Fatalf("create previous payment: %v", err)
+				}
+				execCoverageSQL(t, f.db, `
+					CREATE TRIGGER fail_success_supersede
+					BEFORE UPDATE ON payments
+					WHEN NEW.status = 'expired'
+					BEGIN
+						SELECT RAISE(ABORT, 'coverage success supersede failed');
+					END;
+				`)
+			},
+			success: true,
+			wantErr: ErrPaymentCreateFailed,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newCreatePaymentCoverageFixture(t)
+			if tt.setup != nil {
+				tt.setup(t, f)
+			}
+			gateway := emptyProviderRefProvider{
+				createErr: gatewayErr,
+				onCreate: func(paymentcontract.GatewayCreateInput) {
+					if tt.beforeGateway != nil {
+						tt.beforeGateway(t, f)
+					}
+				},
+			}
+			if tt.success {
+				gateway.createErr = nil
+			}
+			registerTestGateway(t, f.svc, f.channel.ProviderType, f.channel.ChannelType, gateway)
+
+			_, err := f.svc.CreatePayment(CreatePaymentInput{
+				OrderID: f.order.ID, ChannelID: f.channel.ID, ForceNew: true,
+				UseBalance: tt.useWallet, Context: context.Background(),
+			})
+			if tt.wantErr == gatewayErr {
+				if !errors.Is(err, ErrPaymentGatewayRequestFailed) || !strings.Contains(err.Error(), gatewayErr.Error()) {
+					t.Fatalf("CreatePayment error = %v, want wrapped gateway error containing %q", err, gatewayErr.Error())
+				}
+			} else if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("CreatePayment error = %v, want %v", err, tt.wantErr)
+			}
+			if tt.assert != nil {
+				tt.assert(t, f)
 			}
 		})
 	}

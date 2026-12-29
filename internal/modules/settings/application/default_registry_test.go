@@ -13,6 +13,7 @@ import (
 	"github.com/dujiao-next/internal/constants"
 	settingscontract "github.com/dujiao-next/internal/modules/settings/contract"
 	settingsstore "github.com/dujiao-next/internal/modules/settings/infrastructure/gormstore"
+	settingsmessaging "github.com/dujiao-next/internal/modules/settings/schema/messaging"
 	"github.com/dujiao-next/internal/shared/jsonmap"
 )
 
@@ -163,14 +164,33 @@ func TestDefaultPaymentChannelID(t *testing.T) {
 	}
 }
 
-// failingSettingStore 仅用于让 GetByKey 返回仓储错误；其余方法由嵌入接口提供。
+// failingSettingStore 用于模拟 GetByKey/Upsert 错误；未注入错误时委托底层仓储。
 type failingSettingStore struct {
 	settingscontract.Store
-	getErr error
+	getErr    error
+	getValue  jsonmap.JSON
+	getFound  bool
+	upsertErr error
 }
 
-func (s *failingSettingStore) GetByKey(string) (jsonmap.JSON, bool, error) {
-	return nil, false, s.getErr
+func (s *failingSettingStore) GetByKey(key string) (jsonmap.JSON, bool, error) {
+	if s.getErr != nil {
+		return nil, false, s.getErr
+	}
+	if s.Store != nil {
+		return s.Store.GetByKey(key)
+	}
+	return s.getValue, s.getFound, nil
+}
+
+func (s *failingSettingStore) Upsert(key string, value jsonmap.JSON) (jsonmap.JSON, error) {
+	if s.upsertErr != nil {
+		return nil, s.upsertErr
+	}
+	if s.Store != nil {
+		return s.Store.Upsert(key, value)
+	}
+	return value, nil
 }
 
 func newPaymentRecoveryTestService(t *testing.T) *Service {
@@ -317,4 +337,223 @@ func TestNormalizePaymentRecoveryConfig(t *testing.T) {
 	if enabled, err := service.GetLatePaymentAutoRecoverEnabled(); err != nil || !enabled {
 		t.Fatalf("getter after normalized update: enabled=%v err=%v", enabled, err)
 	}
+}
+
+func TestOrderEmailTemplateSettingGetDefaultsAndDecode(t *testing.T) {
+	wantDefault := settingsmessaging.DefaultOrderEmailTemplateSetting()
+
+	var nilService *Service
+	if got, err := nilService.GetOrderEmailTemplateSetting(); err != nil || !reflect.DeepEqual(got, wantDefault) {
+		t.Fatalf("nil service: setting=%#v err=%v", got, err)
+	}
+
+	repo := newMockSettingRepo()
+	service := NewService(repo)
+	if got, err := service.GetOrderEmailTemplateSetting(); err != nil || !reflect.DeepEqual(got, wantDefault) {
+		t.Fatalf("missing row: setting=%#v err=%v", got, err)
+	}
+
+	getErr := errors.New("order email template get failed")
+	errorService := NewService(&failingSettingStore{getErr: getErr})
+	if got, err := errorService.GetOrderEmailTemplateSetting(); !errors.Is(err, getErr) || !reflect.DeepEqual(got, wantDefault) {
+		t.Fatalf("repository error: setting=%#v err=%v", got, err)
+	}
+
+	custom := wantDefault
+	custom.Templates.PaidStockShortage.ZHCN.Subject = "自定义库存不足主题"
+	custom.Templates.PaidStockShortage.ZHCN.Body = "自定义库存不足正文 {{order_no}}"
+	custom.Templates.PaidStockShortage.ENUS.Subject = "Custom shortage subject"
+	custom.GuestTip.ENUS = "Custom guest tip"
+	encoded := settingsmessaging.EncodeOrderEmailTemplateSetting(custom)
+	if _, err := repo.Upsert(constants.SettingKeyOrderEmailTemplateConfig, encoded); err != nil {
+		t.Fatalf("seed encoded setting: %v", err)
+	}
+
+	got, err := service.GetOrderEmailTemplateSetting()
+	if err != nil {
+		t.Fatalf("get stored setting: %v", err)
+	}
+	wantDecoded := settingsmessaging.NormalizeOrderEmailTemplateSetting(custom)
+	if !reflect.DeepEqual(got, wantDecoded) {
+		t.Fatalf("decoded setting mismatch\nwant: %#v\n got: %#v", wantDecoded, got)
+	}
+
+	persisted, ok := repo.store[constants.SettingKeyOrderEmailTemplateConfig]
+	if !ok {
+		t.Fatal("order email template setting was not persisted")
+	}
+	templates, ok := persisted["templates"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("templates map type = %T", persisted["templates"])
+	}
+	shortage, ok := templates["paid_stock_shortage"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("paid_stock_shortage map type = %T", templates["paid_stock_shortage"])
+	}
+	zhCN, ok := shortage[constants.LocaleZhCN].(map[string]interface{})
+	if !ok {
+		t.Fatalf("zh-CN map type = %T", shortage[constants.LocaleZhCN])
+	}
+	if zhCN["subject"] != custom.Templates.PaidStockShortage.ZHCN.Subject ||
+		zhCN["body"] != custom.Templates.PaidStockShortage.ZHCN.Body {
+		t.Fatalf("persisted paid_stock_shortage values mismatch: %#v", zhCN)
+	}
+}
+
+func TestOrderEmailTemplateSettingPatchPersistsPaidStockShortage(t *testing.T) {
+	repo := newMockSettingRepo()
+	service := NewService(repo)
+	original := settingsmessaging.DefaultOrderEmailTemplateSetting()
+	if _, err := repo.Upsert(
+		constants.SettingKeyOrderEmailTemplateConfig,
+		settingsmessaging.EncodeOrderEmailTemplateSetting(original),
+	); err != nil {
+		t.Fatalf("seed default setting: %v", err)
+	}
+
+	zhSubject := "  已收到付款，正在人工处理  "
+	zhBody := "新的中文库存不足正文"
+	enSubject := "New shortage subject"
+	enBody := "New English shortage body"
+	guestTip := "新的游客提示"
+	patch := settingsmessaging.OrderEmailTemplateSettingPatch{
+		Templates: &settingsmessaging.OrderEmailTemplatesPatch{
+			PaidStockShortage: &settingsmessaging.OrderEmailSceneTemplatePatch{
+				ZHCN: &settingsmessaging.OrderEmailLocalizedTemplatePatch{Subject: &zhSubject, Body: &zhBody},
+				ENUS: &settingsmessaging.OrderEmailLocalizedTemplatePatch{Subject: &enSubject, Body: &enBody},
+			},
+		},
+		GuestTip: &settingsmessaging.OrderEmailGuestTipPatch{ENUS: &guestTip},
+	}
+
+	got, err := service.PatchOrderEmailTemplateSetting(patch)
+	if err != nil {
+		t.Fatalf("patch setting: %v", err)
+	}
+	if got.Templates.PaidStockShortage.ZHCN.Subject != "已收到付款，正在人工处理" ||
+		got.Templates.PaidStockShortage.ZHCN.Body != zhBody ||
+		got.Templates.PaidStockShortage.ENUS.Subject != enSubject ||
+		got.Templates.PaidStockShortage.ENUS.Body != enBody ||
+		got.GuestTip.ENUS != guestTip {
+		t.Fatalf("patched values mismatch: %#v", got)
+	}
+	if got.Templates.Paid.ZHCN != original.Templates.Paid.ZHCN ||
+		got.Templates.Delivered.ENUS != original.Templates.Delivered.ENUS ||
+		got.GuestTip.ZHCN != original.GuestTip.ZHCN {
+		t.Fatalf("unrelated scenes were mutated: %#v", got)
+	}
+
+	reloaded, err := service.GetOrderEmailTemplateSetting()
+	if err != nil {
+		t.Fatalf("reload patched setting: %v", err)
+	}
+	if !reflect.DeepEqual(reloaded, got) {
+		t.Fatalf("roundtrip mismatch\nwant: %#v\n got: %#v", got, reloaded)
+	}
+	persisted := repo.store[constants.SettingKeyOrderEmailTemplateConfig]
+	if !reflect.DeepEqual(persisted, settingsmessaging.EncodeOrderEmailTemplateSetting(got)) {
+		t.Fatalf("persisted map mismatch\nwant: %#v\n got: %#v", settingsmessaging.EncodeOrderEmailTemplateSetting(got), persisted)
+	}
+}
+
+func TestOrderEmailTemplateSettingPatchRejectsInvalidAndLeavesStoredValue(t *testing.T) {
+	repo := newMockSettingRepo()
+	service := NewService(repo)
+	valid := settingsmessaging.DefaultOrderEmailTemplateSetting()
+	valid.Templates.PaidStockShortage.ZHCN.Subject = "保留的主题"
+	valid.Templates.PaidStockShortage.ZHCN.Body = "保留的正文"
+	encoded := settingsmessaging.EncodeOrderEmailTemplateSetting(valid)
+	if _, err := repo.Upsert(constants.SettingKeyOrderEmailTemplateConfig, encoded); err != nil {
+		t.Fatalf("seed valid setting: %v", err)
+	}
+	before := repo.store[constants.SettingKeyOrderEmailTemplateConfig]
+
+	blankBody := "   "
+	patch := settingsmessaging.OrderEmailTemplateSettingPatch{
+		Templates: &settingsmessaging.OrderEmailTemplatesPatch{
+			PaidStockShortage: &settingsmessaging.OrderEmailSceneTemplatePatch{
+				ZHCN: &settingsmessaging.OrderEmailLocalizedTemplatePatch{Body: &blankBody},
+			},
+		},
+	}
+
+	_, err := service.PatchOrderEmailTemplateSetting(patch)
+	if !errors.Is(err, settingsmessaging.ErrOrderEmailTemplateConfigInvalid) {
+		t.Fatalf("patch error = %v, want %v", err, settingsmessaging.ErrOrderEmailTemplateConfigInvalid)
+	}
+	after := repo.store[constants.SettingKeyOrderEmailTemplateConfig]
+	if !reflect.DeepEqual(after, before) {
+		t.Fatalf("invalid patch changed stored value\nbefore: %#v\nafter:  %#v", before, after)
+	}
+	reloaded, err := service.GetOrderEmailTemplateSetting()
+	if err != nil {
+		t.Fatalf("reload after invalid patch: %v", err)
+	}
+	if reloaded.Templates.PaidStockShortage.ZHCN.Subject != "保留的主题" ||
+		reloaded.Templates.PaidStockShortage.ZHCN.Body != "保留的正文" {
+		t.Fatalf("stored custom template was not preserved: %#v", reloaded.Templates.PaidStockShortage.ZHCN)
+	}
+}
+
+func TestOrderEmailTemplateSettingPatchAndResetPropagateErrors(t *testing.T) {
+	patchErr := errors.New("patch get failed")
+	patchService := NewService(&failingSettingStore{getErr: patchErr})
+	if _, err := patchService.PatchOrderEmailTemplateSetting(settingsmessaging.OrderEmailTemplateSettingPatch{}); !errors.Is(err, patchErr) {
+		t.Fatalf("patch get error = %v, want %v", err, patchErr)
+	}
+
+	upsertErr := errors.New("setting upsert failed")
+	repo := newMockSettingRepo()
+	upsertService := NewService(&failingSettingStore{Store: repo, upsertErr: upsertErr})
+	validPatch := settingsmessaging.OrderEmailTemplateSettingPatch{
+		GuestTip: &settingsmessaging.OrderEmailGuestTipPatch{ENUS: stringPtrForTest("tip")},
+	}
+	if _, err := upsertService.PatchOrderEmailTemplateSetting(validPatch); !errors.Is(err, upsertErr) {
+		t.Fatalf("patch upsert error = %v, want %v", err, upsertErr)
+	}
+	if len(repo.store) != 0 {
+		t.Fatalf("failed upsert must not persist patch: %#v", repo.store)
+	}
+	if _, err := upsertService.ResetOrderEmailTemplateSetting(); !errors.Is(err, upsertErr) {
+		t.Fatalf("reset upsert error = %v, want %v", err, upsertErr)
+	}
+}
+
+func TestOrderEmailTemplateSettingResetPersistsDefaults(t *testing.T) {
+	var nilService *Service
+	wantDefault := settingsmessaging.DefaultOrderEmailTemplateSetting()
+	if got, err := nilService.ResetOrderEmailTemplateSetting(); err != nil || !reflect.DeepEqual(got, wantDefault) {
+		t.Fatalf("nil reset: setting=%#v err=%v", got, err)
+	}
+
+	repo := newMockSettingRepo()
+	service := NewService(repo)
+	custom := wantDefault
+	custom.Templates.Paid.ENUS.Subject = "custom before reset"
+	if _, err := repo.Upsert(constants.SettingKeyOrderEmailTemplateConfig, settingsmessaging.EncodeOrderEmailTemplateSetting(custom)); err != nil {
+		t.Fatalf("seed custom setting: %v", err)
+	}
+
+	got, err := service.ResetOrderEmailTemplateSetting()
+	if err != nil {
+		t.Fatalf("reset setting: %v", err)
+	}
+	if !reflect.DeepEqual(got, wantDefault) {
+		t.Fatalf("reset response mismatch\nwant: %#v\n got: %#v", wantDefault, got)
+	}
+	persisted := repo.store[constants.SettingKeyOrderEmailTemplateConfig]
+	if !reflect.DeepEqual(persisted, settingsmessaging.EncodeOrderEmailTemplateSetting(wantDefault)) {
+		t.Fatalf("reset persisted map mismatch\nwant: %#v\n got: %#v", settingsmessaging.EncodeOrderEmailTemplateSetting(wantDefault), persisted)
+	}
+	reloaded, err := service.GetOrderEmailTemplateSetting()
+	if err != nil {
+		t.Fatalf("reload reset setting: %v", err)
+	}
+	if !reflect.DeepEqual(reloaded, wantDefault) {
+		t.Fatalf("reloaded reset mismatch\nwant: %#v\n got: %#v", wantDefault, reloaded)
+	}
+}
+
+func stringPtrForTest(value string) *string {
+	return &value
 }
