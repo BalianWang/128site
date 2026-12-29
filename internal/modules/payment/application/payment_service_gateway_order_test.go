@@ -1982,12 +1982,52 @@ func execCoverageSQL(t *testing.T, db *gorm.DB, sql string) {
 	}
 }
 
+func assertCoverageWalletReleaseRollback(
+	t *testing.T,
+	db *gorm.DB,
+	userID, orderID uint,
+	wantWalletPaid, wantOnlinePaid, wantBalance string,
+) {
+	t.Helper()
+
+	var order orderdomain.Order
+	if err := db.First(&order, orderID).Error; err != nil {
+		t.Fatalf("reload order after failed release: %v", err)
+	}
+	if got := order.WalletPaidAmount.StringFixed(2); got != wantWalletPaid {
+		t.Fatalf("wallet_paid_amount = %s, want %s", got, wantWalletPaid)
+	}
+	if got := order.OnlinePaidAmount.StringFixed(2); got != wantOnlinePaid {
+		t.Fatalf("online_paid_amount = %s, want %s", got, wantOnlinePaid)
+	}
+
+	var account walletdomain.Account
+	if err := db.Where("user_id = ?", userID).First(&account).Error; err != nil {
+		t.Fatalf("reload wallet account after failed release: %v", err)
+	}
+	if got := account.Balance.StringFixed(2); got != wantBalance {
+		t.Fatalf("wallet balance = %s, want %s", got, wantBalance)
+	}
+
+	var refundCount int64
+	if err := db.Model(&walletdomain.Transaction{}).
+		Where("user_id = ? AND order_id = ? AND type = ?",
+			userID, orderID, constants.WalletTxnTypeOrderRefund).
+		Count(&refundCount).Error; err != nil {
+		t.Fatalf("count refund transactions after failed release: %v", err)
+	}
+	if refundCount != 0 {
+		t.Fatalf("refund transaction count = %d, want 0", refundCount)
+	}
+}
+
 func TestCreatePaymentValidationAndPersistenceErrorBranches(t *testing.T) {
 	tests := []struct {
 		name        string
 		setup       func(t *testing.T, f *createPaymentCoverageFixture)
 		input       func(input *CreatePaymentInput, f *createPaymentCoverageFixture)
 		wantErr     error
+		wantErrText string
 		wantAnyErr  bool
 		assertAfter func(t *testing.T, f *createPaymentCoverageFixture, result *CreatePaymentResult)
 	}{
@@ -2064,7 +2104,7 @@ func TestCreatePaymentValidationAndPersistenceErrorBranches(t *testing.T) {
 					t.Fatalf("close db: %v", err)
 				}
 			},
-			wantAnyErr: true,
+			wantErrText: "sql: database is closed",
 		},
 		{
 			name: "missing order",
@@ -2233,6 +2273,11 @@ func TestCreatePaymentValidationAndPersistenceErrorBranches(t *testing.T) {
 				input.ChannelID = 0
 			},
 			wantErr: ErrPaymentInvalid,
+			assertAfter: func(t *testing.T, f *createPaymentCoverageFixture, _ *CreatePaymentResult) {
+				assertCoverageWalletReleaseRollback(
+					t, f.db, f.user.ID, f.order.ID, "40.00", "100.00", "100.00",
+				)
+			},
 		},
 		{
 			name: "pending payment lookup error",
@@ -2312,6 +2357,7 @@ func TestCreatePaymentValidationAndPersistenceErrorBranches(t *testing.T) {
 				if err := f.db.Save(f.order).Error; err != nil {
 					t.Fatalf("set allocated wallet amount: %v", err)
 				}
+				createCoverageWalletAccount(t, f.db, f.user.ID, 100)
 				execCoverageSQL(t, f.db, `
 					CREATE TRIGGER fail_initial_wallet_release
 					BEFORE UPDATE ON orders
@@ -2324,7 +2370,12 @@ func TestCreatePaymentValidationAndPersistenceErrorBranches(t *testing.T) {
 			input: func(input *CreatePaymentInput, _ *createPaymentCoverageFixture) {
 				input.UseBalance = false
 			},
-			wantAnyErr: true,
+			wantErr: orderapp.ErrOrderUpdateFailed,
+			assertAfter: func(t *testing.T, f *createPaymentCoverageFixture, _ *CreatePaymentResult) {
+				assertCoverageWalletReleaseRollback(
+					t, f.db, f.user.ID, f.order.ID, "40.00", "100.00", "100.00",
+				)
+			},
 		},
 		{
 			name: "wallet full payment create error",
@@ -2399,23 +2450,21 @@ func TestCreatePaymentValidationAndPersistenceErrorBranches(t *testing.T) {
 					t.Fatalf("create child order: %v", err)
 				}
 				product := &productdomain.Product{
-					Slug:            "coverage-child-product",
-					TitleJSON:       jsonmap.JSON{"zh-CN": "子单商品"},
-					PriceAmount:     money.FromDecimal(decimal.NewFromInt(100)),
-					FulfillmentType: constants.FulfillmentTypeManual,
-					IsActive:        true,
-					CreatedAt:       time.Now(),
-					UpdatedAt:       time.Now(),
+					Slug:              "coverage-child-product",
+					TitleJSON:         jsonmap.JSON{"zh-CN": "子单商品"},
+					PriceAmount:       money.FromDecimal(decimal.NewFromInt(100)),
+					FulfillmentType:   constants.FulfillmentTypeManual,
+					IsActive:          true,
+					PaymentChannelIDs: productdomain.EncodePaymentChannelIDs([]uint{999}),
+					CreatedAt:         time.Now(),
+					UpdatedAt:         time.Now(),
 				}
 				if err := f.db.Create(product).Error; err != nil {
 					t.Fatalf("create product: %v", err)
 				}
 				createCoverageOrderItem(t, f.db, child.ID, product.ID)
-				if err := f.db.Migrator().DropTable(&paymentdomain.Payment{}); err != nil {
-					t.Fatalf("drop payments: %v", err)
-				}
 			},
-			wantErr: ErrPaymentCreateFailed,
+			wantErr: ErrPaymentChannelNotAllowedForProduct,
 		},
 	}
 
@@ -2440,6 +2489,9 @@ func TestCreatePaymentValidationAndPersistenceErrorBranches(t *testing.T) {
 			}
 			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
 				t.Fatalf("error = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantErrText != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErrText)) {
+				t.Fatalf("error = %v, want message containing %q", err, tt.wantErrText)
 			}
 			if err != nil {
 				if result != nil {

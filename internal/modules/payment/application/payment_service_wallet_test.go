@@ -58,6 +58,13 @@ func setupPaymentServiceWalletTest(t *testing.T) (*PaymentService, *gorm.DB) {
 	if err != nil {
 		t.Fatalf("open sqlite failed: %v", err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("get sqlite db: %v", err)
+	}
+	previousGormDB := gormdb.DB
+	t.Cleanup(func() { gormdb.DB = previousGormDB })
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := db.AutoMigrate(
 		&userdomain.User{},
 		&orderdomain.Order{},

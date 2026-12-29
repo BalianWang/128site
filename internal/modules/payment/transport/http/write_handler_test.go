@@ -326,13 +326,19 @@ func performCreatePaymentRequest(
 	return recorder, decoded
 }
 
-func assertCreatePaymentStatusCode(t *testing.T, decoded response.Response, want int) {
+func assertCreatePaymentStatusCode(t *testing.T, decoded response.Response, want int, wantMsg string) {
 	t.Helper()
 	if decoded.StatusCode != want {
 		t.Fatalf("status_code = %d, want %d; response=%+v", decoded.StatusCode, want, decoded)
 	}
-	if decoded.Msg == "" {
-		t.Fatalf("error response must contain a message: %+v", decoded)
+	if wantMsg == "" {
+		if decoded.Msg == "" {
+			t.Fatalf("error response must contain a message: %+v", decoded)
+		}
+		return
+	}
+	if decoded.Msg != wantMsg {
+		t.Fatalf("msg = %q, want %q; response=%+v", decoded.Msg, wantMsg, decoded)
 	}
 }
 
@@ -371,6 +377,7 @@ func TestMemberCreatePaymentHandlerErrorAndSuccessBranches(t *testing.T) {
 		orderErr       error
 		paymentErr     error
 		wantCode       int
+		wantMsg        string
 		wantOrderCalls int
 		wantPayCalls   int
 		wantOrderID    uint
@@ -391,6 +398,7 @@ func TestMemberCreatePaymentHandlerErrorAndSuccessBranches(t *testing.T) {
 			userID:         &userID,
 			body:           map[string]any{"channel_id": 8},
 			wantCode:       response.CodeBadRequest,
+			wantMsg:        "OrderNo: 不能为空",
 			wantOrderCalls: 0,
 			wantPayCalls:   0,
 		},
@@ -399,6 +407,7 @@ func TestMemberCreatePaymentHandlerErrorAndSuccessBranches(t *testing.T) {
 			userID:         &userID,
 			rawBody:        `{"order_no":`,
 			wantCode:       response.CodeBadRequest,
+			wantMsg:        "请求参数错误",
 			wantOrderCalls: 0,
 			wantPayCalls:   0,
 		},
@@ -408,6 +417,7 @@ func TestMemberCreatePaymentHandlerErrorAndSuccessBranches(t *testing.T) {
 			body:           validBody,
 			orderErr:       ErrOrderNotFound,
 			wantCode:       response.CodeNotFound,
+			wantMsg:        "订单不存在",
 			wantOrderCalls: 1,
 			wantPayCalls:   0,
 		},
@@ -427,6 +437,7 @@ func TestMemberCreatePaymentHandlerErrorAndSuccessBranches(t *testing.T) {
 			orderErr:       nil,
 			paymentErr:     ErrPaymentInvalid,
 			wantCode:       response.CodeBadRequest,
+			wantMsg:        "支付请求不合法",
 			wantOrderCalls: 1,
 			wantPayCalls:   1,
 			wantOrderID:    42,
@@ -464,7 +475,7 @@ func TestMemberCreatePaymentHandlerErrorAndSuccessBranches(t *testing.T) {
 				userID:  tt.userID,
 			})
 			if tt.wantCode != 0 {
-				assertCreatePaymentStatusCode(t, decoded, tt.wantCode)
+				assertCreatePaymentStatusCode(t, decoded, tt.wantCode, tt.wantMsg)
 			} else {
 				assertCreatePaymentSuccessPayload(t, decoded, successPayment.ID, 8)
 			}
@@ -507,6 +518,7 @@ func TestGuestCreatePaymentHandlerErrorAndSuccessBranches(t *testing.T) {
 		orderErr       error
 		paymentErr     error
 		wantCode       int
+		wantMsg        string
 		wantOrderCalls int
 		wantPayCalls   int
 		assertSuccess  bool
@@ -516,6 +528,7 @@ func TestGuestCreatePaymentHandlerErrorAndSuccessBranches(t *testing.T) {
 			omitGuestAuth:  true,
 			body:           validBody,
 			wantCode:       response.CodeBadRequest,
+			wantMsg:        "游客邮箱不能为空",
 			wantOrderCalls: 0,
 			wantPayCalls:   0,
 		},
@@ -524,6 +537,7 @@ func TestGuestCreatePaymentHandlerErrorAndSuccessBranches(t *testing.T) {
 			authHeader:     "Guest not-base64!",
 			body:           validBody,
 			wantCode:       response.CodeBadRequest,
+			wantMsg:        "游客邮箱不能为空",
 			wantOrderCalls: 0,
 			wantPayCalls:   0,
 		},
@@ -532,6 +546,7 @@ func TestGuestCreatePaymentHandlerErrorAndSuccessBranches(t *testing.T) {
 			authHeader:     "Guest " + base64.RawURLEncoding.EncodeToString([]byte("guest@example.com\nsecret")),
 			body:           map[string]any{"channel_id": 9},
 			wantCode:       response.CodeBadRequest,
+			wantMsg:        "OrderNo: 不能为空",
 			wantOrderCalls: 0,
 			wantPayCalls:   0,
 		},
@@ -540,6 +555,7 @@ func TestGuestCreatePaymentHandlerErrorAndSuccessBranches(t *testing.T) {
 			authHeader:     "Guest " + base64.RawURLEncoding.EncodeToString([]byte("guest@example.com\nsecret")),
 			body:           map[string]any{"order_no": "GUEST-ORDER-1"},
 			wantCode:       response.CodeBadRequest,
+			wantMsg:        "ChannelID: 不能为空",
 			wantOrderCalls: 0,
 			wantPayCalls:   0,
 		},
@@ -567,6 +583,7 @@ func TestGuestCreatePaymentHandlerErrorAndSuccessBranches(t *testing.T) {
 			body:           validBody,
 			paymentErr:     ErrPaymentChannelInactive,
 			wantCode:       response.CodeBadRequest,
+			wantMsg:        "支付渠道已停用",
 			wantOrderCalls: 1,
 			wantPayCalls:   1,
 		},
@@ -598,7 +615,7 @@ func TestGuestCreatePaymentHandlerErrorAndSuccessBranches(t *testing.T) {
 				omitGuestAuth: tt.omitGuestAuth,
 			})
 			if tt.wantCode != 0 {
-				assertCreatePaymentStatusCode(t, decoded, tt.wantCode)
+				assertCreatePaymentStatusCode(t, decoded, tt.wantCode, tt.wantMsg)
 			} else {
 				assertCreatePaymentSuccessPayload(t, decoded, successPayment.ID, 9)
 			}
