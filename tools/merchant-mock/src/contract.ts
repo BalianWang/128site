@@ -587,6 +587,8 @@ export interface QueryStateFields {
 }
 
 export interface QueryStatePatch extends Partial<QueryStateFields> {
+  /** Persisted failure text; the status transition itself bumps version. */
+  failureReason?: string | null;
   /** Accepted for call-site convenience but excluded from the version rule. */
   stepIndex?: number;
   updatedAt?: string;
@@ -755,7 +757,7 @@ export interface QueueEntry {
 export interface ScenarioSelection {
   name: string;
   params: Record<string, unknown>;
-  source: "queue" | "cdk" | "default";
+  source: "queue" | "cdk" | "default" | "manual";
 }
 
 export function parseScenarioQueue(raw: string | null): QueueEntry[] {
@@ -832,6 +834,10 @@ export interface ScenarioRejection {
   message: string;
   category: string;
   retryAfterSeconds?: number;
+  rawBody?: string;
+  contentType?: string;
+  delayMs?: number;
+  delayAfterCommit?: boolean;
 }
 
 interface ScenarioDefault {
@@ -859,8 +865,26 @@ const CREATE_SCENARIO_DEFAULTS: Record<string, ScenarioDefault> = {
     allowedCodes: [40012, 40022],
   },
   create_rate_limited: { code: 42902, retryAfter: 30 },
-  create_server_error: { code: 50001 },
-  create_maintenance: { code: 50300 },
+  create_server_error: {
+    code: 50001,
+    allowedCodes: [50001, 50300],
+  },
+  create_maintenance: {
+    code: 50300,
+    allowedCodes: [50001, 50300],
+  },
+  create_protocol_invalid: {
+    code: 42200,
+    allowedCodes: [42200],
+  },
+  create_timeout_before_commit: {
+    code: 50001,
+    allowedCodes: [50001, 50300],
+  },
+  create_timeout_after_commit: {
+    code: 50001,
+    allowedCodes: [50001, 50300],
+  },
   create_merchant_disabled: { code: 40301 },
   create_idempotency_conflict: { code: 40904 },
 };

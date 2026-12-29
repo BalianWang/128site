@@ -1,4 +1,5 @@
 import { MerchantMockDO } from "./merchant-do";
+import { hasDangerousRequestInjection } from "./scenarios";
 
 // Wrangler resolves the SQLite DO class from the worker entry module.
 export { MerchantMockDO };
@@ -17,6 +18,7 @@ const MESSAGES = {
   unsupportedMediaType: "不支持的 Content-Type",
   notFound: "请求的资源不存在",
   methodNotAllowed: "请求方法不被允许",
+  invalidScenario: "请求场景或参数无效",
   internal: "服务异常，请稍后重试",
 } as const;
 
@@ -263,6 +265,39 @@ async function handleRequest(
   }
 
   const id = env.MERCHANT_MOCK.idFromName("global");
+
+  // Cheap production entry guard for request-injected test scenarios. The
+  // body is parsed only from a clone and is never logged or persisted by the
+  // worker. The authoritative queue/CDK/params check remains in the DO.
+  if (env.ENVIRONMENT === "production") {
+    let injectionDetected = false;
+    try {
+      const body = await request.clone().json();
+      injectionDetected = hasDangerousRequestInjection(body);
+    } catch {
+      // Malformed JSON is handled by the DO's ordinary 422 validation.
+      injectionDetected = false;
+    }
+
+    if (injectionDetected) {
+      try {
+        await env.MERCHANT_MOCK.get(id).recordScenarioGuardRejection({
+          requestId,
+          routeName: route.name,
+          reason: "request_injected_dangerous_scenario",
+        });
+      } catch {
+        // Audit failure must not weaken the fail-closed rejection.
+      }
+      return errorResponse(
+        422,
+        42200,
+        MESSAGES.invalidScenario,
+        requestId,
+      );
+    }
+  }
+
   const forwardHeaders = new Headers(request.headers);
   forwardHeaders.set("x-request-id", requestId);
   const forward = new Request(request, { headers: forwardHeaders });

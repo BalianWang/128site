@@ -587,7 +587,7 @@ describe("redact.hmacHex", () => {
 });
 
 describe("DO schema and runtime", () => {
-  it("creates all v1 tables, columns, indexes and is idempotent", async () => {
+  it("creates all tables, columns, indexes and is idempotent", async () => {
     const id = env.MERCHANT_MOCK.idFromName("global");
     const stub = env.MERCHANT_MOCK.get(id);
 
@@ -598,7 +598,9 @@ describe("DO schema and runtime", () => {
       instance.ensureSchema(),
     );
 
-    expect(first.schema_version).toBe(1);
+    // Task 4 rebuilds orders once to remove the verification-state CHECK,
+    // allowing controlled scenario values such as "" and misspelled markers.
+    expect(first.schema_version).toBe(2);
     expect(second).toEqual(first);
 
     expect(first.tables).toEqual(

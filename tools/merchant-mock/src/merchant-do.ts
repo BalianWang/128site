@@ -3,7 +3,6 @@ import type { Env } from "./worker";
 import { hmacHex } from "./redact";
 import {
   categoryForCode,
-  createRejectionFor,
   derivePlanType,
   errorMessage,
   formatBeijingTime,
@@ -16,7 +15,6 @@ import {
   ORDER_TYPE_CARD_KEY,
   parseJsonColumn,
   parseScenarioQueue,
-  scenarioFromCdk,
   sha256Hex,
   validateCreateBody,
   validateIdempotencyKey,
@@ -27,8 +25,16 @@ import type {
   QueryStatePatch,
   ScenarioSelection,
 } from "./contract";
+import {
+  createScenarioOutcome,
+  evaluateScenario,
+  selectCreateScenario,
+  type CreateScenarioOutcome,
+  type QueryScenarioEvaluation,
+  type ScenarioOrder,
+} from "./scenarios";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 export const REQUEST_LOG_LIMIT = 500;
 
 const DIRECT_PATH = "/api/v1/third-party/orders/direct";
@@ -68,6 +74,8 @@ type QueryOrderRow = {
   step_index: number;
   state_version: number;
   manual_override: number;
+  scenario: string | null;
+  scenario_params_json: string | null;
 };
 
 const QUERY_SELECT_COLUMNS = `
@@ -76,7 +84,8 @@ const QUERY_SELECT_COLUMNS = `
   retry_batch_no, retry_attempt, status, failure_reason,
   payment_confirmed, verification_state, verification_reason,
   payment_result_json, finished_at, created_at, updated_at,
-  step_index, state_version, manual_override
+  step_index, state_version, manual_override,
+  scenario, scenario_params_json
 `;
 
 /** Map a physical order row to the §8.2 query response shape. */
@@ -121,10 +130,69 @@ function queryStateFields(row: QueryOrderRow): QueryStateFields {
   };
 }
 
+const QUERY_DISPLAY_TIME_FIELDS = new Set([
+  "finished_at",
+  "created_at",
+  "updated_at",
+]);
+
+function applyQueryDisplayOverrides(
+  record: Record<string, unknown>,
+  overrides: Record<string, unknown>,
+): void {
+  for (const [key, value] of Object.entries(overrides)) {
+    if (
+      QUERY_DISPLAY_TIME_FIELDS.has(key) &&
+      (value === null || typeof value === "string")
+    ) {
+      record[key] = formatBeijingTime(value);
+    } else {
+      record[key] = value;
+    }
+  }
+}
+
 /**
  * v1 schema. Every statement is idempotent so a DO that was created by an
  * earlier revision, or a cold start after a deploy, converges safely.
  */
+const ORDERS_TABLE_SQL = `CREATE TABLE IF NOT EXISTS orders (
+  order_no TEXT PRIMARY KEY,
+  idempotency_key TEXT,
+  request_hash TEXT,
+  order_type TEXT NOT NULL CHECK (order_type = 'card_key'),
+  card_key TEXT,
+  plan_type TEXT CHECK (plan_type IN ('plus', 'pro5', 'pro20', 'pro50', 'mock001')),
+  email TEXT,
+  email_masked TEXT,
+  account_id_hmac TEXT,
+  access_token_hmac TEXT,
+  session_token_hmac TEXT,
+  token_field_names TEXT,
+  token_meta_json TEXT,
+  country TEXT,
+  pay_link TEXT,
+  payment_amount TEXT,
+  payment_currency TEXT NOT NULL DEFAULT 'USD',
+  is_subscription_cancelled INTEGER NOT NULL DEFAULT 0 CHECK (is_subscription_cancelled IN (0, 1)),
+  status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'checking', 'pending_verification', 'success', 'failed')),
+  payment_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (payment_confirmed IN (0, 1)),
+  verification_state TEXT,
+  verification_reason TEXT,
+  failure_reason TEXT,
+  payment_result_json TEXT,
+  scenario TEXT,
+  scenario_params_json TEXT,
+  step_index INTEGER NOT NULL DEFAULT 0,
+  manual_override INTEGER NOT NULL DEFAULT 0 CHECK (manual_override IN (0, 1)),
+  retry_batch_no TEXT,
+  retry_attempt INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  finished_at TEXT,
+  state_version INTEGER NOT NULL DEFAULT 0
+)`;
+
 const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS mock_meta (
     key TEXT PRIMARY KEY,
@@ -138,42 +206,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
   )`,
 
-  `CREATE TABLE IF NOT EXISTS orders (
-    order_no TEXT PRIMARY KEY,
-    idempotency_key TEXT,
-    request_hash TEXT,
-    order_type TEXT NOT NULL CHECK (order_type = 'card_key'),
-    card_key TEXT,
-    plan_type TEXT CHECK (plan_type IN ('plus', 'pro5', 'pro20', 'pro50', 'mock001')),
-    email TEXT,
-    email_masked TEXT,
-    account_id_hmac TEXT,
-    access_token_hmac TEXT,
-    session_token_hmac TEXT,
-    token_field_names TEXT,
-    token_meta_json TEXT,
-    country TEXT,
-    pay_link TEXT,
-    payment_amount TEXT,
-    payment_currency TEXT NOT NULL DEFAULT 'USD',
-    is_subscription_cancelled INTEGER NOT NULL DEFAULT 0 CHECK (is_subscription_cancelled IN (0, 1)),
-    status TEXT NOT NULL CHECK (status IN ('pending', 'processing', 'checking', 'pending_verification', 'success', 'failed')),
-    payment_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (payment_confirmed IN (0, 1)),
-    verification_state TEXT CHECK (verification_state IS NULL OR verification_state IN ('pending', 'checking', 'needs_attention', 'succeeded', 'failed')),
-    verification_reason TEXT,
-    failure_reason TEXT,
-    payment_result_json TEXT,
-    scenario TEXT,
-    scenario_params_json TEXT,
-    step_index INTEGER NOT NULL DEFAULT 0,
-    manual_override INTEGER NOT NULL DEFAULT 0 CHECK (manual_override IN (0, 1)),
-    retry_batch_no TEXT,
-    retry_attempt INTEGER NOT NULL DEFAULT 1,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    finished_at TEXT,
-    state_version INTEGER NOT NULL DEFAULT 0
-  )`,
+  ORDERS_TABLE_SQL,
 
   `CREATE TABLE IF NOT EXISTS idempotency_records (
     api_key_id TEXT NOT NULL,
@@ -278,11 +311,16 @@ interface RouteOutcome {
   message: string;
   data: unknown;
   headers?: Record<string, string>;
+  rawBody?: string;
+  contentType?: string;
+  delayMs?: number;
+  delayAfterCommit?: boolean;
   orderNo?: string | null;
   firstOrderNo?: string | null;
   orderCount?: number | null;
   orderNosHash?: string | null;
   scenario?: string | null;
+  stepIndex?: number | null;
   errorCategory?: string | null;
 }
 
@@ -292,8 +330,13 @@ interface CreateTxResult {
   message: string;
   data: unknown;
   headers?: Record<string, string>;
+  rawBody?: string;
+  contentType?: string;
+  delayMs?: number;
+  delayAfterCommit?: boolean;
   orderNo: string | null;
   scenario: string | null;
+  stepIndex?: number | null;
   errorCategory: string | null;
 }
 
@@ -340,6 +383,7 @@ export class MerchantMockDO extends DurableObject<Env> {
     for (const statement of SCHEMA_STATEMENTS) {
       sql.exec(statement);
     }
+    this.migrateOrdersVerificationState(sql);
     sql.exec(
       `INSERT OR IGNORE INTO mock_meta (key, value) VALUES ('schema_version', ?)`,
       String(SCHEMA_VERSION),
@@ -393,6 +437,56 @@ export class MerchantMockDO extends DurableObject<Env> {
     }
 
     return { schema_version: SCHEMA_VERSION, tables, columns, indexes };
+  }
+
+  /**
+   * v2 removes the verification-state CHECK so scenario-only controlled
+   * values such as an empty string or a misspelled marker can be persisted.
+   * SQLite cannot alter a CHECK constraint directly, so rebuild the table.
+   */
+  private migrateOrdersVerificationState(sql: SqlStorage): void {
+    const versionRows = sql
+      .exec<{ value: string }>(
+        `SELECT value FROM mock_meta WHERE key = 'schema_version'`,
+      )
+      .toArray();
+    const currentVersion = Number(versionRows[0]?.value ?? "1");
+    if (currentVersion >= SCHEMA_VERSION) return;
+
+    sql.exec(`ALTER TABLE orders RENAME TO orders_v1`);
+    sql.exec(ORDERS_TABLE_SQL);
+    sql.exec(
+      `INSERT INTO orders (
+         order_no, idempotency_key, request_hash, order_type, card_key,
+         plan_type, email, email_masked, account_id_hmac,
+         access_token_hmac, session_token_hmac, token_field_names,
+         token_meta_json, country, pay_link, payment_amount,
+         payment_currency, is_subscription_cancelled, status,
+         payment_confirmed, verification_state, verification_reason,
+         failure_reason, payment_result_json, scenario,
+         scenario_params_json, step_index, manual_override,
+         retry_batch_no, retry_attempt, created_at, updated_at,
+         finished_at, state_version
+       )
+       SELECT
+         order_no, idempotency_key, request_hash, order_type, card_key,
+         plan_type, email, email_masked, account_id_hmac,
+         access_token_hmac, session_token_hmac, token_field_names,
+         token_meta_json, country, pay_link, payment_amount,
+         payment_currency, is_subscription_cancelled, status,
+         payment_confirmed, verification_state, verification_reason,
+         failure_reason, payment_result_json, scenario,
+         scenario_params_json, step_index, manual_override,
+         retry_batch_no, retry_attempt, created_at, updated_at,
+         finished_at, state_version
+       FROM orders_v1`,
+    );
+    sql.exec(`DROP TABLE orders_v1`);
+    sql.exec(
+      `INSERT OR REPLACE INTO mock_meta (key, value)
+       VALUES ('schema_version', ?)`,
+      String(SCHEMA_VERSION),
+    );
   }
 
   /** Delete oldest request logs beyond `limit` (newest rows are kept). */
@@ -477,6 +571,7 @@ export class MerchantMockDO extends DurableObject<Env> {
    */
   private async handleCreate(request: Request): Promise<RouteOutcome> {
     const cookieHeader = request.headers.get("cookie");
+    const requestId = request.headers.get("x-request-id") ?? "";
 
     let text: string;
     try {
@@ -595,50 +690,58 @@ export class MerchantMockDO extends DurableObject<Env> {
         config?.next_scenario_queue ?? "[]",
       );
 
-      let selection: ScenarioSelection;
-      if (queue.length > 0) {
-        const entry = queue.shift() as (typeof queue)[number];
+      const selected = selectCreateScenario({
+        queue,
+        cardKey: input.cardKey,
+        defaultScenario: config?.default_scenario || "manual",
+      });
+      const selection = selected.selection;
+      if (selection.source === "queue") {
         sql.exec(
           `UPDATE mock_config
            SET next_scenario_queue = ?
            WHERE id = 1`,
-          JSON.stringify(queue),
+          JSON.stringify(selected.remainingQueue),
         );
-        selection = {
-          name: entry.scenario,
-          params: entry.params,
-          source: "queue",
-        };
-      } else {
-        selection =
-          scenarioFromCdk(input.cardKey) ?? {
-            name: config?.default_scenario || "manual",
-            params: {},
-            source: "default",
-          };
       }
 
-      // 3. Scenario-driven create rejection. The consumed queue entry stays
-      //    consumed (one-shot) and no order/idempotency/CDK row is written.
-      const scenarioRejection = createRejectionFor(selection);
-      if (scenarioRejection) {
-        return {
-          status: scenarioRejection.httpStatus,
-          code: scenarioRejection.code,
-          message: scenarioRejection.message,
-          data: null,
-          headers:
-            scenarioRejection.retryAfterSeconds !== undefined
-              ? {
-                  "retry-after": String(
-                    scenarioRejection.retryAfterSeconds,
-                  ),
-                }
-              : undefined,
-          orderNo: null,
-          scenario: selection.name,
-          errorCategory: scenarioRejection.category,
-        };
+      // 3. Strict parameters, production boundary and create rejection.
+      //    A queue entry is already consumed above. A timeout-after-commit
+      //    result is deferred until the order/idempotency writes succeed.
+      const scenarioOutcome = createScenarioOutcome(selection, this.env);
+      let postCommitError: Extract<
+        CreateScenarioOutcome,
+        { kind: "error" }
+      > | null = null;
+
+      if (scenarioOutcome.kind === "error") {
+        if (
+          scenarioOutcome.reason === "validation" ||
+          scenarioOutcome.reason === "forbidden"
+        ) {
+          this.insertScenarioAudit(sql, {
+            requestId,
+            routeName: "create",
+            reason: scenarioOutcome.reason,
+          });
+        }
+
+        if (!scenarioOutcome.delayAfterCommit) {
+          return {
+            status: scenarioOutcome.status,
+            code: scenarioOutcome.code,
+            message: scenarioOutcome.message,
+            data: null,
+            headers: scenarioOutcome.headers,
+            rawBody: scenarioOutcome.rawBody,
+            delayMs: scenarioOutcome.delayMs,
+            delayAfterCommit: false,
+            orderNo: null,
+            scenario: selection.name,
+            errorCategory: scenarioOutcome.category,
+          };
+        }
+        postCommitError = scenarioOutcome;
       }
 
       // 4. CDK plan derivation / unknown prefix.
@@ -692,7 +795,9 @@ export class MerchantMockDO extends DurableObject<Env> {
         session_token_hmac: sessionHmac,
         token_field_names: input.tokenFieldNames,
       });
-      const scenarioParamsJson = JSON.stringify(selection.params ?? {});
+      const scenarioParamsJson = JSON.stringify(
+        scenarioOutcome.params,
+      );
 
       const responseData = {
         order_no: orderNo,
@@ -769,6 +874,22 @@ export class MerchantMockDO extends DurableObject<Env> {
         );
       }
 
+      if (postCommitError) {
+        return {
+          status: postCommitError.status,
+          code: postCommitError.code,
+          message: postCommitError.message,
+          data: null,
+          headers: postCommitError.headers,
+          rawBody: postCommitError.rawBody,
+          delayMs: postCommitError.delayMs,
+          delayAfterCommit: true,
+          orderNo,
+          scenario: selection.name,
+          errorCategory: postCommitError.category,
+        };
+      }
+
       return {
         status: 201,
         code: 0,
@@ -779,6 +900,10 @@ export class MerchantMockDO extends DurableObject<Env> {
         errorCategory: null,
       };
     });
+
+    if (typeof result.delayMs === "number" && result.delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, result.delayMs));
+    }
 
     return result;
   }
@@ -821,102 +946,267 @@ export class MerchantMockDO extends DurableObject<Env> {
     }
 
     const { mode, orderNos } = validation.value;
+    const requestId = request.headers.get("x-request-id") ?? "";
 
     // Hash the raw normalized input including duplicates. The digest is a
     // summary column only; request bodies are never persisted.
     const orderNosHash = await normalizeRequestHash(orderNos);
     const now = new Date().toISOString();
 
-    interface QueryTxResult {
-      rows: Map<string, QueryOrderRow>;
+    interface QueryFatal {
+      status: number;
+      code: number;
+      message: string;
+      category: string;
+      headers?: Record<string, string>;
+      rawBody?: string;
+      delayMs?: number;
+      orderNo: string | null;
+      scenario: string | null;
+      stepIndex: number | null;
     }
 
-    const { rows } = this.ctx.storage.transactionSync<QueryTxResult>(() => {
-      const sql = this.ctx.storage.sql;
-      const found = new Map<string, QueryOrderRow>();
+    interface QueryTxResult {
+      rows: Map<string, QueryOrderRow>;
+      evaluations: Map<string, QueryScenarioEvaluation>;
+      firstScenario: string | null;
+      fatal: QueryFatal | null;
+    }
 
-      // `Set` keeps the first occurrence; duplicates advance once while the
-      // assembly below still emits one record per request position.
-      for (const orderNo of new Set(orderNos)) {
-        const row = sql
-          .exec<QueryOrderRow>(
-            `SELECT ${QUERY_SELECT_COLUMNS}
-             FROM orders
-             WHERE order_no = ?`,
-            orderNo,
-          )
-          .toArray()[0];
+    const { rows, evaluations, firstScenario, fatal } =
+      this.ctx.storage.transactionSync<QueryTxResult>(() => {
+        const sql = this.ctx.storage.sql;
+        const found = new Map<string, QueryOrderRow>();
+        const evaluationByOrder = new Map<
+          string,
+          QueryScenarioEvaluation
+        >();
+        const pendingUpdates: Array<{
+          orderNo: string;
+          row: QueryOrderRow;
+          evaluation: Extract<
+            QueryScenarioEvaluation,
+            { kind: "advance" }
+          >;
+        }> = [];
+        let firstScenario: string | null = null;
+        let fatal: QueryFatal | null = null;
 
-        if (!row) continue;
+        // `Set` keeps the first occurrence; duplicates evaluate/advance once
+        // while response assembly still emits one record per request position.
+        for (const orderNo of new Set(orderNos)) {
+          const row = sql
+            .exec<QueryOrderRow>(
+              `SELECT ${QUERY_SELECT_COLUMNS}
+               FROM orders
+               WHERE order_no = ?`,
+              orderNo,
+            )
+            .toArray()[0];
 
-        // Every successful query counts as a query step, including repeats
-        // of a terminal order (design §7.1/§8.2). A terminal repeat does not
-        // change status/finished_at/state_version; only step_index and
-        // updated_at move. The only terminal-field write here is the
-        // defensive first-finalization stamp for a terminal row that is
-        // still missing finished_at (the normal transition writer in
-        // Task 4/5 sets it atomically with the status).
-        const nextStepIndex = Number(row.step_index) + 1;
-        const patch: QueryStatePatch = {
-          stepIndex: nextStepIndex,
-          updatedAt: now,
+          if (!row) continue;
+          firstScenario ??= row.scenario;
+
+          const scenario = row.scenario ?? "manual";
+          const params = parseJsonColumn(row.scenario_params_json);
+          const scenarioOrder: ScenarioOrder = {
+            orderNo: row.order_no,
+            status: row.status,
+            paymentConfirmed: row.payment_confirmed,
+            verificationState: row.verification_state,
+            verificationReason: row.verification_reason,
+            failureReason: row.failure_reason,
+            finishedAt: row.finished_at,
+            manualOverride: row.manual_override,
+            cardKey: row.card_key,
+            planType: row.plan_type,
+            email: row.email,
+          };
+          const evaluation = evaluateScenario(
+            scenarioOrder,
+            scenario,
+            Number(row.step_index),
+            params,
+            this.env,
+            now,
+          );
+
+          if (evaluation.kind === "error") {
+            if (evaluation.code === 42200) {
+              this.insertScenarioAudit(sql, {
+                requestId,
+                routeName: "query",
+                reason: evaluation.category,
+              });
+            }
+            fatal = {
+              status: evaluation.status,
+              code: evaluation.code,
+              message: evaluation.message,
+              category: evaluation.category,
+              orderNo,
+              scenario,
+              stepIndex: Number(row.step_index),
+            };
+            break;
+          }
+
+          if (evaluation.kind === "fault") {
+            fatal = {
+              status: evaluation.status,
+              code: evaluation.code,
+              message: evaluation.message,
+              category: evaluation.category,
+              headers: evaluation.headers,
+              rawBody: evaluation.rawBody,
+              delayMs: evaluation.delayMs,
+              orderNo,
+              scenario,
+              stepIndex: Number(row.step_index),
+            };
+            break;
+          }
+
+          if (evaluation.kind === "omit") continue;
+
+          pendingUpdates.push({ orderNo, row, evaluation });
+          evaluationByOrder.set(orderNo, evaluation);
+        }
+
+        if (!fatal) {
+          for (const { orderNo, row, evaluation } of pendingUpdates) {
+            const nextStepIndex = Number(row.step_index) + 1;
+            const patch: QueryStatePatch = {
+              ...evaluation.patch,
+              stepIndex: nextStepIndex,
+              updatedAt: now,
+            };
+
+            // Defensive terminal finalization for rows created before the
+            // scenario evaluator set `finished_at`.
+            if (
+              TERMINAL_ORDER_STATUSES.has(row.status) &&
+              row.finished_at === null &&
+              patch.finishedAt === undefined
+            ) {
+              patch.finishedAt = now;
+            }
+
+            const nextVersion = nextStateVersion(
+              Number(row.state_version),
+              queryStateFields(row),
+              patch,
+            );
+
+            const setClauses = [
+              "step_index = ?",
+              "updated_at = ?",
+              "state_version = ?",
+            ];
+            const values: unknown[] = [
+              nextStepIndex,
+              now,
+              nextVersion,
+            ];
+            const stateColumns: Array<[string, keyof QueryStatePatch]> = [
+              ["status", "status"],
+              ["payment_confirmed", "paymentConfirmed"],
+              ["verification_state", "verificationState"],
+              ["verification_reason", "verificationReason"],
+              ["failure_reason", "failureReason"],
+              ["finished_at", "finishedAt"],
+            ];
+
+            for (const [column, key] of stateColumns) {
+              const value = patch[key];
+              if (value === undefined) continue;
+              setClauses.push(`${column} = ?`);
+              values.push(
+                column === "payment_confirmed" ? Number(value) : value,
+              );
+            }
+            values.push(orderNo);
+
+            sql.exec(
+              `UPDATE orders
+               SET ${setClauses.join(", ")}
+               WHERE order_no = ?`,
+              ...values,
+            );
+
+            row.step_index = nextStepIndex;
+            row.updated_at = now;
+            row.state_version = nextVersion;
+            if (patch.status !== undefined) row.status = String(patch.status);
+            if (patch.paymentConfirmed !== undefined) {
+              row.payment_confirmed = Number(patch.paymentConfirmed);
+            }
+            if (patch.verificationState !== undefined) {
+              row.verification_state =
+                patch.verificationState === null
+                  ? null
+                  : String(patch.verificationState);
+            }
+            if (patch.verificationReason !== undefined) {
+              row.verification_reason =
+                patch.verificationReason === null
+                  ? null
+                  : String(patch.verificationReason);
+            }
+            if (patch.failureReason !== undefined) {
+              row.failure_reason =
+                patch.failureReason === null
+                  ? null
+                  : String(patch.failureReason);
+            }
+            if (patch.finishedAt !== undefined) {
+              row.finished_at =
+                patch.finishedAt === null
+                  ? null
+                  : String(patch.finishedAt);
+            }
+
+            found.set(orderNo, row);
+          }
+        }
+
+        return {
+          rows: found,
+          evaluations: evaluationByOrder,
+          firstScenario,
+          fatal,
         };
-        if (
-          TERMINAL_ORDER_STATUSES.has(row.status) &&
-          row.finished_at === null
-        ) {
-          patch.finishedAt = now;
-        }
-
-        const nextVersion = nextStateVersion(
-          Number(row.state_version),
-          queryStateFields(row),
-          patch,
-        );
-
-        const setClauses = [
-          "step_index = ?",
-          "updated_at = ?",
-          "state_version = ?",
-        ];
-        const params: unknown[] = [
-          nextStepIndex,
-          now,
-          nextVersion,
-        ];
-        if (patch.finishedAt !== undefined) {
-          setClauses.push("finished_at = ?");
-          params.push(patch.finishedAt);
-        }
-        params.push(orderNo);
-
-        sql.exec(
-          `UPDATE orders
-           SET ${setClauses.join(", ")}
-           WHERE order_no = ?`,
-          ...params,
-        );
-
-        row.step_index = nextStepIndex;
-        row.updated_at = now;
-        row.state_version = nextVersion;
-        if (patch.finishedAt !== undefined) {
-          row.finished_at = patch.finishedAt;
-        }
-
-        found.set(orderNo, row);
-      }
-
-      return { rows: found };
-    });
+      });
 
     const firstOrderNo = orderNos[0] ?? null;
+    const firstRow = firstOrderNo ? rows.get(firstOrderNo) : undefined;
     const logSummary = {
       orderNo: firstOrderNo,
       firstOrderNo,
       orderCount: orderNos.length,
       orderNosHash,
     };
+
+    if (fatal) {
+      if (typeof fatal.delayMs === "number" && fatal.delayMs > 0) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, fatal.delayMs),
+        );
+      }
+      return {
+        ...logSummary,
+        status: fatal.status,
+        code: fatal.code,
+        message: fatal.message,
+        data: null,
+        headers: fatal.headers,
+        rawBody: fatal.rawBody,
+        orderNo: fatal.orderNo,
+        scenario: fatal.scenario ?? firstScenario,
+        stepIndex: fatal.stepIndex,
+        errorCategory: fatal.category,
+      };
+    }
 
     if (mode === "single") {
       const orderNo = orderNos[0] as string;
@@ -925,32 +1215,69 @@ export class MerchantMockDO extends DurableObject<Env> {
         return {
           ...this.validationFailure(40403),
           ...logSummary,
+          scenario: firstScenario,
+          stepIndex: null,
         };
       }
+
+      const record = serializeQueryOrder(row);
+      const evaluation = evaluations.get(orderNo);
+      if (evaluation?.kind === "advance" && evaluation.displayOverrides) {
+        applyQueryDisplayOverrides(
+          record,
+          evaluation.displayOverrides as Record<string, unknown>,
+        );
+      }
+
       return {
         status: 200,
         code: 0,
         message: "success",
-        data: serializeQueryOrder(row),
-        scenario: null,
+        data: record,
+        scenario: firstScenario,
+        stepIndex: row.step_index,
         errorCategory: null,
         ...logSummary,
       };
     }
 
     // Batch: preserve every input position (duplicates included), skip
-    // missing entries. An all-missing batch is an empty array, not 40403.
-    const data = orderNos
-      .map((orderNo) => rows.get(orderNo))
-      .filter((row): row is QueryOrderRow => row !== undefined)
-      .map(serializeQueryOrder);
+    // omitted/missing entries. Duplicate/conflict scenarios may append
+    // deterministic response-only copies for a requested position.
+    const data: Array<Record<string, unknown>> = [];
+    for (const requestedOrderNo of orderNos) {
+      const row = rows.get(requestedOrderNo);
+      if (!row) continue;
+
+      const record = serializeQueryOrder(row);
+      const evaluation = evaluations.get(requestedOrderNo);
+      const records = [record];
+      if (evaluation?.kind === "advance") {
+        if (evaluation.displayOverrides) {
+          applyQueryDisplayOverrides(
+            record,
+            evaluation.displayOverrides as Record<string, unknown>,
+          );
+        }
+        for (const extra of evaluation.extraDisplayOverrides ?? []) {
+          const extraRecord = { ...record };
+          applyQueryDisplayOverrides(
+            extraRecord,
+            extra as Record<string, unknown>,
+          );
+          records.push(extraRecord);
+        }
+      }
+      data.push(...records);
+    }
 
     return {
       status: 200,
       code: 0,
       message: "success",
       data,
-      scenario: null,
+      scenario: firstScenario,
+      stepIndex: firstRow?.step_index ?? null,
       errorCategory: null,
       ...logSummary,
     };
@@ -1005,14 +1332,101 @@ export class MerchantMockDO extends DurableObject<Env> {
         outcome.orderCount ?? (outcome.orderNo ? 1 : null),
       orderNosHash: outcome.orderNosHash ?? null,
       scenario: outcome.scenario,
-      stepIndex: null,
+      stepIndex: outcome.stepIndex ?? null,
       errorCategory: outcome.errorCategory,
     });
 
-    return jsonResponse(outcome.status, {
-      code: outcome.code,
-      message: outcome.message,
-      data: outcome.data,
-    }, outcome.headers);
+    if (outcome.rawBody !== undefined) {
+      return new Response(outcome.rawBody, {
+        status: outcome.status,
+        headers: {
+          "content-type":
+            outcome.contentType ?? "application/json; charset=utf-8",
+          ...(outcome.headers ?? {}),
+        },
+      });
+    }
+
+    return jsonResponse(
+      outcome.status,
+      {
+        code: outcome.code,
+        message: outcome.message,
+        data: outcome.data,
+      },
+      outcome.headers,
+    );
+  }
+
+  /**
+   * Worker-entry production guard audit. This is intentionally independent
+   * from the request body: only fixed route/result metadata is stored.
+   */
+  recordScenarioGuardRejection(input: {
+    requestId: string;
+    routeName: string;
+    reason: string;
+  }): void {
+    this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      sql.exec(
+        `INSERT INTO admin_actions
+           (action, actor, request_id, order_no, before_json, after_json, result)
+         VALUES (?, ?, ?, NULL, ?, ?, 'rejected')`,
+        "scenario_guard_rejected",
+        "merchant-mock-worker",
+        input.requestId || null,
+        JSON.stringify({
+          route: input.routeName,
+          guard: "worker_entry",
+          environment: this.env.ENVIRONMENT ?? null,
+        }),
+        JSON.stringify({
+          http_status: 422,
+          code: 42200,
+          reason: input.reason,
+        }),
+      );
+      sql.exec(
+        `INSERT INTO request_logs
+           (request_id, route_name, http_status, biz_code, duration_ms,
+            order_no, order_count, first_order_no, order_nos_hash,
+            scenario, step_index, error_category, created_at)
+         VALUES (?, ?, 422, 42200, 0, NULL, NULL, NULL, NULL,
+                 NULL, NULL, 'scenario_guard_rejected', ?)`,
+        input.requestId || null,
+        input.routeName,
+        new Date().toISOString(),
+      );
+      this.deleteExcessLogs(REQUEST_LOG_LIMIT);
+    });
+  }
+
+  private insertScenarioAudit(
+    sql: SqlStorage,
+    input: {
+      requestId: string;
+      routeName: string;
+      reason: string;
+    },
+  ): void {
+    sql.exec(
+      `INSERT INTO admin_actions
+         (action, actor, request_id, order_no, before_json, after_json, result)
+       VALUES (?, ?, ?, NULL, ?, ?, 'rejected')`,
+      "scenario_guard_rejected",
+      "merchant-mock-worker",
+      input.requestId || null,
+      JSON.stringify({
+        route: input.routeName,
+        guard: "durable_object",
+        environment: this.env.ENVIRONMENT ?? null,
+      }),
+      JSON.stringify({
+        http_status: 422,
+        code: 42200,
+        reason: input.reason,
+      }),
+    );
   }
 }
