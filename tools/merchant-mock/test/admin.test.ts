@@ -818,6 +818,46 @@ describe("order state machine", () => {
     }
   });
 
+  it.each<[string, unknown, number | null, boolean]>([
+    ["numeric zero", 0, 0, false],
+    ["numeric one", 1, 1, false],
+    ["boolean false", false, 0, false],
+    ["boolean true", true, 1, false],
+    ["string false", "false", null, true],
+    ["explicit null", null, null, true],
+    ["omitted", undefined, 1, false],
+  ])(
+    "normalizes payment_confirmed for %s without treating zero as truthy",
+    async (_label, value, expectedPayment, shouldReject) => {
+      const jwt = await signAccessJwt();
+      const { orderNo } = await createOrder();
+
+      const res = await adminJson(
+        `${ADMIN_API}/orders/${orderNo}/state`,
+        {
+          method: "POST",
+          jwt,
+          body: { action: "set_verification", payment_confirmed: value },
+        },
+      );
+
+      if (shouldReject) {
+        expect(res.status).toBe(400);
+        expect(adminError(res.json).code).toBe(40001);
+        return;
+      }
+
+      expect(res.status).toBe(200);
+      const row = (
+        await sql<{ payment_confirmed: number }>(
+          `SELECT payment_confirmed FROM orders WHERE order_no=?`,
+          orderNo,
+        )
+      )[0]!;
+      expect(row.payment_confirmed).toBe(expectedPayment);
+    },
+  );
+
   it("unlocks with resume and reset_to_step, validating the step range", async () => {
     const jwt = await signAccessJwt();
     const { orderNo } = await createOrder();
@@ -1178,6 +1218,56 @@ describe("reset", () => {
     expect(after.length).toBe(before + 1);
     expect(after.some((r) => r.action === ADMIN_ACTIONS.DATA_RESET)).toBe(true);
   });
+
+  it("records the pre-reset scenario configuration in audit before and normalized after", async () => {
+    const jwt = await signAccessJwt();
+
+    const setDefault = await adminJson(
+      `${ADMIN_API}/config/default-scenario`,
+      {
+        method: "POST",
+        jwt,
+        body: { scenario: "success" },
+      },
+    );
+    expect(setDefault.status).toBe(200);
+
+    const setQueue = await adminJson(`${ADMIN_API}/config/next-scenario`, {
+      method: "POST",
+      jwt,
+      body: {
+        queue: [{ scenario: "manual", params: {} }],
+      },
+    });
+    expect(setQueue.status).toBe(200);
+
+    await forceReset();
+
+    const config = (
+      await sql<{ default_scenario: string; next_scenario_queue: string }>(
+        `SELECT default_scenario, next_scenario_queue
+         FROM mock_config WHERE id=1`,
+      )
+    )[0]!;
+    expect(config.default_scenario).toBe("manual");
+    expect(config.next_scenario_queue).toBe("[]");
+
+    const actions = await adminActionRows();
+    const resetAudit = actions.find(
+      (row) => row.action === ADMIN_ACTIONS.DATA_RESET,
+    );
+    expect(resetAudit).toBeDefined();
+
+    const before = JSON.parse(resetAudit!.before_json!);
+    expect(before.default_scenario).toBe("success");
+    expect(before.next_scenario_queue).toEqual([
+      { scenario: "manual", params: {} },
+    ]);
+
+    const after = JSON.parse(resetAudit!.after_json!);
+    expect(after.default_scenario).toBe("manual");
+    expect(after.next_scenario_queue).toEqual([]);
+  });
 });
 
 describe("admin HTML console", () => {
@@ -1192,10 +1282,14 @@ describe("admin HTML console", () => {
 
     const csp = res.headers.get("content-security-policy") ?? "";
     expect(csp).toContain("script-src 'nonce-");
+    expect(csp).toMatch(/style-src 'nonce-[^']+'/);
     expect(csp).not.toContain("unsafe-inline");
     const html = await res.text();
     expect(html).toContain("商户");
     expect(html).toMatch(/nonce="[A-Za-z0-9_-]{40,}"/);
+    expect(html).not.toMatch(/\sstyle=/);
+    expect(html).toContain('class="table-wrap"');
+    expect(html).toContain('class="field-grow"');
   });
 
   it("uses a fresh nonce per response and escapes dynamic actor values", async () => {

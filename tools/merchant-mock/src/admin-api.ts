@@ -490,6 +490,9 @@ interface AuditInput {
 }
 
 function insertAudit(sql: SqlStorage, audit: AuditInput): void {
+  // Controller ruling (design §7.6): admin_actions records successful state
+  // mutations. Rejected validation/not-found/conflict attempts throw before
+  // this insert and return the uniform error envelope without an audit row.
   sql.exec(
     `INSERT INTO admin_actions
        (action, actor, request_id, order_no, before_json, after_json, result)
@@ -508,8 +511,7 @@ function validateScenarioChoice(
   env: Pick<Env, "ENVIRONMENT">,
   scenario: unknown,
   params: unknown,
-): { scenario: string; params: Record<string, unknown> } {
-  if (typeof scenario !== "string" || scenario.trim().length === 0) {
+): { scenario: string; params: Record<string, unknown> } {  if (typeof scenario !== "string" || scenario.trim().length === 0) {
     throw badRequest("scenario 必须是非空字符串");
   }
   try {
@@ -544,6 +546,17 @@ function countTable(
     )
     .toArray()[0];
   return Number(row?.n ?? 0);
+}
+
+/**
+ * Explicit admin payment flags are the only accepted truthy values. In
+ * particular, numeric `0` and the string `"false"` must not be coerced by a
+ * generic `!== false` check.
+ */
+function normalizePaymentConfirmed(value: unknown): 0 | 1 {
+  if (value === true || value === 1) return 1;
+  if (value === false || value === 0) return 0;
+  throw badRequest("payment_confirmed 仅支持 true/false/1/0");
 }
 
 // ---------------------------------------------------------------------------
@@ -811,7 +824,12 @@ function handleOrderState(ctx: AdminContext, orderNo: string): unknown {
       failureReason: MANUAL_FAILURE_REASON,
     };
   } else if (action === "set_verification") {
-    const paid = body.payment_confirmed !== false;
+    // Omitting the field preserves the existing paid default. Explicit values
+    // are normalized strictly; false/0 are not treated as confirmed.
+    const paid =
+      body.payment_confirmed === undefined
+        ? 1
+        : normalizePaymentConfirmed(body.payment_confirmed);
     write = {
       status: "pending_verification",
       paymentConfirmed: paid ? 1 : 0,
@@ -989,6 +1007,24 @@ function handleReset(ctx: AdminContext): unknown {
     request_logs: countTable(sql, "request_logs"),
   };
 
+  // Capture the live scenario configuration before the reset UPDATE so the
+  // audit row records what was removed, not the post-reset defaults.
+  const beforeConfigRow = sql
+    .exec<{
+      default_scenario: string;
+      next_scenario_queue: string;
+    }>(
+      `SELECT default_scenario, next_scenario_queue
+       FROM mock_config WHERE id = 1`,
+    )
+    .toArray()[0];
+  const beforeConfig = {
+    default_scenario: beforeConfigRow?.default_scenario ?? "manual",
+    next_scenario_queue: parseScenarioQueue(
+      beforeConfigRow?.next_scenario_queue ?? "[]",
+    ),
+  };
+
   const keepAudit = body.keep_audit === true;
   const beforeAuditCount = countTable(sql, "admin_actions");
 
@@ -1005,6 +1041,8 @@ function handleReset(ctx: AdminContext): unknown {
     now,
   );
 
+  // Controller ruling (design §7.6): reset clears prior audit rows and retains
+  // exactly one reset row unless keep_audit=true preserves the history.
   if (!keepAudit) {
     sql.exec(`DELETE FROM admin_actions`);
   }
@@ -1017,8 +1055,7 @@ function handleReset(ctx: AdminContext): unknown {
     before: {
       ...counts,
       admin_actions: beforeAuditCount,
-      default_scenario: "manual",
-      next_scenario_queue: "[]",
+      ...beforeConfig,
     },
     after: {
       reset: true,
@@ -1026,6 +1063,8 @@ function handleReset(ctx: AdminContext): unknown {
       backup_id: hasBackup ? backupId : null,
       keep_audit: keepAudit,
       cleared: counts,
+      default_scenario: "manual",
+      next_scenario_queue: [],
     },
   });
 

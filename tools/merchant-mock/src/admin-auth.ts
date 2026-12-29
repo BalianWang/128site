@@ -244,7 +244,8 @@ function isJsonContentType(request: Request): boolean {
  * Same-Origin checks plus the JSON content-type (a cross-origin HTML form
  * cannot send `application/json`). Service tokens are sent explicitly by a
  * machine client and are exempt from the browser Origin/Sec-Fetch-Site
- * checks, but still must use JSON.
+ * checks because they do not carry ambient browser credentials and thus have
+ * no CSRF surface. They still must authenticate and send JSON.
  */
 export function checkAdminWriteSecurity(
   request: Request,
