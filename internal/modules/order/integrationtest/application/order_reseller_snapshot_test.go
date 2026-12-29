@@ -18,6 +18,7 @@ import (
 
 	resellergormstore "github.com/dujiao-next/internal/modules/reseller/infrastructure/gormstore"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	resellerdomain "github.com/dujiao-next/internal/modules/reseller/domain"
 
 	coupondomain "github.com/dujiao-next/internal/modules/coupon/domain"
@@ -367,6 +368,46 @@ func TestCreateOrderResellerWritesSnapshotAndTenantFields(t *testing.T) {
 	item, _ := items[0].(map[string]interface{})
 	if item["child_order_id"] == nil || item["order_item_id"] == nil {
 		t.Fatalf("snapshot item should include generated child/item ids: %+v", item)
+	}
+}
+
+func TestCreateResellerOrderRejectsInternalTestSKUWithoutPersistingOrder(t *testing.T) {
+	f := newOrderResellerSnapshotFixture(t)
+	mockSKU := productdomain.ProductSKU{
+		ProductID:        f.product.ID,
+		SKUCode:          gptcontract.TestSKUCode,
+		PriceAmount:      money.FromDecimal(decimal.RequireFromString("0.01")),
+		CostPriceAmount:  money.FromDecimal(decimal.Zero),
+		ManualStockTotal: constants.ManualStockUnlimited,
+		IsActive:         true,
+	}
+	if err := f.db.Create(&mockSKU).Error; err != nil {
+		t.Fatalf("create MOCK001 SKU failed: %v", err)
+	}
+
+	input := f.createInput(f.buyer.ID)
+	input.Items[0].SKUID = mockSKU.ID
+	_, err := f.svc.CreateOrder(input)
+	if !errors.Is(err, ErrResellerProductNotListed) {
+		t.Fatalf("expected ErrResellerProductNotListed for reseller MOCK001 order, got %v", err)
+	}
+
+	var orderCount int64
+	if err := f.db.Model(&orderdomain.Order{}).Count(&orderCount).Error; err != nil {
+		t.Fatalf("count orders failed: %v", err)
+	}
+	if orderCount != 0 {
+		t.Fatalf("rejected MOCK001 order must not be persisted, orders=%d", orderCount)
+	}
+	var snapshotCount int64
+	if err := f.db.Model(&resellerdomain.OrderSnapshot{}).Count(&snapshotCount).Error; err != nil {
+		t.Fatalf("count reseller snapshots failed: %v", err)
+	}
+	if snapshotCount != 0 {
+		t.Fatalf("rejected MOCK001 order must not create a pricing snapshot, snapshots=%d", snapshotCount)
+	}
+	if f.queue.enqueued != 0 {
+		t.Fatalf("timeout task must not be enqueued for rejected order, got %d", f.queue.enqueued)
 	}
 }
 

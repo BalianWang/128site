@@ -121,15 +121,16 @@ func (s *OrderQueryService) StatsUserOrders(userID uint, input resellercontract.
 
 func orderSnapshotFilter(resellerID uint, input resellercontract.OrderListInput) resellercontract.OrderSnapshotListFilter {
 	return resellercontract.OrderSnapshotListFilter{
-		ResellerID:  resellerID,
-		Page:        input.Page,
-		PageSize:    input.PageSize,
-		Status:      strings.TrimSpace(input.Status),
-		OrderNo:     strings.TrimSpace(input.OrderNo),
-		CreatedFrom: input.CreatedFrom,
-		CreatedTo:   input.CreatedTo,
-		PaidFrom:    input.PaidFrom,
-		PaidTo:      input.PaidTo,
+		ResellerID:              resellerID,
+		Page:                    input.Page,
+		PageSize:                input.PageSize,
+		Status:                  strings.TrimSpace(input.Status),
+		OrderNo:                 strings.TrimSpace(input.OrderNo),
+		CreatedFrom:             input.CreatedFrom,
+		CreatedTo:               input.CreatedTo,
+		PaidFrom:                input.PaidFrom,
+		PaidTo:                  input.PaidTo,
+		ExcludeInternalTestSKUs: true,
 	}
 }
 

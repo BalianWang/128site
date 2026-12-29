@@ -648,6 +648,36 @@ func TestResellerPricingResolverDisplayHidesInvalidSKUWithoutFailing(t *testing.
 	}
 }
 
+func TestResellerPricingRejectsInternalTestSKUBeforeSnapshot(t *testing.T) {
+	repo := &resellerPricingRepoStub{profile: testResellerProfile()}
+	resolver := NewResellerPricingResolver(repo)
+	result := testOrderBuildResult(struct {
+		productID uint
+		skuID     uint
+		base      decimal.Decimal
+		cost      decimal.Decimal
+		quantity  int
+	}{productID: 1, skuID: 11, base: decimal.NewFromInt(100), cost: decimal.NewFromInt(50), quantity: 1})
+	result.Plans[0].SKU.SKUCode = " mock001 "
+	originalTotal := result.Plans[0].TotalAmount
+
+	ctx, err := resolver.ApplyToOrderBuildResult(testResellerTenant(), 123, result)
+	if !errors.Is(err, ErrResellerProductNotListed) {
+		t.Fatalf("expected ErrResellerProductNotListed for MOCK001, got %v", err)
+	}
+	if ctx != nil {
+		t.Fatalf("pricing context must not be returned for MOCK001: %+v", ctx)
+	}
+	if repo.profileQueries != 0 || repo.settingsQueries != 0 || repo.relatedQueries != 0 {
+		t.Fatalf("MOCK001 must be rejected before reseller pricing queries: profile=%d settings=%d related=%d",
+			repo.profileQueries, repo.settingsQueries, repo.relatedQueries)
+	}
+	if !result.Plans[0].TotalAmount.Equal(originalTotal) {
+		t.Fatalf("order build result must remain unpriced after rejection: got %s want %s",
+			result.Plans[0].TotalAmount, originalTotal)
+	}
+}
+
 func TestResellerDisplayPricesExcludeInternalTestSKUAsLowest(t *testing.T) {
 	repo := &resellerPricingRepoStub{
 		profile: testResellerProfile(),

@@ -44,6 +44,13 @@ func (r *ResellerPricingResolver) ApplyToOrderBuildResult(tenant resellercontrac
 	if r == nil || r.repo == nil || result == nil || tenant.ResellerID == nil {
 		return nil, ErrResellerProductNotListed
 	}
+	for _, plan := range result.Plans {
+		if plan.SKU != nil && gptcontract.IsInternalTestSKU(plan.SKU.SKUCode) {
+			// 内部 MOCK001 仅用于平台自营测试通道；在读取分销资料、定价规则或写入
+			// 定价快照前拒绝，避免分销商产生可售测试订单。
+			return nil, ErrResellerProductNotListed
+		}
+	}
 	profile, err := r.loadActiveProfile(*tenant.ResellerID)
 	if err != nil {
 		return nil, err
