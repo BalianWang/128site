@@ -19,6 +19,20 @@ const HEALTH_PATH = "/__health";
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 
+// Clearly non-placeholder production-looking secrets used only in tests.
+const PROD_API_KEY = "sk-prod-real-looking-0123456789abcdef";
+const PROD_PEPPER = "pepper-prod-real-looking-fedcba9876543210";
+
+function productionEnv(
+  overrides: Partial<Pick<Env, "MOCK_API_KEY" | "HMAC_PEPPER">> = {},
+): Env {
+  const prodEnv = Object.create(env) as Env;
+  prodEnv.ENVIRONMENT = "production";
+  prodEnv.MOCK_API_KEY = PROD_API_KEY;
+  prodEnv.HMAC_PEPPER = PROD_PEPPER;
+  return Object.assign(prodEnv, overrides);
+}
+
 const wranglerConfig = JSON.parse(wranglerConfigRaw) as {
   name: string;
   main: string;
@@ -306,14 +320,66 @@ describe("environment validation", () => {
     expect(body.data).toBeNull();
   });
 
-  it("accepts production ENVIRONMENT for authenticated routing", async () => {
-    const prodEnv = Object.create(env) as Env;
-    prodEnv.ENVIRONMENT = "production";
+  it("accepts production ENVIRONMENT with real secrets for authenticated routing", async () => {
+    const prodEnv = productionEnv();
     const res = await callWorker(
-      post(DIRECT_PATH, {}, { "x-api-key": API_KEY }),
+      post(DIRECT_PATH, {}, { "x-api-key": PROD_API_KEY }),
       prodEnv,
     );
     expect(res.status).toBe(200);
+    const body = await jsonBody(res);
+    expect(body.code).toBe(0);
+  });
+
+  it("refuses all routes (including health) in production with the committed placeholder API key", async () => {
+    const prodEnv = productionEnv({
+      MOCK_API_KEY: "local-test-only-key-not-a-secret",
+    });
+    const res = await callWorker(request(HEALTH_PATH), prodEnv);
+    expect(res.status).toBe(500);
+    const body = await jsonBody(res);
+    expect(body.code).toBe(50001);
+    expect(body.data).toBeNull();
+    // The fixed envelope must not echo the placeholder or any secret value.
+    expect(JSON.stringify(body)).not.toContain("local-test-only");
+    expect(JSON.stringify(body)).not.toContain(
+      "local-test-only-key-not-a-secret",
+    );
+  });
+
+  it("refuses production when the HMAC pepper is empty or missing", async () => {
+    for (const pepper of ["", undefined] as const) {
+      const prodEnv = productionEnv();
+      if (pepper === undefined) {
+        delete (prodEnv as { HMAC_PEPPER?: string }).HMAC_PEPPER;
+      } else {
+        prodEnv.HMAC_PEPPER = pepper;
+      }
+      const res = await callWorker(request(HEALTH_PATH), prodEnv);
+      expect(res.status).toBe(500);
+      const body = await jsonBody(res);
+      expect(body.code).toBe(50001);
+      expect(body.data).toBeNull();
+      expect(JSON.stringify(body)).not.toContain("local-test-only");
+    }
+  });
+
+  it("allows production with non-placeholder secrets", async () => {
+    const prodEnv = productionEnv();
+    const res = await callWorker(request(HEALTH_PATH), prodEnv);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ status: "ok" });
+  });
+
+  it("allows local ENVIRONMENT with the committed placeholder secrets", async () => {
+    const localEnv = Object.create(env) as Env;
+    localEnv.ENVIRONMENT = "local";
+    expect(localEnv.MOCK_API_KEY).toContain("local-test-only");
+    expect(localEnv.HMAC_PEPPER).toContain("local-test-only");
+
+    const res = await callWorker(request(HEALTH_PATH), localEnv);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ status: "ok" });
   });
 });
 

@@ -104,6 +104,25 @@ function isJsonContentType(request: Request): boolean {
   return mediaType === "application/json";
 }
 
+// The local scaffold ships obviously-fake defaults with this prefix. They
+// must never be used in production, and empty/missing secrets are rejected too.
+const LOCAL_TEST_SECRET_PREFIX = "local-test-only-";
+
+function isUnsafeProductionSecret(value: string | undefined): boolean {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    return true;
+  }
+  return value.trim().startsWith(LOCAL_TEST_SECRET_PREFIX);
+}
+
+function hasUnsafeProductionSecrets(env: Env): boolean {
+  return (
+    env.ENVIRONMENT === "production" &&
+    (isUnsafeProductionSecret(env.MOCK_API_KEY) ||
+      isUnsafeProductionSecret(env.HMAC_PEPPER))
+  );
+}
+
 function jsonResponse(
   status: number,
   body: unknown,
@@ -157,6 +176,14 @@ async function handleRequest(
   route: RouteState,
 ): Promise<Response> {
   const pathname = new URL(request.url).pathname;
+
+  // Fail closed before any route (including /__health): a production deploy
+  // with empty or committed local placeholder secrets must not serve traffic.
+  // The response is a fixed generic envelope and never echoes a secret.
+  if (hasUnsafeProductionSecrets(env)) {
+    route.name = "production_config_error";
+    return errorResponse(500, 50001, MESSAGES.internal, requestId);
+  }
 
   if (pathname === HEALTH_PATH) {
     route.name = "health";
