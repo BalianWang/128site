@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   SELF,
   createExecutionContext,
@@ -8,6 +8,21 @@ import {
 import worker, { isValidRequestId } from "../src/worker";
 import type { Env } from "../src/worker";
 import { hmacHex } from "../src/redact";
+import {
+  canonicalizeJcs,
+  categoryForCode,
+  createRejectionFor,
+  derivePlanType,
+  ERROR_CODES,
+  generateOrderNo,
+  HMAC_DOMAINS,
+  maskEmail,
+  normalizeRequestHash,
+  parseScenarioQueue,
+  scenarioFromCdk,
+  validateIdempotencyKey,
+  validateCreateBody,
+} from "../src/contract";
 import wranglerConfigRaw from "../wrangler.jsonc?raw";
 import vitestConfigRaw from "../vitest.config.ts?raw";
 import packageJsonRaw from "../package.json?raw";
@@ -92,6 +107,113 @@ async function jsonBody(res: Response): Promise<{
     message: string;
     data: unknown;
   }>;
+}
+
+let t2Counter = 0;
+function t2UniqueCdk(prefix = "MOCK001"): string {
+  t2Counter += 1;
+  const rand = Math.random().toString(36).slice(2, 8).toUpperCase();
+  return `${prefix}-T2${t2Counter.toString(36).toUpperCase()}${rand}`;
+}
+
+function t2MarkerCdk(scenario: string): string {
+  t2Counter += 1;
+  return `MOCK001-MOCK-${scenario}-${String(1000 + t2Counter)}`;
+}
+
+function t2Jwt(overrides: Record<string, unknown> = {}): string {
+  const b64 = (value: unknown) =>
+    btoa(JSON.stringify(value))
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/, "");
+  const header = b64({ alg: "HS256", typ: "JWT" });
+  const payload = b64({
+    iat: 1700000000,
+    exp: 4000000000,
+    ...overrides,
+  });
+  return `${header}.${payload}.signature`;
+}
+
+function t2ValidBody(
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const { token: tokenOverrides, ...rest } = overrides as {
+    token?: Record<string, unknown>;
+  };
+  return {
+    orderType: "card_key",
+    cardKey: t2UniqueCdk(),
+    token: {
+      user: { email: "t2buyer@example.com" },
+      account: { id: "acct-t2-0001" },
+      accessToken: t2Jwt(),
+      sessionToken: "sess-t2-secret-value-0001",
+      ...(tokenOverrides ?? {}),
+    },
+    ...rest,
+  };
+}
+
+async function t2Create(
+  body: unknown,
+  options: {
+    idempotencyKey?: string | null;
+    requestId?: string;
+    headers?: Record<string, string>;
+    raw?: boolean;
+  } = {},
+): Promise<Response> {
+  const headers: Record<string, string> = {
+    "x-api-key": API_KEY,
+    "content-type": "application/json",
+    ...(options.headers ?? {}),
+  };
+  if (options.idempotencyKey !== undefined) {
+    if (options.idempotencyKey !== null) {
+      headers["idempotency-key"] = options.idempotencyKey;
+    }
+  }
+  if (options.requestId) headers["x-request-id"] = options.requestId;
+  return SELF.fetch(
+    new Request(`https://merchant-mock.test${DIRECT_PATH}`, {
+      method: "POST",
+      headers,
+      body: options.raw ? (body as BodyInit) : JSON.stringify(body),
+    }),
+  );
+}
+
+async function t2GlobalSql<T = Record<string, unknown>>(
+  sql: string,
+  ...params: unknown[]
+): Promise<T[]> {
+  const stub = env.MERCHANT_MOCK.get(
+    env.MERCHANT_MOCK.idFromName("global"),
+  );
+  return runInDurableObject(stub, (instance) =>
+    instance.execSql(sql, ...params),
+  ) as Promise<T[]>;
+}
+
+async function t2SetQueue(entries: unknown[]): Promise<void> {
+  await t2GlobalSql(
+    `UPDATE mock_config SET next_scenario_queue = ? WHERE id = 1`,
+    JSON.stringify(entries),
+  );
+}
+
+async function t2DrainQueue(): Promise<void> {
+  await t2GlobalSql(
+    `UPDATE mock_config
+     SET next_scenario_queue = '[]', default_scenario = 'manual'
+     WHERE id = 1`,
+  );
+}
+
+function t2RequestId(label: string): string {
+  return `t2-${label}-${t2Counter++}`;
 }
 
 describe("health route", () => {
@@ -326,9 +448,13 @@ describe("environment validation", () => {
       post(DIRECT_PATH, {}, { "x-api-key": PROD_API_KEY }),
       prodEnv,
     );
-    expect(res.status).toBe(200);
+    // Task 2 replaces the placeholder DO success envelope: an empty body is
+    // now a field-validation rejection (42200), proving auth/routing reached
+    // the real create handler rather than the old schema-version stub.
+    expect(res.status).toBe(422);
     const body = await jsonBody(res);
-    expect(body.code).toBe(0);
+    expect(body.code).toBe(42200);
+    expect(body.data).toBeNull();
   });
 
   it("refuses all routes (including health) in production with the committed placeholder API key", async () => {
@@ -583,13 +709,15 @@ describe("DO schema and runtime", () => {
           },
         ),
       );
-      expect(res.status).toBe(200);
+      // Task 2 turns the old placeholder 200 into a 422 field error, but each
+      // rejected request still writes exactly one request_log row.
+      expect(res.status).toBe(422);
       const body = (await res.json()) as {
         code: number;
-        data: { schema_version: number };
+        data: null;
       };
-      expect(body.code).toBe(0);
-      expect(body.data).toMatchObject({ schema_version: 1 });
+      expect(body.code).toBe(42200);
+      expect(body.data).toBeNull();
     }
 
     const remaining = await runInDurableObject(stub, (instance) =>
@@ -631,6 +759,771 @@ describe("DO schema and runtime", () => {
       expect(body.message).toBe(
         "请求字段类型、必填项或格式无效",
       );
+    }
+  });
+});
+
+describe("create order contract (Task 2)", () => {
+  beforeAll(async () => {
+    await t2DrainQueue();
+  });
+
+  afterEach(async () => {
+    await t2DrainQueue();
+  });
+
+  function key(label: string): string {
+    return `k-${label}-${t2Counter++}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  it("returns 201 with the retained UUID prefix and the exact success data shape", async () => {
+    const idemKey = key("success");
+    const requestId = t2RequestId("success");
+    const cdk = t2MarkerCdk("SUCCESS");
+    const body = t2ValidBody({ cardKey: cdk });
+
+    const res = await t2Create(body, {
+      idempotencyKey: idemKey,
+      requestId,
+    });
+
+    expect(res.status).toBe(201);
+    const envelope = await jsonBody(res);
+    expect(envelope.code).toBe(0);
+    expect(envelope.message).toBe("success");
+    expect(envelope.data).toEqual({
+      order_no: expect.stringMatching(
+        /^00000000-0000-4000-8000-[0-9a-f]{12}$/,
+      ),
+      card_key: cdk,
+      order_type: "card_key",
+      plan_type: "mock001",
+      email: "t2buyer@example.com",
+      status: "pending",
+      message:
+        "下单成功，订单已进入队列，请轮询查询最终结果",
+    });
+
+    const orderNo = (envelope.data as { order_no: string }).order_no;
+    const rows = await t2GlobalSql<Record<string, unknown>>(
+      `SELECT plan_type, status, scenario, step_index, retry_batch_no,
+              retry_attempt, payment_confirmed, country, pay_link,
+              payment_amount, payment_currency
+       FROM orders WHERE order_no = ?`,
+      orderNo,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      plan_type: "mock001",
+      status: "pending",
+      scenario: "success",
+      step_index: 0,
+      retry_batch_no: orderNo,
+      retry_attempt: 1,
+      payment_confirmed: 0,
+      country: null,
+      pay_link: null,
+      payment_amount: null,
+      payment_currency: "USD",
+    });
+  });
+
+  it("derives plan_type from every CDK prefix and rejects unknown prefixes", () => {
+    expect(derivePlanType("PLUS-EXAMPLE-0001")).toBe("plus");
+    expect(derivePlanType("PRO5-EXAMPLE-0001")).toBe("pro5");
+    expect(derivePlanType("PRO20-EXAMPLE-0001")).toBe("pro20");
+    expect(derivePlanType("PRO50-EXAMPLE-0001")).toBe("pro50");
+    expect(derivePlanType("MOCK001-MOCK-SUCCESS-0001")).toBe("mock001");
+    expect(derivePlanType("UNKNOWN-1")).toBeNull();
+    // PRO50 must not be mis-prefixed as PRO5.
+    expect(derivePlanType("PRO50-X")).not.toBe("pro5");
+  });
+
+  it("maps an unknown CDK prefix to 40402 without an order or CDK claim", async () => {
+    const cdk = `UNKNOWN-${t2Counter++}-${Math.random().toString(36).slice(2, 8)}`;
+    const requestId = t2RequestId("unknown-card");
+    const res = await t2Create(t2ValidBody({ cardKey: cdk }), {
+      idempotencyKey: key("unknown-card"),
+      requestId,
+    });
+    expect(res.status).toBe(404);
+    const body = await jsonBody(res);
+    expect(body.code).toBe(40402);
+    expect(body.data).toBeNull();
+
+    const claims = await t2GlobalSql(
+      `SELECT COUNT(*) AS n FROM cdk_claims WHERE card_key = ?`,
+      cdk,
+    );
+    expect(Number(claims[0].n)).toBe(0);
+  });
+
+  it("returns the fixed 404/40400 envelope for an unknown DO route", async () => {
+    // The worker normally rejects unknown paths before reaching the DO, but
+    // the DO must still emit the correct envelope if invoked directly.
+    const stub = env.MERCHANT_MOCK.get(
+      env.MERCHANT_MOCK.idFromName("global"),
+    );
+    const res = await runInDurableObject(stub, (instance) =>
+      instance.fetch(
+        new Request(
+          "https://mock.invalid/api/v1/third-party/orders/not-a-route",
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: "{}",
+          },
+        ),
+      ),
+    );
+    expect(res.status).toBe(404);
+    const body = await jsonBody(res);
+    expect(body.code).toBe(40400);
+    expect(body.data).toBeNull();
+  });
+
+  it("masks the email and persists only HMAC fingerprints and existence metadata", async () => {
+    const rawAccessToken = t2Jwt();
+    const rawSessionToken = "sess-raw-secret-" + Math.random().toString(36);
+    const cdk = t2UniqueCdk("MOCK001");
+    const email = "t2redact@example.com";
+    const requestId = t2RequestId("redact");
+
+    const res = await t2Create(
+      t2ValidBody({
+        cardKey: cdk,
+        token: {
+          user: { email },
+          account: { id: "acct-redact-0001" },
+          accessToken: rawAccessToken,
+          sessionToken: rawSessionToken,
+        },
+      }),
+      { idempotencyKey: key("redact"), requestId },
+    );
+    expect(res.status).toBe(201);
+    const { order_no: orderNo } = (await jsonBody(res))
+      .data as { order_no: string };
+
+    const rows = await t2GlobalSql<Record<string, unknown>>(
+      `SELECT * FROM orders WHERE order_no = ?`,
+      orderNo,
+    );
+    expect(rows).toHaveLength(1);
+    const row = rows[0];
+    const serialized = JSON.stringify(row);
+    expect(serialized).not.toContain(rawAccessToken);
+    expect(serialized).not.toContain(rawSessionToken);
+
+    expect(row.email).toBe(email);
+    expect(row.email_masked).toBe("t***@e***.com");
+    expect(row.account_id_hmac).toMatch(/^[0-9a-f]{64}$/);
+    expect(row.access_token_hmac).toMatch(/^[0-9a-f]{64}$/);
+    expect(row.session_token_hmac).toMatch(/^[0-9a-f]{64}$/);
+    expect(row.access_token_hmac).not.toBe(rawAccessToken);
+
+    const meta = JSON.parse(row.token_meta_json as string) as Record<
+      string,
+      unknown
+    >;
+    expect(Object.keys(meta).sort()).toEqual([
+      "access_token_hmac",
+      "has_access_token",
+      "has_session_token",
+      "hmac_version",
+      "session_token_hmac",
+      "token_field_names",
+    ]);
+    expect(meta.hmac_version).toBe("v1");
+    expect(meta.has_access_token).toBe(true);
+    expect(meta.has_session_token).toBe(true);
+    expect(meta.access_token_hmac).toBe(row.access_token_hmac);
+    expect(meta.session_token_hmac).toBe(row.session_token_hmac);
+    expect(meta.token_field_names).toEqual([
+      "user.email",
+      "account.id",
+      "accessToken",
+      "sessionToken",
+    ]);
+    expect(row.token_field_names).toBe(
+      JSON.stringify(meta.token_field_names),
+    );
+
+    const logs = await t2GlobalSql<Record<string, unknown>>(
+      `SELECT * FROM request_logs WHERE request_id = ?`,
+      requestId,
+    );
+    expect(logs).toHaveLength(1);
+    const logText = JSON.stringify(logs[0]);
+    expect(logText).not.toContain(rawAccessToken);
+    expect(logText).not.toContain(rawSessionToken);
+    expect(logText).not.toContain(cdk);
+    expect(logText).not.toContain(email);
+    expect(logs[0].route_name).toBe("create");
+    expect(logs[0].http_status).toBe(201);
+    expect(logs[0].biz_code).toBe(0);
+    expect(logs[0].order_no).toBe(orderNo);
+    expect(logs[0].first_order_no).toBe(orderNo);
+  });
+
+  it("replays the original 201 snapshot with HTTP 200 and does not consume a newly armed queue", async () => {
+    const idemKey = key("replay");
+    const cdk = t2UniqueCdk();
+    const body = t2ValidBody({ cardKey: cdk });
+
+    const first = await t2Create(body, {
+      idempotencyKey: idemKey,
+      requestId: t2RequestId("replay-1"),
+    });
+    expect(first.status).toBe(201);
+    const firstBody = await jsonBody(first);
+    const orderNo = (firstBody.data as { order_no: string }).order_no;
+
+    await t2SetQueue([{ scenario: "create_rate_limited" }]);
+
+    const second = await t2Create(body, {
+      idempotencyKey: idemKey,
+      requestId: t2RequestId("replay-2"),
+    });
+    expect(second.status).toBe(200);
+    const secondBody = await jsonBody(second);
+    expect(secondBody).toEqual(firstBody);
+    expect(
+      (secondBody.data as { order_no: string }).order_no,
+    ).toBe(orderNo);
+
+    const queueRows = await t2GlobalSql<{ next_scenario_queue: string }>(
+      `SELECT next_scenario_queue FROM mock_config WHERE id = 1`,
+    );
+    expect(JSON.parse(queueRows[0].next_scenario_queue)).toHaveLength(1);
+
+    const idemRows = await t2GlobalSql<{
+      first_status_code: number;
+      order_no: string;
+    }>(
+      `SELECT first_status_code, order_no FROM idempotency_records
+       WHERE idempotency_key = ?`,
+      idemKey,
+    );
+    expect(idemRows).toHaveLength(1);
+    expect(idemRows[0].first_status_code).toBe(201);
+    expect(idemRows[0].order_no).toBe(orderNo);
+  });
+
+  it("returns 40904 for the same key with a different body and writes a log but no new order/claim", async () => {
+    const idemKey = key("conflict");
+    const cdk = t2UniqueCdk();
+    const firstBody = t2ValidBody({
+      cardKey: cdk,
+      country: "PH",
+    });
+    const first = await t2Create(firstBody, {
+      idempotencyKey: idemKey,
+      requestId: t2RequestId("conflict-1"),
+    });
+    expect(first.status).toBe(201);
+    const orderNo = (await jsonBody(first)).data as { order_no: string };
+
+    const conflictRequestId = t2RequestId("conflict-2");
+    const second = await t2Create(
+      { ...firstBody, country: "US" },
+      { idempotencyKey: idemKey, requestId: conflictRequestId },
+    );
+    expect(second.status).toBe(409);
+    const envelope = await jsonBody(second);
+    expect(envelope.code).toBe(40904);
+    expect(envelope.data).toBeNull();
+
+    const orderRows = await t2GlobalSql(
+      `SELECT COUNT(*) AS n FROM orders WHERE idempotency_key = ?`,
+      idemKey,
+    );
+    expect(Number(orderRows[0].n)).toBe(1);
+
+    const claimRows = await t2GlobalSql(
+      `SELECT COUNT(*) AS n FROM cdk_claims WHERE card_key = ?`,
+      cdk,
+    );
+    expect(Number(claimRows[0].n)).toBe(1);
+
+    const logs = await t2GlobalSql<{
+      biz_code: number;
+      http_status: number;
+      error_category: string;
+      order_no: string | null;
+    }>(
+      `SELECT biz_code, http_status, error_category, order_no
+       FROM request_logs WHERE request_id = ?`,
+      conflictRequestId,
+    );
+    expect(logs).toHaveLength(1);
+    expect(logs[0].biz_code).toBe(40904);
+    expect(logs[0].http_status).toBe(409);
+    expect(logs[0].error_category).toBe("idempotency_conflict");
+    expect(logs[0].order_no).toBe(orderNo.order_no);
+  });
+
+  it("allows a missing Idempotency-Key and creates separate orders on repeated submissions", async () => {
+    const firstCdk = t2UniqueCdk();
+    const secondCdk = t2UniqueCdk();
+    const first = await t2Create(t2ValidBody({ cardKey: firstCdk }), {
+      idempotencyKey: null,
+      requestId: t2RequestId("nokey-1"),
+    });
+    const second = await t2Create(t2ValidBody({ cardKey: secondCdk }), {
+      idempotencyKey: null,
+      requestId: t2RequestId("nokey-2"),
+    });
+    expect(first.status).toBe(201);
+    expect(second.status).toBe(201);
+
+    const firstNo = ((await jsonBody(first)).data as { order_no: string })
+      .order_no;
+    const secondNo = ((await jsonBody(second)).data as { order_no: string })
+      .order_no;
+    expect(firstNo).not.toBe(secondNo);
+
+    const idemRows = await t2GlobalSql(
+      `SELECT COUNT(*) AS n FROM idempotency_records
+       WHERE order_no IN (?, ?)`,
+      firstNo,
+      secondNo,
+    );
+    expect(Number(idemRows[0].n)).toBe(0);
+  });
+
+  it("rejects empty, whitespace-only, non-string and over-long Idempotency-Keys with 42200", async () => {
+    const longKey = "a".repeat(129);
+    for (const bad of ["", "   ", longKey]) {
+      const res = await t2Create(t2ValidBody(), {
+        idempotencyKey: bad,
+        requestId: t2RequestId("badkey"),
+      });
+      expect(res.status).toBe(422);
+      expect((await jsonBody(res)).code).toBe(42200);
+    }
+
+    expect(validateIdempotencyKey(undefined).ok).toBe(true);
+    expect(validateIdempotencyKey(null).ok).toBe(true);
+    expect(validateIdempotencyKey("  valid-key ").ok).toBe(true);
+    expect(validateIdempotencyKey("").ok).toBe(false);
+    expect(validateIdempotencyKey("   ").ok).toBe(false);
+    expect(validateIdempotencyKey("a".repeat(128)).ok).toBe(true);
+    expect(validateIdempotencyKey("a".repeat(129)).ok).toBe(false);
+    expect(validateIdempotencyKey(123).ok).toBe(false);
+    expect(validateIdempotencyKey({ key: "x" }).ok).toBe(false);
+  });
+
+  it("does not consume an armed scenario queue when field validation fails", async () => {
+    await t2SetQueue([{ scenario: "create_rate_limited" }]);
+    const idemKey = key("invalid-email");
+
+    const res = await t2Create(
+      t2ValidBody({ token: { user: {} } }),
+      { idempotencyKey: idemKey, requestId: t2RequestId("invalid-email") },
+    );
+    expect(res.status).toBe(422);
+    expect((await jsonBody(res)).code).toBe(42200);
+
+    const queueRows = await t2GlobalSql<{ next_scenario_queue: string }>(
+      `SELECT next_scenario_queue FROM mock_config WHERE id = 1`,
+    );
+    expect(JSON.parse(queueRows[0].next_scenario_queue)).toHaveLength(1);
+
+    const idemRows = await t2GlobalSql(
+      `SELECT COUNT(*) AS n FROM idempotency_records WHERE idempotency_key = ?`,
+      idemKey,
+    );
+    expect(Number(idemRows[0].n)).toBe(0);
+  });
+
+  it("returns 42200 for missing or invalid email/account id and bad orderType/cardKey", async () => {
+    const cases: Array<[Record<string, unknown>, number]> = [
+      [t2ValidBody({ token: { user: {} } }), 42200],
+      [t2ValidBody({ token: { user: { email: "not-an-email" } } }), 42200],
+      [t2ValidBody({ token: { account: {} } }), 42200],
+      [t2ValidBody({ orderType: "direct" }), 42200],
+      [t2ValidBody({ orderType: undefined }), 42200],
+      [t2ValidBody({ cardKey: "" }), 42200],
+      [t2ValidBody({ cardKey: "x".repeat(129) }), 42200],
+    ];
+
+    for (const [body, code] of cases) {
+      const res = await t2Create(body, {
+        idempotencyKey: key("field"),
+        requestId: t2RequestId("field"),
+      });
+      expect(res.status).toBe(422);
+      const envelope = await jsonBody(res);
+      expect(envelope.code).toBe(code);
+      expect(envelope.data).toBeNull();
+    }
+  });
+
+  it("normalizes trimmed/lowercased identity values", () => {
+    const result = validateCreateBody({
+      orderType: "card_key",
+      cardKey: "  MOCK001-X  ",
+      token: {
+        user: { email: "  Buyer@Example.COM " },
+        account: { id: " acct-1 " },
+        accessToken: t2Jwt(),
+        sessionToken: "sess",
+      },
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.email).toBe("buyer@example.com");
+    expect(result.value.accountId).toBe("acct-1");
+    expect(result.value.cardKey).toBe("MOCK001-X");
+  });
+
+  it("maps missing access/session credentials to 40005-40008", async () => {
+    const accessMissing = await t2Create(
+      t2ValidBody({ token: { accessToken: "" } }),
+      { idempotencyKey: key("no-access") },
+    );
+    expect(accessMissing.status).toBe(400);
+    expect((await jsonBody(accessMissing)).code).toBe(40005);
+
+    const sessionMissing = await t2Create(
+      t2ValidBody({ token: { sessionToken: "" } }),
+      { idempotencyKey: key("no-session") },
+    );
+    expect(sessionMissing.status).toBe(400);
+    expect((await jsonBody(sessionMissing)).code).toBe(40006);
+
+    const sessionWrongType = await t2Create(
+      t2ValidBody({ token: { sessionToken: 123 } }),
+      { idempotencyKey: key("bad-session-type") },
+    );
+    expect(sessionWrongType.status).toBe(400);
+    expect((await jsonBody(sessionWrongType)).code).toBe(40007);
+
+    // 40008 (refresh/account inconsistency) is injected by the one-shot
+    // create_session_expired scenario.
+    await t2SetQueue([
+      { scenario: "create_session_expired", params: { code: 40008 } },
+    ]);
+    const injected = await t2Create(t2ValidBody(), {
+      idempotencyKey: key("session-40008"),
+    });
+    expect(injected.status).toBe(400);
+    expect((await jsonBody(injected)).code).toBe(40008);
+  });
+
+  it("accepts a known session cookie and hashes its value without persisting it", async () => {
+    const rawCookieValue = "raw-cookie-secret-9f3a";
+    const cookieHeader = `session=${rawCookieValue}; other=ignore`;
+    const cdk = t2UniqueCdk("MOCK001");
+    const body = t2ValidBody({
+      cardKey: cdk,
+      // No sessionToken / root session / root cookie: the Cookie header is
+      // the accepted session credential.
+      token: { sessionToken: undefined },
+    });
+
+    const res = await t2Create(body, {
+      idempotencyKey: key("session-cookie"),
+      requestId: t2RequestId("session-cookie"),
+      headers: { cookie: cookieHeader },
+    });
+    expect(res.status).toBe(201);
+    const { order_no: orderNo } = (await jsonBody(res)).data as {
+      order_no: string;
+    };
+
+    const rows = await t2GlobalSql<Record<string, unknown>>(
+      `SELECT * FROM orders WHERE order_no = ?`,
+      orderNo,
+    );
+    const serialized = JSON.stringify(rows[0]);
+    expect(serialized).not.toContain(rawCookieValue);
+    expect(serialized).not.toContain("raw-cookie-secret");
+
+    const meta = JSON.parse(rows[0].token_meta_json as string) as {
+      session_token_hmac: string;
+      token_field_names: string[];
+    };
+    expect(meta.token_field_names).toEqual([
+      "user.email",
+      "account.id",
+      "accessToken",
+      "cookie",
+    ]);
+    expect(meta.session_token_hmac).toBe(
+      await hmacHex(
+        env.HMAC_PEPPER,
+        HMAC_DOMAINS.token,
+        rawCookieValue,
+      ),
+    );
+
+    const logs = await t2GlobalSql<Record<string, unknown>>(
+      `SELECT * FROM request_logs WHERE order_no = ?`,
+      orderNo,
+    );
+    expect(JSON.stringify(logs)).not.toContain(rawCookieValue);
+  });
+
+  it("maps malformed, invalid and expired access tokens to 40024-40027", async () => {
+    const cases: Array<[string, number]> = [
+      ["not-a-jwt", 40024],
+      [t2Jwt({ exp: "not-a-number" }), 40025],
+      [t2Jwt({ exp: 1000000000 }), 40026],
+      [t2Jwt({ iat: undefined, exp: 4000000000 }), 40027],
+    ];
+
+    for (const [accessToken, code] of cases) {
+      const res = await t2Create(
+        t2ValidBody({ token: { accessToken } }),
+        { idempotencyKey: key("jwt") },
+      );
+      expect(res.status).toBe(400);
+      const body = await jsonBody(res);
+      expect(body.code).toBe(code);
+      expect(body.data).toBeNull();
+    }
+  });
+
+  it("rejects an active CDK reused under a different key with 40902 and no second claim", async () => {
+    const cdk = t2UniqueCdk();
+    const body = t2ValidBody({ cardKey: cdk });
+
+    const first = await t2Create(body, {
+      idempotencyKey: key("cdk-first"),
+      requestId: t2RequestId("cdk-1"),
+    });
+    expect(first.status).toBe(201);
+
+    const second = await t2Create(body, {
+      idempotencyKey: key("cdk-second"),
+      requestId: t2RequestId("cdk-2"),
+    });
+    expect(second.status).toBe(409);
+    expect((await jsonBody(second)).code).toBe(40902);
+
+    const orders = await t2GlobalSql(
+      `SELECT COUNT(*) AS n FROM orders WHERE card_key = ?`,
+      cdk,
+    );
+    expect(Number(orders[0].n)).toBe(1);
+    const claims = await t2GlobalSql(
+      `SELECT COUNT(*) AS n FROM cdk_claims WHERE card_key = ?`,
+      cdk,
+    );
+    expect(Number(claims[0].n)).toBe(1);
+  });
+
+  it("supports 40903 (disabled/unavailable CDK) through the card-used scenario", async () => {
+    const cdk = t2UniqueCdk();
+    await t2SetQueue([
+      { scenario: "create_card_used", params: { code: 40903 } },
+    ]);
+    const res = await t2Create(t2ValidBody({ cardKey: cdk }), {
+      idempotencyKey: key("cdk-40903"),
+    });
+    expect(res.status).toBe(409);
+    expect((await jsonBody(res)).code).toBe(40903);
+
+    const claims = await t2GlobalSql(
+      `SELECT COUNT(*) AS n FROM cdk_claims WHERE card_key = ?`,
+      cdk,
+    );
+    expect(Number(claims[0].n)).toBe(0);
+  });
+
+  it("maps merchant-disabled rejection to 40301 without persisting an order", async () => {
+    const idemKey = key("disabled");
+    const cdk = t2UniqueCdk();
+    await t2SetQueue([{ scenario: "create_merchant_disabled" }]);
+
+    const res = await t2Create(t2ValidBody({ cardKey: cdk }), {
+      idempotencyKey: idemKey,
+      requestId: t2RequestId("disabled"),
+    });
+    expect(res.status).toBe(403);
+    const envelope = await jsonBody(res);
+    expect(envelope.code).toBe(40301);
+    expect(envelope.data).toBeNull();
+
+    const orders = await t2GlobalSql(
+      `SELECT COUNT(*) AS n FROM orders WHERE idempotency_key = ?`,
+      idemKey,
+    );
+    expect(Number(orders[0].n)).toBe(0);
+    const queue = await t2GlobalSql<{ next_scenario_queue: string }>(
+      `SELECT next_scenario_queue FROM mock_config WHERE id = 1`,
+    );
+    expect(JSON.parse(queue[0].next_scenario_queue)).toHaveLength(0);
+  });
+
+  it("returns 42902 with a Retry-After header for the rate-limit scenario", async () => {
+    await t2SetQueue([
+      {
+        scenario: "create_rate_limited",
+        params: { retryAfterSeconds: 42 },
+      },
+    ]);
+    const res = await t2Create(t2ValidBody(), {
+      idempotencyKey: key("rate"),
+    });
+    expect(res.status).toBe(429);
+    expect(res.headers.get("retry-after")).toBe("42");
+    const envelope = await jsonBody(res);
+    expect(envelope.code).toBe(42902);
+    expect(envelope.data).toBeNull();
+
+    // Default retry delay when the scenario omits a value.
+    const defaultSpec = createRejectionFor({
+      name: "create_rate_limited",
+      params: {},
+      source: "queue",
+    });
+    expect(defaultSpec?.code).toBe(42902);
+    expect(defaultSpec?.retryAfterSeconds).toBe(30);
+  });
+
+  it("maps the remaining configured create rejection scenarios", async () => {
+    const expectations: Array<[string, number, number]> = [
+      ["create_business_rejected", 400, 40009],
+      ["create_card_not_found", 404, 40402],
+      ["create_card_unavailable", 400, 40012],
+      ["create_maintenance", 503, 50300],
+      ["create_server_error", 500, 50001],
+    ];
+
+    for (const [scenario, http, code] of expectations) {
+      const cdk = t2UniqueCdk();
+      await t2SetQueue([{ scenario }]);
+      const res = await t2Create(t2ValidBody({ cardKey: cdk }), {
+        idempotencyKey: key(scenario),
+      });
+      expect(res.status).toBe(http);
+      expect((await jsonBody(res)).code).toBe(code);
+    }
+
+    // Code overrides allowed for the business/card-unavailable scenarios.
+    expect(
+      createRejectionFor({
+        name: "create_business_rejected",
+        params: { code: 40020 },
+        source: "queue",
+      })?.code,
+    ).toBe(40020);
+    expect(
+      createRejectionFor({
+        name: "create_card_unavailable",
+        params: { code: 40022 },
+        source: "queue",
+      })?.code,
+    ).toBe(40022);
+    // Unknown override codes are ignored in favor of the default.
+    expect(
+      createRejectionFor({
+        name: "create_card_used",
+        params: { code: 99999 },
+        source: "queue",
+      })?.code,
+    ).toBe(40902);
+  });
+
+  it("validates the JCS canonical form and SHA-256 request hash", async () => {
+    expect(canonicalizeJcs({ a: null })).toBe('{"a":null}');
+    expect(canonicalizeJcs({})).toBe("{}");
+    expect(await normalizeRequestHash({ a: null })).toBe(
+      "d091f9c83c091f79652fe8786375b3fe4ce0861a56f5bfbafedbe431877ff0e8",
+    );
+    expect(await normalizeRequestHash({})).toBe(
+      "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    );
+    expect(
+      await normalizeRequestHash({ a: null }),
+    ).not.toBe(await normalizeRequestHash({}));
+
+    // Object key order is sorted and arrays preserve order.
+    expect(canonicalizeJcs({ b: 1, a: 2 })).toBe('{"a":2,"b":1}');
+    expect(canonicalizeJcs([1, { b: 2, a: 1 }, null])).toBe(
+      '[1,{"a":1,"b":2},null]',
+    );
+
+    // NFC normalization makes decomposed/composed é identical.
+    expect(canonicalizeJcs({ x: "e\u0301" })).toBe(
+      canonicalizeJcs({ x: "\u00e9" }),
+    );
+
+    // Escaping of quote, backslash and control characters.
+    expect(canonicalizeJcs({ a: 'b"c\\d\ne' })).toBe(
+      '{"a":"b\\"c\\\\d\\ne"}',
+    );
+
+    // Number serialization: integers, decimals, exponent notation and -0.
+    expect(
+      canonicalizeJcs({
+        i: 1,
+        d: 1.5,
+        e: 1e21,
+        z: -0,
+        tiny: 1e-7,
+      }),
+    ).toBe(
+      '{"d":1.5,"e":1e+21,"i":1,"tiny":1e-7,"z":0}',
+    );
+
+    // Non-finite numbers are rejected (JSON.parse can never produce them).
+    expect(() => canonicalizeJcs({ x: Number.NaN })).toThrow();
+    expect(() => canonicalizeJcs({ x: Number.POSITIVE_INFINITY })).toThrow();
+
+    const hash = await normalizeRequestHash({ a: 1 });
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(hash).toBe(await normalizeRequestHash({ a: 1 }));
+  });
+
+  it("derives a retained-prefix UUID and a masked email", () => {
+    expect(generateOrderNo()).toMatch(
+      /^00000000-0000-4000-8000-[0-9a-f]{12}$/,
+    );
+    expect(maskEmail("buyer@example.com")).toBe("b***@e***.com");
+    expect(maskEmail("not-an-email")).toBe("***");
+  });
+
+  it("parses one-shot scenario queues and CDK markers", () => {
+    expect(parseScenarioQueue("[]")).toEqual([]);
+    expect(
+      parseScenarioQueue(
+        JSON.stringify([
+          { scenario: "success" },
+          { scenario: "create_rate_limited", params: { x: 1 } },
+        ]),
+      ),
+    ).toHaveLength(2);
+    expect(parseScenarioQueue("not json")).toEqual([]);
+    expect(
+      parseScenarioQueue(JSON.stringify([{ params: {} }])),
+    ).toEqual([]);
+
+    expect(
+      scenarioFromCdk("MOCK001-MOCK-SUCCESS-0001")?.name,
+    ).toBe("success");
+    expect(
+      scenarioFromCdk("MOCK001-MOCK-CREATE_RATE_LIMITED-0009")?.name,
+    ).toBe("create_rate_limited");
+    expect(scenarioFromCdk("MOCK001-PLAIN-0001")).toBeNull();
+  });
+
+  it("keeps every mapped error code on the fixed envelope and logs a category", () => {
+    const required = [
+      40106, 40107, 40301, 40005, 40006, 40007, 40008, 40009, 40012,
+      40020, 40022, 40024, 40025, 40026, 40027, 40402, 40403, 40902,
+      40903, 40904, 42200, 42902, 50300, 50001,
+    ];
+    for (const code of required) {
+      const spec = ERROR_CODES[code];
+      expect(spec, `missing error mapping for ${code}`).toBeDefined();
+      expect(spec.http).toBeGreaterThanOrEqual(400);
+      expect(typeof spec.message).toBe("string");
+      expect(spec.message.length).toBeGreaterThan(0);
+      expect(categoryForCode(code)).toBeTruthy();
     }
   });
 });

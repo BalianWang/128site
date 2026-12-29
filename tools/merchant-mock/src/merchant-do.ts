@@ -1,5 +1,24 @@
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./worker";
+import { hmacHex } from "./redact";
+import {
+  categoryForCode,
+  createRejectionFor,
+  derivePlanType,
+  errorMessage,
+  generateOrderNo,
+  HMAC_DOMAINS,
+  httpStatusFor,
+  maskEmail,
+  normalizeRequestHash,
+  ORDER_TYPE_CARD_KEY,
+  parseScenarioQueue,
+  scenarioFromCdk,
+  sha256Hex,
+  validateCreateBody,
+  validateIdempotencyKey,
+} from "./contract";
+import type { ScenarioSelection } from "./contract";
 
 export const SCHEMA_VERSION = 1;
 export const REQUEST_LOG_LIMIT = 500;
@@ -146,8 +165,38 @@ export interface RequestLogInput {
   requestId: string;
   routeName: string;
   httpStatus: number;
-  bizCode: number | null;
+  bizCode: number;
   durationMs: number;
+  orderNo?: string | null;
+  orderCount?: number | null;
+  firstOrderNo?: string | null;
+  orderNosHash?: string | null;
+  scenario?: string | null;
+  stepIndex?: number | null;
+  errorCategory?: string | null;
+}
+
+/** Internal result of a create/query handler. The DO serializes `body`. */
+interface RouteOutcome {
+  status: number;
+  code: number;
+  message: string;
+  data: unknown;
+  headers?: Record<string, string>;
+  orderNo?: string | null;
+  scenario?: string | null;
+  errorCategory?: string | null;
+}
+
+interface CreateTxResult {
+  status: number;
+  code: number;
+  message: string;
+  data: unknown;
+  headers?: Record<string, string>;
+  orderNo: string | null;
+  scenario: string | null;
+  errorCategory: string | null;
 }
 
 function routeNameFromPath(pathname: string): string {
@@ -156,19 +205,18 @@ function routeNameFromPath(pathname: string): string {
   return "unknown";
 }
 
-function jsonResponse(status: number, body: unknown): Response {
+function jsonResponse(
+  status: number,
+  body: unknown,
+  extraHeaders: Record<string, string> = {},
+): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8" },
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      ...extraHeaders,
+    },
   });
-}
-
-function errorEnvelope(code: number, message: string): {
-  code: number;
-  message: string;
-  data: null;
-} {
-  return { code, message, data: null };
 }
 
 /**
@@ -266,13 +314,22 @@ export class MerchantMockDO extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
         `INSERT INTO request_logs
-           (request_id, route_name, http_status, biz_code, duration_ms, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+           (request_id, route_name, http_status, biz_code, duration_ms,
+            order_no, order_count, first_order_no, order_nos_hash,
+            scenario, step_index, error_category, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         input.requestId,
         input.routeName,
         input.httpStatus,
         input.bizCode,
         input.durationMs,
+        input.orderNo ?? null,
+        input.orderCount ?? null,
+        input.firstOrderNo ?? null,
+        input.orderNosHash ?? null,
+        input.scenario ?? null,
+        input.stepIndex ?? null,
+        input.errorCategory ?? null,
         new Date().toISOString(),
       );
       this.deleteExcessLogs(REQUEST_LOG_LIMIT);
@@ -290,6 +347,379 @@ export class MerchantMockDO extends DurableObject<Env> {
     });
   }
 
+  /**
+   * Test/ops helper: run one SQL statement and return its rows. The DO owns
+   * the schema and this is used by contract tests to inspect persisted
+   * state and arm the one-shot scenario queue. It is not part of the HTTP API.
+   */
+  execSql(
+    sql: string,
+    ...params: unknown[]
+  ): Record<string, unknown>[] {
+    return this.ctx.storage.sql
+      .exec(sql, ...params)
+      .toArray() as Record<string, unknown>[];
+  }
+
+  private validationFailure(code: number): RouteOutcome {
+    return {
+      status: httpStatusFor(code),
+      code,
+      message: errorMessage(code),
+      data: null,
+      errorCategory: categoryForCode(code),
+    };
+  }
+
+  /**
+   * Create-order handling. All async work (body parse, JCS hash, HMACs) is
+   * awaited before the single synchronous business transaction. Inside that
+   * transaction we perform idempotency lookup, one-shot scenario selection,
+   * CDK occupancy and the order/idempotency/claim writes atomically.
+   */
+  private async handleCreate(request: Request): Promise<RouteOutcome> {
+    const cookieHeader = request.headers.get("cookie");
+
+    let text: string;
+    try {
+      text = await request.text();
+    } catch {
+      return this.validationFailure(42200);
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = text.length > 0 ? JSON.parse(text) : null;
+    } catch {
+      return this.validationFailure(42200);
+    }
+
+    const idempotency = validateIdempotencyKey(
+      request.headers.get("idempotency-key"),
+    );
+    if (!idempotency.ok) return this.validationFailure(42200);
+
+    const validation = validateCreateBody(parsed, {
+      cookieHeader,
+    });
+    if (!validation.ok) {
+      return this.validationFailure(validation.code);
+    }
+    const input = validation.value;
+
+    // HMAC/SHA work happens outside the SQLite transaction (no await inside
+    // transactionSync). The API-key id is a digest prefix of the configured
+    // key and is not the raw key.
+    const [requestHash, apiKeyDigest, accessHmac, sessionHmac, accountHmac] =
+      await Promise.all([
+        normalizeRequestHash(parsed),
+        sha256Hex(this.env.MOCK_API_KEY ?? ""),
+        hmacHex(
+          this.env.HMAC_PEPPER ?? "",
+          HMAC_DOMAINS.token,
+          input.accessToken,
+        ),
+        hmacHex(
+          this.env.HMAC_PEPPER ?? "",
+          HMAC_DOMAINS.token,
+          input.sessionToken,
+        ),
+        hmacHex(
+          this.env.HMAC_PEPPER ?? "",
+          HMAC_DOMAINS.account,
+          input.accountId,
+        ),
+      ]);
+    const apiKeyId = apiKeyDigest.slice(0, 16);
+
+    const now = new Date().toISOString();
+    const result = this.ctx.storage.transactionSync<CreateTxResult>(() => {
+      const sql = this.ctx.storage.sql;
+
+      // 1. Idempotency replay. A hit returns the stored first response without
+      //    consuming the scenario queue or advancing any step.
+      if (idempotency.key) {
+        const existing = sql
+          .exec<{
+            request_hash: string;
+            order_no: string;
+            first_status_code: number;
+            first_response_json: string;
+          }>(
+            `SELECT request_hash, order_no, first_status_code,
+                    first_response_json
+             FROM idempotency_records
+             WHERE api_key_id = ? AND idempotency_key = ?`,
+            apiKeyId,
+            idempotency.key,
+          )
+          .toArray()[0];
+
+        if (existing) {
+          if (existing.request_hash !== requestHash) {
+            return {
+              status: 409,
+              code: 40904,
+              message: errorMessage(40904),
+              data: null,
+              orderNo: existing.order_no,
+              scenario: null,
+              errorCategory: categoryForCode(40904),
+            };
+          }
+          // `first_response_json` is the complete original HTTP envelope;
+          // replay it as the `data` payload of a fresh 200 response.
+          const firstEnvelope = JSON.parse(
+            existing.first_response_json,
+          ) as { code: number; message: string; data: unknown };
+          return {
+            status: 200,
+            code: firstEnvelope.code,
+            message: firstEnvelope.message,
+            data: firstEnvelope.data,
+            orderNo: existing.order_no,
+            scenario: null,
+            errorCategory: null,
+          };
+        }
+      }
+
+      // 2. One-shot scenario selection. The management queue is consumed
+      //    atomically with the order write; CDK markers are the fallback and
+      //    the configured default is the final fallback.
+      const config = sql
+        .exec<{ default_scenario: string; next_scenario_queue: string }>(
+          `SELECT default_scenario, next_scenario_queue
+           FROM mock_config WHERE id = 1`,
+        )
+        .toArray()[0];
+      const queue = parseScenarioQueue(
+        config?.next_scenario_queue ?? "[]",
+      );
+
+      let selection: ScenarioSelection;
+      if (queue.length > 0) {
+        const entry = queue.shift() as (typeof queue)[number];
+        sql.exec(
+          `UPDATE mock_config
+           SET next_scenario_queue = ?
+           WHERE id = 1`,
+          JSON.stringify(queue),
+        );
+        selection = {
+          name: entry.scenario,
+          params: entry.params,
+          source: "queue",
+        };
+      } else {
+        selection =
+          scenarioFromCdk(input.cardKey) ?? {
+            name: config?.default_scenario || "manual",
+            params: {},
+            source: "default",
+          };
+      }
+
+      // 3. Scenario-driven create rejection. The consumed queue entry stays
+      //    consumed (one-shot) and no order/idempotency/CDK row is written.
+      const scenarioRejection = createRejectionFor(selection);
+      if (scenarioRejection) {
+        return {
+          status: scenarioRejection.httpStatus,
+          code: scenarioRejection.code,
+          message: scenarioRejection.message,
+          data: null,
+          headers:
+            scenarioRejection.retryAfterSeconds !== undefined
+              ? {
+                  "retry-after": String(
+                    scenarioRejection.retryAfterSeconds,
+                  ),
+                }
+              : undefined,
+          orderNo: null,
+          scenario: selection.name,
+          errorCategory: scenarioRejection.category,
+        };
+      }
+
+      // 4. CDK plan derivation / unknown prefix.
+      const planType = derivePlanType(input.cardKey);
+      if (!planType) {
+        const code = 40402;
+        return {
+          status: httpStatusFor(code),
+          code,
+          message: errorMessage(code),
+          data: null,
+          orderNo: null,
+          scenario: selection.name,
+          errorCategory: categoryForCode(code),
+        };
+      }
+
+      // 5. Active CDK claim conflict. The partial unique index is the
+      //    concurrency authority; the pre-check gives a stable 40902.
+      const activeClaim = sql
+        .exec<{ n: number }>(
+          `SELECT 1 AS n
+           FROM cdk_claims
+           WHERE card_key = ? AND released_at IS NULL
+           LIMIT 1`,
+          input.cardKey,
+        )
+        .toArray()[0];
+      if (activeClaim) {
+        const code = 40902;
+        return {
+          status: httpStatusFor(code),
+          code,
+          message: errorMessage(code),
+          data: null,
+          orderNo: null,
+          scenario: selection.name,
+          errorCategory: categoryForCode(code),
+        };
+      }
+
+      // 6. Persist claim, order and the first-response snapshot in one tx.
+      const orderNo = generateOrderNo();
+      const emailMasked = maskEmail(input.email);
+      const tokenFieldNamesJson = JSON.stringify(input.tokenFieldNames);
+      const tokenMetaJson = JSON.stringify({
+        hmac_version: "v1",
+        has_access_token: true,
+        has_session_token: true,
+        access_token_hmac: accessHmac,
+        session_token_hmac: sessionHmac,
+        token_field_names: input.tokenFieldNames,
+      });
+      const scenarioParamsJson = JSON.stringify(selection.params ?? {});
+
+      const responseData = {
+        order_no: orderNo,
+        card_key: input.cardKey,
+        order_type: ORDER_TYPE_CARD_KEY,
+        plan_type: planType,
+        email: input.email,
+        status: "pending" as const,
+        message:
+          "下单成功，订单已进入队列，请轮询查询最终结果",
+      };
+      const firstResponseJson = JSON.stringify({
+        code: 0,
+        message: "success",
+        data: responseData,
+      });
+
+      sql.exec(
+        `INSERT INTO cdk_claims (card_key, order_no, claimed_at)
+         VALUES (?, ?, ?)`,
+        input.cardKey,
+        orderNo,
+        now,
+      );
+
+      sql.exec(
+        `INSERT INTO orders (
+           order_no, idempotency_key, request_hash, order_type, card_key,
+           plan_type, email, email_masked, account_id_hmac,
+           access_token_hmac, session_token_hmac, token_field_names,
+           token_meta_json, country, pay_link, payment_amount,
+           payment_currency, is_subscription_cancelled, status,
+           payment_confirmed, verification_state, verification_reason,
+           failure_reason, payment_result_json, scenario,
+           scenario_params_json, step_index, manual_override,
+           retry_batch_no, retry_attempt, created_at, updated_at,
+           finished_at, state_version
+         ) VALUES (
+           ?, ?, ?, 'card_key', ?, ?, ?, ?, ?, ?, ?, ?, ?,
+           NULL, NULL, NULL, 'USD', 0, 'pending', 0,
+           NULL, NULL, NULL, NULL, ?, ?, 0, 0, ?, 1, ?, ?, NULL, 0
+         )`,
+        orderNo,
+        idempotency.key,
+        requestHash,
+        input.cardKey,
+        planType,
+        input.email,
+        emailMasked,
+        accountHmac,
+        accessHmac,
+        sessionHmac,
+        tokenFieldNamesJson,
+        tokenMetaJson,
+        selection.name,
+        scenarioParamsJson,
+        orderNo,
+        now,
+        now,
+      );
+
+      if (idempotency.key) {
+        sql.exec(
+          `INSERT INTO idempotency_records (
+             api_key_id, idempotency_key, request_hash, order_no,
+             first_status_code, first_response_json, created_at
+           ) VALUES (?, ?, ?, ?, 201, ?, ?)`,
+          apiKeyId,
+          idempotency.key,
+          requestHash,
+          orderNo,
+          firstResponseJson,
+          now,
+        );
+      }
+
+      return {
+        status: 201,
+        code: 0,
+        message: "success",
+        data: responseData,
+        orderNo,
+        scenario: selection.name,
+        errorCategory: null,
+      };
+    });
+
+    return result;
+  }
+
+  /**
+   * Query endpoint. Task 3 replaces this placeholder with batch/order lookup
+   * semantics; until then the Task 1 envelope and 422 behavior remain.
+   */
+  private async handleQuery(request: Request): Promise<RouteOutcome> {
+    let text: string;
+    try {
+      text = await request.text();
+    } catch {
+      return this.validationFailure(42200);
+    }
+    try {
+      const parsed: unknown = text.length > 0 ? JSON.parse(text) : null;
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed)
+      ) {
+        return this.validationFailure(42200);
+      }
+    } catch {
+      return this.validationFailure(42200);
+    }
+
+    return {
+      status: 200,
+      code: 0,
+      message: "success",
+      data: { schema_version: SCHEMA_VERSION },
+      orderNo: null,
+      scenario: null,
+      errorCategory: null,
+    };
+  }
+
   async fetch(request: Request): Promise<Response> {
     await this.ready;
 
@@ -297,42 +727,51 @@ export class MerchantMockDO extends DurableObject<Env> {
     const requestId = request.headers.get("x-request-id") ?? "";
     const routeName = routeNameFromPath(new URL(request.url).pathname);
 
-    let httpStatus = 200;
-    let bizCode = 0;
-    let payload: unknown = {
-      code: 0,
-      message: "success",
-      data: { schema_version: SCHEMA_VERSION },
-    };
-
+    let outcome: RouteOutcome;
     try {
-      const text = await request.text();
-      const parsed: unknown = text ? JSON.parse(text) : null;
-      if (
-        typeof parsed !== "object" ||
-        parsed === null ||
-        Array.isArray(parsed)
-      ) {
-        throw new Error("request body must be a JSON object");
+      if (routeName === "create") {
+        outcome = await this.handleCreate(request);
+      } else if (routeName === "query") {
+        outcome = await this.handleQuery(request);
+      } else {
+        // Routing error; the worker normally rejects unknown paths first.
+        outcome = this.validationFailure(40400);
       }
-      // Field/format/idempotency validation is implemented in the next task.
     } catch {
-      httpStatus = 422;
-      bizCode = 42200;
-      payload = errorEnvelope(
-        42200,
-        "请求字段类型、必填项或格式无效",
-      );
+      // Never surface driver/SQL internals. The fixed envelope has data:null.
+      outcome = {
+        status: 500,
+        code: 50001,
+        message: errorMessage(50001),
+        data: null,
+        orderNo: null,
+        scenario: null,
+        errorCategory: "internal_error",
+      };
     }
 
+    // Request logs are written in a separate synchronous transaction after
+    // the business transaction has committed/rolled back. Rejected requests
+    // are logged too. Only the whitelisted summary columns are populated;
+    // bodies, tokens, CDKs and full emails never reach this table.
     this.appendRequestLog({
       requestId,
       routeName,
-      httpStatus,
-      bizCode,
+      httpStatus: outcome.status,
+      bizCode: outcome.code,
       durationMs: Date.now() - startedAt,
+      orderNo: outcome.orderNo,
+      firstOrderNo: outcome.orderNo,
+      orderCount: outcome.orderNo ? 1 : null,
+      scenario: outcome.scenario,
+      stepIndex: null,
+      errorCategory: outcome.errorCategory,
     });
 
-    return jsonResponse(httpStatus, payload);
+    return jsonResponse(outcome.status, {
+      code: outcome.code,
+      message: outcome.message,
+      data: outcome.data,
+    }, outcome.headers);
   }
 }
