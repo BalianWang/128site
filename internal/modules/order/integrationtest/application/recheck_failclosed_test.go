@@ -268,3 +268,45 @@ func TestRecheckErrorAuditorMissingStillFailClosed(t *testing.T) {
 		t.Fatalf("reserved cards = %d, want 1", len(cards))
 	}
 }
+
+// 新下单遇到同联系方式旧待付单时，未确认旧单未付前绝不能取消它或重复开单。
+func TestSupersedeBlockedWhenOldOrderPaidOrRecheckInconclusive(t *testing.T) {
+	cases := []struct {
+		name    string
+		checker *fakeRecheckChecker
+	}{
+		{name: "paid", checker: &fakeRecheckChecker{paid: true}},
+		{name: "inconclusive", checker: &fakeRecheckChecker{err: errors.New("gateway down")}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRechargeFixture(t, 15, nil, nil)
+			f.addInternalCard(t, "PLUS", "fp-supersede-a")
+			f.addInternalCard(t, "PLUS", "fp-supersede-b")
+			first, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-supersede-first", "buyer@example.com"))
+			if err != nil {
+				t.Fatalf("first checkout failed: %v", err)
+			}
+			seedSession(t, f.db, seedSessionRef2, "browser-digest-001")
+
+			svc := recheckTestService(t, f, tc.checker, nil, 5)
+			secondInput := f.checkoutInput("PLUS", "req-supersede-second", "buyer@example.com")
+			secondInput.SessionRef = seedSessionRef2
+			if _, err := svc.CreateRechargeOrder(secondInput); !errors.Is(err, ErrRechargeSlotConflict) {
+				t.Fatalf("err=%v, want ErrRechargeSlotConflict", err)
+			}
+			if reloaded := f.reloadOrder(t, first.ID); reloaded.Status != constants.OrderStatusPendingPayment {
+				t.Fatalf("old order status = %s, want pending_payment", reloaded.Status)
+			}
+			if cards := f.reservedCards(t); len(cards) != 1 {
+				t.Fatalf("old reserved card must stay untouched, got %d", len(cards))
+			}
+			if f.countTasks(t) != 1 {
+				t.Fatalf("must not create new task when old order cannot be cancelled, got %d", f.countTasks(t))
+			}
+			if tc.checker.calls == 0 {
+				t.Fatal("old order payment must be rechecked before supersede decision")
+			}
+		})
+	}
+}

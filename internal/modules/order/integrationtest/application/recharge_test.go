@@ -402,28 +402,63 @@ func TestRechargeCheckout(t *testing.T) {
 		}
 	})
 
-	// 占位摘要必须按真实套餐分槽：按 sku_id 买第二个套餐是另一张合法未付单，
-	// 不能被"空编码算出的同一个槽"当成冲突挡掉。
-	t.Run("sku_id_distinct_plans_use_distinct_slots", func(t *testing.T) {
+	// 按 sku_id 下单同样按真实套餐落槽；同联系方式换套餐时旧待付单让位给最新单。
+	t.Run("sku_id_new_plan_supersedes_same_contact_pending_order", func(t *testing.T) {
 		f := newRechargeFixture(t, 15, nil, nil)
 		f.addInternalCard(t, "PLUS", "fp-slot-plus")
 		f.addInternalCard(t, "PRO20", "fp-slot-pro20")
 
-		if _, err := f.svc.CreateRechargeOrder(f.checkoutInputByID(f.skus["PLUS"].ID, "req-slot-id-1", "buyer@example.com")); err != nil {
+		first, err := f.svc.CreateRechargeOrder(f.checkoutInputByID(f.skus["PLUS"].ID, "req-slot-id-1", "buyer@example.com"))
+		if err != nil {
 			t.Fatalf("first plan checkout failed: %v", err)
 		}
-		// 第二张独立订单使用自己的会话（1:1 不复用首单会话）。
 		seedSession(t, f.db, seedSessionRef2, "browser-digest-001")
 		second := f.checkoutInputByID(f.skus["PRO20"].ID, "req-slot-id-2", "buyer@example.com")
 		second.SessionRef = seedSessionRef2
-		if _, err := f.svc.CreateRechargeOrder(second); err != nil {
-			t.Fatalf("second plan must not collide on slot, got %v", err)
+		latest, err := f.svc.CreateRechargeOrder(second)
+		if err != nil {
+			t.Fatalf("latest plan checkout failed: %v", err)
 		}
 		if f.countTasks(t) != 2 {
-			t.Fatalf("two plans need two tasks, got %d", f.countTasks(t))
+			t.Fatalf("history + latest need two tasks, got %d", f.countTasks(t))
 		}
-		if cards := f.reservedCards(t); len(cards) != 2 {
-			t.Fatalf("two plans need two reserved cards, got %d", len(cards))
+		if f.loadTask(t, first.ID).Status != gptdomain.StatusClosed {
+			t.Fatal("old plan task must be closed")
+		}
+		if f.loadTask(t, latest.ID).Status != gptdomain.StatusPendingPayment {
+			t.Fatal("latest plan task must stay pending")
+		}
+		if cards := f.reservedCards(t); len(cards) != 1 {
+			t.Fatalf("only latest plan may hold a reserved card, got %d", len(cards))
+		}
+	})
+
+	t.Run("failed_latest_checkout_keeps_old_pending_order", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-plus-rollback")
+		seedSession(t, f.db, seedSessionRef2, "browser-digest-001")
+
+		first, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-rollback-1", "buyer@example.com"))
+		if err != nil {
+			t.Fatalf("first checkout failed: %v", err)
+		}
+		secondInput := f.checkoutInput("PRO5", "req-rollback-2", "buyer@example.com")
+		secondInput.SessionRef = seedSessionRef2
+		if _, err := f.svc.CreateRechargeOrder(secondInput); !errors.Is(err, ErrCardSecretInsufficient) {
+			t.Fatalf("second checkout err=%v, want ErrCardSecretInsufficient", err)
+		}
+		if oldParent := f.reloadOrder(t, first.ID); oldParent.Status != constants.OrderStatusPendingPayment {
+			t.Fatalf("failed latest checkout must roll back old cancellation, status=%s", oldParent.Status)
+		}
+		oldTask := f.loadTask(t, first.ID)
+		if oldTask.Status != gptdomain.StatusPendingPayment || oldTask.PendingSlot == nil {
+			t.Fatalf("old task must stay pending with slot, status=%s pending_slot=%v", oldTask.Status, oldTask.PendingSlot)
+		}
+		if f.countOrders(t) != 2 || f.countTasks(t) != 1 {
+			t.Fatalf("rollback must leave only old pair, orders=%d tasks=%d", f.countOrders(t), f.countTasks(t))
+		}
+		if cards := f.reservedCards(t); len(cards) != 1 {
+			t.Fatalf("old reserved card must stay reserved, got %d", len(cards))
 		}
 	})
 
@@ -509,23 +544,82 @@ func TestRechargeCheckout(t *testing.T) {
 		}
 	})
 
-	t.Run("slot_conflict_distinct_request_key_rejected", func(t *testing.T) {
+	t.Run("new_checkout_supersedes_pending_order_same_contact", func(t *testing.T) {
 		f := newRechargeFixture(t, 15, nil, nil)
 		f.addInternalCard(t, "PLUS", "fp-plus-1")
 		f.addInternalCard(t, "PLUS", "fp-plus-2")
+		seedSession(t, f.db, seedSessionRef2, "browser-digest-001")
 
-		if _, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-slot-1", "buyer@example.com")); err != nil {
+		first, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-slot-1", "buyer@example.com"))
+		if err != nil {
 			t.Fatalf("first checkout failed: %v", err)
 		}
-		_, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-slot-2", "buyer@example.com"))
-		if err == nil {
-			t.Fatal("second checkout with same slot must be rejected")
+		secondInput := f.checkoutInput("PLUS", "req-slot-2", "buyer@example.com")
+		secondInput.SessionRef = seedSessionRef2
+		second, err := f.svc.CreateRechargeOrder(secondInput)
+		if err != nil {
+			t.Fatalf("latest checkout should supersede pending order: %v", err)
 		}
-		if f.countOrders(t) != 2 {
-			t.Fatalf("slot conflict must not create a second pair, orders=%d", f.countOrders(t))
+		if first.ID == second.ID || second.Status != constants.OrderStatusPendingPayment {
+			t.Fatalf("second order not active: first=%d second=%d status=%s", first.ID, second.ID, second.Status)
 		}
-		if f.countTasks(t) != 1 {
-			t.Fatalf("slot conflict must keep one task, tasks=%d", f.countTasks(t))
+		oldParent := f.reloadOrder(t, first.ID)
+		if oldParent.Status != constants.OrderStatusCanceled {
+			t.Fatalf("old parent status = %s, want canceled", oldParent.Status)
+		}
+		oldTask := f.loadTask(t, first.ID)
+		if oldTask.Status != gptdomain.StatusClosed || oldTask.PendingSlot != nil {
+			t.Fatalf("old task not released: status=%s pending_slot=%v", oldTask.Status, oldTask.PendingSlot)
+		}
+		newTask := f.loadTask(t, second.ID)
+		if newTask.Status != gptdomain.StatusPendingPayment || newTask.PendingSlot == nil {
+			t.Fatalf("new task not active: status=%s pending_slot=%v", newTask.Status, newTask.PendingSlot)
+		}
+		if f.countOrders(t) != 4 || f.countTasks(t) != 2 {
+			t.Fatalf("history + latest must coexist, orders=%d tasks=%d", f.countOrders(t), f.countTasks(t))
+		}
+		cards := f.reservedCards(t)
+		var oldChild orderdomain.Order
+		if err := f.db.Where("parent_id = ?", first.ID).First(&oldChild).Error; err != nil {
+			t.Fatalf("load old child failed: %v", err)
+		}
+		if len(cards) != 1 || cards[0].OrderID == nil || *cards[0].OrderID == oldChild.ID {
+			t.Fatalf("exactly the new order's card must stay reserved: %+v", cards)
+		}
+		var available int64
+		if err := f.db.Model(&cardsecretdomain.Secret{}).
+			Where("status = ?", cardsecretdomain.StatusAvailable).Count(&available).Error; err != nil {
+			t.Fatalf("count available cards failed: %v", err)
+		}
+		if available != 1 {
+			t.Fatalf("old reserved card must be released, available=%d", available)
+		}
+	})
+
+	t.Run("new_checkout_supersedes_pending_order_same_contact_other_sku", func(t *testing.T) {
+		f := newRechargeFixture(t, 15, nil, nil)
+		f.addInternalCard(t, "PLUS", "fp-plus-other-sku")
+		f.addInternalCard(t, "PRO5", "fp-pro5-other-sku")
+		seedSession(t, f.db, seedSessionRef2, "browser-digest-001")
+
+		first, err := f.svc.CreateRechargeOrder(f.checkoutInput("PLUS", "req-other-sku-1", "buyer@example.com"))
+		if err != nil {
+			t.Fatalf("first checkout failed: %v", err)
+		}
+		secondInput := f.checkoutInput("PRO5", "req-other-sku-2", "buyer@example.com")
+		secondInput.SessionRef = seedSessionRef2
+		second, err := f.svc.CreateRechargeOrder(secondInput)
+		if err != nil {
+			t.Fatalf("latest checkout should supersede other-sku pending order: %v", err)
+		}
+		if oldParent := f.reloadOrder(t, first.ID); oldParent.Status != constants.OrderStatusCanceled {
+			t.Fatalf("old parent status = %s, want canceled", oldParent.Status)
+		}
+		if latest := f.reloadOrder(t, second.ID); latest.Status != constants.OrderStatusPendingPayment {
+			t.Fatalf("new parent status = %s, want pending_payment", latest.Status)
+		}
+		if f.loadTask(t, first.ID).Status != gptdomain.StatusClosed {
+			t.Fatal("old task must be closed after supersede")
 		}
 	})
 
