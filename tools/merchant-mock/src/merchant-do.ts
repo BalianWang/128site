@@ -444,49 +444,74 @@ export class MerchantMockDO extends DurableObject<Env> {
    * values such as an empty string or a misspelled marker can be persisted.
    * SQLite cannot alter a CHECK constraint directly, so rebuild the table.
    */
-  private migrateOrdersVerificationState(sql: SqlStorage): void {
-    const versionRows = sql
-      .exec<{ value: string }>(
-        `SELECT value FROM mock_meta WHERE key = 'schema_version'`,
-      )
-      .toArray();
-    const currentVersion = Number(versionRows[0]?.value ?? "1");
-    if (currentVersion >= SCHEMA_VERSION) return;
+  private tableExists(sql: SqlStorage, tableName: string): boolean {
+    return (
+      sql
+        .exec<{ n: number }>(
+          `SELECT 1 AS n
+           FROM sqlite_master
+           WHERE type = 'table' AND name = ?`,
+          tableName,
+        )
+        .toArray().length > 0
+    );
+  }
 
-    sql.exec(`ALTER TABLE orders RENAME TO orders_v1`);
-    sql.exec(ORDERS_TABLE_SQL);
-    sql.exec(
-      `INSERT INTO orders (
-         order_no, idempotency_key, request_hash, order_type, card_key,
-         plan_type, email, email_masked, account_id_hmac,
-         access_token_hmac, session_token_hmac, token_field_names,
-         token_meta_json, country, pay_link, payment_amount,
-         payment_currency, is_subscription_cancelled, status,
-         payment_confirmed, verification_state, verification_reason,
-         failure_reason, payment_result_json, scenario,
-         scenario_params_json, step_index, manual_override,
-         retry_batch_no, retry_attempt, created_at, updated_at,
-         finished_at, state_version
-       )
-       SELECT
-         order_no, idempotency_key, request_hash, order_type, card_key,
-         plan_type, email, email_masked, account_id_hmac,
-         access_token_hmac, session_token_hmac, token_field_names,
-         token_meta_json, country, pay_link, payment_amount,
-         payment_currency, is_subscription_cancelled, status,
-         payment_confirmed, verification_state, verification_reason,
-         failure_reason, payment_result_json, scenario,
-         scenario_params_json, step_index, manual_override,
-         retry_batch_no, retry_attempt, created_at, updated_at,
-         finished_at, state_version
-       FROM orders_v1`,
-    );
-    sql.exec(`DROP TABLE orders_v1`);
-    sql.exec(
-      `INSERT OR REPLACE INTO mock_meta (key, value)
-       VALUES ('schema_version', ?)`,
-      String(SCHEMA_VERSION),
-    );
+  private migrateOrdersVerificationState(sql: SqlStorage): void {
+    // The rename, copy, drop and version update must commit together. A
+    // failed copy/drop therefore leaves the original orders table and the
+    // old schema version available for retry. The INSERT OR REPLACE also
+    // resumes a copy from a pre-transactional interrupted deployment.
+    this.ctx.storage.transactionSync(() => {
+      const versionRows = sql
+        .exec<{ value: string }>(
+          `SELECT value FROM mock_meta WHERE key = 'schema_version'`,
+        )
+        .toArray();
+      const currentVersion = Number(versionRows[0]?.value ?? "1");
+      if (currentVersion >= SCHEMA_VERSION) return;
+
+      if (!this.tableExists(sql, "orders_v1")) {
+        if (!this.tableExists(sql, "orders")) {
+          throw new Error("orders table is missing during v2 migration");
+        }
+        sql.exec(`ALTER TABLE orders RENAME TO orders_v1`);
+      }
+
+      sql.exec(ORDERS_TABLE_SQL);
+      sql.exec(
+        `INSERT OR REPLACE INTO orders (
+           order_no, idempotency_key, request_hash, order_type, card_key,
+           plan_type, email, email_masked, account_id_hmac,
+           access_token_hmac, session_token_hmac, token_field_names,
+           token_meta_json, country, pay_link, payment_amount,
+           payment_currency, is_subscription_cancelled, status,
+           payment_confirmed, verification_state, verification_reason,
+           failure_reason, payment_result_json, scenario,
+           scenario_params_json, step_index, manual_override,
+           retry_batch_no, retry_attempt, created_at, updated_at,
+           finished_at, state_version
+         )
+         SELECT
+           order_no, idempotency_key, request_hash, order_type, card_key,
+           plan_type, email, email_masked, account_id_hmac,
+           access_token_hmac, session_token_hmac, token_field_names,
+           token_meta_json, country, pay_link, payment_amount,
+           payment_currency, is_subscription_cancelled, status,
+           payment_confirmed, verification_state, verification_reason,
+           failure_reason, payment_result_json, scenario,
+           scenario_params_json, step_index, manual_override,
+           retry_batch_no, retry_attempt, created_at, updated_at,
+           finished_at, state_version
+         FROM orders_v1`,
+      );
+      sql.exec(`DROP TABLE orders_v1`);
+      sql.exec(
+        `INSERT OR REPLACE INTO mock_meta (key, value)
+         VALUES ('schema_version', ?)`,
+        String(SCHEMA_VERSION),
+      );
+    });
   }
 
   /** Delete oldest request logs beyond `limit` (newest rows are kept). */
@@ -677,7 +702,29 @@ export class MerchantMockDO extends DurableObject<Env> {
         }
       }
 
-      // 2. One-shot scenario selection. The management queue is consumed
+      // 2. Resolve an active CDK claim before scenario selection. An
+      //    administratively overridden existing order has create-time
+      //    precedence over a queued scenario, but it still does not create a
+      //    second order/claim or consume the one-shot queue.
+      const activeCdkOrder = sql
+        .exec<{
+          order_no: string;
+          manual_override: number;
+        }>(
+          `SELECT o.order_no, o.manual_override
+           FROM cdk_claims c
+           JOIN orders o ON o.order_no = c.order_no
+           WHERE c.card_key = ? AND c.released_at IS NULL
+           ORDER BY c.claimed_at DESC, c.id DESC
+           LIMIT 1`,
+          input.cardKey,
+        )
+        .toArray()[0];
+      const hasActiveClaim = activeCdkOrder !== undefined;
+      const manualOverride =
+        Number(activeCdkOrder?.manual_override ?? 0) === 1;
+
+      // 3. One-shot scenario selection. The management queue is consumed
       //    atomically with the order write; CDK markers are the fallback and
       //    the configured default is the final fallback.
       const config = sql
@@ -694,6 +741,7 @@ export class MerchantMockDO extends DurableObject<Env> {
         queue,
         cardKey: input.cardKey,
         defaultScenario: config?.default_scenario || "manual",
+        manualOverride,
       });
       const selection = selected.selection;
       if (selection.source === "queue") {
@@ -705,9 +753,10 @@ export class MerchantMockDO extends DurableObject<Env> {
         );
       }
 
-      // 3. Strict parameters, production boundary and create rejection.
-      //    A queue entry is already consumed above. A timeout-after-commit
-      //    result is deferred until the order/idempotency writes succeed.
+      // 4. Strict parameters, production boundary and create rejection.
+      //    A queue entry is already consumed above unless manual precedence
+      //    won. A timeout-after-commit result is deferred until the
+      //    order/idempotency writes succeed.
       const scenarioOutcome = createScenarioOutcome(selection, this.env);
       let postCommitError: Extract<
         CreateScenarioOutcome,
@@ -744,7 +793,7 @@ export class MerchantMockDO extends DurableObject<Env> {
         postCommitError = scenarioOutcome;
       }
 
-      // 4. CDK plan derivation / unknown prefix.
+      // 5. CDK plan derivation / unknown prefix.
       const planType = derivePlanType(input.cardKey);
       if (!planType) {
         const code = 40402;
@@ -759,18 +808,9 @@ export class MerchantMockDO extends DurableObject<Env> {
         };
       }
 
-      // 5. Active CDK claim conflict. The partial unique index is the
+      // 6. Active CDK claim conflict. The partial unique index is the
       //    concurrency authority; the pre-check gives a stable 40902.
-      const activeClaim = sql
-        .exec<{ n: number }>(
-          `SELECT 1 AS n
-           FROM cdk_claims
-           WHERE card_key = ? AND released_at IS NULL
-           LIMIT 1`,
-          input.cardKey,
-        )
-        .toArray()[0];
-      if (activeClaim) {
+      if (hasActiveClaim) {
         const code = 40902;
         return {
           status: httpStatusFor(code),
@@ -783,7 +823,7 @@ export class MerchantMockDO extends DurableObject<Env> {
         };
       }
 
-      // 6. Persist claim, order and the first-response snapshot in one tx.
+      // 7. Persist claim, order and the first-response snapshot in one tx.
       const orderNo = generateOrderNo();
       const emailMasked = maskEmail(input.email);
       const tokenFieldNamesJson = JSON.stringify(input.tokenFieldNames);

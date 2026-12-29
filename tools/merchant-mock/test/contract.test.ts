@@ -704,6 +704,86 @@ describe("DO schema and runtime", () => {
     ).toBe(true);
   });
 
+  it("rolls back a failed v2 copy and resumes an existing orders_v1 migration", async () => {
+    const id = env.MERCHANT_MOCK.idFromName("global");
+    const stub = env.MERCHANT_MOCK.get(id);
+    const rowCount = async (): Promise<number> =>
+      Number(
+        (
+          await t2GlobalSql<{ n: number }>(
+            `SELECT COUNT(*) AS n FROM orders`,
+          )
+        )[0]!.n,
+      );
+    const version = async (): Promise<string> =>
+      (
+        await t2GlobalSql<{ value: string }>(
+          `SELECT value FROM mock_meta WHERE key = 'schema_version'`,
+        )
+      )[0]!.value;
+    const tableExists = async (name: string): Promise<boolean> =>
+      (
+        await t2GlobalSql<{ n: number }>(
+          `SELECT 1 AS n FROM sqlite_master
+           WHERE type = 'table' AND name = ?`,
+          name,
+        )
+      ).length > 0;
+    const columnNames = async (): Promise<string[]> =>
+      (
+        await t2GlobalSql<{ name: string }>(`PRAGMA table_info(orders)`)
+      ).map((column) => column.name);
+
+    const beforeCount = await rowCount();
+
+    // Force the INSERT...SELECT copy to fail after the rename inside the
+    // migration transaction. The externally dropped column represents a
+    // v1 schema missing the newly added failure_reason column.
+    await t2GlobalSql(
+      `UPDATE mock_meta SET value = '1' WHERE key = 'schema_version'`,
+    );
+    await t2GlobalSql(`ALTER TABLE orders DROP COLUMN failure_reason`);
+
+    await expect(
+      runInDurableObject(stub, (instance) => instance.ensureSchema()),
+    ).rejects.toThrow(/failure_reason|no such column/i);
+
+    expect(await tableExists("orders_v1")).toBe(false);
+    expect(await tableExists("orders")).toBe(true);
+    expect(await version()).toBe("1");
+    expect(await rowCount()).toBe(beforeCount);
+    expect(await columnNames()).not.toContain("failure_reason");
+
+    // Repair the injected fault and retry. The version update and table
+    // drop are part of the same successful migration transaction.
+    await t2GlobalSql(
+      `ALTER TABLE orders ADD COLUMN failure_reason TEXT`,
+    );
+    const recovered = await runInDurableObject(stub, (instance) =>
+      instance.ensureSchema(),
+    );
+    expect(recovered.schema_version).toBe(2);
+    expect(await tableExists("orders_v1")).toBe(false);
+    expect(await version()).toBe("2");
+    expect(await rowCount()).toBe(beforeCount);
+    expect(await columnNames()).toContain("failure_reason");
+
+    // Simulate the non-atomic pre-fix failure state: an old table remains
+    // after rename and a fresh target table was created by ensureSchema.
+    await t2GlobalSql(`ALTER TABLE orders RENAME TO orders_v1`);
+    await t2GlobalSql(
+      `UPDATE mock_meta SET value = '1' WHERE key = 'schema_version'`,
+    );
+    const resumed = await runInDurableObject(stub, (instance) =>
+      instance.ensureSchema(),
+    );
+    expect(resumed.schema_version).toBe(2);
+    expect(await tableExists("orders_v1")).toBe(false);
+    expect(await tableExists("orders")).toBe(true);
+    expect(await version()).toBe("2");
+    expect(await rowCount()).toBe(beforeCount);
+  });
+
   it("runs a synchronous transaction and rolls request_logs to the limit", async () => {
     const id = env.MERCHANT_MOCK.newUniqueId();
     const stub = env.MERCHANT_MOCK.get(id);

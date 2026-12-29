@@ -469,6 +469,92 @@ describe("create scenario queue", () => {
     expect(claims[0]!.released_at).toBeNull();
   });
 
+  it("gives an active manually overridden CDK order precedence over the queue without consuming it", async () => {
+    const cdk = uniqueCdk();
+    const first = await createOrder("success", {}, {
+      body: validBody({ cardKey: cdk }),
+      requestId: newRequestId("manual-cdk-first"),
+    });
+    expect(first.status).toBe(201);
+
+    await globalSql(
+      `UPDATE orders
+       SET manual_override = 1, state_version = state_version + 1
+       WHERE order_no = ?`,
+      first.orderNo,
+    );
+    await setQueue([
+      { scenario: "create_session_expired", params: { code: 40008 } },
+    ]);
+
+    const secondRequestId = newRequestId("manual-cdk-retry");
+    const second = await callWorker(
+      postJson(DIRECT_PATH, validBody({ cardKey: cdk }), {
+        "x-request-id": secondRequestId,
+      }),
+    );
+
+    expect(second.status).toBe(409);
+    expect((await jsonBody(second)).code).toBe(40902);
+
+    const queueRows = await globalSql<{
+      next_scenario_queue: string;
+    }>(`SELECT next_scenario_queue FROM mock_config WHERE id = 1`);
+    const queue = JSON.parse(queueRows[0]!.next_scenario_queue) as unknown[];
+    expect(queue).toHaveLength(1);
+    expect(queue[0]).toMatchObject({
+      scenario: "create_session_expired",
+    });
+
+    const logs = await globalSql<{ scenario: string | null }>(
+      `SELECT scenario FROM request_logs WHERE request_id = ?`,
+      secondRequestId,
+    );
+    expect(logs[0]?.scenario).toBe("manual");
+
+    const orders = await globalSql<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM orders WHERE card_key = ?`,
+      cdk,
+    );
+    const claims = await globalSql<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM cdk_claims WHERE card_key = ?`,
+      cdk,
+    );
+    expect(Number(orders[0]!.n)).toBe(1);
+    expect(Number(claims[0]!.n)).toBe(1);
+  });
+
+  it("consumes a queue entry for an active CDK conflict without manual override", async () => {
+    const cdk = uniqueCdk();
+    const first = await createOrder("success", {}, {
+      body: validBody({ cardKey: cdk }),
+      requestId: newRequestId("ordinary-cdk-first"),
+    });
+    expect(first.status).toBe(201);
+
+    await setQueue([{ scenario: "success" }]);
+    const secondRequestId = newRequestId("ordinary-cdk-retry");
+    const second = await callWorker(
+      postJson(DIRECT_PATH, validBody({ cardKey: cdk }), {
+        "x-request-id": secondRequestId,
+      }),
+    );
+
+    expect(second.status).toBe(409);
+    expect((await jsonBody(second)).code).toBe(40902);
+
+    const queueRows = await globalSql<{
+      next_scenario_queue: string;
+    }>(`SELECT next_scenario_queue FROM mock_config WHERE id = 1`);
+    expect(JSON.parse(queueRows[0]!.next_scenario_queue)).toEqual([]);
+
+    const logs = await globalSql<{ scenario: string | null }>(
+      `SELECT scenario FROM request_logs WHERE request_id = ?`,
+      secondRequestId,
+    );
+    expect(logs[0]?.scenario).toBe("success");
+  });
+
   it.each([
     ["unknown scenario", "not_a_real_scenario", {}],
     ["unknown parameter", "success", { bogus: true }],
