@@ -195,9 +195,13 @@ func (h *PublicHandler) decoratePublicProduct(product *productdomain.Product, pr
 		if len(levelPrices) > 0 {
 			views := make([]productpresenter.MemberLevelPrice, 0, len(levelPrices))
 			for _, lp := range levelPrices {
-				// 会员价只挂载到公开可见 SKU；内部测试编码与停用规格的会员价不得外泄。
-				if _, ok := visibleSKUIDs[lp.SKUID]; !ok {
-					continue
+				// SKUID=0 是商品级会员价覆盖（优先级低于 SKU 级，但独立于具体规格），
+				// 即使商品级没有可挂载的具体 SKU 也必须保留；仅剔除指向不可见/内部测试
+				// 规格的 SKU 级价格。
+				if lp.SKUID != 0 {
+					if _, ok := visibleSKUIDs[lp.SKUID]; !ok {
+						continue
+					}
 				}
 				views = append(views, productpresenter.MemberLevelPrice{
 					MemberLevelID: lp.MemberLevelID,

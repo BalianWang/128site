@@ -285,6 +285,57 @@ func TestDecoratePublicProductFiltersMemberPricesToVisibleSKUs(t *testing.T) {
 	}
 }
 
+func TestDecoratePublicProductKeepsProductLevelMemberPriceSKUZero(t *testing.T) {
+	// SKUID=0 是商品级会员价覆盖（domain 语义：0=商品级，>0=SKU 级）。
+	// 它与 SKU 级价格、内部测试档价格并存时必须保留 0 行，仅剔除 SKUID>0 且不可见的行。
+	member := &memberLevelPricingStub{
+		prices: []memberleveldomain.MemberLevelPrice{
+			{MemberLevelID: 1, SKUID: 0, PriceAmount: money.FromDecimal(decimal.NewFromInt(160))},
+			{MemberLevelID: 1, SKUID: 11, PriceAmount: money.FromDecimal(decimal.NewFromInt(180))},
+			{MemberLevelID: 1, SKUID: 99, PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01"))},
+		},
+		resolvePrice: decimal.NewFromInt(199),
+	}
+	h := &PublicHandler{memberLevels: member}
+	product := &productdomain.Product{
+		ID: 1,
+		SKUs: []productdomain.ProductSKU{
+			{
+				ID: 99, SKUCode: gptcontract.TestSKUCode, IsActive: true,
+				PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")),
+			},
+			{
+				ID: 11, SKUCode: "PLUS", IsActive: true,
+				PriceAmount: money.FromDecimal(decimal.NewFromInt(199)),
+			},
+		},
+	}
+
+	resp, err := h.decoratePublicProduct(product, nil, 1)
+	if err != nil {
+		t.Fatalf("decoratePublicProduct failed: %v", err)
+	}
+
+	bySKUID := make(map[uint]money.Amount, len(resp.MemberPrices))
+	for _, mp := range resp.MemberPrices {
+		bySKUID[mp.SKUID] = mp.PriceAmount
+	}
+	if len(resp.MemberPrices) != 2 {
+		t.Fatalf("expected product-level(0) and visible SKU-level(11) prices, got %+v", resp.MemberPrices)
+	}
+	productLevel, ok := bySKUID[0]
+	if !ok || !productLevel.Decimal.Equal(decimal.NewFromInt(160)) {
+		t.Fatalf("product-level member price SKUID=0 must be preserved at 160, got %+v", productLevel)
+	}
+	skuLevel, ok := bySKUID[11]
+	if !ok || !skuLevel.Decimal.Equal(decimal.NewFromInt(180)) {
+		t.Fatalf("visible SKU-level member price SKUID=11 must be preserved at 180, got %+v", skuLevel)
+	}
+	if _, leaked := bySKUID[99]; leaked {
+		t.Fatalf("internal test SKU member price must be removed, got %+v", resp.MemberPrices)
+	}
+}
+
 func TestDecoratePublicProductOnlyInternalTestSKUActiveIsInvisible(t *testing.T) {
 	h := &PublicHandler{}
 	product := &productdomain.Product{
