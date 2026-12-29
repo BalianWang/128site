@@ -565,6 +565,7 @@ func TestGuestCreatePaymentHandlerErrorAndSuccessBranches(t *testing.T) {
 			body:           validBody,
 			orderErr:       ErrGuestOrderNotFound,
 			wantCode:       response.CodeNotFound,
+			wantMsg:        "未找到匹配的游客订单",
 			wantOrderCalls: 1,
 			wantPayCalls:   0,
 		},

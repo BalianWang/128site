@@ -2264,6 +2264,7 @@ func TestCreatePaymentValidationAndPersistenceErrorBranches(t *testing.T) {
 			name: "missing channel after wallet release",
 			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
 				f.order.WalletPaidAmount = money.FromDecimal(decimal.NewFromInt(40))
+				f.order.OnlinePaidAmount = money.FromDecimal(decimal.NewFromInt(60))
 				if err := f.db.Save(f.order).Error; err != nil {
 					t.Fatalf("set allocated wallet amount: %v", err)
 				}
@@ -2275,7 +2276,7 @@ func TestCreatePaymentValidationAndPersistenceErrorBranches(t *testing.T) {
 			wantErr: ErrPaymentInvalid,
 			assertAfter: func(t *testing.T, f *createPaymentCoverageFixture, _ *CreatePaymentResult) {
 				assertCoverageWalletReleaseRollback(
-					t, f.db, f.user.ID, f.order.ID, "40.00", "100.00", "100.00",
+					t, f.db, f.user.ID, f.order.ID, "40.00", "60.00", "100.00",
 				)
 			},
 		},
@@ -2354,6 +2355,7 @@ func TestCreatePaymentValidationAndPersistenceErrorBranches(t *testing.T) {
 			name: "wallet balance release error before online payment",
 			setup: func(t *testing.T, f *createPaymentCoverageFixture) {
 				f.order.WalletPaidAmount = money.FromDecimal(decimal.NewFromInt(40))
+				f.order.OnlinePaidAmount = money.FromDecimal(decimal.NewFromInt(60))
 				if err := f.db.Save(f.order).Error; err != nil {
 					t.Fatalf("set allocated wallet amount: %v", err)
 				}
@@ -2373,7 +2375,7 @@ func TestCreatePaymentValidationAndPersistenceErrorBranches(t *testing.T) {
 			wantErr: orderapp.ErrOrderUpdateFailed,
 			assertAfter: func(t *testing.T, f *createPaymentCoverageFixture, _ *CreatePaymentResult) {
 				assertCoverageWalletReleaseRollback(
-					t, f.db, f.user.ID, f.order.ID, "40.00", "100.00", "100.00",
+					t, f.db, f.user.ID, f.order.ID, "40.00", "60.00", "100.00",
 				)
 			},
 		},
