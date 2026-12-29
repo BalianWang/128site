@@ -158,6 +158,7 @@ func Assemble(c *container.Container) error {
 	c.OrderService.SetRechargeAccountChecker(accountGate)
 	testChannel := buildRechargeTestChannel(c, cfg, accountGate, alerts)
 	c.OrderService.SetRechargeTestChannel(testChannel)
+	c.GptRechargeTestChannel = testChannel
 
 	// 确认即投建单、受理即投查询：两条即时通道复用同一个协调器，省掉一次分钟级空档，
 	// 短授权窗口才赶得上（缺陷 38）。
@@ -398,6 +399,8 @@ func New(c *container.Container) Handlers {
 			currency: func() string { return catalogCurrency(c.SettingService) },
 			// 目录可售与下单、发起支付共用支付服务的收款资格判定（缺陷 N20）。
 			collectable: c.GptRechargeService.RechargeCollectable,
+			// 与订单服务共用同一个 MOCK001 测试通道策略（Task 7）。
+			testPolicy: c.GptRechargeTestChannel,
 		}
 		storefront = gpthttp.NewStorefrontHandler(
 			accessHandler,
@@ -564,12 +567,29 @@ type rechargePlanCatalog struct {
 	stock     cardsecretcontract.RechargeStockReader
 	currency  func() string
 	productID uint
+	// testPolicy 是 MOCK001 内部测试通道策略（与订单服务同一实例）。未注入或未就绪时，
+	// 任何查询都不会返回测试档；显式查询测试套餐但未放行时返回空目录（不回落真实四档）。
+	testPolicy rechargeTestPlanPolicy
 	// collectable 判定"这个金额按当前支付渠道现在收得到钱"，与下单、发起支付共用
 	// 支付服务的同一实现（缺陷 N20）。缺失时按不可售处理，不猜。
 	collectable func(amount decimal.Decimal) error
 }
 
-func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, error) {
+// rechargeTestPlanPolicy 是套餐目录对测试通道的最小依赖，由
+// gptcontract.RechargeTestChannel 满足。
+type rechargeTestPlanPolicy interface {
+	Ready() bool
+	CatalogFor(planQuery string) (includeTest, onlyTest bool)
+}
+
+// isExplicitTestPlanQuery 判断原始 plan 查询是否明确指向内部测试套餐
+// （支持套餐码 mock001 或 SKU 码 MOCK001，大小写/空格由 Normalize 口径处理）。
+func isExplicitTestPlanQuery(planQuery string) bool {
+	code, ok := gptcontract.SKUCodeForPlan(strings.TrimSpace(planQuery))
+	return ok && gptcontract.IsInternalTestSKU(code)
+}
+
+func (r *rechargePlanCatalog) Plans(_ context.Context, planQuery string) ([]gpthttp.PlanItem, error) {
 	if r == nil || r.productID == 0 || r.skus == nil {
 		return nil, nil
 	}
@@ -585,6 +605,19 @@ func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, erro
 	if !product.IsActive || strings.TrimSpace(product.FulfillmentType) != constants.FulfillmentTypeGPTRecharge {
 		return nil, nil
 	}
+
+	// 测试档查询策略：默认目录（空/非法 plan）永远排除 MOCK001；只有通道就绪且
+	// CatalogFor 放行时才允许包含测试档。显式查询 mock001 但未就绪/未放行时直接空目录，
+	// 不能回落成真实四档，避免内部入口在关闭状态下泄漏真实套餐目录。
+	ready := r.testPolicy != nil && r.testPolicy.Ready()
+	includeTest, onlyTest := false, false
+	if ready {
+		includeTest, onlyTest = r.testPolicy.CatalogFor(planQuery)
+	}
+	if isExplicitTestPlanQuery(planQuery) && !onlyTest {
+		return nil, nil
+	}
+
 	list, err := r.skus.ListByProduct(r.productID, true)
 	if err != nil {
 		return nil, err
@@ -612,6 +645,16 @@ func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, erro
 		if !ok {
 			continue
 		}
+		isTestSKU := gptcontract.IsInternalTestSKU(code)
+		if onlyTest {
+			// 显式测试查询：目录只允许出现 MOCK001。
+			if !isTestSKU {
+				continue
+			}
+		} else if isTestSKU && !includeTest {
+			// 默认/真实档查询以及未放行的测试查询：MOCK001 绝不混入公开目录。
+			continue
+		}
 		price := sku.PriceAmount.Decimal.Round(2)
 		// 非库存条件：SKU 启用、正价、站点币种 CNY、当前渠道确实收得到钱。这些不满足的套餐
 		// 不进目录；库存为 0 不再剔除条目——售罄档照常返回，只把 Saleable 置 false，
@@ -621,6 +664,10 @@ func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, erro
 			continue
 		}
 		stock := available[sku.ID]
+		// 真实售罄档保留并置灰；内部测试档是显式查询入口，无可用卡时按“不可售即空”处理。
+		if onlyTest && stock <= 0 {
+			continue
+		}
 		items = append(items, gpthttp.PlanItem{
 			SKUID:     sku.ID,
 			SKUCode:   code,

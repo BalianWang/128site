@@ -4,6 +4,9 @@ import (
 	"errors"
 	"testing"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	memberleveldomain "github.com/dujiao-next/internal/modules/memberlevel/domain"
+
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 
@@ -182,5 +185,142 @@ func TestDecoratePublicProductForTenantInvalidDisplayPricingIsHidden(t *testing.
 				t.Fatalf("expected ErrResellerProductNotListed, got %v", err)
 			}
 		})
+	}
+}
+
+// memberLevelPricingStub 记录被解析的 SKU，供会员价过滤断言使用。
+type memberLevelPricingStub struct {
+	prices       []memberleveldomain.MemberLevelPrice
+	resolveSKUs  []uint
+	resolvePrice decimal.Decimal
+}
+
+func (s *memberLevelPricingStub) GetLevelPricesByProduct(_ uint) ([]memberleveldomain.MemberLevelPrice, error) {
+	return s.prices, nil
+}
+
+func (s *memberLevelPricingStub) ResolveMemberPrice(_ uint, _ uint, skuID uint, _ decimal.Decimal) (decimal.Decimal, decimal.Decimal) {
+	s.resolveSKUs = append(s.resolveSKUs, skuID)
+	return s.resolvePrice, decimal.Zero
+}
+
+func TestDecoratePublicProductHidesInternalTestSKUFromDisplayPriceAndSKUs(t *testing.T) {
+	h := &PublicHandler{}
+	product := &productdomain.Product{
+		ID:          1,
+		PriceAmount: money.FromDecimal(decimal.NewFromInt(199)),
+		SKUs: []productdomain.ProductSKU{
+			{
+				ID:          99,
+				SKUCode:     gptcontract.TestSKUCode,
+				IsActive:    true,
+				SortOrder:   100,
+				PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")),
+			},
+			{
+				ID:          11,
+				SKUCode:     "PLUS",
+				IsActive:    true,
+				SortOrder:   10,
+				PriceAmount: money.FromDecimal(decimal.RequireFromString("199.00")),
+			},
+		},
+	}
+
+	resp, err := h.decoratePublicProduct(product, nil)
+	if err != nil {
+		t.Fatalf("decoratePublicProduct failed: %v", err)
+	}
+	if !resp.PriceAmount.Decimal.Equal(decimal.RequireFromString("199.00")) {
+		t.Fatalf("display price must ignore internal test SKU 0.01, got %s", resp.PriceAmount.String())
+	}
+	if len(resp.SKUs) != 1 || resp.SKUs[0].ID != 11 {
+		t.Fatalf("public SKU list must contain only real SKU 11, got %+v", resp.SKUs)
+	}
+	for _, sku := range resp.SKUs {
+		if sku.SKUCode == gptcontract.TestSKUCode {
+			t.Fatalf("internal test SKU leaked into public SKUs: %+v", sku)
+		}
+	}
+}
+
+func TestDecoratePublicProductFiltersMemberPricesToVisibleSKUs(t *testing.T) {
+	member := &memberLevelPricingStub{
+		prices: []memberleveldomain.MemberLevelPrice{
+			{MemberLevelID: 1, SKUID: 11, PriceAmount: money.FromDecimal(decimal.NewFromInt(180))},
+			{MemberLevelID: 1, SKUID: 99, PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01"))},
+		},
+		// 会员价低于基准价时才挂到 SKU 视图。
+		resolvePrice: decimal.RequireFromString("0.01"),
+	}
+	h := &PublicHandler{memberLevels: member}
+	product := &productdomain.Product{
+		ID: 1,
+		SKUs: []productdomain.ProductSKU{
+			{
+				ID: 99, SKUCode: gptcontract.TestSKUCode, IsActive: true,
+				PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")),
+			},
+			{
+				ID: 11, SKUCode: "PLUS", IsActive: true,
+				PriceAmount: money.FromDecimal(decimal.NewFromInt(199)),
+			},
+		},
+	}
+
+	resp, err := h.decoratePublicProduct(product, nil, 1)
+	if err != nil {
+		t.Fatalf("decoratePublicProduct failed: %v", err)
+	}
+	if len(resp.MemberPrices) != 1 || resp.MemberPrices[0].SKUID != 11 {
+		t.Fatalf("member prices must only keep visible SKU 11, got %+v", resp.MemberPrices)
+	}
+	for _, sku := range resp.SKUs {
+		if sku.ID == 99 {
+			t.Fatalf("internal test SKU must not be resolved for member pricing")
+		}
+	}
+	if len(member.resolveSKUs) != 1 || member.resolveSKUs[0] != 11 {
+		t.Fatalf("member price resolver must only be called for visible SKU 11, got %v", member.resolveSKUs)
+	}
+}
+
+func TestDecoratePublicProductOnlyInternalTestSKUActiveIsInvisible(t *testing.T) {
+	h := &PublicHandler{}
+	product := &productdomain.Product{
+		ID:          1,
+		PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")),
+		SKUs: []productdomain.ProductSKU{
+			{
+				ID: 99, SKUCode: gptcontract.TestSKUCode, IsActive: true,
+				PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")),
+			},
+		},
+	}
+
+	_, err := h.decoratePublicProduct(product, nil)
+	if !errors.Is(err, productcontract.ErrResellerProductNotListed) {
+		t.Fatalf("expected ErrResellerProductNotListed for test-only active product, got %v", err)
+	}
+}
+
+func TestDecoratePublicProductInactiveRealSKUDoesNotSetDisplayPrice(t *testing.T) {
+	h := &PublicHandler{}
+	product := &productdomain.Product{
+		ID:          1,
+		PriceAmount: money.FromDecimal(decimal.NewFromInt(199)),
+		SKUs: []productdomain.ProductSKU{
+			{
+				ID: 11, SKUCode: "PLUS", IsActive: false,
+				PriceAmount: money.FromDecimal(decimal.NewFromInt(299)),
+			},
+		},
+	}
+
+	// 仅停用真实 SKU 且没有其它可见行时，商品对公开详情不可见（保留既有 canonical 兜底
+	// 仅适用于根本没有 SKU 行的单规格商品）。
+	_, err := h.decoratePublicProduct(product, nil)
+	if !errors.Is(err, productcontract.ErrResellerProductNotListed) {
+		t.Fatalf("expected not-listed when no active visible SKU, got %v", err)
 	}
 }

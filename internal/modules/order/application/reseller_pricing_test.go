@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 
 	resellercontract "github.com/dujiao-next/internal/modules/reseller/contract"
@@ -644,5 +645,71 @@ func TestResellerPricingResolverDisplayHidesInvalidSKUWithoutFailing(t *testing.
 	}
 	if result.DisplaySKUID != 11 || !result.DisplayPrice.Decimal.Equal(decimal.NewFromInt(130)) {
 		t.Fatalf("expected display fall back to valid sku 11@130, got %+v", result)
+	}
+}
+
+func TestResellerDisplayPricesExcludeInternalTestSKUAsLowest(t *testing.T) {
+	repo := &resellerPricingRepoStub{
+		profile: testResellerProfile(),
+		settings: []resellerdomain.ProductSetting{
+			{ID: 1, ResellerID: 10, ProductID: 1, SKUID: 11, IsListed: true, PricingMode: resellerdomain.PricingModeFixedPrice, FixedPriceAmount: money.FromDecimal(decimal.NewFromInt(230))},
+		},
+	}
+	resolver := NewResellerPricingResolver(repo)
+	original := &productdomain.Product{
+		ID:          1,
+		PriceAmount: money.FromDecimal(decimal.NewFromInt(199)),
+		SKUs: []productdomain.ProductSKU{
+			{ID: 99, ProductID: 1, SKUCode: gptcontract.TestSKUCode, PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")), CostPriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")), IsActive: true},
+			{ID: 11, ProductID: 1, SKUCode: "PLUS", PriceAmount: money.FromDecimal(decimal.NewFromInt(199)), CostPriceAmount: money.FromDecimal(decimal.NewFromInt(100)), IsActive: true},
+		},
+	}
+	batch, err := resolver.LoadDisplayPricingBatch(testResellerTenant(), []productdomain.Product{*original})
+	if err != nil {
+		t.Fatalf("LoadDisplayPricingBatch failed: %v", err)
+	}
+	result, err := resolver.ResolveDisplayPrices(testResellerTenant(), original, batch)
+	if err != nil {
+		t.Fatalf("ResolveDisplayPrices failed: %v", err)
+	}
+	if !result.Visible || result.DisplaySKUID != 11 || !result.DisplayPrice.Decimal.Equal(decimal.NewFromInt(230)) {
+		t.Fatalf("test SKU must never become the reseller lowest/display price: %+v", result)
+	}
+	if _, ok := result.SKUPrices[99]; ok {
+		t.Fatalf("test SKU must not carry a reseller display price: %+v", result.SKUPrices)
+	}
+	if _, ok := result.HiddenSKUIDs[99]; ok {
+		// 测试 SKU 应被直接裁剪，而不是作为“分销隐藏”计入设置。
+		t.Fatalf("test SKU should be trimmed before pricing, not marked hidden: %+v", result.HiddenSKUIDs)
+	}
+	// 裁剪只作用于定价副本，不得改写调用方的商品聚合。
+	if len(original.SKUs) != 2 || original.SKUs[0].ID != 99 {
+		t.Fatalf("original product SKUs mutated: %+v", original.SKUs)
+	}
+}
+
+func TestResellerDisplayPricesTestOnlyActiveSKUIsInvisible(t *testing.T) {
+	repo := &resellerPricingRepoStub{profile: testResellerProfile()}
+	resolver := NewResellerPricingResolver(repo)
+	product := &productdomain.Product{
+		ID:          1,
+		PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")),
+		SKUs: []productdomain.ProductSKU{
+			{ID: 99, ProductID: 1, SKUCode: gptcontract.TestSKUCode, PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")), IsActive: true},
+		},
+	}
+	batch, err := resolver.LoadDisplayPricingBatch(testResellerTenant(), []productdomain.Product{*product})
+	if err != nil {
+		t.Fatalf("LoadDisplayPricingBatch failed: %v", err)
+	}
+	result, err := resolver.ResolveDisplayPrices(testResellerTenant(), product, batch)
+	if err != nil {
+		t.Fatalf("ResolveDisplayPrices should not error for a test-only product: %v", err)
+	}
+	if result == nil || result.Visible {
+		t.Fatalf("test-only active product must be invisible to reseller, got %+v", result)
+	}
+	if result.DisplaySKUID != 0 {
+		t.Fatalf("no display SKU expected, got %d", result.DisplaySKUID)
 	}
 }

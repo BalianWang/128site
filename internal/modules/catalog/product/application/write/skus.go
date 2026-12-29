@@ -171,13 +171,14 @@ func validateProductAffiliateRate(rate *money.Amount) error {
 	return nil
 }
 
-func (s *WriteService) normalizeProductSKUInputs(inputs []ProductSKUInput, fulfillmentType string, existingSKUMap map[uint]productdomain.ProductSKU) ([]normalizedProductSKU, decimal.Decimal, int, error) {
+func (s *WriteService) normalizeProductSKUInputs(inputs []ProductSKUInput, fulfillmentType string, existingSKUMap map[uint]productdomain.ProductSKU) ([]normalizedProductSKU, decimal.Decimal, int, bool, error) {
 	if len(inputs) == 0 {
-		return nil, decimal.Zero, 0, productcontract.ErrProductSKUInvalid
+		return nil, decimal.Zero, 0, false, productcontract.ErrProductSKUInvalid
 	}
 	seenCode := make(map[string]struct{}, len(inputs))
 	normalized := make([]normalizedProductSKU, 0, len(inputs))
 	hasActive := false
+	hasVisibleActive := false
 	minActivePrice := decimal.Zero
 	manualStockTotal := 0
 	hasUnlimitedStock := false
@@ -185,27 +186,33 @@ func (s *WriteService) normalizeProductSKUInputs(inputs []ProductSKUInput, fulfi
 	for _, input := range inputs {
 		skuCode := strings.TrimSpace(input.SKUCode)
 		if skuCode == "" {
-			return nil, decimal.Zero, 0, productcontract.ErrProductSKUInvalid
+			return nil, decimal.Zero, 0, false, productcontract.ErrProductSKUInvalid
 		}
 		if fulfillmentType == constants.FulfillmentTypeGPTRecharge {
 			// 充值商品仅允许首发四个套餐编码；白名单只在充值商品内生效，普通商品编码不变。
 			if _, ok := gptcontract.NormalizeSKUCode(skuCode); !ok {
-				return nil, decimal.Zero, 0, productcontract.ErrProductSKUInvalid
+				return nil, decimal.Zero, 0, false, productcontract.ErrProductSKUInvalid
 			}
+		}
+		// 内部测试 SKU MOCK001 只能在“更新已存在的 gpt_recharge 商品”时由后台显式
+		// 保留/新增；新建商品（existingSKUMap == nil）以及非充值商品一律拒绝。
+		if gptcontract.IsInternalTestSKU(skuCode) &&
+			(existingSKUMap == nil || fulfillmentType != constants.FulfillmentTypeGPTRecharge) {
+			return nil, decimal.Zero, 0, false, productcontract.ErrProductSKUInvalid
 		}
 		codeKey := strings.ToLower(skuCode)
 		if _, exists := seenCode[codeKey]; exists {
-			return nil, decimal.Zero, 0, productcontract.ErrProductSKUInvalid
+			return nil, decimal.Zero, 0, false, productcontract.ErrProductSKUInvalid
 		}
 		seenCode[codeKey] = struct{}{}
 
 		priceAmount := input.PriceAmount.Round(2)
 		if priceAmount.LessThanOrEqual(decimal.Zero) {
-			return nil, decimal.Zero, 0, productcontract.ErrProductPriceInvalid
+			return nil, decimal.Zero, 0, false, productcontract.ErrProductPriceInvalid
 		}
 		costPriceAmount := input.CostPriceAmount.Round(2)
 		if costPriceAmount.LessThan(decimal.Zero) {
-			return nil, decimal.Zero, 0, productcontract.ErrProductPriceInvalid
+			return nil, decimal.Zero, 0, false, productcontract.ErrProductPriceInvalid
 		}
 
 		var existing productdomain.ProductSKU
@@ -213,7 +220,7 @@ func (s *WriteService) normalizeProductSKUInputs(inputs []ProductSKUInput, fulfi
 		if existingSKUMap != nil && input.ID > 0 {
 			existing, hasExisting = existingSKUMap[input.ID]
 			if !hasExisting {
-				return nil, decimal.Zero, 0, productcontract.ErrProductSKUInvalid
+				return nil, decimal.Zero, 0, false, productcontract.ErrProductSKUInvalid
 			}
 		}
 		keepManualStock := input.ManualStockTotal == nil && fulfillmentType == constants.FulfillmentTypeManual
@@ -224,7 +231,7 @@ func (s *WriteService) normalizeProductSKUInputs(inputs []ProductSKUInput, fulfi
 			manualTotal = existing.ManualStockTotal
 		}
 		if manualTotal < constants.ManualStockUnlimited {
-			return nil, decimal.Zero, 0, productcontract.ErrManualStockInvalid
+			return nil, decimal.Zero, 0, false, productcontract.ErrManualStockInvalid
 		}
 		if fulfillmentType != constants.FulfillmentTypeManual {
 			manualTotal = 0
@@ -239,7 +246,7 @@ func (s *WriteService) normalizeProductSKUInputs(inputs []ProductSKUInput, fulfi
 			specValues = jsonmap.JSON(input.SpecValuesJSON)
 		}
 		if err := validateProductAffiliateRate(input.AffiliateRatePercent); err != nil {
-			return nil, decimal.Zero, 0, err
+			return nil, decimal.Zero, 0, false, err
 		}
 
 		normalized = append(normalized, normalizedProductSKU{
@@ -257,10 +264,15 @@ func (s *WriteService) normalizeProductSKUInputs(inputs []ProductSKUInput, fulfi
 		})
 
 		if isActive {
-			if !hasActive || priceAmount.LessThan(minActivePrice) {
+			hasActive = true
+		}
+		// 规范价/库存聚合只统计公开可见的活跃真实 SKU；内部测试档 MOCK001 即使启用
+		// 也不参与价格与库存聚合（其行仍按后台输入保留）。
+		if isActive && gptcontract.IsPublicVisibleSKU(skuCode) {
+			hasVisibleActive = true
+			if minActivePrice.IsZero() || priceAmount.LessThan(minActivePrice) {
 				minActivePrice = priceAmount
 			}
-			hasActive = true
 			if fulfillmentType == constants.FulfillmentTypeManual {
 				if manualTotal == constants.ManualStockUnlimited {
 					hasUnlimitedStock = true
@@ -272,22 +284,22 @@ func (s *WriteService) normalizeProductSKUInputs(inputs []ProductSKUInput, fulfi
 	}
 
 	if !hasActive {
-		return nil, decimal.Zero, 0, productcontract.ErrProductSKUInvalid
+		return nil, decimal.Zero, 0, false, productcontract.ErrProductSKUInvalid
 	}
 	if fulfillmentType != constants.FulfillmentTypeManual {
 		manualStockTotal = 0
 	} else if hasUnlimitedStock {
 		manualStockTotal = constants.ManualStockUnlimited
 	}
-	return normalized, minActivePrice, manualStockTotal, nil
+	return normalized, minActivePrice, manualStockTotal, hasVisibleActive, nil
 }
 
-// minActiveCostPrice 从已标准化的 SKU 列表中取最低活跃 SKU 的成本价
+// minActiveCostPrice 从已标准化的 SKU 列表中取最低公开可见活跃 SKU 的成本价
 func minActiveCostPrice(skus []normalizedProductSKU) decimal.Decimal {
 	first := true
 	min := decimal.Zero
 	for _, s := range skus {
-		if !s.IsActive {
+		if !gptcontract.IsPublicVisibleActiveSKU(s.SKUCode, s.IsActive) {
 			continue
 		}
 		d := s.CostPriceAmount.Decimal

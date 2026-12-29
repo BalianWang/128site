@@ -146,12 +146,18 @@ func TestMock001InternalTestSKUContract(t *testing.T) {
 			}
 		}
 
+		// Task 8：IsPublicVisibleSKU 是跨模块（含通用商品）的“内部测试编码”排除谓词，
+		// 只识别 MOCK001；未知/空编码不是测试 SKU，不得由该谓词隐藏。充值套餐合法性
+		// 仍由 NormalizeSKUCode 白名单在充值目录/写入侧单独保证。
 		for _, raw := range []string{"", "FOO", " MOCK "} {
 			if IsInternalTestSKU(raw) {
 				t.Fatalf("IsInternalTestSKU(%q) = true, want false", raw)
 			}
-			if IsPublicVisibleSKU(raw) {
-				t.Fatalf("IsPublicVisibleSKU(%q) = true, want false (归一化失败不可公开)", raw)
+			if !IsPublicVisibleSKU(raw) {
+				t.Fatalf("IsPublicVisibleSKU(%q) = false, want true (非测试编码不由测试谓词隐藏)", raw)
+			}
+			if _, ok := NormalizeSKUCode(raw); ok {
+				t.Fatalf("NormalizeSKUCode(%q) unexpectedly ok; 充值白名单应拒绝未知套餐", raw)
 			}
 		}
 	})

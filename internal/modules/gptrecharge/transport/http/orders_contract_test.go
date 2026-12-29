@@ -39,13 +39,15 @@ func (f *fakeCheckoutService) CreateRechargeOrder(input gptcontract.CheckoutInpu
 }
 
 type fakePlanCatalog struct {
-	items []PlanItem
-	err   error
-	calls int
+	items     []PlanItem
+	err       error
+	calls     int
+	lastQuery string
 }
 
-func (f *fakePlanCatalog) Plans(_ context.Context) ([]PlanItem, error) {
+func (f *fakePlanCatalog) Plans(_ context.Context, planQuery string) ([]PlanItem, error) {
 	f.calls++
+	f.lastQuery = planQuery
 	return f.items, f.err
 }
 
@@ -111,6 +113,35 @@ func TestPlansReturnsObjectArray(t *testing.T) {
 	}
 	if first["sku_code"] != "PLUS" || first["saleable"] != true {
 		t.Fatalf("first plan=%+v", first)
+	}
+}
+
+func TestPlansForwardsPlanQuery(t *testing.T) {
+	plans := &fakePlanCatalog{items: []PlanItem{{SKUCode: "MOCK001", Price: "0.01"}}}
+	router := newContractRouter(nil, fakeSaleGate{}, plans)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/gpt-recharge/plans?plan=mock001", nil)
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if plans.lastQuery != "mock001" {
+		t.Fatalf("catalog must receive raw plan query, got %q", plans.lastQuery)
+	}
+}
+
+func TestPlansDefaultQueryIsEmptyString(t *testing.T) {
+	plans := &fakePlanCatalog{items: []PlanItem{{SKUCode: "PLUS"}}}
+	router := newContractRouter(nil, fakeSaleGate{}, plans)
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/gpt-recharge/plans", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if plans.lastQuery != "" {
+		t.Fatalf("default plan query must be empty, got %q", plans.lastQuery)
 	}
 }
 

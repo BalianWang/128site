@@ -6,18 +6,25 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+
 	"github.com/dujiao-next/internal/constants"
+	categorydomain "github.com/dujiao-next/internal/modules/catalog/category/domain"
+	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	contentapp "github.com/dujiao-next/internal/modules/content/application"
 	contentdomain "github.com/dujiao-next/internal/modules/content/domain"
 	"github.com/dujiao-next/internal/modules/content/infrastructure/gormstore"
 	contenttransport "github.com/dujiao-next/internal/modules/content/transport/http"
 	"github.com/dujiao-next/internal/platform/http/response"
 	"github.com/dujiao-next/internal/shared/jsonmap"
+	"github.com/dujiao-next/internal/shared/money"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
 
@@ -228,5 +235,99 @@ func TestPublicContentHandlersPreserveRepositoryErrorMapping(t *testing.T) {
 	}
 	if categories.StatusCode != response.CodeInternal {
 		t.Fatalf("category repository error should be observable as internal error, got %#v", categories)
+	}
+}
+
+// 文章关联商品卡读取 products.price_amount 规范价：即使存在 0.01 的内部测试 SKU，
+// 关联卡也只能展示真实档规范价，且响应中不得出现测试编码。
+func TestPublicPostRelatedProductCardDoesNotLeakInternalTestSKU(t *testing.T) {
+	handler, posts, _, _, db := setupPublicContentHandlerTest(t)
+	if err := db.AutoMigrate(
+		&categorydomain.Category{},
+		&productdomain.Product{},
+		&productdomain.ProductSKU{},
+	); err != nil {
+		t.Fatalf("migrate catalog tables: %v", err)
+	}
+
+	category := categorydomain.Category{
+		Slug:     "content-card-category",
+		NameJSON: jsonmap.JSON{"zh-CN": "content-card-category"},
+		IsActive: true,
+	}
+	if err := db.Create(&category).Error; err != nil {
+		t.Fatalf("create category: %v", err)
+	}
+	product := productdomain.Product{
+		CategoryID:      category.ID,
+		Slug:            "content-card-recharge",
+		TitleJSON:       jsonmap.JSON{"zh-CN": "充值商品"},
+		PriceAmount:     money.FromDecimal(decimal.RequireFromString("199.00")),
+		PurchaseType:    constants.ProductPurchaseGuest,
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		IsActive:        true,
+	}
+	if err := db.Create(&product).Error; err != nil {
+		t.Fatalf("create product: %v", err)
+	}
+	mockSKU := productdomain.ProductSKU{
+		ProductID:   product.ID,
+		SKUCode:     gptcontract.TestSKUCode,
+		PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")),
+		IsActive:    true,
+	}
+	if err := db.Create(&mockSKU).Error; err != nil {
+		t.Fatalf("create mock sku: %v", err)
+	}
+
+	published := true
+	post, err := posts.Create(context.Background(), contentapp.CreatePostInput{
+		Slug:        "post-with-recharge-card",
+		Type:        constants.PostTypeBlog,
+		TitleJSON:   jsonmap.JSON{"zh-CN": "带商品卡的文章"},
+		SummaryJSON: jsonmap.JSON{"zh-CN": "摘要"},
+		ContentJSON: jsonmap.JSON{"zh-CN": "正文"},
+		IsPublished: &published,
+		ProductIDs:  &[]uint{product.ID},
+	})
+	if err != nil {
+		t.Fatalf("create post with product link: %v", err)
+	}
+
+	router := publicContentTestRouter(handler)
+	recorder := requestPublicContent(t, router, "/api/v1/public/posts/"+post.Slug)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode post detail: %v", err)
+	}
+	data, ok := raw["data"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing data object: %v", raw)
+	}
+	related, ok := data["related_products"].([]any)
+	if !ok || len(related) != 1 {
+		t.Fatalf("expected one related product, got %#v", data["related_products"])
+	}
+	cardBytes, err := json.Marshal(related[0])
+	if err != nil {
+		t.Fatalf("marshal related card: %v", err)
+	}
+	cardJSON := string(cardBytes)
+	if strings.Contains(cardJSON, gptcontract.TestSKUCode) || strings.Contains(cardJSON, "0.01") {
+		t.Fatalf("related product card leaked internal test price/code: %s", cardJSON)
+	}
+	var card struct {
+		ID          uint   `json:"id"`
+		PriceAmount string `json:"price_amount"`
+	}
+	if err := json.Unmarshal(cardBytes, &card); err != nil {
+		t.Fatalf("decode card: %v", err)
+	}
+	if card.ID != product.ID || !strings.Contains(card.PriceAmount, "199") {
+		t.Fatalf("unexpected card id=%d price=%q (want product %d price ~199)", card.ID, card.PriceAmount, product.ID)
 	}
 }

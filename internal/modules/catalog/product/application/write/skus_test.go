@@ -461,3 +461,123 @@ func TestApplyProductSKUsUsesLockedReread(t *testing.T) {
 		t.Fatal("guard must prefer the locking reread for recharge products")
 	}
 }
+
+// TestNormalizeProductSKUInputsValidationBranches 覆盖标准化入参的既有校验分支。
+// 这些 return 因新增 hasVisibleActive 返回值而被改写，语义保持不变；同时确认
+// 校验失败时可见活跃标记为 false，不会误聚合出价格。
+func TestNormalizeProductSKUInputsValidationBranches(t *testing.T) {
+	service := NewWriteService(Options{})
+	active := true
+	inactive := false
+	negativeStock := -2
+	highRate := money.FromDecimal(decimal.NewFromInt(101))
+
+	validSKU := func() ProductSKUInput {
+		return ProductSKUInput{
+			SKUCode:         "DEFAULT",
+			PriceAmount:     decimal.NewFromInt(100),
+			CostPriceAmount: decimal.NewFromInt(50),
+			IsActive:        &active,
+		}
+	}
+
+	cases := []struct {
+		name      string
+		inputs    []ProductSKUInput
+		existing  map[uint]productdomain.ProductSKU
+		wantError error
+	}{
+		{
+			name:      "empty inputs rejected",
+			inputs:    nil,
+			wantError: productcontract.ErrProductSKUInvalid,
+		},
+		{
+			name: "blank sku code rejected",
+			inputs: []ProductSKUInput{func() ProductSKUInput {
+				sku := validSKU()
+				sku.SKUCode = "   "
+				return sku
+			}()},
+			wantError: productcontract.ErrProductSKUInvalid,
+		},
+		{
+			name: "duplicate sku code rejected",
+			inputs: []ProductSKUInput{
+				validSKU(),
+				validSKU(),
+			},
+			wantError: productcontract.ErrProductSKUInvalid,
+		},
+		{
+			name: "non-positive price rejected",
+			inputs: []ProductSKUInput{func() ProductSKUInput {
+				sku := validSKU()
+				sku.PriceAmount = decimal.Zero
+				return sku
+			}()},
+			wantError: productcontract.ErrProductPriceInvalid,
+		},
+		{
+			name: "negative cost rejected",
+			inputs: []ProductSKUInput{func() ProductSKUInput {
+				sku := validSKU()
+				sku.CostPriceAmount = decimal.NewFromInt(-1)
+				return sku
+			}()},
+			wantError: productcontract.ErrProductPriceInvalid,
+		},
+		{
+			name: "unknown existing sku id rejected",
+			inputs: []ProductSKUInput{func() ProductSKUInput {
+				sku := validSKU()
+				sku.ID = 99
+				return sku
+			}()},
+			existing:  map[uint]productdomain.ProductSKU{1: {ID: 1}},
+			wantError: productcontract.ErrProductSKUInvalid,
+		},
+		{
+			name: "invalid manual stock rejected",
+			inputs: []ProductSKUInput{func() ProductSKUInput {
+				sku := validSKU()
+				sku.ManualStockTotal = &negativeStock
+				return sku
+			}()},
+			wantError: productcontract.ErrManualStockInvalid,
+		},
+		{
+			name: "invalid affiliate rate rejected",
+			inputs: []ProductSKUInput{func() ProductSKUInput {
+				sku := validSKU()
+				sku.AffiliateRatePercent = &highRate
+				return sku
+			}()},
+			wantError: productcontract.ErrProductAffiliateRateInvalid,
+		},
+		{
+			name: "all inactive rejected by hasAnyActive guard",
+			inputs: []ProductSKUInput{func() ProductSKUInput {
+				sku := validSKU()
+				sku.IsActive = &inactive
+				return sku
+			}()},
+			wantError: productcontract.ErrProductSKUInvalid,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			normalized, price, manualStock, hasVisible, err := service.normalizeProductSKUInputs(
+				tc.inputs, constants.FulfillmentTypeManual, tc.existing,
+			)
+			if !errors.Is(err, tc.wantError) {
+				t.Fatalf("expected %v, got %v", tc.wantError, err)
+			}
+			if normalized != nil || !price.IsZero() || manualStock != 0 || hasVisible {
+				t.Fatalf("error result must be zero-valued, got normalized=%v price=%s stock=%d visible=%v",
+					normalized, price, manualStock, hasVisible)
+			}
+		})
+	}
+}

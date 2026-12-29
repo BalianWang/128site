@@ -65,7 +65,7 @@ func (s *swPayStub) RecheckRechargePaymentByOrder(_ context.Context, _ uint, _ [
 
 type swPlansStub struct{ plansN int }
 
-func (s *swPlansStub) Plans(_ context.Context) ([]gpthttp.PlanItem, error) {
+func (s *swPlansStub) Plans(_ context.Context, _ string) ([]gpthttp.PlanItem, error) {
 	s.plansN++
 	return []gpthttp.PlanItem{
 		{SKUID: 1, SKUCode: "plus", Name: "Plus", Price: "128", Currency: "CNY", Saleable: true},

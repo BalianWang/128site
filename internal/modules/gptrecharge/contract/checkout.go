@@ -89,12 +89,20 @@ func IsInternalTestSKU(raw string) bool {
 	return ok && code == TestSKUCode
 }
 
-// IsPublicVisibleSKU 是公开目录/价格/库存聚合的唯一可见性谓词：
-// 归一化成功且不是内部测试 SKU。MOCK001 即使处于活跃状态也不得出现在任何
-// 面向买家的公开读模型中；真实四档的可见性不变。
+// IsPublicVisibleSKU 判断编码是否可以出现在面向买家的公开读模型（目录/详情/价格/库存/
+// 会员价/促销价/分销价/搜索）中。
+//
+// 跨模块（含通用商品目录）统一使用本函数：它只排除内部测试套餐 MOCK001；空串、未知编码
+// 与普通业务编码都不是内部测试 SKU。充值套餐的“合法档位”白名单仍由 NormalizeSKUCode
+// 在充值写入与套餐目录侧单独保证，因此未知充值编码不会因本函数进入充值目录。
 func IsPublicVisibleSKU(raw string) bool {
-	code, ok := NormalizeSKUCode(raw)
-	return ok && code != TestSKUCode
+	return !IsInternalTestSKU(raw)
+}
+
+// IsPublicVisibleActiveSKU 是公开读聚合与列表过滤的统一谓词：SKU 启用且不是内部测试编码。
+// 所有公开价格、库存、会员/促销价、分销价聚合都应先据此得到可见 SKU 集合。
+func IsPublicVisibleActiveSKU(raw string, active bool) bool {
+	return active && IsPublicVisibleSKU(raw)
 }
 
 // MatchSKUPlan 校验套餐编码与卡密前缀同属一个套餐，命中时返回套餐码。

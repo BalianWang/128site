@@ -13,6 +13,7 @@ import (
 	"github.com/dujiao-next/internal/constants"
 	domaincatalog "github.com/dujiao-next/internal/modules/catalog"
 	categorypresenter "github.com/dujiao-next/internal/modules/catalog/category/transport/presenter"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	promotioncontract "github.com/dujiao-next/internal/modules/promotion/contract"
 	reseller "github.com/dujiao-next/internal/modules/reseller/contract"
 	"github.com/dujiao-next/internal/shared/money"
@@ -141,6 +142,25 @@ func (h *PublicHandler) decoratePublicProduct(product *productdomain.Product, pr
 		return productpresenter.Product{}, nil
 	}
 
+	// 统一公开可见性：只保留启用且非内部测试编码的 SKU。商品存在 SKU 行但没有任何
+	// 可见行时按不可见处理（与分销分支、404 口径一致）；根本没有 SKU 行的单规格商品
+	// 仍走商品级 canonical 价格兜底。
+	visibleSKUIDs := make(map[uint]struct{}, len(product.SKUs))
+	if len(product.SKUs) > 0 {
+		visibleSKUs := make([]productdomain.ProductSKU, 0, len(product.SKUs))
+		for _, sku := range product.SKUs {
+			if !gptcontract.IsPublicVisibleActiveSKU(sku.SKUCode, sku.IsActive) {
+				continue
+			}
+			visibleSKUs = append(visibleSKUs, sku)
+			visibleSKUIDs[sku.ID] = struct{}{}
+		}
+		if len(visibleSKUs) == 0 {
+			return productpresenter.Product{}, productcontract.ErrResellerProductNotListed
+		}
+		product.SKUs = visibleSKUs
+	}
+
 	item := publicProductView{Product: *product}
 	displayPrice := resolvePublicDisplayPrice(product)
 	displaySKUID := resolvePublicDisplaySKUID(product)
@@ -175,6 +195,10 @@ func (h *PublicHandler) decoratePublicProduct(product *productdomain.Product, pr
 		if len(levelPrices) > 0 {
 			views := make([]productpresenter.MemberLevelPrice, 0, len(levelPrices))
 			for _, lp := range levelPrices {
+				// 会员价只挂载到公开可见 SKU；内部测试编码与停用规格的会员价不得外泄。
+				if _, ok := visibleSKUIDs[lp.SKUID]; !ok {
+					continue
+				}
 				views = append(views, productpresenter.MemberLevelPrice{
 					MemberLevelID: lp.MemberLevelID,
 					SKUID:         lp.SKUID,
@@ -267,7 +291,7 @@ func (h *PublicHandler) decoratePublicProductForTenant(
 	productCopy.WholesalePrices = nil
 	filteredSKUs := make([]productdomain.ProductSKU, 0, len(product.SKUs))
 	for _, sku := range product.SKUs {
-		if !sku.IsActive || display.HiddenSKUIDs[sku.ID] {
+		if !gptcontract.IsPublicVisibleActiveSKU(sku.SKUCode, sku.IsActive) || display.HiddenSKUIDs[sku.ID] {
 			continue
 		}
 		if price, ok := display.SKUPrices[sku.ID]; ok {
@@ -295,7 +319,7 @@ func resolvePublicDisplayPrice(product *productdomain.Product) money.Amount {
 		return money.Amount{}
 	}
 	for _, sku := range product.SKUs {
-		if !sku.IsActive {
+		if !gptcontract.IsPublicVisibleActiveSKU(sku.SKUCode, sku.IsActive) {
 			continue
 		}
 		return sku.PriceAmount
@@ -308,7 +332,7 @@ func resolvePublicDisplaySKUID(product *productdomain.Product) uint {
 		return 0
 	}
 	for _, sku := range product.SKUs {
-		if !sku.IsActive {
+		if !gptcontract.IsPublicVisibleActiveSKU(sku.SKUCode, sku.IsActive) {
 			continue
 		}
 		return sku.ID

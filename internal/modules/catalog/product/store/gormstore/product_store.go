@@ -9,6 +9,7 @@ import (
 
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 
 	"github.com/dujiao-next/internal/persistence/gormutil"
 
@@ -54,7 +55,9 @@ func (r *ProductStore) List(filter productcontract.ListFilter) ([]productdomain.
 		query = query.Where("products.is_active = ?", true)
 		query = query.Where("EXISTS (SELECT 1 FROM categories c WHERE c.id = products.category_id AND c.is_active = ? AND c.deleted_at IS NULL)", true)
 		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB {
-			return db.Where("deleted_at IS NULL AND is_active = ?", true).Order("sort_order DESC, id ASC")
+			// 公开活跃规格预载排除内部测试编码；管理端全量预载（OnlyActive=false）
+			// 仍保留 MOCK001，供后台编辑。
+			return db.Where("deleted_at IS NULL AND is_active = ? AND sku_code <> ?", true, gptcontract.TestSKUCode).Order("sort_order DESC, id ASC")
 		})
 	} else {
 		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB {
@@ -82,9 +85,14 @@ func (r *ProductStore) List(filter productcontract.ListFilter) ([]productdomain.
 		searchQuery := r.db.Where(condition, gormutil.RepeatLikeArgs(like, argCount)...)
 
 		skuCondition, skuArgCount := gormutil.BuildLocalizedLikeCondition(r.db, []string{"ps.sku_code"}, nil)
+		// 搜索 SKU 编码的 EXISTS 同时排除内部测试编码；参数顺序与 SQL 占位符一致
+		//（测试编码参数在前，LIKE 通配参数在后），全程参数化，不拼接编码值。
+		skuSearchArgs := make([]any, 0, skuArgCount+1)
+		skuSearchArgs = append(skuSearchArgs, gptcontract.TestSKUCode)
+		skuSearchArgs = append(skuSearchArgs, gormutil.RepeatLikeArgs(like, skuArgCount)...)
 		searchQuery = searchQuery.Or(
-			"EXISTS (SELECT 1 FROM product_skus ps WHERE ps.product_id = products.id AND ps.deleted_at IS NULL AND ("+skuCondition+"))",
-			gormutil.RepeatLikeArgs(like, skuArgCount)...,
+			"EXISTS (SELECT 1 FROM product_skus ps WHERE ps.product_id = products.id AND ps.deleted_at IS NULL AND ps.sku_code <> ? AND ("+skuCondition+"))",
+			skuSearchArgs...,
 		)
 
 		if numericID, err := strconv.ParseUint(search, 10, 64); err == nil && numericID > 0 {
@@ -197,7 +205,9 @@ func (r *ProductStore) GetBySlug(slug string, onlyActive bool) (*productdomain.P
 		query = query.Where("products.is_active = ?", true)
 		query = query.Where("EXISTS (SELECT 1 FROM categories c WHERE c.id = products.category_id AND c.is_active = ? AND c.deleted_at IS NULL)", true)
 		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB {
-			return db.Where("deleted_at IS NULL AND is_active = ?", true).Order("sort_order DESC, id ASC")
+			// 公开活跃规格预载排除内部测试编码；管理端全量预载（OnlyActive=false）
+			// 仍保留 MOCK001，供后台编辑。
+			return db.Where("deleted_at IS NULL AND is_active = ? AND sku_code <> ?", true, gptcontract.TestSKUCode).Order("sort_order DESC, id ASC")
 		})
 	} else {
 		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB {

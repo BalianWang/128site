@@ -65,7 +65,9 @@ type PlanItem struct {
 
 // PlanCatalog 套餐目录读取窄端口；按商品与 SKU 快照返回可售条目。
 type PlanCatalog interface {
-	Plans(ctx context.Context) ([]PlanItem, error)
+	// Plans 返回可购买套餐。planQuery 为前台可选的套餐查询（如内部测试档 mock001）；
+	// 空串/非法查询走默认公开目录，始终不包含内部测试 SKU。
+	Plans(ctx context.Context, planQuery string) ([]PlanItem, error)
 }
 
 // OrderResolver 按订单号解析订单（应用层已完成访问权校验的窄场景）。
@@ -154,7 +156,8 @@ func (h *StorefrontHandler) Plans(c *gin.Context) {
 		response.Success(c, gin.H{"plans": []PlanItem{}})
 		return
 	}
-	items, err := h.plans.Plans(c.Request.Context())
+	planQuery := strings.TrimSpace(c.Query("plan"))
+	items, err := h.plans.Plans(c.Request.Context(), planQuery)
 	if err != nil {
 		ginutil.RespondError(c, response.CodeInternal, "error.recharge_fetch_failed", err)
 		return

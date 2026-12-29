@@ -6,6 +6,7 @@ import (
 	resellerdomain "github.com/dujiao-next/internal/modules/reseller/domain"
 
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 
 	"github.com/dujiao-next/internal/logger"
 	resellerapplication "github.com/dujiao-next/internal/modules/reseller/application"
@@ -186,6 +187,29 @@ func (r *ResellerPricingResolver) ResolveDisplayPrices(tenant resellercontract.T
 	if product == nil || batch == nil || batch.Profile == nil {
 		return nil, ErrResellerProductNotListed
 	}
+
+	// 定价输入前裁剪内部测试 SKU：MOCK001 即使启用也不得参与分销价计算、成为最低价
+	// 或进入 SKU 价格映射。只裁剪定价副本，不修改调用方的商品聚合。
+	if len(product.SKUs) > 0 {
+		visibleSKUs := make([]productdomain.ProductSKU, 0, len(product.SKUs))
+		for _, sku := range product.SKUs {
+			if gptcontract.IsPublicVisibleActiveSKU(sku.SKUCode, sku.IsActive) {
+				visibleSKUs = append(visibleSKUs, sku)
+			}
+		}
+		if len(visibleSKUs) == 0 {
+			return &resellercontract.DisplayPriceResult{
+				Visible:      false,
+				ProductID:    product.ID,
+				SKUPrices:    map[uint]money.Amount{},
+				HiddenSKUIDs: map[uint]bool{},
+			}, nil
+		}
+		productCopy := *product
+		productCopy.SKUs = visibleSKUs
+		product = &productCopy
+	}
+
 	productSettings, skuSettings := buildSettingIndexes(batch.SettingsByProduct[product.ID])
 	productSetting := productSettings[product.ID]
 	if productSetting != nil && !productSetting.IsListed {
@@ -199,7 +223,7 @@ func (r *ResellerPricingResolver) ResolveDisplayPrices(tenant resellercontract.T
 		HiddenSKUIDs: map[uint]bool{},
 	}
 	for _, sku := range product.SKUs {
-		if !sku.IsActive {
+		if !gptcontract.IsPublicVisibleActiveSKU(sku.SKUCode, sku.IsActive) {
 			continue
 		}
 		skuSetting := skuSettings[resellercontract.SettingKey{ProductID: product.ID, SKUID: sku.ID}]
