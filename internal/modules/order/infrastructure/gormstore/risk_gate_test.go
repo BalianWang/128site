@@ -185,6 +185,67 @@ func TestCountOrdersBySKUSinceUsesOrderCreatedAtAndDistinctOrder(t *testing.T) {
 	}
 }
 
+func TestCountOrdersBySKUSinceCountsEveryStatusIncludingCanceledAndRefunded(t *testing.T) {
+	db := setupRiskGateDB(t)
+	store := New(db, "risk-gate-test-secret")
+	since := time.Date(2026, 12, 28, 16, 0, 0, 0, time.UTC)
+
+	// 配额口径是“当日新建订单”，不按状态过滤：待支付、履约中、已完成、已取消（含支付
+	// 失败/超时/风控关闭，这些结果在状态机上归为 canceled）、部分退款与全额退款都占用配额。
+	statuses := []string{
+		constants.OrderStatusPendingPayment,
+		constants.OrderStatusPaid,
+		constants.OrderStatusFulfilling,
+		constants.OrderStatusPartiallyDelivered,
+		constants.OrderStatusDelivered,
+		constants.OrderStatusCompleted,
+		constants.OrderStatusCanceled,
+		constants.OrderStatusPartiallyRefunded,
+		constants.OrderStatusRefunded,
+	}
+	for index, status := range statuses {
+		createdAt := since.Add(time.Duration(index+1) * time.Minute)
+		order := orderdomain.Order{
+			OrderNo:   fmt.Sprintf("status-%s", status),
+			Status:    status,
+			Currency:  "CNY",
+			BizType:   "gpt_recharge",
+			CreatedAt: createdAt,
+			UpdatedAt: createdAt,
+		}
+		if err := db.Create(&order).Error; err != nil {
+			t.Fatalf("create order %s: %v", status, err)
+		}
+		createSKUCountItem(t, db, order.ID, "MOCK001", createdAt)
+	}
+
+	// 软删除订单（及其商品行）不参与统计。
+	deletedAt := since.Add(20 * time.Minute)
+	deleted := orderdomain.Order{
+		OrderNo:   "status-deleted",
+		Status:    constants.OrderStatusCanceled,
+		Currency:  "CNY",
+		BizType:   "gpt_recharge",
+		CreatedAt: deletedAt,
+		UpdatedAt: deletedAt,
+	}
+	if err := db.Create(&deleted).Error; err != nil {
+		t.Fatalf("create deleted order: %v", err)
+	}
+	createSKUCountItem(t, db, deleted.ID, "MOCK001", deletedAt)
+	if err := db.Exec("UPDATE orders SET deleted_at = ? WHERE id = ?", deletedAt, deleted.ID).Error; err != nil {
+		t.Fatalf("soft delete order: %v", err)
+	}
+
+	got, err := store.CountOrdersBySKUSince("MOCK001", since)
+	if err != nil {
+		t.Fatalf("CountOrdersBySKUSince failed: %v", err)
+	}
+	if want := int64(len(statuses)); got != want {
+		t.Fatalf("count=%d, want %d (all non-deleted statuses, including canceled/refunded)", got, want)
+	}
+}
+
 func TestCountOrdersBySKUSinceRejectsInvalidArgumentsAndClosedDB(t *testing.T) {
 	db := setupRiskGateDB(t)
 	store := New(db, "risk-gate-test-secret")

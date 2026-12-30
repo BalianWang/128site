@@ -251,6 +251,12 @@ func (b *Breaker) ClearStreak(signal string) error {
 }
 
 // ClearStreakFor 清零指定通道单个信号的连续计数；mock 成功清零不会影响真实计数。
+//
+// 当前生产链路在订单受理成功后统一调用 ClearAllStreaksFor 清零该通道全部信号
+// （见 Submit 的成功分支与 Task 10 裁决），因此本方法暂无生产调用点，仅被单测覆盖。
+// 保留它作为已按通道分区的最小公共原语：未来若引入“仅某一错误信号在成功后恢复、
+// 其它信号继续累计”的细粒度熔断策略，应直接在对应成功/恢复路径接入本方法，而不必
+// 再新增存储写入或通道键逻辑。删除它会破坏已冻结的通道分区 API，故不删除。
 func (b *Breaker) ClearStreakFor(channel gptcontract.Channel, signal string) error {
 	if b.store == nil || !isKnownSignal(signal) {
 		return nil

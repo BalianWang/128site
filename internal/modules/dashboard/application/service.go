@@ -41,17 +41,9 @@ func (s *Service) GetOverview(ctx context.Context, input reportingdomain.Query) 
 
 	setting := s.loadSetting()
 
-	cacheKey := fmt.Sprintf("dashboard:overview:%s:%d:%d:%s:%d:%d:%d:%d:%t:%t",
-		window.Range,
-		window.StartAt.Unix(),
-		window.EndAt.Unix(),
-		window.Timezone,
-		setting.Alert.LowStockThreshold,
-		setting.Alert.OutOfStockProductsThreshold,
-		setting.Alert.PendingPaymentOrdersThreshold,
-		setting.Alert.PaymentsFailedThreshold,
-		setting.Accounting.RefundReversesCost,
-		input.IncludeTestOrders,
+	cacheKey := dashboardOverviewCacheKey(
+		window.Range, window.Timezone, window.StartAt.Unix(), window.EndAt.Unix(),
+		setting, input.IncludeTestOrders,
 	)
 	if !input.ForceRefresh {
 		var cached OverviewResponse
@@ -180,7 +172,10 @@ func (s *Service) GetTrends(ctx context.Context, input reportingdomain.Query) (*
 	}
 
 	setting := s.loadSetting()
-	cacheKey := fmt.Sprintf("dashboard:trends:%s:%d:%d:%s:%t:%t", window.Range, window.StartAt.Unix(), window.EndAt.Unix(), window.Timezone, setting.Accounting.RefundReversesCost, input.IncludeTestOrders)
+	cacheKey := dashboardTrendsCacheKey(
+		window.Range, window.Timezone, window.StartAt.Unix(), window.EndAt.Unix(),
+		setting.Accounting.RefundReversesCost, input.IncludeTestOrders,
+	)
 	if !input.ForceRefresh {
 		var cached TrendResponse
 		hit, cacheErr := cache.GetJSON(ctx, cacheKey, &cached)
@@ -259,14 +254,9 @@ func (s *Service) GetRankings(ctx context.Context, input reportingdomain.Query) 
 
 	setting := s.loadSetting()
 
-	cacheKey := fmt.Sprintf("dashboard:rankings:%s:%d:%d:%s:%d:%d:%t",
-		window.Range,
-		window.StartAt.Unix(),
-		window.EndAt.Unix(),
-		window.Timezone,
-		setting.Ranking.TopProductsLimit,
-		setting.Ranking.TopChannelsLimit,
-		input.IncludeTestOrders,
+	cacheKey := dashboardRankingsCacheKey(
+		window.Range, window.Timezone, window.StartAt.Unix(), window.EndAt.Unix(),
+		setting.Ranking.TopProductsLimit, setting.Ranking.TopChannelsLimit, input.IncludeTestOrders,
 	)
 	if !input.ForceRefresh {
 		var cached RankingsResponse
@@ -351,6 +341,35 @@ func (s *Service) loadSetting() settingsstorefront.DashboardSetting {
 
 func formatMoneyValue(value float64) string {
 	return fmt.Sprintf("%.2f", value)
+}
+
+// dashboardOverviewCacheKey 构造总览缓存键。末尾布尔位是 include_test_orders：
+// 默认（false，排除 MOCK 等测试单）与显式包含（true）必须落到不同键，禁止互相命中。
+func dashboardOverviewCacheKey(rangeName, timezone string, startUnix, endUnix int64, setting settingsstorefront.DashboardSetting, includeTestOrders bool) string {
+	return fmt.Sprintf("dashboard:overview:%s:%d:%d:%s:%d:%d:%d:%d:%t:%t",
+		rangeName,
+		startUnix,
+		endUnix,
+		timezone,
+		setting.Alert.LowStockThreshold,
+		setting.Alert.OutOfStockProductsThreshold,
+		setting.Alert.PendingPaymentOrdersThreshold,
+		setting.Alert.PaymentsFailedThreshold,
+		setting.Accounting.RefundReversesCost,
+		includeTestOrders,
+	)
+}
+
+// dashboardTrendsCacheKey 构造趋势缓存键，末尾布尔位隔离测试订单口径。
+func dashboardTrendsCacheKey(rangeName, timezone string, startUnix, endUnix int64, refundReversesCost, includeTestOrders bool) string {
+	return fmt.Sprintf("dashboard:trends:%s:%d:%d:%s:%t:%t",
+		rangeName, startUnix, endUnix, timezone, refundReversesCost, includeTestOrders)
+}
+
+// dashboardRankingsCacheKey 构造排行榜缓存键，末尾布尔位隔离测试订单口径。
+func dashboardRankingsCacheKey(rangeName, timezone string, startUnix, endUnix int64, topProductsLimit, topChannelsLimit int, includeTestOrders bool) string {
+	return fmt.Sprintf("dashboard:rankings:%s:%d:%d:%s:%d:%d:%t",
+		rangeName, startUnix, endUnix, timezone, topProductsLimit, topChannelsLimit, includeTestOrders)
 }
 
 func formatPercentValue(value float64) string {

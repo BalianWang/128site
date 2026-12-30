@@ -474,7 +474,14 @@ func (s *OrderService) createRechargeOrder(input gptcontract.CheckoutInput, supe
 	testCandidate := false
 	var testIdentity gptcontract.AccountIdentity
 	ctx := context.Background()
-	if s.isRechargeTestCandidate(req) {
+	isTestCandidate, candidateLookupErr := s.isRechargeTestCandidate(req)
+	if candidateLookupErr != nil {
+		// 无法判定数值 SKU 是否为测试档时 fail-closed：不做幂等预检/账号探测，
+		// 也不回落真实充值链路，避免测试单误入真实上游。
+		logger.Warnw("recharge_test_candidate_lookup_failed", "error", candidateLookupErr)
+		return nil, ErrRechargeUnavailable
+	}
+	if isTestCandidate {
 		testCandidate, testIdentity, err = s.prepareRechargeTestCandidate(ctx, req)
 		if err != nil {
 			return nil, err
@@ -865,27 +872,36 @@ func (s *OrderService) createRechargeOrder(input gptcontract.CheckoutInput, supe
 }
 
 // isRechargeTestCandidate 判断本次请求是否走 MOCK 测试通道。SKU 编码与数值 SKU ID
-// 是两个等价入口；数值 ID 的目录读取失败或未找到时按非候选处理，让事务内既有 SKU
-// 解析与校验给出确定结果，避免用只读目录错误提前改写真实套餐语义。
-func (s *OrderService) isRechargeTestCandidate(req gptapplication.CheckoutRequest) bool {
+// 是两个等价入口；编码无法解析、ID 为 0、目录未配置或 SKU 不存在（ErrRecordNotFound）
+// 时按“非测试候选”处理，让事务内既有 SKU 解析与校验给出确定结果。
+//
+// 但目录查询的基础设施错误（连接失败、复制延迟等）不能当作“SKU 不存在”而静默放行：
+// 否则测试单可能跳过只读幂等预检、误触真实账号探测。此时返回错误，由调用方 fail-closed。
+func (s *OrderService) isRechargeTestCandidate(req gptapplication.CheckoutRequest) (bool, error) {
 	if gptcontract.IsInternalTestSKU(req.SKU) {
-		return true
+		return true, nil
 	}
 	if s.rechargeTestChannel != nil && s.rechargeTestChannel.IsTestSKU(req.SKU) {
-		return true
+		return true, nil
 	}
 	if req.SKUID == "" {
-		return false
+		return false, nil
 	}
 	id, err := strconv.ParseUint(strings.TrimSpace(req.SKUID), 10, 64)
 	if err != nil || id == 0 || s.productSKURepo == nil {
-		return false
+		return false, nil
 	}
 	sku, err := s.productSKURepo.GetByID(uint(id))
-	if err != nil || sku == nil {
-		return false
+	if err != nil {
+		// 仓储适配器已把“未找到”归一化为 (nil, nil)；因此此处任何非空 error 都属于
+		// 基础设施故障（连接/复制延迟等），不能当作“SKU 不存在”而静默放行。
+		return false, err
 	}
-	return gptcontract.IsInternalTestSKU(sku.SKUCode)
+	if sku == nil {
+		// 明确不存在：交给事务内的 SKU 校验返回业务错误，而非基础设施故障。
+		return false, nil
+	}
+	return gptcontract.IsInternalTestSKU(sku.SKUCode), nil
 }
 
 // prepareRechargeTestCandidate 执行测试单事务外的只读幂等预检、账号核验和配额预检。

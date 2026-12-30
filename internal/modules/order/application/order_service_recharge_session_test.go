@@ -553,21 +553,35 @@ func (q *fakeOrderTimeoutQueue) EnqueueStatusEmail(_ uint, status string) error 
 
 func TestRechargeTestCandidateDefensiveBranches(t *testing.T) {
 	svc := &OrderService{}
-	if svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "not-a-number"}) {
-		t.Fatal("invalid numeric SKU ID must fall through to transaction validation")
+	if candidate, err := svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "not-a-number"}); err != nil || candidate {
+		t.Fatalf("invalid numeric SKU ID must fall through to transaction validation, candidate=%v err=%v", candidate, err)
 	}
-	if svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "123"}) {
-		t.Fatal("missing product repository must not classify a numeric ID as test SKU")
+	if candidate, err := svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "123"}); err != nil || candidate {
+		t.Fatalf("missing product repository must not classify a numeric ID as test SKU, candidate=%v err=%v", candidate, err)
 	}
+
+	// 基础设施错误必须向上传播（fail-closed），不能被当成“非测试候选”。
 	svc.productSKURepo = failingRechargeSKURepo{err: errors.New("catalog unavailable")}
-	if svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "123"}) {
-		t.Fatal("catalog lookup failure must fall through to transaction validation")
+	if candidate, err := svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "123"}); err == nil || candidate {
+		t.Fatalf("catalog lookup failure must fail closed, candidate=%v err=%v", candidate, err)
+	}
+
+	// 明确未找到（仓储归一化为 nil,nil）按非候选处理，交由事务内 SKU 校验。
+	svc.productSKURepo = failingRechargeSKURepo{sku: nil, err: nil}
+	if candidate, err := svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "123"}); err != nil || candidate {
+		t.Fatalf("not-found SKU must be a non-candidate without error, candidate=%v err=%v", candidate, err)
+	}
+
+	// 数值 ID 命中内部测试编码时识别为测试候选。
+	svc.productSKURepo = failingRechargeSKURepo{sku: &productdomain.ProductSKU{SKUCode: gptcontract.TestSKUCode}}
+	if candidate, err := svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "123"}); err != nil || !candidate {
+		t.Fatalf("numeric id resolving to MOCK001 must be a candidate, candidate=%v err=%v", candidate, err)
 	}
 
 	svc.productSKURepo = nil
 	svc.rechargeTestChannel = alternateCandidateChannel{}
-	if !svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKU: "custom-test-code"}) {
-		t.Fatal("channel metadata must be able to recognize an alternate test SKU encoding")
+	if candidate, err := svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKU: "custom-test-code"}); err != nil || !candidate {
+		t.Fatalf("channel metadata must be able to recognize an alternate test SKU encoding, candidate=%v err=%v", candidate, err)
 	}
 
 	var nilService *OrderService
@@ -619,6 +633,7 @@ func (noopRechargeTaskLookup) GetTaskByRequestKey(string, string) (*gptdomain.Ta
 type failingRechargeSKURepo struct {
 	productcontract.SKURepository
 	err error
+	sku *productdomain.ProductSKU
 }
 
 type alternateCandidateChannel struct {
@@ -628,7 +643,7 @@ type alternateCandidateChannel struct {
 func (alternateCandidateChannel) IsTestSKU(string) bool { return true }
 
 func (r failingRechargeSKURepo) GetByID(uint) (*productdomain.ProductSKU, error) {
-	return nil, r.err
+	return r.sku, r.err
 }
 
 type rechargeReasonError struct {

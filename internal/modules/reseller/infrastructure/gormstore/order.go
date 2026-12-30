@@ -93,14 +93,24 @@ func applyResellerOrderSnapshotFilter(query *gorm.DB, filter resellercontract.Or
 // current parent and its children are checked. The JSON predicate is
 // dialect-specific and mirrors the dashboard order-item snapshot filter.
 func applyInternalTestSKUExclusion(query *gorm.DB) *gorm.DB {
+	return query.Where(
+		internalTestSKUExclusionSQL(gormutil.DialectName(query)),
+		gptcontract.TestSKUCode,
+	)
+}
+
+// internalTestSKUExclusionSQL 返回“父订单（含拆单后的子单）不含内部 MOCK001
+// 订单项”的 NOT EXISTS 谓词。SKU 快照 JSON 的提取方式随数据库方言变化，
+// 抽成纯函数便于在不具备 MySQL/PostgreSQL 实例时做分支覆盖。
+func internalTestSKUExclusionSQL(dialect string) string {
 	skuJSON := "json_extract(oi.sku_snapshot_json, '$.sku_code') = ?"
-	switch gormutil.DialectName(query) {
+	switch dialect {
 	case "mysql":
 		skuJSON = "JSON_UNQUOTE(JSON_EXTRACT(oi.sku_snapshot_json, '$.sku_code')) = ?"
-	case "postgres":
+	case "postgres", "postgresql":
 		skuJSON = "oi.sku_snapshot_json->>'sku_code' = ?"
 	}
-	predicate := `NOT EXISTS (
+	return `NOT EXISTS (
 		SELECT 1
 		FROM order_items oi
 		WHERE oi.deleted_at IS NULL
@@ -115,7 +125,6 @@ func applyInternalTestSKUExclusion(query *gorm.DB) *gorm.DB {
 			)
 			AND ` + skuJSON + `
 	)`
-	return query.Where(predicate, gptcontract.TestSKUCode)
 }
 
 // ListOrderSnapshotsByReseller 分页列出分销商订单快照并补齐订单展示数据。

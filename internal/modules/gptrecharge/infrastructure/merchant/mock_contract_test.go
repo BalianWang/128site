@@ -80,6 +80,49 @@ func TestMockContract(t *testing.T) {
 	const testEmail = "contract-test@example.invalid"
 	const testAccount = "contract-account-001"
 
+	// 持久化的本地 Mock DO 会保留 CDK 占用与幂等记录；固定的卡号/幂等键在重复运行时
+	// 会命中“已消费”或“幂等回放”，使首次 201 等断言不稳定。这里为每次测试进程生成运行级
+	// 唯一种子：
+	//   - 幂等键追加十六进制后缀（保持 [A-Za-z0-9_-] 字符集）；
+	//   - CDK 仅替换末尾数字序号，因为 Worker 的场景识别正则要求
+	//     `PREFIX-MOCK-<SCENARIO>-<digits>` 且以数字结尾，不能在尾部追加字母。
+	// 同一原始值在本进程内映射到同一结果，以保留“同键同卡回放/冲突/补交”等用例的复用关系。
+	runSeedHex := fmt.Sprintf("%x", time.Now().UnixNano())
+	runSeedMod := time.Now().UnixNano() % 1_000_000_000
+	idemOnce := make(map[string]string)
+	cdkOnce := make(map[string]string)
+	var cdkCounter int64
+	uniqueIdempotencyKey := func(base string) string {
+		if base == "" {
+			return base
+		}
+		if v, ok := idemOnce[base]; ok {
+			return v
+		}
+		v := base + "-r" + runSeedHex
+		idemOnce[base] = v
+		return v
+	}
+	uniqueCardKey := func(base string) string {
+		if base == "" {
+			return base
+		}
+		if v, ok := cdkOnce[base]; ok {
+			return v
+		}
+		// 末尾数字段替换为“运行种子(9 位)*100 + 进程内自增序号”，既唯一又保持纯数字结尾。
+		lastDash := strings.LastIndex(base, "-")
+		prefix := base
+		if lastDash >= 0 {
+			prefix = base[:lastDash]
+		}
+		cdkCounter++
+		serial := runSeedMod*100 + cdkCounter
+		v := fmt.Sprintf("%s-%d", prefix, serial)
+		cdkOnce[base] = v
+		return v
+	}
+
 	// validAccessToken 构造仅含合法 exp/iat 的三段式 JWT；Mock 不校验签名，
 	// 这里只满足其结构与时间戳校验，不使用任何真实凭据。
 	validAccessToken := func() string {
@@ -137,6 +180,9 @@ func TestMockContract(t *testing.T) {
 	// rawCreate 走真实 HTTP，返回精确状态码与业务码；不打印请求体/密钥。
 	rawCreate := func(t *testing.T, o createOptions) (int, int, map[string]any) {
 		t.Helper()
+		// 每次测试进程使用唯一 CDK/幂等键；同一逻辑值在本进程内保持不变，以支持回放。
+		o.idempotencyKey = uniqueIdempotencyKey(o.idempotencyKey)
+		o.cardKey = uniqueCardKey(o.cardKey)
 		body, err := json.Marshal(createBody(o))
 		if err != nil {
 			t.Fatalf("marshal request: %v", err)
@@ -268,8 +314,8 @@ func TestMockContract(t *testing.T) {
 	t.Run("merchant_disabled_returns_40301", func(t *testing.T) {
 		_, err := client.Create(ctx, gptcontract.CreateInput{
 			MerchantID:     "mock-contract-test",
-			IdempotencyKey: "contract-40301-typed",
-			CardKey:        "MOCK001-MOCK-CREATE_MERCHANT_DISABLED-0002",
+			IdempotencyKey: uniqueIdempotencyKey("contract-40301-typed"),
+			CardKey:        uniqueCardKey("MOCK001-MOCK-CREATE_MERCHANT_DISABLED-0002"),
 			Email:          testEmail,
 			AccountID:      testAccount,
 			AccessToken:    validAccessToken(),
@@ -287,8 +333,8 @@ func TestMockContract(t *testing.T) {
 	t.Run("rate_limited_returns_42902_with_retry_after", func(t *testing.T) {
 		_, err := client.Create(ctx, gptcontract.CreateInput{
 			MerchantID:     "mock-contract-test",
-			IdempotencyKey: "contract-42902",
-			CardKey:        "MOCK001-MOCK-CREATE_RATE_LIMITED-0001",
+			IdempotencyKey: uniqueIdempotencyKey("contract-42902"),
+			CardKey:        uniqueCardKey("MOCK001-MOCK-CREATE_RATE_LIMITED-0001"),
 			Email:          testEmail,
 			AccountID:      testAccount,
 			AccessToken:    validAccessToken(),

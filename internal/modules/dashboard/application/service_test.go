@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,16 +11,27 @@ import (
 	settingsstorefront "github.com/dujiao-next/internal/modules/settings/schema/storefront"
 )
 
+type testOrderCall struct {
+	method  string
+	include bool
+}
+
 type dashboardServiceRepoStub struct {
 	overview              dashboardcontract.OverviewRow
 	profitOverview        dashboardcontract.ProfitOverviewRow
 	profitTrends          []dashboardcontract.ProfitTrendRow
 	stock                 dashboardcontract.StockStatsRow
 	lastIncludeTestOrders bool
+	includeCalls          []testOrderCall
+}
+
+func (s *dashboardServiceRepoStub) recordTestOrder(method string, includeTestOrders bool) {
+	s.lastIncludeTestOrders = includeTestOrders
+	s.includeCalls = append(s.includeCalls, testOrderCall{method: method, include: includeTestOrders})
 }
 
 func (s *dashboardServiceRepoStub) GetOverview(startAt, endAt time.Time, includeTestOrders bool) (dashboardcontract.OverviewRow, error) {
-	s.lastIncludeTestOrders = includeTestOrders
+	s.recordTestOrder("GetOverview", includeTestOrders)
 	return s.overview, nil
 }
 
@@ -28,12 +40,12 @@ func (s *dashboardServiceRepoStub) GetPaymentOrderAlertCounts(startAt, endAt tim
 }
 
 func (s *dashboardServiceRepoStub) GetOrderTrends(startAt, endAt time.Time, includeTestOrders bool) ([]dashboardcontract.OrderTrendRow, error) {
-	s.lastIncludeTestOrders = includeTestOrders
+	s.recordTestOrder("GetOrderTrends", includeTestOrders)
 	return []dashboardcontract.OrderTrendRow{}, nil
 }
 
 func (s *dashboardServiceRepoStub) GetPaymentTrends(startAt, endAt time.Time, includeTestOrders bool) ([]dashboardcontract.PaymentTrendRow, error) {
-	s.lastIncludeTestOrders = includeTestOrders
+	s.recordTestOrder("GetPaymentTrends", includeTestOrders)
 	return []dashboardcontract.PaymentTrendRow{}, nil
 }
 
@@ -46,22 +58,22 @@ func (s *dashboardServiceRepoStub) GetInventoryAlertItems(lowStockThreshold int6
 }
 
 func (s *dashboardServiceRepoStub) GetTopProducts(startAt, endAt time.Time, limit int, includeTestOrders bool) ([]dashboardcontract.ProductRankingRow, error) {
-	s.lastIncludeTestOrders = includeTestOrders
+	s.recordTestOrder("GetTopProducts", includeTestOrders)
 	return []dashboardcontract.ProductRankingRow{}, nil
 }
 
 func (s *dashboardServiceRepoStub) GetProfitOverview(startAt, endAt time.Time, includeTestOrders bool) (dashboardcontract.ProfitOverviewRow, error) {
-	s.lastIncludeTestOrders = includeTestOrders
+	s.recordTestOrder("GetProfitOverview", includeTestOrders)
 	return s.profitOverview, nil
 }
 
 func (s *dashboardServiceRepoStub) GetProfitTrends(startAt, endAt time.Time, includeTestOrders bool) ([]dashboardcontract.ProfitTrendRow, error) {
-	s.lastIncludeTestOrders = includeTestOrders
+	s.recordTestOrder("GetProfitTrends", includeTestOrders)
 	return s.profitTrends, nil
 }
 
 func (s *dashboardServiceRepoStub) GetTopChannels(startAt, endAt time.Time, limit int, includeTestOrders bool) ([]dashboardcontract.ChannelRankingRow, error) {
-	s.lastIncludeTestOrders = includeTestOrders
+	s.recordTestOrder("GetTopChannels", includeTestOrders)
 	return []dashboardcontract.ChannelRankingRow{}, nil
 }
 
@@ -232,31 +244,107 @@ var _ dashboardcontract.Repository = (*dashboardServiceRepoStub)(nil)
 var _ dashboardcontract.SettingReader = dashboardSettingReaderStub{}
 
 // include_test_orders 必须沿 handler(reporting.Query) → service → repository 贯通；
-// 缓存键也按该开关隔离，避免默认结果与显式包含结果互相命中。
-func TestDashboardTrendsAndRankingsForwardIncludeTestOrders(t *testing.T) {
-	repo := &dashboardServiceRepoStub{}
-	service := NewService(repo, nil)
-	ctx := context.Background()
+// Overview/Profit、Trends(Order/Payment/Profit)、Ranking(Product/Channel) 的每个
+// 带状态过滤的查询都要收到同一个开关；默认零值必须为排除（false）。
+func TestDashboardIncludeTestOrdersForwardedToEveryRepositoryQuery(t *testing.T) {
+	cases := []struct {
+		name     string
+		setFlag  bool
+		include  bool
+		wantBool bool
+	}{
+		{name: "zero_value_default_excludes_test_orders", setFlag: false, wantBool: false},
+		{name: "explicit_false_excludes_test_orders", setFlag: true, include: false, wantBool: false},
+		{name: "explicit_true_includes_test_orders", setFlag: true, include: true, wantBool: true},
+	}
 
-	for _, include := range []bool{false, true} {
-		query := reportingdomain.Query{
-			Range:             "7d",
-			Timezone:          "Asia/Shanghai",
-			ForceRefresh:      true,
-			IncludeTestOrders: include,
-		}
-		if _, err := service.GetTrends(ctx, query); err != nil {
-			t.Fatalf("GetTrends include=%v: %v", include, err)
-		}
-		if repo.lastIncludeTestOrders != include {
-			t.Fatalf("GetTrends forwarded include=%v, repo saw %v", include, repo.lastIncludeTestOrders)
-		}
+	overviewMethods := []string{"GetOverview", "GetProfitOverview"}
+	trendMethods := []string{"GetOrderTrends", "GetPaymentTrends", "GetProfitTrends"}
+	rankingMethods := []string{"GetTopProducts", "GetTopChannels"}
 
-		if _, err := service.GetRankings(ctx, query); err != nil {
-			t.Fatalf("GetRankings include=%v: %v", include, err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &dashboardServiceRepoStub{
+				overview:       dashboardcontract.OverviewRow{Currency: "CNY"},
+				profitOverview: dashboardcontract.ProfitOverviewRow{},
+			}
+			service := NewService(repo, nil)
+			query := reportingdomain.Query{
+				Range:        "7d",
+				Timezone:     "Asia/Shanghai",
+				ForceRefresh: true,
+			}
+			if tc.setFlag {
+				query.IncludeTestOrders = tc.include
+			}
+
+			repo.includeCalls = nil
+			if _, err := service.GetOverview(context.Background(), query); err != nil {
+				t.Fatalf("GetOverview: %v", err)
+			}
+			assertForwardedMethods(t, repo.includeCalls, overviewMethods, tc.wantBool)
+
+			repo.includeCalls = nil
+			if _, err := service.GetTrends(context.Background(), query); err != nil {
+				t.Fatalf("GetTrends: %v", err)
+			}
+			assertForwardedMethods(t, repo.includeCalls, trendMethods, tc.wantBool)
+
+			repo.includeCalls = nil
+			if _, err := service.GetRankings(context.Background(), query); err != nil {
+				t.Fatalf("GetRankings: %v", err)
+			}
+			assertForwardedMethods(t, repo.includeCalls, rankingMethods, tc.wantBool)
+		})
+	}
+}
+
+func assertForwardedMethods(t *testing.T, calls []testOrderCall, wantMethods []string, wantInclude bool) {
+	t.Helper()
+	if len(calls) != len(wantMethods) {
+		t.Fatalf("expected %d filtered repository calls %v, got %d: %+v", len(wantMethods), wantMethods, len(calls), calls)
+	}
+	for index, wantMethod := range wantMethods {
+		if calls[index].method != wantMethod {
+			t.Fatalf("call %d method=%q want %q (all=%+v)", index, calls[index].method, wantMethod, calls)
 		}
-		if repo.lastIncludeTestOrders != include {
-			t.Fatalf("GetRankings forwarded include=%v, repo saw %v", include, repo.lastIncludeTestOrders)
+		if calls[index].include != wantInclude {
+			t.Fatalf("%s include=%v want %v", wantMethod, calls[index].include, wantInclude)
 		}
+	}
+}
+
+// 缓存键末位是 include_test_orders：默认与显式包含必须落到不同键，避免测试单聚合结果
+// 被默认口径缓存污染（反之亦然）。键构造为纯函数，这里直接固化格式契约。
+func TestDashboardCacheKeysIsolateIncludeTestOrders(t *testing.T) {
+	setting := settingsstorefront.DefaultDashboardSetting()
+	const rangeName = "7d"
+	const timezone = "Asia/Shanghai"
+	const startUnix int64 = 1_700_000_000
+	const endUnix int64 = 1_700_604_800
+
+	overviewFalse := dashboardOverviewCacheKey(rangeName, timezone, startUnix, endUnix, setting, false)
+	overviewTrue := dashboardOverviewCacheKey(rangeName, timezone, startUnix, endUnix, setting, true)
+	trendsFalse := dashboardTrendsCacheKey(rangeName, timezone, startUnix, endUnix, setting.Accounting.RefundReversesCost, false)
+	trendsTrue := dashboardTrendsCacheKey(rangeName, timezone, startUnix, endUnix, setting.Accounting.RefundReversesCost, true)
+	rankingsFalse := dashboardRankingsCacheKey(rangeName, timezone, startUnix, endUnix, setting.Ranking.TopProductsLimit, setting.Ranking.TopChannelsLimit, false)
+	rankingsTrue := dashboardRankingsCacheKey(rangeName, timezone, startUnix, endUnix, setting.Ranking.TopProductsLimit, setting.Ranking.TopChannelsLimit, true)
+
+	for name, pair := range map[string][2]string{
+		"overview": {overviewFalse, overviewTrue},
+		"trends":   {trendsFalse, trendsTrue},
+		"rankings": {rankingsFalse, rankingsTrue},
+	} {
+		if pair[0] == pair[1] {
+			t.Fatalf("%s cache keys must differ by include flag: %s", name, pair[0])
+		}
+		if !strings.HasSuffix(pair[0], ":false") || !strings.HasSuffix(pair[1], ":true") {
+			t.Fatalf("%s keys must end with the include boolean, got false=%q true=%q", name, pair[0], pair[1])
+		}
+	}
+
+	// 同参数稳定（不引入随机后缀导致缓存失效）。
+	if again := dashboardOverviewCacheKey(rangeName, timezone, startUnix, endUnix, setting, false); again != overviewFalse {
+		t.Fatalf("overview cache key not stable: %q != %q", again, overviewFalse)
 	}
 }
