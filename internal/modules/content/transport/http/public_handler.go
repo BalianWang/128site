@@ -19,7 +19,7 @@ import (
 type PublicPostQueries interface {
 	ListPublic(ctx context.Context, query contentapp.PublicPostQuery) ([]contentdomain.Post, int64, error)
 	GetPublicBySlug(ctx context.Context, slug string) (*contentdomain.Post, error)
-	ListRelatedProducts(ctx context.Context, postID uint) ([]contentcontract.RelatedProduct, error)
+	ListPublicRelatedProducts(ctx context.Context, postID uint) ([]contentcontract.RelatedProduct, error)
 }
 
 // PublicPostCategoryQueries 是公开 Handler 实际需要的分类读取能力。
@@ -77,7 +77,7 @@ func (h *PublicHandler) GetPostBySlug(c *gin.Context) {
 
 	result := contentpresenter.NewPostResp(post)
 	if post.Type == constants.PostTypeBlog {
-		products, relatedErr := h.posts.ListRelatedProducts(requestContext, post.ID)
+		products, relatedErr := h.posts.ListPublicRelatedProducts(requestContext, post.ID)
 		if relatedErr == nil {
 			result.RelatedProducts = contentpresenter.NewRelatedProductCardList(products)
 		}

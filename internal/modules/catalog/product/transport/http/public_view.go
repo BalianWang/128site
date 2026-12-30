@@ -142,22 +142,24 @@ func (h *PublicHandler) decoratePublicProduct(product *productdomain.Product, pr
 		return productpresenter.Product{}, nil
 	}
 
-	// 统一公开可见性：只保留启用且非内部测试编码的 SKU。商品存在 SKU 行但没有任何
-	// 可见行时按不可见处理（与分销分支、404 口径一致）；根本没有 SKU 行的单规格商品
-	// 仍走商品级 canonical 价格兜底。
+	// 统一公开可见性：只保留启用且非内部测试编码的 SKU。是否允许回落商品级 canonical
+	// 价，取决于商品是否真的没有未删除 SKU 行（legacy 单规格）。若商品存在 SKU 行却没有
+	// 任何公开可见行（例如真实档全部停用、仅剩 MOCK001），按不可见处理（与分销分支、
+	// 404 口径一致）；只有根本没有 SKU 行的 legacy 商品才走商品级价格兜底。
+	hasSKURows := product.HasUndeletedSKURows != nil && *product.HasUndeletedSKURows || len(product.SKUs) > 0
 	visibleSKUIDs := make(map[uint]struct{}, len(product.SKUs))
-	if len(product.SKUs) > 0 {
-		visibleSKUs := make([]productdomain.ProductSKU, 0, len(product.SKUs))
-		for _, sku := range product.SKUs {
-			if !gptcontract.IsPublicVisibleActiveSKU(sku.SKUCode, sku.IsActive) {
-				continue
-			}
-			visibleSKUs = append(visibleSKUs, sku)
-			visibleSKUIDs[sku.ID] = struct{}{}
+	visibleSKUs := make([]productdomain.ProductSKU, 0, len(product.SKUs))
+	for _, sku := range product.SKUs {
+		if !gptcontract.IsPublicVisibleActiveSKU(sku.SKUCode, sku.IsActive) {
+			continue
 		}
-		if len(visibleSKUs) == 0 {
-			return productpresenter.Product{}, productcontract.ErrResellerProductNotListed
-		}
+		visibleSKUs = append(visibleSKUs, sku)
+		visibleSKUIDs[sku.ID] = struct{}{}
+	}
+	if len(visibleSKUs) == 0 && hasSKURows {
+		return productpresenter.Product{}, productcontract.ErrResellerProductNotListed
+	}
+	if len(visibleSKUs) > 0 {
 		product.SKUs = visibleSKUs
 	}
 

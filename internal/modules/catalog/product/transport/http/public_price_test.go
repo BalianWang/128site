@@ -375,3 +375,53 @@ func TestDecoratePublicProductInactiveRealSKUDoesNotSetDisplayPrice(t *testing.T
 		t.Fatalf("expected not-listed when no active visible SKU, got %v", err)
 	}
 }
+
+// 公开读预载会过滤停用/内部 SKU。当多规格商品的可见集合为空、但存在性标记为 true
+// （真实档停用、仅剩 MOCK001）时，装饰器必须 fail-closed，不能因为 SKU 切片为空而
+// 回落商品级 canonical 价。
+func TestDecoratePublicProductManagedEmptyVisibleSKUsWithRowsMarkerHidden(t *testing.T) {
+	h := &PublicHandler{memberLevels: &memberLevelPricingStub{
+		prices: []memberleveldomain.MemberLevelPrice{
+			{MemberLevelID: 1, SKUID: 0, PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01"))},
+		},
+	}}
+	hasRows := true
+	product := &productdomain.Product{
+		ID:                  1,
+		PriceAmount:         money.FromDecimal(decimal.RequireFromString("199.00")),
+		HasUndeletedSKURows: &hasRows,
+		SKUs:                nil,
+	}
+	_, err := h.decoratePublicProduct(product, nil, 1)
+	if !errors.Is(err, productcontract.ErrResellerProductNotListed) {
+		t.Fatalf("managed product with empty visible SKUs must be hidden, got %v", err)
+	}
+}
+
+// 无未删除 SKU 行的 legacy 单规格商品：存在性标记显式为 false，商品级会员价
+// （SKUID=0）与 canonical 价仍应保留。
+func TestDecoratePublicProductLegacyNoSKURowsKeepsProductPriceAndMemberOverride(t *testing.T) {
+	member := &memberLevelPricingStub{
+		prices: []memberleveldomain.MemberLevelPrice{
+			{MemberLevelID: 1, SKUID: 0, PriceAmount: money.FromDecimal(decimal.NewFromInt(160))},
+		},
+	}
+	h := &PublicHandler{memberLevels: member}
+	noRows := false
+	product := &productdomain.Product{
+		ID:                  1,
+		PriceAmount:         money.FromDecimal(decimal.NewFromInt(199)),
+		HasUndeletedSKURows: &noRows,
+		SKUs:                nil,
+	}
+	resp, err := h.decoratePublicProduct(product, nil, 1)
+	if err != nil {
+		t.Fatalf("legacy single-spec product should decorate, got %v", err)
+	}
+	if !resp.PriceAmount.Decimal.Equal(decimal.NewFromInt(199)) {
+		t.Fatalf("legacy canonical display price mismatch: %s", resp.PriceAmount.String())
+	}
+	if len(resp.MemberPrices) != 1 || resp.MemberPrices[0].SKUID != 0 {
+		t.Fatalf("product-level member price must be retained, got %+v", resp.MemberPrices)
+	}
+}

@@ -743,3 +743,60 @@ func TestResellerDisplayPricesTestOnlyActiveSKUIsInvisible(t *testing.T) {
 		t.Fatalf("no display SKU expected, got %d", result.DisplaySKUID)
 	}
 }
+
+// 真实档全部停用、仅剩 MOCK001 时，公开预载集合为空。只要商品存在未删除 SKU 行
+// （HasUndeletedSKURows=true），分销展示就不得回落到商品级 canonical 价（如 0.01）。
+func TestResellerDisplayPricesManagedEmptyVisibleSKUsDoesNotFallBackToProductPrice(t *testing.T) {
+	repo := &resellerPricingRepoStub{profile: testResellerProfile()}
+	resolver := NewResellerPricingResolver(repo)
+	hasRows := true
+	product := &productdomain.Product{
+		ID:                  7,
+		PriceAmount:         money.FromDecimal(decimal.RequireFromString("199.00")),
+		HasUndeletedSKURows: &hasRows,
+		SKUs:                nil, // 公开预载：真实停用、MOCK 被过滤，故为空
+	}
+	batch, err := resolver.LoadDisplayPricingBatch(testResellerTenant(), []productdomain.Product{*product})
+	if err != nil {
+		t.Fatalf("LoadDisplayPricingBatch failed: %v", err)
+	}
+	result, err := resolver.ResolveDisplayPrices(testResellerTenant(), product, batch)
+	if err != nil {
+		t.Fatalf("ResolveDisplayPrices should degrade to invisible, got error: %v", err)
+	}
+	if result == nil || result.Visible {
+		t.Fatalf("managed product without visible SKU must be invisible, got %+v", result)
+	}
+	if result.DisplayPrice.Decimal.GreaterThan(decimal.Zero) {
+		t.Fatalf("must not expose a product-level fallback price, got %s", result.DisplayPrice.String())
+	}
+}
+
+// 无任何未删除 SKU 行的 legacy 单规格商品（HasUndeletedSKURows=false）仍允许使用
+// 商品级 canonical 价做分销定价。
+func TestResellerDisplayPricesLegacyNoSKURowsUsesProductPrice(t *testing.T) {
+	repo := &resellerPricingRepoStub{profile: testResellerProfile()}
+	resolver := NewResellerPricingResolver(repo)
+	noRows := false
+	product := &productdomain.Product{
+		ID:                  8,
+		PriceAmount:         money.FromDecimal(decimal.RequireFromString("199.00")),
+		HasUndeletedSKURows: &noRows,
+		SKUs:                nil,
+	}
+	batch, err := resolver.LoadDisplayPricingBatch(testResellerTenant(), []productdomain.Product{*product})
+	if err != nil {
+		t.Fatalf("LoadDisplayPricingBatch failed: %v", err)
+	}
+	result, err := resolver.ResolveDisplayPrices(testResellerTenant(), product, batch)
+	if err != nil {
+		t.Fatalf("ResolveDisplayPrices failed: %v", err)
+	}
+	if result == nil || !result.Visible {
+		t.Fatalf("legacy single-spec product should remain visible, got %+v", result)
+	}
+	// 默认分销加价 20%：199 * 1.2 = 238.80。
+	if !result.DisplayPrice.Decimal.Equal(decimal.RequireFromString("238.80")) {
+		t.Fatalf("legacy product-level reseller price mismatch, got %s", result.DisplayPrice.String())
+	}
+}

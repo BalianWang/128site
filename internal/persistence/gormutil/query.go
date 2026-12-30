@@ -92,6 +92,32 @@ func RepeatLikeArgs(like string, count int) []interface{} {
 	return args
 }
 
+// PublicSellableSKUClause 构建“公开商品是否存在可售 SKU”的 SQL 谓词。
+//
+// 规则（与设计 §4.6 一致）：
+//   - 没有任何未删除 SKU 行的 legacy 单规格商品仍可公开，价格/库存回落到商品级字段；
+//   - 只要存在未删除 SKU 行，就必须至少有一个启用且非内部测试编码（如 MOCK001）的 SKU，
+//     否则该商品在公开列表、详情、搜索、内容关联卡等公开读路径上整体不可见。
+//
+// 谓词引用外层查询的 products 表与 product_skus 表，调用方需保证外层表别名为 products
+// （默认 GORM Model(&Product{}) 即如此）。内部测试编码通过参数绑定，不拼接字符串。
+func PublicSellableSKUClause(internalSKUCode string) (string, []any) {
+	clause := `(
+		NOT EXISTS (
+			SELECT 1 FROM product_skus ps
+			WHERE ps.product_id = products.id AND ps.deleted_at IS NULL
+		)
+		OR EXISTS (
+			SELECT 1 FROM product_skus ps
+			WHERE ps.product_id = products.id
+			  AND ps.deleted_at IS NULL
+			  AND ps.is_active = ?
+			  AND ps.sku_code <> ?
+		)
+	)`
+	return clause, []any{true, internalSKUCode}
+}
+
 func ApplyPagination(query *gorm.DB, page, pageSize int) *gorm.DB {
 	if query == nil || pageSize <= 0 {
 		return query

@@ -54,6 +54,10 @@ func (r *ProductStore) List(filter productcontract.ListFilter) ([]productdomain.
 	if filter.OnlyActive {
 		query = query.Where("products.is_active = ?", true)
 		query = query.Where("EXISTS (SELECT 1 FROM categories c WHERE c.id = products.category_id AND c.is_active = ? AND c.deleted_at IS NULL)", true)
+		// 公开可售性下推到 SQL：存在未删除 SKU 行的商品必须有至少一个启用且非内部
+		// 测试编码的 SKU；完全没有 SKU 行的 legacy 单规格商品仍按商品级价公开。
+		sellableClause, sellableArgs := gormutil.PublicSellableSKUClause(gptcontract.TestSKUCode)
+		query = query.Where(sellableClause, sellableArgs...)
 		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB {
 			// 公开活跃规格预载排除内部测试编码；管理端全量预载（OnlyActive=false）
 			// 仍保留 MOCK001，供后台编辑。
@@ -135,7 +139,49 @@ func (r *ProductStore) List(filter productcontract.ListFilter) ([]productdomain.
 		return nil, 0, err
 	}
 
+	if filter.OnlyActive {
+		if err := r.populateSKURowPresence(products); err != nil {
+			return nil, 0, err
+		}
+	}
+
 	return products, total, nil
+}
+
+// populateSKURowPresence 批量填充商品是否存在任意未删除 SKU 行（含停用/内部测试 SKU）。
+// 公开读聚合据此区分“无 SKU 行的 legacy 单规格商品”与“有多规格行但公开 SKU 全被过滤”，
+// 避免后者因空预载集合而错误回落到商品级 canonical 价格。计数查询失败时 fail-closed 返回错误。
+func (r *ProductStore) populateSKURowPresence(products []productdomain.Product) error {
+	if len(products) == 0 {
+		return nil
+	}
+	ids := make([]uint, 0, len(products))
+	for i := range products {
+		if products[i].ID > 0 {
+			ids = append(ids, products[i].ID)
+		}
+	}
+	type skuCountRow struct {
+		ProductID uint  `gorm:"column:product_id"`
+		Count     int64 `gorm:"column:cnt"`
+	}
+	var rows []skuCountRow
+	if err := r.db.Model(&productdomain.ProductSKU{}).
+		Select("product_id, COUNT(*) AS cnt").
+		Where("product_id IN ? AND deleted_at IS NULL", ids).
+		Group("product_id").
+		Scan(&rows).Error; err != nil {
+		return err
+	}
+	present := make(map[uint]bool, len(rows))
+	for _, row := range rows {
+		present[row.ProductID] = row.Count > 0
+	}
+	for i := range products {
+		hasRows := present[products[i].ID]
+		products[i].HasUndeletedSKURows = &hasRows
+	}
+	return nil
 }
 
 func applyStockStatusFilter(query *gorm.DB, status string, lowStockThreshold int) *gorm.DB {
@@ -204,6 +250,9 @@ func (r *ProductStore) GetBySlug(slug string, onlyActive bool) (*productdomain.P
 	if onlyActive {
 		query = query.Where("products.is_active = ?", true)
 		query = query.Where("EXISTS (SELECT 1 FROM categories c WHERE c.id = products.category_id AND c.is_active = ? AND c.deleted_at IS NULL)", true)
+		// 与列表一致：多规格商品必须存在公开可见的启用 SKU，否则按不存在处理。
+		sellableClause, sellableArgs := gormutil.PublicSellableSKUClause(gptcontract.TestSKUCode)
+		query = query.Where(sellableClause, sellableArgs...)
 		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB {
 			// 公开活跃规格预载排除内部测试编码；管理端全量预载（OnlyActive=false）
 			// 仍保留 MOCK001，供后台编辑。
@@ -221,6 +270,11 @@ func (r *ProductStore) GetBySlug(slug string, onlyActive bool) (*productdomain.P
 			return nil, nil
 		}
 		return nil, err
+	}
+	if onlyActive {
+		if err := r.populateSKURowPresence([]productdomain.Product{product}); err != nil {
+			return nil, err
+		}
 	}
 	return &product, nil
 }

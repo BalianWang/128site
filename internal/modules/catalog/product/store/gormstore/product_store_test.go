@@ -851,3 +851,21 @@ func TestProductRepositoryListUpdatedAfterNormalizesCursorTimezone(t *testing.T)
 	}
 	t.Fatalf("product updated after a non-UTC cursor must be included, cursor=%q rows=%d", cursorStr, len(rows))
 }
+
+// TestProductStoreSKURowPresenceFailureIsFailClosed 验证 SKU 行存在性计数查询发生
+// 基础设施错误时，populateSKURowPresence 原样返回错误；公开 List/GetBySlug 只做
+// 透传，不会把“未知存在性”误当成 legacy 单规格商品继续回落商品级价格（C1 fail-closed）。
+func TestProductStoreSKURowPresenceFailureIsFailClosed(t *testing.T) {
+	repo, db := setupProductStoreTest(t)
+	product := createManualProduct(t, repo, "sku-presence-db-fail", 1, 0, 0)
+
+	// 删除 SKU 表，使存在性分组计数必然失败（产品主表仍在）。
+	if err := db.Migrator().DropTable(&productdomain.ProductSKU{}); err != nil {
+		t.Fatalf("drop product_skus table failed: %v", err)
+	}
+
+	err := repo.populateSKURowPresence([]productdomain.Product{{ID: product.ID}})
+	if err == nil {
+		t.Fatal("populateSKURowPresence must return the underlying infrastructure error")
+	}
+}
