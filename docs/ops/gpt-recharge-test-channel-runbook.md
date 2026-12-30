@@ -552,8 +552,8 @@ Worker reset 接口的已知业务错误码（最终以 Worker 实现/错误码�
 - **已认证管理写操作审计**：成功的管理写操作与被业务规则拒绝的写操作都应写入
   `admin_actions`；拒绝记录的 `result=rejected`，`after_json` 只保留结构化错误摘要
   （例如 `code`、`validation_key` 等白名单字段），不得写入请求中的密钥、JWT、Cookie、
-  CDK 明文或完整敏感载荷。拒绝历史按有界策略保留（当前实现口径为每个动作最多保留最近
-  **100** 条），避免无限增长；需要更长合规留存时，应在 reset/清理前导出备份。
+  CDK 明文或完整敏感载荷。拒绝历史按有界策略保留（当前实现为全部 `rejected` 记录合计最多保留最近
+  **100** 条，成功写操作审计不受裁剪影响），避免无限增长；需要更长合规留存时，应在 reset/清理前导出备份。
 - **操作人身份**：`admin_actions.actor` 使用设计规定的已认证身份——Access 场景为
   Access 邮箱或 Service Token ID；系统自动执行的动作使用固定系统身份（如
   `merchant-mock-worker`）。不要用浏览器账号替代机器令牌记录自动化清理。
@@ -655,10 +655,10 @@ Worker reset 接口的已知业务错误码（最终以 Worker 实现/错误码�
 | 下单返回商户鉴权失败 `401` | 两端密钥是否一致、是否完成双密钥轮换、Worker `ENVIRONMENT` 与 `MOCK_API_KEY`。 |
 | 管理 API `40101` | Access JWT 缺失/过期/签发方或受众不匹配；Service Token 需边缘注入 JWT 且 `common_name` 在 `ADMIN_SERVICE_TOKEN_IDS`。 |
 | 管理 API `40301` | 浏览器邮箱不在 `ADMIN_EMAILS`，或 Service Token 的 `common_name` 不在 `ADMIN_SERVICE_TOKEN_IDS`。 |
-| 写 reset 返回 `40902` | 仍有非终态 Worker 订单或活跃 CDK；强制清理需要 `force=true` 与有效 `backup_id`。Go 侧阻塞由 `cleanup` 脚本先行拦截。 |
+| 写 reset 返回 `40910`（管理冲突） | 仍有非终态 Worker 订单或活跃 CDK；强制清理需要 `force=true` 与有效 `backup_id`，缺失备份 ID 返回 `40001`。Go 侧阻塞由 `cleanup` 脚本先行拦截。 |
 | 公开目录仍出现 `MOCK001` | SKU 是否误上架/可见性未隐藏、缓存/CDN 未刷新、`product_id` 指向错误商品；先关开关与限额再排查缓存。 |
 | `check-config` 本地失败 | 示例弱密钥导致；注入随机 `APP_SECRET_KEY/JWT_SECRET/USER_JWT_SECRET`，不要改示例。 |
-| 脚本提示缺少 PyYAML | `python3 -m pip install --user pyyaml`（临时环境，勿提交）；CI 由 `python3-yaml` 提供。 |
+| 脚本提示缺少 PyYAML | 脚本已内置纯标准库 YAML 子集解析器，一般无需安装；仅在遇到不支持的 YAML 语法时按提示安装 `python3-yaml`（临时环境，勿提交）或改用 `GPT_VERIFY_YAML_BACKEND=stdlib` 可解析的子集。CI 由 `python3-yaml` 提供。 |
 
 Go 订单/任务状态口径：
 
