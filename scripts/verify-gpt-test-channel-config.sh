@@ -1620,17 +1620,24 @@ if active_count == 0:
     print("PROBLEM 没有启用中的支付渠道；0.01 测试单无法支付")
     sys.exit(1)
 
-currency_note = (
-    f"、{currency_checked} 个渠道 target_currency=CNY"
-    if currency_checked == active_count and active_count > 0
-    else "（部分渠道未显式配置 target_currency，见人工提示）"
-)
-print(
-    "SUMMARY 已分页校验 "
-    f"{active_count} 个启用渠道：fee_rate/fixed_fee=0、"
-    "min_amount 为 0 或 <=0.01、回调为生产 HTTPS"
-    + currency_note
-)
+if manual:
+    # 存在缺失字段或供应商专属配置提示时，不能把摘要写成“所有币种/回调均已自动验证”。
+    print(
+        "SUMMARY 已分页校验 "
+        f"{active_count} 个启用渠道：已配置的 "
+        "min_amount/fee_rate/fixed_fee/target_currency/回调 URL 均符合自动校验要求；"
+        "缺失项或供应商专属字段见上方 MANUAL，需人工确认。"
+    )
+else:
+    print(
+        "SUMMARY 已分页校验 "
+        f"{active_count} 个启用渠道："
+        "min_amount/fee_rate/fixed_fee/target_currency/回调 URL 均通过自动校验；"
+        f"{currency_checked} 个渠道 target_currency=CNY，"
+        f"{callback_fields} 组回调 URL 为 HTTPS 且非回环，"
+        "未发现 MANUAL 缺失项；供应商专属参数、回调实际可达性与支付网关后台状态"
+        "仍建议按 Runbook 人工复核。"
+    )
 PY
 ) || pay_rc=$?
 

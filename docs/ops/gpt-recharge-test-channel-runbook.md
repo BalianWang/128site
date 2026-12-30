@@ -36,6 +36,7 @@ Worker 做端到端充值验收。**该通道默认关闭**；任何开启、重
 `scripts/verify-gpt-test-channel-config.sh` 会解析同一份 TS 源码。下文数字仅为写作时点快照，
 与源码不一致时一律以源码为准（实现时为 19 个允许、12 个危险，见下）。
 JCS（JSON Canonicalization Scheme）等已经评审确认的设计项不随本次场景数量勘误而修改。
+场景选择、字段及幂等/队列顺序的其他设计稿漂移，见第 6.4 节“设计稿顺序漂移的权威来源”。
 
 当前源码（实现时核对）：
 
@@ -339,9 +340,26 @@ Secret（只可能出现文件路径、权限位、主机名等非敏感信息�
 插桩才会计入 profile），再由 `scripts/check-go-diff-coverage.py` 对 `internal/modules`
 下新增/改动的可执行生产 Go 行做 90% 差异覆盖率门禁（`*_test.go`、`internal/bootstrap/**`
 组合根与生成代码不计入；覆盖率路径会把 `github.com/<module>/...` 归一化为仓库相对路径）。
-本地在功能基线 `017f72e4`、当前工作区含并行 Go 修复的快照上测得
-**1063/1072 = 99.16%**；最终数值以控制者合并所有代理改动并在干净 CI 检出上复跑为准。
-`worker` job 以 `pnpm test:coverage` 运行前端/Worker 覆盖率门禁。
+审计修复完成后在功能基线 `017f72e4` 对应的改动集上复跑，Go 差异覆盖率为
+**1086/1090 = 99.63%**（含 SKU 大小写/空白归一修复）；后续改动后最终数值以 CI 中
+`scripts/check-go-diff-coverage.py` 的实测输出为准。
+
+前端与 Worker 的覆盖率范围需要区分，并非所有 Vue/TS 文件都有覆盖率阈值：
+
+- **Worker（`tools/merchant-mock`）**：`pnpm test:coverage` 执行 Vitest，
+  `lines` 阈值为 **90%**。
+- **用户端（`frontend/user`）**：Node 内置测试运行器对纯逻辑文件
+  `src/api/gptRecharge.ts`、`src/constants/plans.ts` 分别强制
+  lines/branches/functions **90%**；Vitest DOM 套件只承担组件/DOM 行为回归，
+  其覆盖率阈值为 **0**，不把 DOM 未覆盖的 Node 纯逻辑分支误判为失败。
+- **管理端（`frontend/admin`）**：Vitest 仅把 `src/utils/fulfillment.ts`
+  纳入覆盖率统计，并按文件强制 lines/branches/functions/statements **90%**；
+  Vue 组件（如 `ProductEditModal.vue`）由真实 DOM/组件行为测试覆盖，但不设组件覆盖率阈值。
+- **Go**：`internal/modules/**` 下新增/改动的非测试生产可执行行阈值为 **90%**，
+  `internal/bootstrap/**` 组合根、生成代码和 `*_test.go` 不纳入分母。
+
+CI 的 `worker` job 执行 Worker 覆盖率命令；用户端、管理端各自的 `pnpm test:coverage`
+步骤保留，前端 DOM/组件测试仍作为行为回归门禁。
 
 ---
 
@@ -557,6 +575,12 @@ Worker reset 接口的已知业务错误码（最终以 Worker 实现/错误码�
 - **操作人身份**：`admin_actions.actor` 使用设计规定的已认证身份——Access 场景为
   Access 邮箱或 Service Token ID；系统自动执行的动作使用固定系统身份（如
   `merchant-mock-worker`）。不要用浏览器账号替代机器令牌记录自动化清理。
+- **管理审计覆盖边界（已接受取舍）**：`admin_actions` 记录已认证并进入管理命令处理的
+  成功写操作与业务拒绝；未认证 `401`、CSRF/Origin `403`、请求体过大 `413`、错误方法或
+  未知路由等未进入管理命令处理的拒绝，不写 `admin_actions`，由 Worker 结构化访问日志、
+  Access 日志和 `request_id` 关联。场景守卫拒绝属于已进入命令处理的审计事件，其固定系统
+  actor 为 `merchant-mock-worker`。若合规要求把边缘/传输层拒绝也落业务审计，应另建无
+  可信 Actor 或 Actor 哈希的安全事件表，不能伪造邮箱或 Service Token ID。
 - **结构化访问日志**：Worker 访问日志不记录明文邮箱、JWT、Cookie、API Key 或 CDK；
   调用方身份以 **HMAC 摘要哈希（`actor_hash`）** 关联，并记录 `request_id` 等请求追踪字段。
   排障时用 `request_id` 关联边缘 Access 日志与 Worker 日志，而不是在应用日志里还原密钥。
@@ -568,10 +592,26 @@ Worker reset 接口的已知业务错误码（最终以 Worker 实现/错误码�
   绑定校验。
 - **状态版本与查询语义**：只有管理端实际改变 `step_index` 等推进状态的写操作才递增
   `state_version`；商户侧订单/查询类只读请求不得因查询而推进状态版本。
+- **CDK 释放乐观锁与历史孤儿 claim（已接受取舍）**：携带 `expected_version` 或
+  `If-Match`、且 CDK claim 已关联到存在订单时，释放操作校验订单版本，版本冲突返回
+  `40901`。历史孤儿 claim（缺少 `order_no` 或对应订单不存在）不参与订单版本校验；
+  该兼容降级不跳过认证、活跃 CDK 唯一索引、幂等与审计约束，但并发释放同一历史孤儿
+  claim 时不会产生订单状态版本冲突。
+- **本地库结构缺失与远端分页兜底边界**：`cleanup --db` 仅把 `card_secrets` 表或关键
+  关联列缺失作为独立硬闸（`card_scope_incomplete=1`）；其他本地 Go 表/列缺失时，若
+  Worker 订单分页能自然穷尽、无 blocker 且卡密结构完整，可由远端结果解除 Worker 订单侧的
+  `scope_unknown`。该兜底不能验证 Go 侧支付、退款、卡密或任务表；Worker reset 只清理
+  Worker 数据，不删除 Go 业务库审计、订单、支付、退款和卡密数据。
 - **控制台分页**：管理控制台的分页游标属于单次页面会话内的游标栈，不跨浏览器刷新持久化；
   刷新后从首页重新开始，避免把已失效或跨会话的 cursor 当成本次请求的有效分页状态。
 - **邮箱校验**：管理端邮箱按 `trim` 后的长度与格式校验，长度上限 **255** 字符；前后空白不
   应改变身份匹配结果。
+- **设计稿顺序漂移的权威来源**：只读主检出中的设计规格 §8.1/§8.5 若在场景选择、字段、
+  幂等/队列/CDK 处理顺序上与实现不一致，以实施计划
+  `docs/superpowers/plans/2026-12-29-merchant-mock-production.md` 的 Task 2、Task 4、Task 7
+  等步骤、实施勘误以及 `tools/merchant-mock/src` 的实际代码为准（典型顺序为参数校验与
+  幂等命中处理先于场景队列消费，测试候选的只读预检/事务内回放与 CDK 占用按 Task 7 口径
+  执行）。设计文档位于只读主检出，当前修复 worktree 不直接修改；待维护者按实现计划统一同步。
 
 ---
 

@@ -176,6 +176,10 @@ elif case == "currency_usd":
 elif case == "currency_missing":
     channels[0]["config_json"].pop("target_currency", None)
     channels_body = {"code": 0, "data": {"channels": channels}}
+elif case == "callback_missing":
+    for callback_key in ("notify_url", "return_url", "success_url"):
+        channels[0]["config_json"].pop(callback_key, None)
+    channels_body = {"code": 0, "data": {"channels": channels}}
 elif case == "channels_paged_bad":
     # 第 1 页合法；第 2 页出现非零费率，验证全量分页后仍能拒绝。
     page1 = {"code": 0, "data": [dict(channels[0])],
@@ -450,6 +454,12 @@ common_args "$dir" >"$dir/args"
 rc=$(run_verify "$dir/config.yml" "$dir" $(cat "$dir/args"))
 if [[ $rc -eq 0 ]]; then
   pass "正常生产夹具 verify 通过 (rc=0)"
+  if grep -q '未发现 MANUAL 缺失项' "$dir/verify.out" "$dir/verify.err" 2>/dev/null && \
+     grep -q 'target_currency=CNY' "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
+    pass "无 MANUAL 时摘要给出明确自动校验通过范围"
+  else
+    fail "无 MANUAL 时未输出完整通过摘要：stdout=$(tail -n 20 "$dir/verify.out") stderr=$(tail -n 20 "$dir/verify.err")"
+  fi
 else
   fail "正常夹具应通过：rc=${rc}；stdout=$(tail -n 40 "$dir/verify.out") stderr=$(tail -n 40 "$dir/verify.err")"
 fi
@@ -748,6 +758,42 @@ if grep -qi 'target_currency' "$dir/verify.out" "$dir/verify.err" 2>/dev/null &&
   pass "缺失币种给出明确人工确认提示"
 else
   fail "缺少 target_currency 人工提示：$(tail -n 12 "$dir/verify.err" 2>/dev/null | tr '\n' '|')"
+fi
+if grep -q '回调为生产 HTTPS' "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
+  fail "币种缺失时摘要不得无条件声称回调已验证为生产 HTTPS"
+else
+  pass "币种缺失时摘要未误报全部回调已自动验证"
+fi
+if grep -q '需人工确认' "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
+  pass "存在 MANUAL 项时摘要明确要求人工确认"
+else
+  fail "存在 MANUAL 项时摘要未要求人工确认：$(tail -n 20 "$dir/verify.err" 2>/dev/null | tr '\n' '|')"
+fi
+
+# 24b. 回调字段全部缺失时同样保留 MANUAL，摘要不得写“回调为生产 HTTPS”。
+dir="$TMP_ROOT/case-callback-missing"
+mkdir -p "$dir"
+write_config "$dir/config.yml" "secret-real-key-xyz" "secret-mock-key-abc"
+start_stub callback_missing "$dir"
+common_args "$dir" >"$dir/args"
+rc=$(run_verify "$dir/config.yml" "$dir" $(cat "$dir/args"))
+stop_stub
+assert_pass "回调字段缺失时不阻断，但给人工确认" "$rc" "$dir/verify.err"
+if grep -qiE 'notify_url|return_url|success_url|回调' "$dir/verify.out" "$dir/verify.err" 2>/dev/null && \
+   grep -qiE '人工|手动|manual' "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
+  pass "缺失回调字段给出明确人工确认提示"
+else
+  fail "缺少回调人工提示：$(tail -n 12 "$dir/verify.err" 2>/dev/null | tr '\n' '|')"
+fi
+if grep -q '回调为生产 HTTPS' "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
+  fail "回调缺失时摘要不得声称已验证为生产 HTTPS"
+else
+  pass "回调缺失时摘要未误报全部回调已自动验证"
+fi
+if grep -q '需人工确认' "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
+  pass "回调缺失摘要明确要求人工确认"
+else
+  fail "回调缺失摘要未要求人工确认：$(tail -n 20 "$dir/verify.err" 2>/dev/null | tr '\n' '|')"
 fi
 
 # 25. 默认后台路径为 Go 的 web.admin_path 默认值 /admin：
