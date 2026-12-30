@@ -97,9 +97,12 @@ func (r *Store) CountOrdersBySKUSince(skuCode string, since time.Time) (int64, e
 func skuCodeJSONCondition(dialect, itemAlias string) string {
 	column := itemAlias + ".sku_snapshot_json"
 	var extracted string
-	if dialect == "postgres" {
+	switch dialect {
+	case "postgres":
 		extracted = column + "::jsonb->>'sku_code'"
-	} else {
+	case "mysql":
+		extracted = "JSON_UNQUOTE(JSON_EXTRACT(" + column + ", '$.sku_code'))"
+	default:
 		extracted = "json_extract(" + column + ", '$.sku_code')"
 	}
 	// 快照编码可能来自历史写入或直写数据，统一归一后与绑定的大写编码比较。
@@ -620,9 +623,10 @@ func (r *Store) ListAdmin(filter ordercontract.ListFilter) ([]orderdomain.Order,
 			)
 		}
 	}
-	if skuCode := strings.TrimSpace(filter.SKUCode); skuCode != "" {
+	if skuCode := gormutil.NormalizedTextValue(filter.SKUCode); skuCode != "" {
 		// 与 ProductKeyword 一样覆盖父单自身订单项与充值子单订单项；
 		// 管理列表默认不按 SKU 排除测试单，仅在显式筛选时收窄。
+		// 编码与快照 JSON 归一比较（大写、去首尾空白），小写/带空格输入不漏单。
 		query = query.Where(orderSKUExistsSQL(r.db.Dialector.Name(), "orders.id"), skuCode)
 	}
 	if filter.CreatedFrom != nil {

@@ -545,7 +545,7 @@ func orderScopeFromTenant(tenant resellercontract.TenantContext) ordercontract.T
 // gptcontract.SKUCodeForPlan 反向映射。未知 plan 返回 ok=false，由调用方按
 // “无命中”处理（与未知 status 等筛选返回空集的既有口径一致），不静默退化为全量。
 func resolveAdminOrderSKUFilter(skuCode, planType string) (string, bool) {
-	skuCode = strings.TrimSpace(skuCode)
+	skuCode = strings.ToUpper(strings.TrimSpace(skuCode))
 	if skuCode != "" {
 		return skuCode, true
 	}

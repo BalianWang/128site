@@ -395,6 +395,17 @@ func TestInternalTestOrderExistsSQLDialect(t *testing.T) {
 		t.Fatalf("postgres must have one placeholder: %s", postgres)
 	}
 
+	mysql := internalTestOrderExistsSQL("mysql", "orders.id")
+	if !containsDashboardFragments(mysql,
+		"UPPER(TRIM(JSON_UNQUOTE(JSON_EXTRACT(oi.sku_snapshot_json, '$.sku_code')))) = ?",
+		"oi.order_id = orders.id",
+	) {
+		t.Fatalf("mysql predicate unexpected: %s", mysql)
+	}
+	if strings.Count(mysql, "?") != 1 {
+		t.Fatalf("mysql must have one placeholder: %s", mysql)
+	}
+
 	// 绑定值也必须是大写 trim 后的规范编码（即使调用方传入小写/空格）。
 	normalizedSQL, normalizedArgs := excludeInternalTestOrders(nil, "orders.id")
 	if !strings.Contains(normalizedSQL, "UPPER(TRIM(") {

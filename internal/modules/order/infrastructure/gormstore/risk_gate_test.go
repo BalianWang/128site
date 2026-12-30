@@ -278,6 +278,11 @@ func TestSKUCodeJSONConditionSupportsSQLiteAndPostgres(t *testing.T) {
 	if postgres != wantPostgres {
 		t.Fatalf("postgres expression = %q, want %q", postgres, wantPostgres)
 	}
+	mysql := skuCodeJSONCondition("mysql", "oi")
+	wantMySQL := "UPPER(TRIM(JSON_UNQUOTE(JSON_EXTRACT(oi.sku_snapshot_json, '$.sku_code')))) = ?"
+	if mysql != wantMySQL {
+		t.Fatalf("mysql expression = %q, want %q", mysql, wantMySQL)
+	}
 }
 
 func createSKUCountFamily(t *testing.T, db *gorm.DB, label string, createdAt time.Time, parentID *uint, skuCode string) {

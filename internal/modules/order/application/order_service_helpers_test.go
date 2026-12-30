@@ -24,6 +24,7 @@ func TestResolveAdminOrderSKUFilter(t *testing.T) {
 	}{
 		{name: "both empty means no SKU filter", wantSKUCode: "", wantOK: true},
 		{name: "explicit sku is trimmed and wins", skuCode: " MOCK001 ", planType: "plus", wantSKUCode: gptcontract.TestSKUCode, wantOK: true},
+		{name: "explicit lowercase sku is normalized", skuCode: " plus ", planType: "", wantSKUCode: "PLUS", wantOK: true},
 		{name: "plan mock001 maps to test sku", planType: " mock001 ", wantSKUCode: gptcontract.TestSKUCode, wantOK: true},
 		{name: "real plan maps to real sku", planType: "pro5", wantSKUCode: "PRO5", wantOK: true},
 		{name: "unknown plan yields no match", planType: "not-a-plan", wantSKUCode: "", wantOK: false},

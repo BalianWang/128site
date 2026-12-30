@@ -18,8 +18,11 @@ import (
 // 占位符参数，SQLite/Postgres 均兼容；调用方用返回的 args 绑定常量。
 func internalTestOrderExistsSQL(dialect, orderIDExpr string) string {
 	extracted := "json_extract(oi.sku_snapshot_json, '$.sku_code')"
-	if dialect == "postgres" || dialect == "postgresql" {
+	switch dialect {
+	case "postgres", "postgresql":
 		extracted = "oi.sku_snapshot_json::jsonb->>'sku_code'"
+	case "mysql":
+		extracted = "JSON_UNQUOTE(JSON_EXTRACT(oi.sku_snapshot_json, '$.sku_code'))"
 	}
 	// JSON 内编码按 UPPER(TRIM()) 归一，与领域 IsInternalTestSKU 一致，
 	// 避免历史小写/带空格快照漏排除。

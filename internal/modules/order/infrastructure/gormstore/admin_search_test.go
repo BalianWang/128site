@@ -233,6 +233,28 @@ func TestOrderRepositoryListAdminFiltersBySKUCode(t *testing.T) {
 	}
 }
 
+// 小写或带首尾空格的 sku_code 筛选（后台历史输入/直写快照）仍按归一编码命中。
+func TestOrderRepositoryListAdminSKUCodeFilterNormalizesCaseAndSpace(t *testing.T) {
+	_, orderRepo, db := setupAdminSearchRepositoryTest(t)
+	canonicalID := createSKUAdminOrder(t, db, "DJ-SKU-NORM-CANONICAL", "paid", gptcontract.TestSKUCode, "")
+	lowerID := createSKUAdminOrder(t, db, "DJ-SKU-NORM-LOWER", "paid", "", "mock001")
+	spacedID := createSKUAdminOrder(t, db, "DJ-SKU-NORM-SPACED", "paid", "", " Mock001 ")
+
+	for _, filterCode := range []string{"mock001", " mock001 ", "MOCK001"} {
+		ids := listAdminOrderIDs(t, orderRepo, ordercontract.ListFilter{
+			Page: 1, PageSize: 50, SKUCode: filterCode,
+		})
+		for _, id := range []uint{canonicalID, lowerID, spacedID} {
+			if !ids[id] {
+				t.Fatalf("filter %q must match order %d, got %v", filterCode, id, ids)
+			}
+		}
+		if len(ids) != 3 {
+			t.Fatalf("filter %q want 3 orders, got %d: %v", filterCode, len(ids), ids)
+		}
+	}
+}
+
 // 未知/不存在的 SKU 编码返回空集（参数化匹配，不做模糊包含）。
 func TestOrderRepositoryListAdminSKUCodeExactMatch(t *testing.T) {
 	_, orderRepo, db := setupAdminSearchRepositoryTest(t)
