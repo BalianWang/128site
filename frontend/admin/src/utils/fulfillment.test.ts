@@ -11,6 +11,10 @@ import {
   hasInternalTestSKU,
   normalizeRechargeSKUCode,
   normalizeSKUsForSubmit,
+  fulfillmentStatusLabel,
+  isValidAffiliateRate,
+  parseOptionalRate,
+  toSafeStockTotal,
   usesCardSecretStock,
   usesRechargeCardSecrets,
   type NormalizedSKUForm,
@@ -306,6 +310,197 @@ describe('normalizeSKUsForSubmit 保留内部测试 SKU 与既有字段（Task 1
         },
       ])
     ).toBe(false)
+  })
+})
+
+describe('fulfillment 表单归一的其余校验与序列化分支', () => {
+  const rechargeForm = (skus: NormalizedSKUFormItem[]): NormalizedSKUForm => ({
+    fulfillment_type: RECHARGE_FULFILLMENT_TYPE,
+    skus,
+  })
+
+  it('空 SKU 列表直接返回，不触发“至少一个启用 SKU”错误', () => {
+    expect(normalizeSKUsForSubmit({ fulfillment_type: RECHARGE_FULFILLMENT_TYPE, skus: [] })).toEqual([])
+  })
+
+  it('空编码、不支持编码和重复编码都带行号或编码参数', () => {
+    expectSkuErrorCode(
+      () => normalizeSKUsForSubmit(rechargeForm([mockSkuRow({ sku_code: '   ' })])),
+      'skuCodeRequired',
+    )
+    expectSkuErrorCode(
+      () => normalizeSKUsForSubmit(rechargeForm([mockSkuRow({ sku_code: 'PRO9' })])),
+      'skuCodeUnsupported',
+    )
+    expectSkuErrorCode(
+      () =>
+        normalizeSKUsForSubmit(
+          rechargeForm([
+            mockSkuRow({ id: 11, sku_code: 'PLUS' }),
+            mockSkuRow({ id: 12, sku_code: ' plus' }),
+          ]),
+        ),
+      'skuCodeDuplicate',
+    )
+  })
+
+  it('价格为 0、负数、非有限数字时均拒绝', () => {
+    for (const invalidPrice of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expectSkuErrorCode(
+        () =>
+          normalizeSKUsForSubmit(
+            rechargeForm([mockSkuRow({ price_amount: invalidPrice })],
+          )),
+        'skuPriceInvalid',
+      )
+    }
+  })
+
+  it('返利越界拒绝；无法解析为数字的返利按继承空值处理', () => {
+    expectSkuErrorCode(
+      () =>
+        normalizeSKUsForSubmit(
+          rechargeForm([mockSkuRow({ affiliate_rate_percent: 101 })]),
+        ),
+      'skuAffiliateRateInvalid',
+    )
+    expectSkuErrorCode(
+      () =>
+        normalizeSKUsForSubmit(
+          rechargeForm([mockSkuRow({ affiliate_rate_percent: -0.01 })]),
+        ),
+      'skuAffiliateRateInvalid',
+    )
+
+    const result = normalizeSKUsForSubmit(
+      rechargeForm([
+        mockSkuRow({
+          affiliate_rate_percent: 'not-a-number' as unknown as number,
+        }),
+      ]),
+    )
+    expect(result[0]?.affiliate_rate_percent).toBeNull()
+  })
+
+  it('所有 SKU 停用时报错', () => {
+    expectSkuErrorCode(
+      () =>
+        normalizeSKUsForSubmit(
+          rechargeForm([mockSkuRow({ is_active: false })]),
+        ),
+      'skuNeedActive',
+    )
+  })
+
+  it('手工库存未变化时省略库存字段，变化或新增时提交归一化后的库存', () => {
+    const unchanged = normalizeSKUsForSubmit({
+      fulfillment_type: 'manual',
+      skus: [
+        mockSkuRow({
+          id: 11,
+          manual_stock_total: 5,
+          original_manual_stock_total: 5,
+        }),
+      ],
+    })
+    expect(unchanged[0]?.manual_stock_total).toBeUndefined()
+
+    const changed = normalizeSKUsForSubmit({
+      fulfillment_type: 'manual',
+      skus: [
+        mockSkuRow({
+          id: 11,
+          manual_stock_total: 6,
+          original_manual_stock_total: 5,
+        }),
+      ],
+    })
+    expect(changed[0]?.manual_stock_total).toBe(6)
+
+    const newManualRow = normalizeSKUsForSubmit({
+      fulfillment_type: 'manual',
+      skus: [mockSkuRow({ id: 0, manual_stock_total: -2, original_manual_stock_total: 0 })],
+    })
+    expect(newManualRow[0]?.manual_stock_total).toBe(0)
+
+    const rechargeRow = normalizeSKUsForSubmit(
+      rechargeForm([
+        mockSkuRow({
+          manual_stock_total: -1,
+          original_manual_stock_total: -1,
+        }),
+      ]),
+    )
+    expect(rechargeRow[0]?.manual_stock_total).toBe(0)
+  })
+
+  it('规格值忽略空值和非对象，并把数字等原始值转成字符串', () => {
+    const result = normalizeSKUsForSubmit(
+      rechargeForm([
+        mockSkuRow({
+          spec_values: {
+            'zh-CN': '  标准版  ',
+            'zh-TW': '   ',
+            en: 12 as unknown as string,
+          },
+        }),
+      ]),
+    )
+    expect(result[0]?.spec_values).toEqual({ 'zh-CN': '标准版', en: '12' })
+
+    const nonObject = normalizeSKUsForSubmit(
+      rechargeForm([mockSkuRow({ spec_values: '标准版' as unknown as Record<string, string> })]),
+    )
+    expect(nonObject[0]?.spec_values).toEqual({})
+  })
+
+  it('成本、排序等非有限数值回退为 0；有效排序和成本保留', () => {
+    const result = normalizeSKUsForSubmit(
+      rechargeForm([
+        mockSkuRow({
+          cost_price_amount: Number.NaN,
+          sort_order: 'bad' as unknown as number,
+        }),
+      ]),
+    )
+    expect(result[0]?.cost_price_amount).toBe(0)
+    expect(result[0]?.sort_order).toBe(0)
+
+    const valid = normalizeSKUsForSubmit(
+      rechargeForm([mockSkuRow({ cost_price_amount: 12.5, sort_order: 4 })]),
+    )
+    expect(valid[0]).toMatchObject({ cost_price_amount: 12.5, sort_order: 4 })
+  })
+
+  it('库存安全整数归一覆盖无限库存、小数、负数和非数字', () => {
+    expect(toSafeStockTotal(-1)).toBe(-1)
+    expect(toSafeStockTotal(-1.9)).toBe(0)
+    expect(toSafeStockTotal(2.9)).toBe(2)
+    expect(toSafeStockTotal('bad')).toBe(0)
+    expect(toSafeStockTotal(Number.POSITIVE_INFINITY)).toBe(0)
+  })
+
+  it('返利比例解析与合法区间判定覆盖空值、数字和越界值', () => {
+    expect(parseOptionalRate(null)).toBe('')
+    expect(parseOptionalRate(undefined)).toBe('')
+    expect(parseOptionalRate('')).toBe('')
+    expect(parseOptionalRate(' 12 ')).toBe(12)
+    expect(parseOptionalRate('bad')).toBe('')
+    expect(isValidAffiliateRate(0)).toBe(true)
+    expect(isValidAffiliateRate(100)).toBe(true)
+    expect(isValidAffiliateRate(-0.01)).toBe(false)
+    expect(isValidAffiliateRate(100.01)).toBe(false)
+    expect(isValidAffiliateRate(Number.NaN)).toBe(false)
+  })
+
+  it('交付状态文案按 scope 取 key；缺失状态回退为短横线，未知状态原样返回', () => {
+    expect(fulfillmentStatusLabel(t, '')).toBe('-')
+    expect(fulfillmentStatusLabel(t, 'pending')).toBe('T:orderDetail.fulfillmentStatuses.pending')
+    expect(fulfillmentStatusLabel(t, 'delivered')).toBe('T:orderDetail.fulfillmentStatuses.delivered')
+    expect(fulfillmentStatusLabel(t, 'pending', 'admin.orders')).toBe(
+      'T:admin.orders.fulfillmentStatuses.pending',
+    )
+    expect(fulfillmentStatusLabel(t, 'custom-status')).toBe('custom-status')
   })
 })
 

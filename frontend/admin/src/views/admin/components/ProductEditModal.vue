@@ -622,7 +622,8 @@ const handleSubmit = async () => {
       normalizedSKUs = normalizeSKUsForSubmit(form, { allowNewInternalTestSKU })
     } catch (error) {
       if (error instanceof SKUValidationError) {
-        throw new Error(t(`admin.products.errors.${error.code}`, error.params ?? {}))
+        notifyError(t(`admin.products.errors.${error.code}`, error.params ?? {}))
+        return
       }
       throw error
     }

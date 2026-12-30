@@ -1881,6 +1881,15 @@ describe('充值页：收银台新标签页与原地面板', () => {
 
   const checkoutPanel = (wrapper: any) => wrapper.find('[aria-labelledby="recharge-checkout-title"]')
 
+  const waitForQrImage = async (panel: any) => {
+    await vi.waitFor(() => {
+      expect(panel.find('img[src]').exists()).toBe(true)
+    }, {
+      timeout: 5_000,
+      interval: 10,
+    })
+  }
+
   it('桌面：不预开空白页；redirect 回退在拿到 pay_url 后直接开新标签并断开 opener', async () => {
     vi.useFakeTimers()
     setPointerEnv(1440)
@@ -2194,15 +2203,15 @@ describe('充值页：收银台新标签页与原地面板', () => {
     await fillReady(wrapper)
     await clickButtonByText(wrapper, zhCN.gptRecharge.buyButton)
     await flushPromises()
-    await vi.advanceTimersByTimeAsync(1)
+    const panel = checkoutPanel(wrapper)
+    await waitForQrImage(panel)
 
     expect(openSpy).not.toHaveBeenCalled()
     expect(assignSpy).not.toHaveBeenCalled()
     expect(router.currentRoute.value.path).toBe('/recharge')
     expect(hoisted.pay).toHaveBeenCalledWith('R2026001', { interaction_mode: 'qr' })
-    const panel = checkoutPanel(wrapper)
     expect(panel.exists()).toBe(true)
-    expect(panel.find('img').exists()).toBe(true)
+    expect(panel.find('img[src]').exists()).toBe(true)
     expect(panel.text()).toMatch(/\d{2}:\d{2}/)
     expect(panel.text()).toContain('3')
 
@@ -2225,8 +2234,9 @@ describe('充值页：收银台新标签页与原地面板', () => {
     })
     await refresh!.trigger('click')
     await flushPromises()
+    await waitForQrImage(panel)
     expect(hoisted.pay).toHaveBeenCalledWith('R2026001', { interaction_mode: 'qr', force_new: true })
-    expect(panel.find('img').exists()).toBe(true)
+    expect(panel.find('img[src]').exists()).toBe(true)
     wrapper.unmount()
     vi.useRealTimers()
   })
