@@ -2,7 +2,6 @@ package gormstore
 
 import (
 	"errors"
-	"strings"
 	"time"
 
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
@@ -92,13 +91,15 @@ func (r *SKUStore) GetByProductAndCode(productID uint, skuCode string) (*product
 	if productID == 0 {
 		return nil, errors.New("invalid product id")
 	}
-	code := strings.TrimSpace(skuCode)
+	code := gormutil.NormalizedTextValue(skuCode)
 	if code == "" {
 		return nil, errors.New("invalid sku code")
 	}
 
 	var item productdomain.ProductSKU
-	if err := r.db.Where("deleted_at IS NULL AND product_id = ? AND sku_code = ?", productID, code).First(&item).Error; err != nil {
+	// 编码大小写/首尾空白不敏感（与领域 NormalizeSKUCode、写入规范化一致），
+	// 避免历史小写或带空格数据导致按编码查找/唯一清理漏命中。
+	if err := r.db.Where("deleted_at IS NULL AND product_id = ? AND UPPER(TRIM(sku_code)) = ?", productID, code).First(&item).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
 		}
@@ -151,10 +152,12 @@ func (r *SKUStore) Delete(id uint) error {
 	return r.db.Unscoped().Delete(&productdomain.ProductSKU{}, id).Error
 }
 
-// PurgeSoftDeletedByProductAndCode 清理指定商品下同 sku_code 的软删除残留记录
+// PurgeSoftDeletedByProductAndCode 清理指定商品下同 sku_code 的软删除残留记录。
+// 比较同样做 UPPER(TRIM()) 归一，参数为大写 trim 后的编码。
 func (r *SKUStore) PurgeSoftDeletedByProductAndCode(productID uint, skuCode string) error {
+	code := gormutil.NormalizedTextValue(skuCode)
 	return r.db.Unscoped().
-		Where("product_id = ? AND sku_code = ? AND deleted_at IS NOT NULL", productID, skuCode).
+		Where("product_id = ? AND UPPER(TRIM(sku_code)) = ? AND deleted_at IS NOT NULL", productID, code).
 		Delete(&productdomain.ProductSKU{}).Error
 }
 

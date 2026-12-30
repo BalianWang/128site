@@ -328,6 +328,7 @@ func TestPublicPostRelatedProductCardDoesNotLeakInternalTestSKU(t *testing.T) {
 func TestPublicPostRelatedProductCardVisibilityMatrix(t *testing.T) {
 	cases := []struct {
 		name            string
+		mockCode        string
 		realActive      bool
 		includeReal     bool
 		includeMock     bool
@@ -336,7 +337,10 @@ func TestPublicPostRelatedProductCardVisibilityMatrix(t *testing.T) {
 		wantPriceSubstr string
 	}{
 		{name: "only_mock_active_hidden", includeSKURows: true, includeMock: true, realActive: false, wantCards: 0},
+		{name: "only_lowercase_mock_active_hidden", mockCode: "mock001", includeSKURows: true, includeMock: true, realActive: false, wantCards: 0},
+		{name: "only_whitespace_mock_active_hidden", mockCode: " Mock001 ", includeSKURows: true, includeMock: true, realActive: false, wantCards: 0},
 		{name: "real_and_mock_shows_real_price", includeSKURows: true, includeReal: true, realActive: true, includeMock: true, wantCards: 1, wantPriceSubstr: "199"},
+		{name: "real_and_lowercase_mock_shows_real_price", mockCode: "mock001", includeSKURows: true, includeReal: true, realActive: true, includeMock: true, wantCards: 1, wantPriceSubstr: "199"},
 		{name: "legacy_no_sku_rows_shows_product_price", includeSKURows: false, wantCards: 1, wantPriceSubstr: "199"},
 		{name: "real_disabled_with_mock_hidden", includeSKURows: true, includeReal: true, realActive: false, includeMock: true, wantCards: 0},
 	}
@@ -394,9 +398,13 @@ func TestPublicPostRelatedProductCardVisibilityMatrix(t *testing.T) {
 					}
 				}
 				if tc.includeMock {
+					mockCode := tc.mockCode
+					if strings.TrimSpace(mockCode) == "" {
+						mockCode = gptcontract.TestSKUCode
+					}
 					mockSKU := productdomain.ProductSKU{
 						ProductID:   product.ID,
-						SKUCode:     gptcontract.TestSKUCode,
+						SKUCode:     mockCode,
 						PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")),
 						IsActive:    true,
 					}
@@ -437,7 +445,8 @@ func TestPublicPostRelatedProductCardVisibilityMatrix(t *testing.T) {
 			if tc.wantCards == 1 {
 				cardBytes, _ := json.Marshal(related[0])
 				cardJSON := string(cardBytes)
-				if strings.Contains(cardJSON, gptcontract.TestSKUCode) || strings.Contains(cardJSON, "0.01") {
+				// 大小写/空白变体都不得泄漏内部编码或 0.01 测试价。
+				if strings.Contains(strings.ToUpper(cardJSON), gptcontract.TestSKUCode) || strings.Contains(cardJSON, "0.01") {
 					t.Fatalf("card leaked test SKU/price: %s", cardJSON)
 				}
 				if !strings.Contains(cardJSON, tc.wantPriceSubstr) {

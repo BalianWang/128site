@@ -373,7 +373,7 @@ func TestDashboardParentOrderExclusionViaChildItems(t *testing.T) {
 func TestInternalTestOrderExistsSQLDialect(t *testing.T) {
 	sqlite := internalTestOrderExistsSQL("sqlite", "orders.id")
 	if !containsDashboardFragments(sqlite,
-		"json_extract(oi.sku_snapshot_json, '$.sku_code') = ?",
+		"UPPER(TRIM(json_extract(oi.sku_snapshot_json, '$.sku_code'))) = ?",
 		"oi.order_id = orders.id",
 		"child.parent_id = orders.id",
 	) {
@@ -385,7 +385,7 @@ func TestInternalTestOrderExistsSQLDialect(t *testing.T) {
 
 	postgres := internalTestOrderExistsSQL("postgres", "payments.order_id")
 	if !containsDashboardFragments(postgres,
-		"oi.sku_snapshot_json::jsonb->>'sku_code' = ?",
+		"UPPER(TRIM(oi.sku_snapshot_json::jsonb->>'sku_code')) = ?",
 		"oi.order_id = payments.order_id",
 		"child.parent_id = payments.order_id",
 	) {
@@ -393,6 +393,15 @@ func TestInternalTestOrderExistsSQLDialect(t *testing.T) {
 	}
 	if strings.Count(postgres, "?") != 1 {
 		t.Fatalf("postgres must have one placeholder: %s", postgres)
+	}
+
+	// 绑定值也必须是大写 trim 后的规范编码（即使调用方传入小写/空格）。
+	normalizedSQL, normalizedArgs := excludeInternalTestOrders(nil, "orders.id")
+	if !strings.Contains(normalizedSQL, "UPPER(TRIM(") {
+		t.Fatalf("exclusion SQL must normalize JSON sku_code: %s", normalizedSQL)
+	}
+	if len(normalizedArgs) != 1 || normalizedArgs[0] != "MOCK001" {
+		t.Fatalf("normalized args = %#v, want [MOCK001]", normalizedArgs)
 	}
 }
 
@@ -403,4 +412,34 @@ func containsDashboardFragments(value string, parts ...string) bool {
 		}
 	}
 	return true
+}
+
+// TestDashboardExcludesNormalizedTestSKUVariants 覆盖 R2-I1：订单快照 SKU 为
+// 小写或带空格时，默认报表（include_test_orders=false）仍按归一编码排除；显式包含时计入。
+func TestDashboardExcludesNormalizedTestSKUVariants(t *testing.T) {
+	for _, skuCode := range []string{"mock001", " Mock001 "} {
+		t.Run(skuCode, func(t *testing.T) {
+			repo, db := setupDashboardRepositoryTest(t)
+			now := time.Now().UTC().Truncate(time.Second)
+			start, end := now.Add(-time.Hour), now.Add(time.Hour)
+
+			createExclusionOrder(t, db, "EXC-NORM-"+skuCode, constants.OrderStatusPaid, skuCode, 100, true)
+
+			excluded, err := repo.GetOverview(start, end, false)
+			if err != nil {
+				t.Fatalf("default overview failed: %v", err)
+			}
+			if excluded.OrdersTotal != 0 {
+				t.Fatalf("lowercase/whitespace test SKU must be excluded by default, got total=%d", excluded.OrdersTotal)
+			}
+
+			included, err := repo.GetOverview(start, end, true)
+			if err != nil {
+				t.Fatalf("include overview failed: %v", err)
+			}
+			if included.OrdersTotal != 1 {
+				t.Fatalf("include_test_orders=true should count the order, got %d", included.OrdersTotal)
+			}
+		})
+	}
 }

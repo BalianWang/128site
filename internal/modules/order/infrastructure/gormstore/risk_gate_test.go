@@ -269,12 +269,14 @@ func TestCountOrdersBySKUSinceRejectsInvalidArgumentsAndClosedDB(t *testing.T) {
 
 func TestSKUCodeJSONConditionSupportsSQLiteAndPostgres(t *testing.T) {
 	sqlite := skuCodeJSONCondition("sqlite", "oi")
-	if sqlite != "json_extract(oi.sku_snapshot_json, '$.sku_code') = ?" {
-		t.Fatalf("sqlite expression = %q", sqlite)
+	wantSQLite := "UPPER(TRIM(json_extract(oi.sku_snapshot_json, '$.sku_code'))) = ?"
+	if sqlite != wantSQLite {
+		t.Fatalf("sqlite expression = %q, want %q", sqlite, wantSQLite)
 	}
 	postgres := skuCodeJSONCondition("postgres", "oi")
-	if postgres != "oi.sku_snapshot_json::jsonb->>'sku_code' = ?" {
-		t.Fatalf("postgres expression = %q", postgres)
+	wantPostgres := "UPPER(TRIM(oi.sku_snapshot_json::jsonb->>'sku_code')) = ?"
+	if postgres != wantPostgres {
+		t.Fatalf("postgres expression = %q, want %q", postgres, wantPostgres)
 	}
 }
 
@@ -316,5 +318,41 @@ func createSKUCountItem(t *testing.T, db *gorm.DB, orderID uint, skuCode string,
 	}
 	if err := db.Create(&item).Error; err != nil {
 		t.Fatalf("create item for order %d: %v", orderID, err)
+	}
+}
+
+// TestCountOrdersBySKUSinceNormalizesSnapshotAndArgument 覆盖 R2-I1：订单快照中的
+// 测试编码若为小写或带首尾空格（历史/直写数据），按大写 trim 后的 MOCK001 统计仍应命中；
+// 传入小写/空格的查询参数同样归一，真实套餐不应被误计入。
+func TestCountOrdersBySKUSinceNormalizesSnapshotAndArgument(t *testing.T) {
+	db := setupRiskGateDB(t)
+	store := New(db, "risk-gate-test-secret")
+	since := time.Date(2026, 12, 28, 16, 0, 0, 0, time.UTC)
+
+	createSKUCountFamily(t, db, "lowercase-mock", since, nil, "mock001")
+	createSKUCountFamily(t, db, "spaced-mock", since, nil, " Mock001 ")
+
+	got, err := store.CountOrdersBySKUSince("MOCK001", since)
+	if err != nil {
+		t.Fatalf("count canonical MOCK001 failed: %v", err)
+	}
+	if got != 2 {
+		t.Fatalf("canonical count = %d, want 2 (lowercase/whitespace snapshots)", got)
+	}
+
+	gotVariant, err := store.CountOrdersBySKUSince(" mock001 ", since)
+	if err != nil {
+		t.Fatalf("count variant argument failed: %v", err)
+	}
+	if gotVariant != 2 {
+		t.Fatalf("normalized argument count = %d, want 2", gotVariant)
+	}
+
+	real, err := store.CountOrdersBySKUSince("PLUS", since)
+	if err != nil {
+		t.Fatalf("real sku count failed: %v", err)
+	}
+	if real != 0 {
+		t.Fatalf("real PLUS count = %d, want 0", real)
 	}
 }

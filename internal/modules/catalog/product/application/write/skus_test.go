@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 
 	"github.com/dujiao-next/internal/constants"
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
@@ -579,5 +580,82 @@ func TestNormalizeProductSKUInputsValidationBranches(t *testing.T) {
 					normalized, price, manualStock, hasVisible)
 			}
 		})
+	}
+}
+
+// TestNormalizeProductSKUInputsCanonicalizesRechargeCode 覆盖 R2-I1 写入侧双保险：
+// 充值商品的 SKU 编码统一为大写 trim 的 canonical 形式；非充值商品仍只 trim、保留原大小写。
+// 小写/带空格的内部测试码在“更新已存在充值商品”场景同样被规范化（新建仍被业务规则拒绝）。
+func TestNormalizeProductSKUInputsCanonicalizesRechargeCode(t *testing.T) {
+	service := NewWriteService(Options{})
+	validInput := func(code string, id uint) ProductSKUInput {
+		return ProductSKUInput{
+			ID:               id,
+			SKUCode:          code,
+			PriceAmount:      decimal.NewFromInt(100),
+			CostPriceAmount:  decimal.NewFromInt(50),
+			ManualStockTotal: stockPtr(constants.ManualStockUnlimited),
+		}
+	}
+
+	rechargeCases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "lowercase real plan", raw: " pro5 ", want: "PRO5"},
+		{name: "already canonical", raw: "PRO5", want: "PRO5"},
+	}
+	for _, tc := range rechargeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, _, _, _, err := service.normalizeProductSKUInputs(
+				[]ProductSKUInput{validInput(tc.raw, 0)},
+				constants.FulfillmentTypeGPTRecharge,
+				nil,
+			)
+			if err != nil {
+				t.Fatalf("normalize recharge code failed: %v", err)
+			}
+			if len(rows) != 1 || rows[0].SKUCode != tc.want {
+				t.Fatalf("canonical code = %#v, want %q", rows, tc.want)
+			}
+		})
+	}
+
+	// 更新场景：已存在的 MOCK001 以小写/空格提交，落库编码归一为 MOCK001。
+	existing := map[uint]productdomain.ProductSKU{
+		1: {ID: 1, ProductID: 1001, SKUCode: gptcontract.TestSKUCode},
+	}
+	mockRows, _, _, _, err := service.normalizeProductSKUInputs(
+		[]ProductSKUInput{validInput(" mock001 ", 1)},
+		constants.FulfillmentTypeGPTRecharge,
+		existing,
+	)
+	if err != nil {
+		t.Fatalf("normalize existing mock code failed: %v", err)
+	}
+	if len(mockRows) != 1 || mockRows[0].SKUCode != gptcontract.TestSKUCode {
+		t.Fatalf("normalized mock = %#v, want %q", mockRows, gptcontract.TestSKUCode)
+	}
+
+	// 非充值商品保持原行为：仅去除首尾空白，不做大写转换。
+	manualRows, _, _, _, err := service.normalizeProductSKUInputs(
+		[]ProductSKUInput{validInput(" MyCustomSKU ", 0)},
+		constants.FulfillmentTypeManual,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("normalize manual code failed: %v", err)
+	}
+	if len(manualRows) != 1 || manualRows[0].SKUCode != "MyCustomSKU" {
+		t.Fatalf("manual code = %q, want trimmed original %q", manualRows[0].SKUCode, "MyCustomSKU")
+	}
+
+	// 领域判定本身大小写/空白不敏感，作为 SQL 归一与写入归一的语义基线。
+	if !gptcontract.IsInternalTestSKU(" mock001 ") {
+		t.Fatal("IsInternalTestSKU must recognize lowercase/whitespace code")
+	}
+	if gptcontract.IsPublicVisibleSKU(gptcontract.TestSKUCode) {
+		t.Fatal("MOCK001 must not be publicly visible")
 	}
 }

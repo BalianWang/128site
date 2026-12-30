@@ -95,21 +95,23 @@ func applyResellerOrderSnapshotFilter(query *gorm.DB, filter resellercontract.Or
 func applyInternalTestSKUExclusion(query *gorm.DB) *gorm.DB {
 	return query.Where(
 		internalTestSKUExclusionSQL(gormutil.DialectName(query)),
-		gptcontract.TestSKUCode,
+		gormutil.NormalizedTextValue(gptcontract.TestSKUCode),
 	)
 }
 
 // internalTestSKUExclusionSQL 返回“父订单（含拆单后的子单）不含内部 MOCK001
-// 订单项”的 NOT EXISTS 谓词。SKU 快照 JSON 的提取方式随数据库方言变化，
-// 抽成纯函数便于在不具备 MySQL/PostgreSQL 实例时做分支覆盖。
+// 订单项”的 NOT EXISTS 谓词。SKU 快照 JSON 的提取方式随数据库方言变化，且对提取
+// 结果做 UPPER(TRIM()) 归一，与领域大小写/空白不敏感判定一致；抽成纯函数便于在不具备
+// MySQL/PostgreSQL 实例时做分支覆盖。
 func internalTestSKUExclusionSQL(dialect string) string {
-	skuJSON := "json_extract(oi.sku_snapshot_json, '$.sku_code') = ?"
+	extracted := "json_extract(oi.sku_snapshot_json, '$.sku_code')"
 	switch dialect {
 	case "mysql":
-		skuJSON = "JSON_UNQUOTE(JSON_EXTRACT(oi.sku_snapshot_json, '$.sku_code')) = ?"
+		extracted = "JSON_UNQUOTE(JSON_EXTRACT(oi.sku_snapshot_json, '$.sku_code'))"
 	case "postgres", "postgresql":
-		skuJSON = "oi.sku_snapshot_json->>'sku_code' = ?"
+		extracted = "oi.sku_snapshot_json->>'sku_code'"
 	}
+	skuMatch := gormutil.NormalizedTextExpr(extracted) + " = ?"
 	return `NOT EXISTS (
 		SELECT 1
 		FROM order_items oi
@@ -123,7 +125,7 @@ func internalTestSKUExclusionSQL(dialect string) string {
 						AND child.parent_id = orders.id
 				)
 			)
-			AND ` + skuJSON + `
+			AND ` + skuMatch + `
 	)`
 }
 

@@ -61,7 +61,7 @@ func (r *ProductStore) List(filter productcontract.ListFilter) ([]productdomain.
 		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB {
 			// 公开活跃规格预载排除内部测试编码；管理端全量预载（OnlyActive=false）
 			// 仍保留 MOCK001，供后台编辑。
-			return db.Where("deleted_at IS NULL AND is_active = ? AND sku_code <> ?", true, gptcontract.TestSKUCode).Order("sort_order DESC, id ASC")
+			return db.Where("deleted_at IS NULL AND is_active = ? AND UPPER(TRIM(sku_code)) <> ?", true, gormutil.NormalizedTextValue(gptcontract.TestSKUCode)).Order("sort_order DESC, id ASC")
 		})
 	} else {
 		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB {
@@ -92,10 +92,11 @@ func (r *ProductStore) List(filter productcontract.ListFilter) ([]productdomain.
 		// 搜索 SKU 编码的 EXISTS 同时排除内部测试编码；参数顺序与 SQL 占位符一致
 		//（测试编码参数在前，LIKE 通配参数在后），全程参数化，不拼接编码值。
 		skuSearchArgs := make([]any, 0, skuArgCount+1)
-		skuSearchArgs = append(skuSearchArgs, gptcontract.TestSKUCode)
+		// 测试编码参数与 EXISTS 内的 UPPER(TRIM(...)) 归一比较保持一致，避免小写/带空格变体绕过。
+		skuSearchArgs = append(skuSearchArgs, gormutil.NormalizedTextValue(gptcontract.TestSKUCode))
 		skuSearchArgs = append(skuSearchArgs, gormutil.RepeatLikeArgs(like, skuArgCount)...)
 		searchQuery = searchQuery.Or(
-			"EXISTS (SELECT 1 FROM product_skus ps WHERE ps.product_id = products.id AND ps.deleted_at IS NULL AND ps.sku_code <> ? AND ("+skuCondition+"))",
+			"EXISTS (SELECT 1 FROM product_skus ps WHERE ps.product_id = products.id AND ps.deleted_at IS NULL AND UPPER(TRIM(ps.sku_code)) <> ? AND ("+skuCondition+"))",
 			skuSearchArgs...,
 		)
 
@@ -256,7 +257,7 @@ func (r *ProductStore) GetBySlug(slug string, onlyActive bool) (*productdomain.P
 		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB {
 			// 公开活跃规格预载排除内部测试编码；管理端全量预载（OnlyActive=false）
 			// 仍保留 MOCK001，供后台编辑。
-			return db.Where("deleted_at IS NULL AND is_active = ? AND sku_code <> ?", true, gptcontract.TestSKUCode).Order("sort_order DESC, id ASC")
+			return db.Where("deleted_at IS NULL AND is_active = ? AND UPPER(TRIM(sku_code)) <> ?", true, gormutil.NormalizedTextValue(gptcontract.TestSKUCode)).Order("sort_order DESC, id ASC")
 		})
 	} else {
 		query = query.Preload("SKUs", func(db *gorm.DB) *gorm.DB {

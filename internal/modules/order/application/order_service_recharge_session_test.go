@@ -652,3 +652,23 @@ type rechargeReasonError struct {
 
 func (e rechargeReasonError) Error() string  { return "redacted upstream error" }
 func (e rechargeReasonError) Reason() string { return e.reason }
+
+// TestCreateRechargeOrderNumericSKULookupInfraErrorFailClosed 覆盖提交链路对
+// isRechargeTestCandidate 基础设施错误的 fail-closed 处理（order_service.go 调用方分支）：
+// 数值 SKU ID 解析时目录查询失败，不得回落真实充值/测试幂等预检，必须返回可重试的
+// 充值不可用错误且不产生订单。
+func TestCreateRechargeOrderNumericSKULookupInfraErrorFailClosed(t *testing.T) {
+	f := setupWBRechargeFixture(t, "numeric-sku-lookup-infra")
+	f.svc.productSKURepo = failingRechargeSKURepo{err: errors.New("catalog unavailable")}
+
+	req := f.checkout("", "req-numeric-infra", "buyer@example.com", "browser-num-infra", "")
+	req.SKUID = "1"
+
+	_, err := f.svc.CreateRechargeOrder(req)
+	if !errors.Is(err, ErrRechargeUnavailable) {
+		t.Fatalf("catalog infra error must fail closed with ErrRechargeUnavailable, got %v", err)
+	}
+	if n := f.countOrders(t); n != 0 {
+		t.Fatalf("no order may be created on lookup failure, got %d", n)
+	}
+}

@@ -71,7 +71,9 @@ func (r *Store) WithPaymentTxStore(factory func(*gorm.DB) ordercontract.PaymentR
 // 充值父子单中商品行位于子单，JOIN 后用 DISTINCT 防止同一订单多条商品/重复快照被重复计数；
 // 不按订单状态过滤，因为配额口径是“当日新建订单”，取消/失败单仍占用创建配额。
 func (r *Store) CountOrdersBySKUSince(skuCode string, since time.Time) (int64, error) {
-	skuCode = strings.TrimSpace(skuCode)
+	// 与订单快照写入/领域判定统一：JSON 内 SKU 编码按大写、去首尾空白比较，
+	// 历史小写或带空格快照（如 "mock001"、" MOCK001 "）也能计入测试档配额。
+	skuCode = gormutil.NormalizedTextValue(skuCode)
 	if skuCode == "" || since.IsZero() {
 		return 0, fmt.Errorf("order quota count requires sku_code and since")
 	}
@@ -94,10 +96,14 @@ func (r *Store) CountOrdersBySKUSince(skuCode string, since time.Time) (int64, e
 
 func skuCodeJSONCondition(dialect, itemAlias string) string {
 	column := itemAlias + ".sku_snapshot_json"
+	var extracted string
 	if dialect == "postgres" {
-		return column + "::jsonb->>'sku_code' = ?"
+		extracted = column + "::jsonb->>'sku_code'"
+	} else {
+		extracted = "json_extract(" + column + ", '$.sku_code')"
 	}
-	return "json_extract(" + column + ", '$.sku_code') = ?"
+	// 快照编码可能来自历史写入或直写数据，统一归一后与绑定的大写编码比较。
+	return gormutil.NormalizedTextExpr(extracted) + " = ?"
 }
 
 // orderSKUExistsSQL 返回“订单（含充值父子单的子单）存在指定 SKU 快照”的

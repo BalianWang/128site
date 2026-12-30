@@ -190,9 +190,13 @@ func (s *WriteService) normalizeProductSKUInputs(inputs []ProductSKUInput, fulfi
 		}
 		if fulfillmentType == constants.FulfillmentTypeGPTRecharge {
 			// 充值商品仅允许首发四个套餐编码；白名单只在充值商品内生效，普通商品编码不变。
-			if _, ok := gptcontract.NormalizeSKUCode(skuCode); !ok {
+			// 归一为大写+去首尾空白的 canonical 码并落库，使唯一约束、SQL 过滤（UPPER(TRIM)）
+			// 与领域大小写不敏感判定使用同一存储口径；非充值商品保留原始大小写。
+			canonicalCode, ok := gptcontract.NormalizeSKUCode(skuCode)
+			if !ok {
 				return nil, decimal.Zero, 0, false, productcontract.ErrProductSKUInvalid
 			}
+			skuCode = canonicalCode
 		}
 		// 内部测试 SKU MOCK001 只能在“更新已存在的 gpt_recharge 商品”时由后台显式
 		// 保留/新增；新建商品（existingSKUMap == nil）以及非充值商品一律拒绝。

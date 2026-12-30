@@ -482,22 +482,22 @@ func TestInternalTestSKUExclusionSQLDialects(t *testing.T) {
 		{
 			name:    "sqlite_default",
 			dialect: "sqlite",
-			want:    "json_extract(oi.sku_snapshot_json, '$.sku_code') = ?",
+			want:    "UPPER(TRIM(json_extract(oi.sku_snapshot_json, '$.sku_code'))) = ?",
 		},
 		{
 			name:    "mysql",
 			dialect: "mysql",
-			want:    "JSON_UNQUOTE(JSON_EXTRACT(oi.sku_snapshot_json, '$.sku_code')) = ?",
+			want:    "UPPER(TRIM(JSON_UNQUOTE(JSON_EXTRACT(oi.sku_snapshot_json, '$.sku_code')))) = ?",
 		},
 		{
 			name:    "postgres",
 			dialect: "postgres",
-			want:    "oi.sku_snapshot_json->>'sku_code' = ?",
+			want:    "UPPER(TRIM(oi.sku_snapshot_json->>'sku_code')) = ?",
 		},
 		{
 			name:    "postgresql_alias",
 			dialect: "postgresql",
-			want:    "oi.sku_snapshot_json->>'sku_code' = ?",
+			want:    "UPPER(TRIM(oi.sku_snapshot_json->>'sku_code')) = ?",
 		},
 	}
 	for _, tc := range cases {
@@ -514,6 +514,50 @@ func TestInternalTestSKUExclusionSQLDialects(t *testing.T) {
 			}
 			if count := strings.Count(sqlText, "?"); count != 1 {
 				t.Fatalf("expected exactly one bound placeholder, got %d in: %s", count, sqlText)
+			}
+		})
+	}
+}
+
+// TestApplyInternalTestSKUExclusionNormalizesSnapshotCode 覆盖 R2-I1：订单快照里的
+// 内部测试编码为小写或带首尾空格时，分销订单排除谓词仍能命中（UPPER(TRIM()) 归一）。
+func TestApplyInternalTestSKUExclusionNormalizesSnapshotCode(t *testing.T) {
+	db := openResellerAccountingRepoTestDB(t)
+	if err := db.AutoMigrate(&orderdomain.OrderItem{}); err != nil {
+		t.Fatalf("migrate order_items failed: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		skuCode string
+	}{
+		{name: "lowercase", skuCode: "mock001"},
+		{name: "whitespace", skuCode: " Mock001 "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			order := seedResellerAccountingOrder(t, db, "RESELLER-NORM-"+tc.name)
+			item := &orderdomain.OrderItem{
+				OrderID:         order.ID,
+				ProductID:       1,
+				TitleJSON:       jsonmap.JSON{"zh-CN": "测试商品"},
+				SKUSnapshotJSON: jsonmap.JSON{"sku_code": tc.skuCode},
+				Quantity:        1,
+				FulfillmentType: constants.FulfillmentTypeManual,
+			}
+			if err := db.Create(item).Error; err != nil {
+				t.Fatalf("create order item: %v", err)
+			}
+
+			var visible []orderdomain.Order
+			err := applyInternalTestSKUExclusion(
+				db.Model(&orderdomain.Order{}).Where("id = ?", order.ID),
+			).Find(&visible).Error
+			if err != nil {
+				t.Fatalf("excluded query failed: %v", err)
+			}
+			if len(visible) != 0 {
+				t.Fatalf("variant snapshot %q must be excluded, got %d orders", tc.skuCode, len(visible))
 			}
 		})
 	}

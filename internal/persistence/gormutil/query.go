@@ -92,6 +92,20 @@ func RepeatLikeArgs(like string, count int) []interface{} {
 	return args
 }
 
+// NormalizedTextExpr 返回对文本列/JSON 提取表达式做大小写与首尾空白归一的 SQL
+// 表达式（UPPER(TRIM(...))）。SQLite、MySQL、PostgreSQL 均支持 UPPER/TRIM，
+// 用于让 SQL 过滤与领域层 NormalizeSKUCode（TrimSpace+ToUpper）保持同一口径，
+// 避免历史或直写的小写/带空格编码（如 mock001、" MOCK001 "）绕过精确匹配。
+// 入参为列名或不含占位符的 JSON 提取表达式；调用方仍需通过参数绑定传入比较值。
+func NormalizedTextExpr(textExpr string) string {
+	return "UPPER(TRIM(" + textExpr + "))"
+}
+
+// NormalizedTextValue 返回与 NormalizedTextExpr 配套的归一绑定值（大写、去首尾空白）。
+func NormalizedTextValue(value string) string {
+	return strings.ToUpper(strings.TrimSpace(value))
+}
+
 // PublicSellableSKUClause 构建“公开商品是否存在可售 SKU”的 SQL 谓词。
 //
 // 规则（与设计 §4.6 一致）：
@@ -99,8 +113,8 @@ func RepeatLikeArgs(like string, count int) []interface{} {
 //   - 只要存在未删除 SKU 行，就必须至少有一个启用且非内部测试编码（如 MOCK001）的 SKU，
 //     否则该商品在公开列表、详情、搜索、内容关联卡等公开读路径上整体不可见。
 //
-// 谓词引用外层查询的 products 表与 product_skus 表，调用方需保证外层表别名为 products
-// （默认 GORM Model(&Product{}) 即如此）。内部测试编码通过参数绑定，不拼接字符串。
+// SKU 编码按 UPPER(TRIM(...)) 归一比较，与领域 NormalizeSKUCode 一致；内部测试编码
+// 通过参数绑定，不拼接字符串。
 func PublicSellableSKUClause(internalSKUCode string) (string, []any) {
 	clause := `(
 		NOT EXISTS (
@@ -112,10 +126,10 @@ func PublicSellableSKUClause(internalSKUCode string) (string, []any) {
 			WHERE ps.product_id = products.id
 			  AND ps.deleted_at IS NULL
 			  AND ps.is_active = ?
-			  AND ps.sku_code <> ?
+			  AND UPPER(TRIM(ps.sku_code)) <> ?
 		)
 	)`
-	return clause, []any{true, internalSKUCode}
+	return clause, []any{true, NormalizedTextValue(internalSKUCode)}
 }
 
 func ApplyPagination(query *gorm.DB, page, pageSize int) *gorm.DB {
