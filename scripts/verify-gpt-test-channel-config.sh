@@ -17,6 +17,10 @@
 # 2 参数/配置/YAML 依赖错误；3 网络或 HTTP 非预期错误。
 set -Eeuo pipefail
 
+# 本脚本产生的临时文件（如分页渠道聚合）统一放在专属目录，EXIT 时清理。
+VERIFY_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/verify-gpt-test.XXXXXX")
+trap 'rm -rf -- "$VERIFY_TMPDIR"' EXIT
+
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "${SCRIPT_DIR}/.." && pwd)
 SCENARIOS_TS="${REPO_ROOT}/tools/merchant-mock/src/scenarios.ts"
@@ -32,6 +36,15 @@ ADMIN_TOKEN=""
 ACCESS_CLIENT_ID=""
 ACCESS_CLIENT_SECRET=""
 ACCESS_JWT=""
+ACCESS_ID_FILE=""
+ACCESS_SECRET_FILE=""
+ACCESS_JWT_FILE=""
+ID_CLI_SET=0
+SECRET_CLI_SET=0
+JWT_CLI_SET=0
+ID_FILE_CLI_SET=0
+SECRET_FILE_CLI_SET=0
+JWT_FILE_CLI_SET=0
 SCENARIOS_FILE=""
 
 failures=0
@@ -57,6 +70,15 @@ usage() {
   --access-client-id <id>         Cloudflare Access Service Token Client ID
   --access-client-secret <sec>    Cloudflare Access Service Token Client Secret
   --access-jwt <jwt>              或直接提供 Access JWT（Cf-Access-Jwt-Assertion）
+  --access-client-id-file <path>  从 600 权限文件读取 Client ID
+  --access-client-secret-file <p> 从 600 权限文件读取 Client Secret
+  --access-jwt-file <path>        从 600 权限文件读取 Access JWT
+  凭据优先级（每层直接值优先于文件）：CLI 直接值 > CLI 的 --*-file >
+  环境变量值 > 环境变量 *_FILE：
+    CF_ACCESS_CLIENT_ID[_FILE]、CF_ACCESS_CLIENT_SECRET[_FILE]、
+    GPT_VERIFY_ACCESS_JWT[_FILE]
+  文件必须为 600 权限。生产推荐环境变量或 600 权限密钥文件；
+  命令行参数可能进入 shell history/进程列表。
   --admin-url <url>               店铺后台 origin（可选；提供后校验支付渠道）
   --admin-token <token>           店铺后台 Bearer token（与 --admin-url 配套）
   --scenarios-file <path>         危险场景清单源（默认解析 tools/.../scenarios.ts）
@@ -72,9 +94,18 @@ parse_args() {
       --merchant-worker-url) MERCHANT_WORKER_URL="${2:-}"; shift 2 ;;
       --worker-admin-url) WORKER_ADMIN_URL="${2:-}"; shift 2 ;;
       --expected-worker-env) EXPECTED_WORKER_ENV="${2:-auto}"; WORKER_ENV_EXPLICIT=1; shift 2 ;;
-      --access-client-id) ACCESS_CLIENT_ID="${2:-}"; shift 2 ;;
-      --access-client-secret) ACCESS_CLIENT_SECRET="${2:-}"; shift 2 ;;
-      --access-jwt) ACCESS_JWT="${2:-}"; shift 2 ;;
+      --access-client-id=*) ACCESS_CLIENT_ID="${1#*=}"; ID_CLI_SET=1; shift ;;
+      --access-client-id) ACCESS_CLIENT_ID="${2:-}"; ID_CLI_SET=1; shift 2 ;;
+      --access-client-id-file=*) ACCESS_ID_FILE="${1#*=}"; ID_FILE_CLI_SET=1; shift ;;
+      --access-client-id-file) ACCESS_ID_FILE="${2:-}"; ID_FILE_CLI_SET=1; shift 2 ;;
+      --access-client-secret=*) ACCESS_CLIENT_SECRET="${1#*=}"; SECRET_CLI_SET=1; shift ;;
+      --access-client-secret) ACCESS_CLIENT_SECRET="${2:-}"; SECRET_CLI_SET=1; shift 2 ;;
+      --access-client-secret-file=*) ACCESS_SECRET_FILE="${1#*=}"; SECRET_FILE_CLI_SET=1; shift ;;
+      --access-client-secret-file) ACCESS_SECRET_FILE="${2:-}"; SECRET_FILE_CLI_SET=1; shift 2 ;;
+      --access-jwt=*) ACCESS_JWT="${1#*=}"; JWT_CLI_SET=1; shift ;;
+      --access-jwt) ACCESS_JWT="${2:-}"; JWT_CLI_SET=1; shift 2 ;;
+      --access-jwt-file=*) ACCESS_JWT_FILE="${1#*=}"; JWT_FILE_CLI_SET=1; shift ;;
+      --access-jwt-file) ACCESS_JWT_FILE="${2:-}"; JWT_FILE_CLI_SET=1; shift 2 ;;
       --admin-url) ADMIN_URL="${2:-}"; shift 2 ;;
       --admin-token) ADMIN_TOKEN="${2:-}"; shift 2 ;;
       --scenarios-file) SCENARIOS_FILE="${2:-}"; shift 2 ;;
@@ -84,20 +115,119 @@ parse_args() {
   done
 }
 
-# 依赖检查：python3 + PyYAML（CI installer 安装 python3-yaml）。
+# 依赖检查：仅强制 python3。PyYAML 为可选加速/完整语法支持：load_config 内置
+# 覆盖本脚本所需配置子集的纯标准库解析器；若遇到无法解析的 YAML 结构，会在
+# 加载阶段明确提示安装 PyYAML，而不是静默忽略真实配置错误。
 check_python_deps() {
   if ! command -v python3 >/dev/null 2>&1; then
     echo "FAIL: 未找到 python3；请先安装 Python 3。" >&2
     exit 2
   fi
-  if ! python3 -c 'import yaml' >/dev/null 2>&1; then
-    cat >&2 <<'EOF'
-FAIL: 缺少 PyYAML（python3 -c "import yaml" 失败）。
-  Debian/Ubuntu: sudo apt-get install -y python3-yaml
-  或临时用户安装: python3 -m pip install --user pyyaml
-EOF
-    exit 2
+}
+
+# 读取 600 权限凭据文件；只输出内容（去掉尾部换行），绝不打印文件内容。
+read_secret_file() {
+  local secret_file="$1"
+  if [[ -z "$secret_file" ]]; then
+    return 1
   fi
+  if [[ ! -f "$secret_file" ]]; then
+    echo "FAIL: 凭据文件不存在或不是普通文件：$secret_file" >&2
+    return 2
+  fi
+  local mode
+  mode=$(python3 - "$secret_file" <<'PY'
+import os, stat, sys
+try:
+    st = os.stat(sys.argv[1])
+except OSError:
+    print("MISSING")
+else:
+    print(oct(stat.S_IMODE(st.st_mode))[2:])
+PY
+)
+  if [[ "$mode" == "MISSING" || -z "$mode" ]]; then
+    echo "FAIL: 凭据文件无法读取：$secret_file" >&2
+    return 2
+  fi
+  if ! [[ "$mode" =~ ^[0-7]+$ ]] || (( 8#${mode} & 077 )); then
+    echo "FAIL: 凭据文件权限必须为 600（当前为 ${mode}），已拒绝读取：$secret_file" >&2
+    echo "  请执行：chmod 600 \"$secret_file\"（脚本不会打印文件内容）" >&2
+    return 2
+  fi
+  local value
+  if ! value=$(cat "$secret_file"); then
+    echo "FAIL: 凭据文件读取失败：$secret_file" >&2
+    return 2
+  fi
+  printf '%s' "$value"
+}
+
+# resolve_credential <kind>：显式 CLI 值 > 环境变量 > 600 文件。
+# kind=jwt|id|secret；CLI 文件优先于 *_FILE 环境变量。
+resolve_credential() {
+  local kind="$1"
+  local cli_value="" cli_set=0 cli_file="" file_cli_set=0
+  local env_value="" env_file=""
+  case "$kind" in
+    jwt)
+      cli_value="$ACCESS_JWT"; cli_set="$JWT_CLI_SET"
+      cli_file="$ACCESS_JWT_FILE"; file_cli_set="$JWT_FILE_CLI_SET"
+      env_value="${GPT_VERIFY_ACCESS_JWT:-}"
+      env_file="${GPT_VERIFY_ACCESS_JWT_FILE:-}"
+      ;;
+    id)
+      cli_value="$ACCESS_CLIENT_ID"; cli_set="$ID_CLI_SET"
+      cli_file="$ACCESS_ID_FILE"; file_cli_set="$ID_FILE_CLI_SET"
+      env_value="${CF_ACCESS_CLIENT_ID:-}"
+      env_file="${CF_ACCESS_CLIENT_ID_FILE:-}"
+      ;;
+    secret)
+      cli_value="$ACCESS_CLIENT_SECRET"; cli_set="$SECRET_CLI_SET"
+      cli_file="$ACCESS_SECRET_FILE"; file_cli_set="$SECRET_FILE_CLI_SET"
+      env_value="${CF_ACCESS_CLIENT_SECRET:-}"
+      env_file="${CF_ACCESS_CLIENT_SECRET_FILE:-}"
+      ;;
+    *)
+      echo "FAIL: 内部错误：未知凭据类型 $kind" >&2
+      return 2
+      ;;
+  esac
+
+  # 1) 显式 CLI 直接值（即使为空也视为显式设置）。
+  if [[ "$cli_set" -eq 1 ]]; then
+    printf '%s' "$cli_value"
+    return 0
+  fi
+  # 2) 显式 CLI 文件；优先于环境变量值。
+  if [[ "$file_cli_set" -eq 1 ]]; then
+    if [[ -n "$cli_file" ]]; then
+      read_secret_file "$cli_file"
+      return $?
+    fi
+    return 1
+  fi
+  # 3) 环境变量直接值。
+  if [[ -n "$env_value" ]]; then
+    printf '%s' "$env_value"
+    return 0
+  fi
+  # 4) 环境变量指向的文件。
+  if [[ -n "$env_file" ]]; then
+    read_secret_file "$env_file"
+    return $?
+  fi
+  printf '%s' ""
+}
+
+resolve_access_credentials() {
+  local jwt id secret
+  if ! jwt=$(resolve_credential jwt); then exit 2; fi
+  if ! id=$(resolve_credential id); then exit 2; fi
+  if ! secret=$(resolve_credential secret); then exit 2; fi
+  ACCESS_JWT="$jwt"
+  ACCESS_CLIENT_ID="$id"
+  ACCESS_CLIENT_SECRET="$secret"
 }
 
 # 从 YAML 抽取 gpt_recharge 段为 shell 变量（经 shlex.quote 安全转义）。
@@ -110,16 +240,252 @@ load_config() {
   fi
   local dump
   if ! dump=$(python3 - "$yaml" <<'PY'
-import sys, shlex
-import yaml
+import os
+import sys
+import shlex
 
 path = sys.argv[1]
+
+class UnsupportedYaml(Exception):
+    pass
+
+def _strip_comment(line):
+    quote = None
+    escaped = False
+    for idx, ch in enumerate(line):
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "#" and (idx == 0 or line[idx - 1] in " \t"):
+                return line[:idx].rstrip()
+    return line.rstrip()
+
+def _unquote(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        quote = value[0]
+        body = value[1:-1]
+        if quote == "'":
+            return body.replace("''", "'")
+        try:
+            return bytes(body, "utf-8").decode("unicode_escape")
+        except UnicodeDecodeError:
+            return body
+    return value
+
+def _parse_flow(text):
+    text = text.strip()
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return []
+        items, buf, quote = [], [], None
+        for ch in inner:
+            if quote:
+                buf.append(ch)
+                if ch == quote:
+                    quote = None
+            elif ch in ("'", '"'):
+                quote = ch
+                buf.append(ch)
+            elif ch == ",":
+                items.append(_parse_scalar("".join(buf).strip()))
+                buf = []
+            else:
+                buf.append(ch)
+        if buf and "".join(buf).strip():
+            items.append(_parse_scalar("".join(buf).strip()))
+        return items
+    if text.startswith("{") and text.endswith("}"):
+        # 本脚本只读取标量/列表字段；内联映射极少出现，做最小支持。
+        inner = text[1:-1].strip()
+        result = {}
+        if not inner:
+            return result
+        for part in inner.split(","):
+            if ":" in part:
+                k, v = part.split(":", 1)
+                result[_unquote(k)] = _parse_scalar(v)
+        return result
+    return _parse_scalar(text)
+
+def _parse_scalar(raw):
+    if raw is None:
+        return None
+    text = raw.strip()
+    if text == "":
+        return None
+    if text[0] in "[{":
+        return _parse_flow(text)
+    if text[0] in ("'", '"'):
+        return _unquote(text)
+    low = text.lower()
+    if low in ("true", "yes", "on"):
+        return True
+    if low in ("false", "no", "off"):
+        return False
+    if low in ("null", "~", ""):
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    return text
+
+def _split_key(content):
+    quote = None
+    escaped = False
+    for idx, ch in enumerate(content):
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+        else:
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == ":" and (idx + 1 == len(content) or content[idx + 1] in " \t"):
+                key = _unquote(content[:idx].strip())
+                value = content[idx + 1:].strip()
+                return key, value
+    return None, None
+
+def _preprocess(text):
+    rows = []
+    for raw_line in text.splitlines():
+        if not raw_line.strip():
+            continue
+        if raw_line.lstrip().startswith("#"):
+            continue
+        leading = raw_line[:len(raw_line) - len(raw_line.lstrip(" \t"))]
+        if "\t" in leading:
+            raise UnsupportedYaml("tabs in indentation")
+        indent = len(leading)
+        content = _strip_comment(raw_line.strip())
+        if content:
+            rows.append((indent, content))
+    return rows
+
+def _parse_block(rows, idx, indent):
+    if idx >= len(rows):
+        return None, idx
+    if rows[idx][1].startswith("-"):
+        return _parse_sequence(rows, idx, indent)
+    return _parse_map(rows, idx, indent)
+
+def _collect_block_scalar(rows, idx, parent_indent, marker):
+    lines = []
+    while idx < len(rows) and rows[idx][0] > parent_indent:
+        lines.append(rows[idx][1])
+        idx += 1
+    if marker == "|":
+        return "\n".join(lines), idx
+    return " ".join(lines), idx
+
+def _parse_map(rows, idx, indent):
+    result = {}
+    while idx < len(rows):
+        cur_indent, content = rows[idx]
+        if cur_indent < indent:
+            break
+        if cur_indent > indent:
+            raise UnsupportedYaml("unexpected indentation")
+        if content.startswith("-"):
+            break
+        key, value = _split_key(content)
+        if key is None:
+            raise UnsupportedYaml(f"cannot parse mapping line: {content[:40]}")
+        idx += 1
+        if value in ("|", ">", "|-", ">-", "|+", ">+"):
+            value, idx = _collect_block_scalar(rows, idx, indent, value[0])
+        elif value == "":
+            if idx < len(rows) and rows[idx][0] > indent:
+                value, idx = _parse_block(rows, idx, rows[idx][0])
+            else:
+                value = {}
+        else:
+            value = _parse_scalar(value)
+        result[key] = value
+    return result, idx
+
+def _parse_sequence(rows, idx, indent):
+    items = []
+    while idx < len(rows):
+        cur_indent, content = rows[idx]
+        if cur_indent != indent or not content.startswith("-"):
+            break
+        after = content[1:]
+        leading = len(after) - len(after.lstrip(" "))
+        item_indent = indent + 1 + leading
+        after = after.strip()
+        idx += 1
+        if after == "":
+            if idx < len(rows) and rows[idx][0] > indent:
+                child, idx = _parse_block(rows, idx, rows[idx][0])
+            else:
+                child = None
+        elif _split_key(after)[0] is not None:
+            # 列表项是一个映射：把 "- key: value" 的有效缩进作为映射列，
+            # 后续更深/同列的键归入同一 item。
+            sub_rows = [(item_indent, after)]
+            while idx < len(rows) and rows[idx][0] > indent:
+                sub_rows.append(rows[idx])
+                idx += 1
+            child, _ = _parse_map(sub_rows, 0, item_indent)
+        else:
+            child = _parse_scalar(after)
+        items.append(child)
+    return items, idx
+
+def _stdlib_yaml_load(text):
+    rows = _preprocess(text)
+    if not rows:
+        return {}
+    node, _ = _parse_block(rows, 0, rows[0][0])
+    return node if isinstance(node, dict) else {}
+
 with open(path, "r", encoding="utf-8") as handle:
-    cfg = yaml.safe_load(handle) or {}
+    raw_text = handle.read()
+
+try:
+    if os.environ.get("GPT_VERIFY_YAML_BACKEND") == "stdlib":
+        raise ImportError("forced stdlib YAML backend")
+    import yaml
+    cfg = yaml.safe_load(raw_text) or {}
+except ImportError:
+    try:
+        cfg = _stdlib_yaml_load(raw_text)
+    except UnsupportedYaml as exc:
+        print(
+            "FAIL: 当前配置使用了脚本内置 YAML 解析器不支持的语法（"
+            f"{exc}）。请安装 PyYAML：python3 -m pip install --user pyyaml"
+            "（或 Debian/Ubuntu: sudo apt-get install -y python3-yaml）。",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+if not isinstance(cfg, dict):
+    cfg = {}
 
 gpt = (cfg.get("gpt_recharge") or {})
 db = (cfg.get("database") or {})
 web = (cfg.get("web") or {})
+if not isinstance(gpt, dict): gpt = {}
+if not isinstance(db, dict): db = {}
+if not isinstance(web, dict): web = {}
 
 def scalar(value):
     if value is None:
@@ -217,7 +583,7 @@ except Exception:
 PY
 }
 
-# 后台 SPA 可能挂载在 /dj-admin 等路径；支付渠道 API 位于同源 /api/v1/admin。
+# 后台 SPA 可能挂载在 /admin 等路径；支付渠道 API 位于同源 /api/v1/admin。
 # 仅剥离精确匹配的已配置 SPA 路径（含尾斜杠），不猜测其他反向代理前缀。
 admin_api_base() {
   local url="$1" admin_path="$2"
@@ -238,7 +604,7 @@ except Exception:
     sys.exit(2)
 
 if not admin_path or not admin_path.startswith("/"):
-    admin_path = "/dj-admin"
+    admin_path = "/admin"
 admin_path = admin_path.rstrip("/") or "/"
 path = (u.path or "/").rstrip("/") or "/"
 if path == admin_path:
@@ -968,17 +1334,17 @@ PY
 # 阶段 D：支付渠道最小金额与回调（可选后台检查）。
 verify_payment() {
   if [[ -z "$ADMIN_URL" ]]; then
-    manual_step "支付渠道 min_amount/回调" \
-      "提供 --admin-url/--admin-token 可自动读取支付渠道；或在易支付/后台人工确认：" \
-      "启用中的 CNY 易支付渠道 min_amount<=0.01（0 表示不限），" \
-      "notify_url/return_url 为生产 HTTPS 地址（不得是 127.0.0.1/localhost/测试域名），" \
-      "费率为 0。"
+    manual_step "支付渠道费率/金额/币种/回调" \
+      "提供 --admin-url/--admin-token 可自动分页读取支付渠道；或在易支付/后台人工确认：" \
+      "启用渠道 fee_rate=0、fixed_fee=0，min_amount 为 0 或 <=0.01；" \
+      "config_json.target_currency 若配置必须为 CNY（未显式配置时需人工确认结算币种）；" \
+      "notify_url/return_url/success_url 为生产 HTTPS 地址（不得是 127.0.0.1/localhost）。"
     return 0
   fi
 
   local normalized_admin_url
-  if ! normalized_admin_url=$(admin_api_base "$ADMIN_URL" "${WEB_ADMIN_PATH:-/dj-admin}" 2>/dev/null); then
-    fail "--admin-url 非法，或 URL 中包含用户名/密码；请提供后台源站或 ${WEB_ADMIN_PATH:-/dj-admin} 路径，不要内嵌凭据"
+  if ! normalized_admin_url=$(admin_api_base "$ADMIN_URL" "${WEB_ADMIN_PATH:-/admin}" 2>/dev/null); then
+    fail "--admin-url 非法，或 URL 中包含用户名/密码；请提供后台源站或 ${WEB_ADMIN_PATH:-/admin} 路径，不要内嵌凭据"
     return 1
   fi
   ADMIN_URL="$normalized_admin_url"
@@ -989,96 +1355,310 @@ verify_payment() {
     return 1
   fi
 
-  local url="${ADMIN_URL%/}/api/v1/admin/payment-channels"
-  if ! http_request GET "$url" -H "Authorization: Bearer ${ADMIN_TOKEN}"; then
-    fail "支付渠道列表请求失败（HTTP ${HTTP_CODE}）"
-    return 1
-  fi
-  if [[ "$HTTP_CODE" != "200" ]]; then
-    fail "支付渠道列表返回 HTTP ${HTTP_CODE}（检查后台令牌/路径前缀）"
-    return 1
-  fi
+  # 真实接口（internal/modules/payment）：GET /api/v1/admin/payment-channels
+  # 分页参数 page/page_size，响应 data 为渠道数组，pagination.total_page 为总页数。
+  # 单页大小固定 100；缺分页元数据时用“返回数 < page_size”判定末页，
+  # 但设最大页数保护，避免异常响应导致无限翻页。
+  local channels_file page_size max_pages page
+  channels_file=$(mktemp "$VERIFY_TMPDIR/channels.XXXXXX")
+  page_size=100
+  max_pages=100
+  page=1
+  local total_page=""
+  while (( page <= max_pages )); do
+    local page_url="${ADMIN_URL%/}/api/v1/admin/payment-channels?page=${page}&page_size=${page_size}"
+    if ! http_request GET "$page_url" -H "Authorization: Bearer ${ADMIN_TOKEN}"; then
+      fail "支付渠道列表请求失败（HTTP ${HTTP_CODE}，第 ${page} 页）"
+      return 1
+    fi
+    if [[ "$HTTP_CODE" != "200" ]]; then
+      fail "支付渠道列表返回 HTTP ${HTTP_CODE}（检查后台令牌/路径前缀；第 ${page} 页）"
+      return 1
+    fi
+    if ! response_is_business_success "$HTTP_BODY"; then
+      fail "支付渠道列表第 ${page} 页返回业务错误信封（HTTP 200 但状态码非成功）"
+      return 1
+    fi
 
-  local channels
-  channels=$(python3 - "$HTTP_BODY" <<'PY'
+    local page_meta page_rc=0
+    # HTTP_BODY 是响应体字符串（见 http_request），作为 argv 传给解析器；
+    # 投影结果追加到本页临时文件，避免把响应原文（可能含密钥）落盘。
+    # 注意：不能用 printf | python3 - <<'PY'，heredoc 会占用 stdin 导致管道被覆盖。
+    page_meta=$(python3 - "$HTTP_BODY" "$channels_file" <<'PY'
 import json, sys
+
+body_text, channels_file = sys.argv[1], sys.argv[2]
 try:
-    body=json.loads(sys.argv[1])
+    body = json.loads(body_text)
 except Exception:
-    print("[]"); sys.exit(0)
-data=body.get("data", body) if isinstance(body,dict) else body
-items=data.get("channels") if isinstance(data,dict) else None
-if not isinstance(items,list):
-    items=data if isinstance(data,list) else []
-print(json.dumps(items, ensure_ascii=False))
-PY
-)
+    print("ERROR=响应不是合法 JSON")
+    sys.exit(0)
 
-  local active_count
-  active_count=$(python3 - "$channels" <<'PY'
-import json, sys
-chs=json.loads(sys.argv[1])
-print(sum(1 for c in chs if c.get("is_active") is True))
-PY
-)
+if not isinstance(body, dict):
+    print("ERROR=响应信封不是 JSON 对象")
+    sys.exit(0)
 
-  if [[ "$active_count" == "0" ]]; then
-    fail "没有启用中的支付渠道；0.01 测试单无法支付"
+data = body.get("data", body)
+pagination = body.get("pagination") if isinstance(body, dict) else None
+if not isinstance(pagination, dict) and isinstance(data, dict):
+    pagination = data.get("pagination")
+
+items = None
+if isinstance(data, list):
+    items = data
+elif isinstance(data, dict):
+    for key in ("channels", "list", "items", "records"):
+        if isinstance(data.get(key), list):
+            items = data[key]
+            break
+if items is None:
+    print("ERROR=响应缺少渠道数组（data 或 data.channels/list/items）")
+    sys.exit(0)
+
+total_page = ""
+if isinstance(pagination, dict):
+    value = pagination.get("total_page")
+    if isinstance(value, bool):
+        value = None
+    if value is not None:
+        total_page = str(value)
+
+# 只投影校验所需的非敏感字段；config_json 中的商户密钥等不进入报告/临时文件。
+projection = []
+for channel in items:
+    if not isinstance(channel, dict):
+        projection.append({"__non_object__": True})
+        continue
+    cfg = channel.get("config_json")
+    config_error = ""
+    if isinstance(cfg, str):
+        try:
+            cfg = json.loads(cfg)
+        except Exception:
+            cfg = {}
+            config_error = "config_json 不是合法 JSON 对象"
+    safe_cfg = {}
+    if isinstance(cfg, dict):
+        for key, value in cfg.items():
+            lk = str(key).lower()
+            if lk == "target_currency" or (
+                "url" in lk and ("notify" in lk or "return" in lk or "success" in lk)
+            ):
+                safe_cfg[key] = value
+    projection.append({
+        "id": channel.get("id"),
+        "name": channel.get("name"),
+        "is_active": channel.get("is_active"),
+        "fee_rate": channel.get("fee_rate"),
+        "fixed_fee": channel.get("fixed_fee"),
+        "min_amount": channel.get("min_amount"),
+        "config_json": safe_cfg,
+        "config_error": config_error,
+    })
+
+with open(channels_file, "a", encoding="utf-8") as handle:
+    for item in projection:
+        handle.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+print(f"count={len(items)}")
+print(f"total_page={total_page}")
+PY
+) || page_rc=$?
+
+    if [[ $page_rc -ne 0 ]]; then
+      fail "支付渠道列表第 ${page} 页解析失败"
+      return 1
+    fi
+    local page_error count
+    page_error=$(printf '%s\n' "$page_meta" | sed -n 's/^ERROR=//p' | head -1)
+    if [[ -n "$page_error" ]]; then
+      fail "支付渠道列表第 ${page} 页${page_error}"
+      return 1
+    fi
+    count=$(printf '%s\n' "$page_meta" | sed -n 's/^count=//p' | tail -1)
+    total_page=$(printf '%s\n' "$page_meta" | sed -n 's/^total_page=//p' | tail -1)
+    count=${count:-0}
+
+    if [[ -n "$total_page" ]]; then
+      if ! [[ "$total_page" =~ ^[0-9]+$ ]]; then
+        fail "支付渠道分页 total_page 非法：${total_page}"
+        return 1
+      fi
+      if (( page >= total_page )); then
+        break
+      fi
+    else
+      # 无 total_page 时，短页（或空页）视为末页；完整页则继续，受 max_pages 保护。
+      if (( count < page_size )) || (( count == 0 )); then
+        break
+      fi
+    fi
+    page=$((page + 1))
+  done
+
+  if (( page > max_pages )); then
+    fail "支付渠道分页数超过安全上限 ${max_pages}，无法确认已取全量渠道"
     return 1
   fi
 
   local pay_report pay_rc=0
-  pay_report=$(python3 - "$channels" <<'PY'
-import json, sys
-from decimal import Decimal
+  pay_report=$(python3 - "$channels_file" <<'PY'
+import json
+import sys
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlparse
-chs=json.loads(sys.argv[1])
-problems=[]
-for c in chs:
+
+problems = []
+manual = []
+active_count = 0
+currency_checked = 0
+callback_fields = 0
+
+def channel_name(c):
+    name = c.get("name")
+    if name in (None, ""):
+        name = c.get("id")
+    return str(name) if name not in (None, "") else "<unknown>"
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    channels = [json.loads(line) for line in handle if line.strip()]
+
+for c in channels:
+    if c.get("__non_object__"):
+        problems.append("支付渠道列表包含非对象条目，无法校验（fail-closed）")
+        continue
     if c.get("is_active") is not True:
         continue
-    name=c.get("name") or c.get("id")
-    try:
-        mn=Decimal(str(c.get("min_amount","0")))
-    except Exception:
-        mn=Decimal("0")
-    # 0 表示不限；否则必须 <=0.01 才能让 0.01 测试单进入支付。
-    if mn != 0 and mn > Decimal("0.01"):
-        problems.append(f"channel {name} min_amount={mn} > 0.01")
-    if str(c.get("currency","")).upper() not in ("CNY",""):
-        problems.append(f"channel {name} currency={c.get('currency')}（期望 CNY）")
-    cfg=c.get("config_json") or {}
-    if isinstance(cfg,str):
-        try: cfg=json.loads(cfg)
-        except Exception: cfg={}
-    if isinstance(cfg,dict):
-        for key,value in cfg.items():
-            lk=key.lower()
-            if ("notify" in lk or "return" in lk) and "url" in lk and isinstance(value,str) and value:
-                parsed=urlparse(value)
-                host=parsed.netloc
-                if parsed.scheme != "https" or "127.0.0.1" in host or "localhost" in host:
-                    problems.append(f"channel {name} {key} 非生产 HTTPS 地址（host={host}）")
+    active_count += 1
+    name = channel_name(c)
+
+    if c.get("config_error"):
+        problems.append(f"channel {name} {c['config_error']}")
+
+    # fee_rate/fixed_fee：真实结构为固定两位小数字符串（money.Amount），
+    # 字段缺失、为空或无法解析都按 fail-closed 处理。
+    for field in ("fee_rate", "fixed_fee"):
+        raw = c.get(field)
+        if raw is None or str(raw).strip() == "":
+            problems.append(f"channel {name} 缺少 {field}（无法确认费率为 0，fail-closed）")
+            continue
+        try:
+            value = Decimal(str(raw).strip())
+        except InvalidOperation:
+            problems.append(f"channel {name} {field} 无法解析为数值（{str(raw)[:32]}）")
+            continue
+        if value != 0:
+            problems.append(f"channel {name} {field}={value} 非 0")
+
+    raw_min = c.get("min_amount")
+    if raw_min is None or str(raw_min).strip() == "":
+        problems.append(f"channel {name} 缺少 min_amount（无法确认 0 或 <=0.01，fail-closed）")
+    else:
+        try:
+            min_amount = Decimal(str(raw_min).strip())
+        except InvalidOperation:
+            problems.append(f"channel {name} min_amount 无法解析为数值（{str(raw_min)[:32]}）")
+        else:
+            # 0 表示不限；否则必须 <=0.01 才能让 0.01 测试单进入支付。
+            if min_amount != 0 and min_amount > Decimal("0.01"):
+                problems.append(f"channel {name} min_amount={min_amount} > 0.01")
+
+    cfg = c.get("config_json")
+    if not isinstance(cfg, dict):
+        cfg = {}
+
+    target = cfg.get("target_currency")
+    if target is not None and str(target).strip() != "":
+        currency_checked += 1
+        if str(target).strip().upper() != "CNY":
+            problems.append(
+                f"channel {name} config_json.target_currency={target}（期望 CNY）"
+            )
+    else:
+        manual.append(
+            f"channel {name} 未显式配置 config_json.target_currency；"
+            "脚本无法确认结算币种，请人工确认应为 CNY（空值在 Go 侧可能走默认币种/换算逻辑）"
+        )
+
+    found_callback = False
+    for key, value in cfg.items():
+        lk = str(key).lower()
+        if not (isinstance(value, str) and value.strip()):
+            continue
+        if "url" not in lk:
+            continue
+        if not ("notify" in lk or "return" in lk or "success" in lk):
+            continue
+        found_callback = True
+        parsed = urlparse(value.strip())
+        host = (parsed.hostname or "").lower()
+        loopback = host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+        if parsed.scheme != "https" or loopback:
+            problems.append(
+                f"channel {name} {key} 不是生产 HTTPS 回调地址（scheme={parsed.scheme or '缺失'}, "
+                f"host={host or '无法解析'}）"
+            )
+    if found_callback:
+        callback_fields += 1
+    else:
+        manual.append(
+            f"channel {name} 未发现 notify_url/return_url/success_url 字段；"
+            "请人工确认回调地址为生产 HTTPS 域名且可被支付网关访问"
+        )
+
+print(f"ACTIVE_COUNT={active_count}")
+print(f"CURRENCY_CHECKED={currency_checked}")
+print(f"CALLBACK_FIELDS={callback_fields}")
+for item in manual:
+    print("MANUAL " + item)
+for item in problems:
+    print("PROBLEM " + item)
 if problems:
-    for p in problems:
-        print(p)
     sys.exit(1)
-print("启用支付渠道 min_amount<=0.01（或 0 不限）、币种 CNY、回调为生产 HTTPS")
+
+if active_count == 0:
+    print("PROBLEM 没有启用中的支付渠道；0.01 测试单无法支付")
+    sys.exit(1)
+
+currency_note = (
+    f"、{currency_checked} 个渠道 target_currency=CNY"
+    if currency_checked == active_count and active_count > 0
+    else "（部分渠道未显式配置 target_currency，见人工提示）"
+)
+print(
+    "SUMMARY 已分页校验 "
+    f"{active_count} 个启用渠道：fee_rate/fixed_fee=0、"
+    "min_amount 为 0 或 <=0.01、回调为生产 HTTPS"
+    + currency_note
+)
 PY
 ) || pay_rc=$?
-  if [[ $pay_rc -ne 0 ]]; then
-    while IFS= read -r line; do
-      [[ -n "$line" ]] && fail "支付渠道校验：$line"
-    done <<<"$pay_report"
+
+  local pay_active
+  pay_active=$(printf '%s\n' "$pay_report" | sed -n 's/^ACTIVE_COUNT=//p' | tail -1)
+  if [[ "${pay_active:-0}" == "0" ]]; then
+    fail "没有启用中的支付渠道；0.01 测试单无法支付"
     return 1
-  else
-    pass "$pay_report"
   fi
 
-  # 若未配置任何 notify/return 字段，给出人工提示（不同版本字段位置可能不同）。
-  if ! grep -qiE 'notify.*url|return.*url' <<<"$channels"; then
-    warn "支付渠道响应中未发现 notify/return URL 字段；请人工确认回调地址为生产域名且可被易支付访问"
+  if [[ $pay_rc -ne 0 ]]; then
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      case "$line" in
+        PROBLEM\ *) fail "支付渠道校验：${line#PROBLEM }" ;;
+        MANUAL\ *) warn "${line#MANUAL }" ;;
+      esac
+    done <<<"$pay_report"
+    return 1
   fi
+
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    case "$line" in
+      MANUAL\ *) warn "${line#MANUAL }" ;;
+      SUMMARY\ *) pass "${line#SUMMARY }" ;;
+    esac
+  done <<<"$pay_report"
   return 0
 }
 
@@ -1093,10 +1673,13 @@ manual_step() {
 }
 
 print_cloudflare_manual_checks() {
+  # 直接使用完整 URL（同时兼容 http 回环与 https），避免对已带协议的地址重复加 https://。
+  local worker_url="${MERCHANT_WORKER_URL%/}"
+  local worker_admin_url="${WORKER_ADMIN_URL%/}"
   manual_step "Cloudflare WAF 出口白名单（脚本无法从边缘判定）" \
     "在生产 VPS（如实际 NAT 出口 IP）执行，期望业务鉴权错误而非 WAF 拦截：" \
     "  curl -sS -o /dev/null -w 'waf_from_allowed_egress=%{http_code}\\n' -X POST \\" \
-    "    'https://${MERCHANT_WORKER_URL#https://}/api/v1/third-party/orders/query' \\" \
+    "    '${worker_url}/api/v1/third-party/orders/query' \\" \
     "    -H 'Content-Type: application/json' -H 'X-API-Key: <MOCK_API_KEY>' \\" \
     "    --data '{\"order_no\":[]}'" \
     "  预期：HTTP 4xx（如 422/401）且响应来自 Worker；从非白名单网络执行应被 WAF 拦截（常见 403/5xx/超时）。" \
@@ -1104,12 +1687,12 @@ print_cloudflare_manual_checks() {
 
   manual_step "Cloudflare Access 管理面（未登录必须被拦）" \
     "未带任何 Access 凭据：" \
-    "  curl -sS -i 'https://${WORKER_ADMIN_URL#https://}/__admin/api/config'" \
+    "  curl -sS -i '${worker_admin_url}/__admin/api/config'" \
     "  预期：302 跳转 Access 登录（浏览器）或 401/403（直连/服务令牌缺失）；" \
     "  严禁出现 200 + environment 配置。" \
     "带有效 Service Token（CF-Access-Client-Id/Secret）或浏览器 JWT：" \
     "  curl -sS -H 'CF-Access-Client-Id: <ID>' -H 'CF-Access-Client-Secret: <SECRET>' \\" \
-    "    'https://${WORKER_ADMIN_URL#https://}/__admin/api/config' | python3 -m json.tool" \
+    "    '${worker_admin_url}/__admin/api/config' | python3 -m json.tool" \
     "  预期 200 且 environment=production、allowed_scenarios 不含危险场景。" \
     "错误/过期令牌预期 401；已登录但不在 ADMIN_EMAILS/ADMIN_SERVICE_TOKEN_IDS 预期 403。"
 
@@ -1134,6 +1717,7 @@ print_cloudflare_manual_checks() {
 main() {
   parse_args "$@"
   check_python_deps
+  resolve_access_credentials
   load_config "$CONFIG_PATH"
   local resolve_rc=0
   resolve_worker_target || resolve_rc=$?

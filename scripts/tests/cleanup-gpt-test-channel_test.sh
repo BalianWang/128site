@@ -107,8 +107,10 @@ start_reset_stub() {
   cat >"$routes" <<'JSON'
 {
   "routes": [
-    {"method": "GET", "path": "/__admin/api/orders", "status": 200,
-     "body": {"orders": [{"order_no": "00000000-0000-4000-8000-000000000001", "status": "pending"}]}},
+    {"method": "GET", "path": "/__admin/api/orders",
+     "query": {"limit": ["100"]}, "status": 200,
+     "body": {"orders": [{"order_no": "00000000-0000-4000-8000-000000000001", "status": "pending"}],
+             "has_more": false, "next_cursor": null, "limit": 100}},
     {"method": "POST", "path": "/__admin/api/reset", "status": 200,
      "body": {"ok": true, "reset": true, "forced": true, "counts": {"orders": 1}}}
   ],
@@ -354,13 +356,25 @@ python3 - "$db" <<'PY'
 import sqlite3, sys
 con = sqlite3.connect(sys.argv[1])
 con.execute("CREATE TABLE unrelated(id INTEGER)")
+# 卡密表结构完整但为空：本用例验证的是“订单/支付等表缺失时，
+# 完整且可分页的 Worker 远端订单清单可兜底”，不应被卡密硬闸误伤。
+con.execute("""
+CREATE TABLE card_secrets(
+  id INTEGER PRIMARY KEY,
+  sku_id INTEGER,
+  order_id INTEGER,
+  status TEXT,
+  quarantined_at TEXT
+)
+""")
 con.commit(); con.close()
 PY
 cat >"$dir/routes.json" <<'JSON'
 {
   "routes": [
     {"method": "GET", "path": "/__admin/api/orders", "status": 200,
-     "body": {"orders": []}},
+     "query": {"limit": ["100"]}, "status": 200,
+     "body": {"orders": [], "has_more": false, "next_cursor": null, "limit": 100}},
     {"method": "POST", "path": "/__admin/api/reset", "status": 200,
      "body": {"ok": true, "reset": true, "counts": {"orders": 0}}}
   ],
@@ -416,6 +430,7 @@ out_path, mode, payload = sys.argv[1], sys.argv[2], sys.argv[3]
 order_route = {
     "method": "GET",
     "path": "/__admin/api/orders",
+    "query": {"limit": ["100"]},
     "status": 200,
 }
 if mode == "raw":
@@ -473,7 +488,7 @@ CASES
 #      但必须明确 Go 侧 payments/refunds/cards/tasks 未核验。
 dir="$TMP_ROOT/remote-empty-known"
 mkdir -p "$dir"
-start_orders_stub "$dir" json '{"orders":[]}'
+start_orders_stub "$dir" json '{"orders":[],"has_more":false,"next_cursor":null,"limit":100}'
 set +e
 bash "$CLEANUP_SCRIPT" --force-reset-worker \
   --worker-admin-url "$ADMIN_URL" \
@@ -566,6 +581,217 @@ for bad_origin in 'https://shop.example/dj-admin' 'https://user:origin-secret@sh
     pass "非法 --origin 未泄露凭据"
   fi
 done
+
+# 16. 远端订单分页：limit=100 + cursor；第 2 页非终态必须阻断且不 reset。
+ORDERS_HELPER="${SCRIPT_DIR}/helpers/orders_mock_server.py"
+start_paged_server() {
+  local dir="$1" scenario="$2"
+  mkdir -p "$dir"
+  REQUEST_LOG="$dir/requests.jsonl"; : >"$REQUEST_LOG"
+  python3 "$ORDERS_HELPER" "$REQUEST_LOG" "$scenario" >"$dir/server.out" 2>&1 &
+  SERVER_PID=$!
+  for _ in $(seq 1 50); do grep -q '^PORT=' "$dir/server.out" 2>/dev/null && break; sleep 0.1; done
+  PORT=$(sed -n 's/^PORT=//p' "$dir/server.out" | head -1)
+  ADMIN_URL="http://127.0.0.1:${PORT}"
+}
+run_cleanup() {
+  local dir="$1"; shift
+  set +e
+  bash "$CLEANUP_SCRIPT" "$@" >"$dir/out" 2>"$dir/err"
+  local rc=$?
+  set -e
+  printf '%s' "$rc"
+}
+assert_no_reset() {
+  local dir="$1" label="$2"
+  if grep -q '"method": "POST"' "$dir/requests.jsonl" 2>/dev/null; then
+    fail "${label}：不应发生 reset POST"
+  else
+    pass "${label}：未调用 reset"
+  fi
+}
+
+dir="$TMP_ROOT/paged-blocker"
+start_paged_server "$dir" terminal_first
+rc=$(run_cleanup "$dir" --force-reset-worker \
+  --worker-admin-url "$ADMIN_URL" --backup-id bk-paged \
+  --access-jwt paged-jwt)
+if [[ "$rc" -ne 0 ]]; then pass "第 2 页 pending 时强制 reset 被拒绝 (rc=$rc)"; else fail "应拒绝分页阻塞 reset"; fi
+if grep -q '"cursor": \["c1"\]' "$dir/requests.jsonl" 2>/dev/null && \
+   grep -q '"limit": \["100"\]' "$dir/requests.jsonl" 2>/dev/null; then
+  pass "按 limit=100 与 next_cursor 拉取了第 2 页"
+else
+  fail "分页参数不正确：$(grep -o '"query": {[^}]*}' "$dir/requests.jsonl" | tr '\n' ' ')"
+fi
+assert_no_reset "$dir" "第 2 页阻塞"
+stop_stub
+
+# 17. 第 2 页 HTTP 500：scope_unknown=1、非零退出、不 reset。
+dir="$TMP_ROOT/paged-http500"
+start_paged_server "$dir" page2_500
+rc=$(run_cleanup "$dir" --force-reset-worker \
+  --worker-admin-url "$ADMIN_URL" --backup-id bk-500 \
+  --access-jwt jwt-500)
+if [[ "$rc" -ne 0 ]]; then pass "第 2 页 HTTP 500 时失败退出 (rc=$rc)"; else fail "HTTP 500 不应继续"; fi
+if grep -q 'scope_unknown=1' "$dir/out" "$dir/err" 2>/dev/null; then
+  pass "第 2 页错误输出 scope_unknown=1"
+else
+  fail "缺少 scope_unknown=1：$(cat "$dir/out" "$dir/err" | tail -8)"
+fi
+assert_no_reset "$dir" "第 2 页 500"
+stop_stub
+
+# 18. 重复游标（循环保护）：立即停止并按范围未知处理。
+dir="$TMP_ROOT/paged-loop"
+start_paged_server "$dir" cursor_loop
+rc=$(run_cleanup "$dir" --force-reset-worker \
+  --worker-admin-url "$ADMIN_URL" --backup-id bk-loop \
+  --access-jwt jwt-loop)
+if [[ "$rc" -ne 0 ]]; then pass "重复游标触发循环保护并拒绝 (rc=$rc)"; else fail "游标循环不应放行"; fi
+page_gets=$(grep -c '"path": "/__admin/api/orders"' "$dir/requests.jsonl" 2>/dev/null || true)
+if [[ "$page_gets" -eq 2 ]]; then
+  pass "循环游标在第 2 页后停止（共 2 次请求）"
+else
+  fail "游标循环未及时停止，订单请求数=$page_gets"
+fi
+assert_no_reset "$dir" "游标循环"
+stop_stub
+
+# 19. 正常穷尽两页：首屏有数据但末页 has_more=false，才允许 reset。
+dir="$TMP_ROOT/paged-ok"
+start_paged_server "$dir" two_pages_ok
+rc=$(run_cleanup "$dir" --force-reset-worker \
+  --worker-admin-url "$ADMIN_URL" --backup-id bk-ok \
+  --access-jwt jwt-ok)
+if [[ "$rc" -eq 0 ]]; then pass "两页穷尽且无阻塞时 reset 成功 (rc=0)"; else fail "正常分页不应被拒绝：rc=$rc err=$(tail -10 "$dir/err")"; fi
+if grep -q '"method": "POST".*"/__admin/api/reset"' "$dir/requests.jsonl" 2>/dev/null || \
+   grep -q '"/__admin/api/reset"' "$dir/requests.jsonl" 2>/dev/null; then
+  pass "穷尽分页后调用 reset"
+else
+  fail "未调用 reset"
+fi
+stop_stub
+
+# 20. card_secrets 表/关键列缺失：即使远端订单分页完整，也硬阻止 force reset。
+for missing in table status; do
+  dir="$TMP_ROOT/card-missing-$missing"
+  mkdir -p "$dir"; db="$dir/dujiao.db"; build_db "$db" clean
+  if [[ "$missing" == "table" ]]; then
+    sqlite3 "$db" "DROP TABLE card_secrets;"
+  else
+    python3 - "$db" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+cols = [r[1] for r in con.execute("PRAGMA table_info(card_secrets)")]
+keep = [c for c in cols if c != "status"]
+ddl = "CREATE TABLE card_new (" + ", ".join(f"{c} TEXT" for c in keep) + ")"
+con.execute(ddl)
+con.execute("INSERT INTO card_new SELECT " + ",".join(keep) + " FROM card_secrets")
+con.execute("DROP TABLE card_secrets")
+con.execute("ALTER TABLE card_new RENAME TO card_secrets")
+con.commit(); con.close()
+PY
+  fi
+  start_paged_server "$dir" empty
+  rc=$(run_cleanup "$dir" --db "$db" --force-reset-worker \
+    --worker-admin-url "$ADMIN_URL" --backup-id bk-card \
+    --access-jwt jwt-card)
+  stop_stub
+  if [[ "$rc" -eq 3 ]]; then
+    pass "card_secrets $missing 缺失时强制 reset 被硬拒绝 (rc=3)"
+  else
+    fail "card_secrets $missing 缺失应 rc=3，实际 ${rc}：$(tail -8 "$dir/err")"
+  fi
+  if grep -qi 'card_secrets' "$dir/err" "$dir/out" 2>/dev/null; then
+    pass "明确指出 card_secrets 范围未知/不可替代"
+  else
+    fail "缺少 card_secrets 阻断原因"
+  fi
+  if grep -q '"method": "POST"' "$dir/requests.jsonl" 2>/dev/null; then
+    fail "card 范围未知时不应 POST reset"
+  else
+    pass "card 范围未知时未调用 reset"
+  fi
+done
+
+# 21. Access 凭据：环境变量、600 文件、非 600 拒绝、CLI 优先、不泄密。
+start_empty_orders() {
+  local dir="$1"
+  start_paged_server "$dir" empty
+}
+dir="$TMP_ROOT/cred-env"
+start_empty_orders "$dir"
+rc=$(CF_ACCESS_CLIENT_ID=env-cleanup-cid CF_ACCESS_CLIENT_SECRET=env-cleanup-csec \
+  run_cleanup "$dir" --worker-admin-url "$ADMIN_URL")
+if [[ "$rc" -eq 0 ]]; then pass "环境变量凭据支持只读远端盘点"; else fail "env 凭据运行失败 rc=${rc}：$(tail -8 "$dir/err")"; fi
+if grep -qi 'env-cleanup-cid' "$dir/requests.jsonl" 2>/dev/null; then pass "环境变量 Client ID 进入请求头"; else fail "未观察到 env Client ID"; fi
+if grep -qE 'env-cleanup-csec|env-cleanup-cid' "$dir/out" "$dir/err" 2>/dev/null; then fail "cleanup 输出泄露环境凭据"; else pass "cleanup 输出未包含凭据值"; fi
+stop_stub
+
+dir="$TMP_ROOT/cred-jwt-env"
+start_empty_orders "$dir"
+rc=$(GPT_CLEANUP_ACCESS_JWT=env-cleanup-jwt \
+  run_cleanup "$dir" --worker-admin-url "$ADMIN_URL")
+if [[ "$rc" -eq 0 ]] && grep -qi 'cf-access-jwt-assertion' "$dir/requests.jsonl" 2>/dev/null; then
+  pass "GPT_CLEANUP_ACCESS_JWT 生效"
+else
+  fail "JWT 环境变量未生效 rc=$rc"
+fi
+stop_stub
+
+dir="$TMP_ROOT/cred-file"
+mkdir -p "$dir"
+printf 'file-cleanup-cid' >"$dir/cid"; printf 'file-cleanup-csec' >"$dir/csec"
+chmod 600 "$dir/cid" "$dir/csec"
+start_empty_orders "$dir"
+rc=$(run_cleanup "$dir" --worker-admin-url "$ADMIN_URL" \
+  --access-client-id-file "$dir/cid" --access-client-secret-file "$dir/csec")
+if [[ "$rc" -eq 0 ]] && grep -qi 'file-cleanup-cid' "$dir/requests.jsonl" 2>/dev/null; then
+  pass "600 权限文件凭据生效"
+else
+  fail "文件凭据失败 rc=${rc}：$(tail -8 "$dir/err")"
+fi
+if grep -qE 'file-cleanup-csec|file-cleanup-cid' "$dir/out" "$dir/err" 2>/dev/null; then
+  fail "cleanup 输出泄露文件凭据"
+else
+  pass "文件凭据未出现在脚本输出"
+fi
+stop_stub
+
+dir="$TMP_ROOT/cred-badperm"
+mkdir -p "$dir"
+printf 'badperm-cleanup-secret' >"$dir/secret"
+chmod 644 "$dir/secret"
+rc=$(run_cleanup "$dir" --worker-admin-url "http://127.0.0.1:1" \
+  --access-jwt-file "$dir/secret")
+if [[ "$rc" -eq 2 ]]; then pass "非 600 JWT 文件以 rc=2 拒绝"; else fail "应 rc=2，实际 $rc"; fi
+if grep -qi '600' "$dir/err" 2>/dev/null; then pass "提示文件权限要求"; else fail "缺少权限提示"; fi
+if grep -q 'badperm-cleanup-secret' "$dir/out" "$dir/err" 2>/dev/null; then
+  fail "权限错误泄露文件内容"
+else
+  pass "权限错误未泄露文件内容"
+fi
+
+dir="$TMP_ROOT/cred-precedence"
+mkdir -p "$dir"
+printf 'cli-cleanup-cid' >"$dir/cid-cli"; chmod 600 "$dir/cid-cli"
+start_empty_orders "$dir"
+# ID：CLI 文件压过环境变量值；SECRET：未给 CLI 文件时回退环境变量值。
+rc=$(CF_ACCESS_CLIENT_ID=env-cleanup-cid2 CF_ACCESS_CLIENT_SECRET=env-cleanup-csec2 \
+  run_cleanup "$dir" --worker-admin-url "$ADMIN_URL" \
+  --access-client-id-file "$dir/cid-cli")
+if [[ "$rc" -eq 0 ]] && grep -qi 'cli-cleanup-cid' "$dir/requests.jsonl" 2>/dev/null && \
+   ! grep -qi 'env-cleanup-cid2' "$dir/requests.jsonl" 2>/dev/null; then
+  pass "CLI 文件优先于环境变量 ID"
+else
+  fail "CLI 优先级不正确 rc=$rc"
+fi
+if grep -qi 'env-cleanup-csec2' "$dir/requests.jsonl" 2>/dev/null; then
+  pass "环境变量 SECRET 在未提供 CLI 文件时生效"
+else
+  fail "环境变量 SECRET 回退未生效"
+fi
+stop_stub
 
 echo
 echo "cleanup shell tests: $passed passed, $failed failed"

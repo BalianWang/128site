@@ -18,8 +18,21 @@
 #   cleanup-gpt-test-channel.sh --db ./db/dujiao.db [--force-reset-worker \
 #       --worker-admin-url https://<worker-admin> \
 #       (--access-jwt <jwt> | --access-client-id <id> --access-client-secret <secret>) \
+#       [--access-jwt-file <path>] [--access-client-id-file <path>] \
+#       [--access-client-secret-file <path>] \
 #       --backup-id <backup-id>]
 #   cleanup-gpt-test-channel.sh --config config.yml.example   # 自动从 database.dsn 找库
+#
+# 凭据优先级（每层内直接值优先于文件）：
+#   1) 显式命令行值（--access-*-value，即使为空也视为显式设置）
+#   2) 显式命令行文件（--access-*-file）
+#   3) 环境变量值
+#   4) 环境变量指向的文件（*_FILE）
+#   JWT：  GPT_CLEANUP_ACCESS_JWT / GPT_CLEANUP_ACCESS_JWT_FILE
+#   ID：   CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_ID_FILE
+#   SECRET:CF_ACCESS_CLIENT_SECRET / CF_ACCESS_CLIENT_SECRET_FILE
+# 文件必须为 600 权限；读取时仅去掉尾部换行，绝不打印文件内容。
+# 生产环境推荐 env/secret 文件；命令行传参可能进入 shell history 与进程列表。
 #
 # 退出码：
 #   0  dry-run 盘点完成，或 reset 成功
@@ -29,12 +42,26 @@
 
 set -Eeuo pipefail
 
+# 所有 mktemp 文件都放在本脚本专属临时目录；无论正常结束、set -e 提前退出
+# 还是错误返回，EXIT trap 都会删除，避免 reset 响应体/错误输出残留。
+CLEANUP_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/cleanup-gpt-test.XXXXXX")
+trap 'rm -rf -- "$CLEANUP_TMPDIR"' EXIT
+
 DB_PATH=""
 CONFIG_PATH=""
 ADMIN_URL=""
 ACCESS_JWT=""
 ACCESS_ID=""
 ACCESS_SECRET=""
+ACCESS_JWT_FILE=""
+ACCESS_ID_FILE=""
+ACCESS_SECRET_FILE=""
+JWT_CLI_SET=0
+ID_CLI_SET=0
+SECRET_CLI_SET=0
+JWT_FILE_CLI_SET=0
+ID_FILE_CLI_SET=0
+SECRET_FILE_CLI_SET=0
 BACKUP_ID=""
 ORIGIN_OVERRIDE=""
 FORCE_RESET=0
@@ -72,12 +99,18 @@ while [[ $# -gt 0 ]]; do
     --config)          [[ $# -ge 2 ]] || die_usage "--config 需要一个路径参数"; CONFIG_PATH="$2"; shift 2 ;;
     --worker-admin-url=*) ADMIN_URL="${arg#*=}"; shift ;;
     --worker-admin-url)   [[ $# -ge 2 ]] || die_usage "--worker-admin-url 需要一个 URL"; ADMIN_URL="$2"; shift 2 ;;
-    --access-jwt=*)    ACCESS_JWT="${arg#*=}"; shift ;;
-    --access-jwt)      [[ $# -ge 2 ]] || die_usage "--access-jwt 需要一个值"; ACCESS_JWT="$2"; shift 2 ;;
-    --access-client-id=*) ACCESS_ID="${arg#*=}"; shift ;;
-    --access-client-id)   [[ $# -ge 2 ]] || die_usage "--access-client-id 需要一个值"; ACCESS_ID="$2"; shift 2 ;;
-    --access-client-secret=*) ACCESS_SECRET="${arg#*=}"; shift ;;
-    --access-client-secret)   [[ $# -ge 2 ]] || die_usage "--access-client-secret 需要一个值"; ACCESS_SECRET="$2"; shift 2 ;;
+    --access-jwt=*)    ACCESS_JWT="${arg#*=}"; JWT_CLI_SET=1; shift ;;
+    --access-jwt)      [[ $# -ge 2 ]] || die_usage "--access-jwt 需要一个值"; ACCESS_JWT="$2"; JWT_CLI_SET=1; shift 2 ;;
+    --access-jwt-file=*) ACCESS_JWT_FILE="${arg#*=}"; JWT_FILE_CLI_SET=1; shift ;;
+    --access-jwt-file)   [[ $# -ge 2 ]] || die_usage "--access-jwt-file 需要一个路径"; ACCESS_JWT_FILE="$2"; JWT_FILE_CLI_SET=1; shift 2 ;;
+    --access-client-id=*) ACCESS_ID="${arg#*=}"; ID_CLI_SET=1; shift ;;
+    --access-client-id)   [[ $# -ge 2 ]] || die_usage "--access-client-id 需要一个值"; ACCESS_ID="$2"; ID_CLI_SET=1; shift 2 ;;
+    --access-client-id-file=*) ACCESS_ID_FILE="${arg#*=}"; ID_FILE_CLI_SET=1; shift ;;
+    --access-client-id-file)   [[ $# -ge 2 ]] || die_usage "--access-client-id-file 需要一个路径"; ACCESS_ID_FILE="$2"; ID_FILE_CLI_SET=1; shift 2 ;;
+    --access-client-secret=*) ACCESS_SECRET="${arg#*=}"; SECRET_CLI_SET=1; shift ;;
+    --access-client-secret)   [[ $# -ge 2 ]] || die_usage "--access-client-secret 需要一个值"; ACCESS_SECRET="$2"; SECRET_CLI_SET=1; shift 2 ;;
+    --access-client-secret-file=*) ACCESS_SECRET_FILE="${arg#*=}"; SECRET_FILE_CLI_SET=1; shift ;;
+    --access-client-secret-file)   [[ $# -ge 2 ]] || die_usage "--access-client-secret-file 需要一个路径"; ACCESS_SECRET_FILE="$2"; SECRET_FILE_CLI_SET=1; shift 2 ;;
     --backup-id=*)     BACKUP_ID="${arg#*=}"; shift ;;
     --backup-id)       [[ $# -ge 2 ]] || die_usage "--backup-id 需要一个值"; BACKUP_ID="$2"; shift 2 ;;
     --origin=*)        ORIGIN_OVERRIDE="${arg#*=}"; shift ;;
@@ -105,7 +138,7 @@ fi
 resolve_db_from_config() {
   local cfg="$1"
   if [[ ! -f "$cfg" ]]; then
-    warn "配置文件不存在：$cfg（无法自动发现数据库，可显式传 --db）"
+    warn "配置文件不存在：${cfg}（无法自动发现数据库，可显式传 --db）"
     return 0
   fi
   if ! python3 -c 'import yaml' >/dev/null 2>&1; then
@@ -156,7 +189,7 @@ PY
     err "读取 YAML 配置需要 PyYAML（见上方安装提示）。"
     exit 2
   elif [[ "$out" == YAML_PARSE_ERROR* ]]; then
-    warn "无法解析配置文件 $cfg；请显式传 --db。"
+    warn "无法解析配置文件 ${cfg}；请显式传 --db。"
     return 0
   elif [[ "$out" == UNSUPPORTED_DRIVER:* ]]; then
     warn "配置的数据库驱动为 ${out#UNSUPPORTED_DRIVER:}，本脚本仅支持 SQLite 只读盘点；"
@@ -182,6 +215,110 @@ if [[ -z "$DB_PATH" && -n "$CONFIG_PATH" ]]; then
   discovered=$(resolve_db_from_config "$CONFIG_PATH")
   DB_PATH="$discovered"
 fi
+
+# ---------------------------------------------------------------------------
+# Access 凭据解析：显式 CLI 值 > 环境变量 > 600 权限文件。
+# 任何错误只输出文件路径与权限问题，绝不输出文件内容或凭据值。
+# ---------------------------------------------------------------------------
+read_secret_file() {
+  local secret_file="$1"
+  if [[ -z "$secret_file" ]]; then
+    return 1
+  fi
+  if [[ ! -f "$secret_file" ]]; then
+    err "凭据文件不存在或不是普通文件：$secret_file"
+    return 2
+  fi
+  local mode
+  mode=$(python3 - "$secret_file" <<'PY'
+import os, stat, sys
+try:
+    st = os.stat(sys.argv[1])
+except OSError:
+    print("MISSING")
+else:
+    print(oct(stat.S_IMODE(st.st_mode))[2:])
+PY
+)
+  if [[ "$mode" == "MISSING" || -z "$mode" ]]; then
+    err "凭据文件无法读取：$secret_file"
+    return 2
+  fi
+  # 拒绝 group/other 的任何权限（严格 600），而不只是可读。
+  if ! [[ "$mode" =~ ^[0-7]+$ ]] || (( 8#${mode} & 077 )); then
+    err "凭据文件权限必须为 600（当前为 ${mode}），已拒绝读取：$secret_file"
+    err "请执行：chmod 600 \"$secret_file\"（脚本不会打印文件内容）"
+    return 2
+  fi
+  local value
+  if ! value=$(cat "$secret_file"); then
+    err "凭据文件读取失败：$secret_file"
+    return 2
+  fi
+  # 命令替换已去掉尾部换行；不做其他裁剪，避免误删凭据中的有效字符。
+  printf '%s' "$value"
+}
+
+# resolve_credential <kind>：按 CLI>env>file 优先级输出单个凭据。
+# kind=jwt|id|secret；文件 CLI 优先于 *_FILE 环境变量。
+resolve_credential() {
+  local kind="$1"
+  local cli_value="" cli_set=0 cli_file="" file_cli_set=0
+  local env_value="" env_file=""
+  case "$kind" in
+    jwt)
+      cli_value="$ACCESS_JWT"; cli_set="$JWT_CLI_SET"
+      cli_file="$ACCESS_JWT_FILE"; file_cli_set="$JWT_FILE_CLI_SET"
+      env_value="${GPT_CLEANUP_ACCESS_JWT:-}"
+      env_file="${GPT_CLEANUP_ACCESS_JWT_FILE:-}"
+      ;;
+    id)
+      cli_value="$ACCESS_ID"; cli_set="$ID_CLI_SET"
+      cli_file="$ACCESS_ID_FILE"; file_cli_set="$ID_FILE_CLI_SET"
+      env_value="${CF_ACCESS_CLIENT_ID:-}"
+      env_file="${CF_ACCESS_CLIENT_ID_FILE:-}"
+      ;;
+    secret)
+      cli_value="$ACCESS_SECRET"; cli_set="$SECRET_CLI_SET"
+      cli_file="$ACCESS_SECRET_FILE"; file_cli_set="$SECRET_FILE_CLI_SET"
+      env_value="${CF_ACCESS_CLIENT_SECRET:-}"
+      env_file="${CF_ACCESS_CLIENT_SECRET_FILE:-}"
+      ;;
+    *)
+      err "内部错误：未知凭据类型 $kind"
+      return 2
+      ;;
+  esac
+
+  # 1) 显式 CLI 直接值（即使为空也视为显式设置）。
+  if [[ "$cli_set" -eq 1 ]]; then
+    printf '%s' "$cli_value"
+    return 0
+  fi
+  # 2) 显式 CLI 文件；优先于环境变量值，避免环境里的旧凭据覆盖显式文件。
+  if [[ "$file_cli_set" -eq 1 ]]; then
+    if [[ -n "$cli_file" ]]; then
+      read_secret_file "$cli_file"
+      return $?
+    fi
+    return 1
+  fi
+  # 3) 环境变量直接值。
+  if [[ -n "$env_value" ]]; then
+    printf '%s' "$env_value"
+    return 0
+  fi
+  # 4) 环境变量指向的文件。
+  if [[ -n "$env_file" ]]; then
+    read_secret_file "$env_file"
+    return $?
+  fi
+  printf '%s' ""
+}
+
+if ! ACCESS_JWT=$(resolve_credential jwt); then exit 2; fi
+if ! ACCESS_ID=$(resolve_credential id); then exit 2; fi
+if ! ACCESS_SECRET=$(resolve_credential secret); then exit 2; fi
 
 # ---------------------------------------------------------------------------
 # SQLite 只读盘点。
@@ -250,6 +387,9 @@ def count_sql(sql, params=()):
 
 blockers = 0
 warnings = []
+# card_secrets 表/关键列缺失时，Go 侧卡密占用无法确认；该结论不能由
+# Worker 远端订单分页替代，因此单独标记为硬范围缺失（仅在传入 --db 时）。
+card_scope_incomplete = 0
 
 # 终态集合：与 Go 订单/任务状态常量保持一致。
 ORDER_TERMINAL = {"completed", "canceled", "refunded", "delivered"}
@@ -430,7 +570,15 @@ if table_exists("card_secrets"):
     if "status" not in ccols:
         emit("NOT_FOUND column=card_secrets.status")
         scope_unknown = 1
+        card_scope_incomplete = 1
         warnings.append("card_secrets.status 缺失，无法确认测试卡是否仍被占用（fail-closed）")
+    elif "order_id" not in ccols and "sku_id" not in ccols:
+        # 既没有订单关联列也没有 SKU 关联列时，无法把卡密识别为 MOCK001
+        # 测试卡；不能把“无法关联”当作“没有占用卡”（fail-closed）。
+        emit("NOT_FOUND column=card_secrets.order_id/sku_id")
+        scope_unknown = 1
+        card_scope_incomplete = 1
+        warnings.append("card_secrets 缺少 order_id/sku_id 关联列，无法确认 MOCK001 占用卡（fail-closed）")
     else:
         mock_sku_ids = set()
         if table_exists("product_skus"):
@@ -477,6 +625,9 @@ if table_exists("card_secrets"):
         emit(f"TABLE card_secrets mock_occupied={occupied}（reserved 或 quarantined_at 非空视为占用；used/available 不计阻塞）")
 else:
     emit("NOT_FOUND table=card_secrets")
+    scope_unknown = 1
+    card_scope_incomplete = 1
+    warnings.append("card_secrets 表缺失，无法确认 MOCK001 测试卡占用（fail-closed）")
 
 # ---- 6) gpt_recharge_tasks（非终态充值任务，退款中 refund_pending 也在其中）----
 if table_exists("gpt_recharge_tasks"):
@@ -521,12 +672,16 @@ if warnings:
 
 emit(f"blocker_count={blockers}")
 emit(f"scope_unknown={scope_unknown}")
+emit(f"card_scope_incomplete={card_scope_incomplete}")
 con.close()
 PY
 }
 
-# 远端 Worker 订单盘点（仅在无本地 DB 且需要时使用）。
-# 只解析安全字段 order_no/status，绝不输出 card_key/email/token。
+# 远端 Worker 订单盘点（仅在无本地 DB 或本地范围未知时使用）。
+# 按服务端契约 limit=100 + next_cursor 循环拉取全部分页；只解析安全字段
+# order_no/status，绝不输出 card_key/email/token。任何一页的网络/HTTP/JSON/
+# 结构/游标异常，或出现重复游标/页数上限，都置 scope_unknown=1 并停止翻页；
+# 只有所有页正常结束且状态均可识别时，最终 scope_unknown 才允许为 0。
 analyze_worker_orders() {
   local admin_url="$1" jwt="$2" cid="$3" csec="$4"
   local auth_args=()
@@ -537,63 +692,197 @@ analyze_worker_orders() {
     auth_args+=(-H "CF-Access-Client-Id: $cid")
     auth_args+=(-H "CF-Access-Client-Secret: $csec")
   fi
-  local code body_file
-  body_file=$(mktemp)
-  # 不使用 -f：4xx 也要读错误信封；curl 网络失败时 code=000。
-  set +e
-  code=$(curl -sS --max-time 30 -o "$body_file" -w '%{http_code}' \
-    -H 'Accept: application/json' \
-    "${auth_args[@]+"${auth_args[@]}"}" \
-    "${admin_url%/}/__admin/api/orders" 2>/dev/null)
-  local curl_rc=$?
-  set -e
-  if [[ $curl_rc -ne 0 || "$code" == "000" ]]; then
-    rm -f "$body_file"
-    err "无法连接 Worker 管理面查询订单（curl rc=$curl_rc，HTTP $code）。"
-    return 4
-  fi
-  if [[ "$code" != "200" ]]; then
-    rm -f "$body_file"
-    err "Worker 订单查询失败：HTTP $code（请检查 Access/Service Token、管理 URL 与网络出口）。"
-    return 4
-  fi
-  python3 - "$body_file" <<'PY'
+
+  local base_url="${admin_url%/}/__admin/api/orders"
+  local cursor="" page=0 max_pages=1000
+  local total_orders=0 total_blockers=0 unknown_any=0 fatal=0 natural_end=0
+  local seen_cursors=""
+
+  while (( page < max_pages )); do
+    page=$((page + 1))
+    local body_file meta_file curl_rc code
+    body_file=$(mktemp "$CLEANUP_TMPDIR/orders-page.XXXXXX")
+    meta_file=$(mktemp "$CLEANUP_TMPDIR/orders-meta.XXXXXX")
+
+    # 不使用 -f：4xx 也要读错误信封；curl 网络失败时 code=000。
+    set +e
+    if [[ -n "$cursor" ]]; then
+      code=$(curl -sS --max-time 30 -G "$base_url" \
+        --data-urlencode "limit=100" \
+        --data-urlencode "cursor=$cursor" \
+        -H 'Accept: application/json' \
+        "${auth_args[@]+"${auth_args[@]}"}" \
+        -o "$body_file" -w '%{http_code}' 2>/dev/null)
+    else
+      code=$(curl -sS --max-time 30 -G "$base_url" \
+        --data-urlencode "limit=100" \
+        -H 'Accept: application/json' \
+        "${auth_args[@]+"${auth_args[@]}"}" \
+        -o "$body_file" -w '%{http_code}' 2>/dev/null)
+    fi
+    curl_rc=$?
+    set -e
+
+    if [[ $curl_rc -ne 0 || "$code" == "000" ]]; then
+      rm -f "$body_file" "$meta_file"
+      err "无法连接 Worker 管理面查询订单（curl rc=${curl_rc}，HTTP ${code}）。"
+      echo "SCOPE_WARNING Worker 订单分页查询网络失败（第 ${page} 页）"
+      echo "blocker_count=$total_blockers"
+      echo "scope_unknown=1"
+      return 4
+    fi
+    if [[ "$code" != "200" ]]; then
+      rm -f "$body_file" "$meta_file"
+      err "Worker 订单查询失败：HTTP ${code}（请检查 Access/Service Token、管理 URL 与网络出口）。"
+      echo "SCOPE_WARNING Worker 订单分页查询返回 HTTP ${code}（第 ${page} 页）"
+      echo "blocker_count=$total_blockers"
+      echo "scope_unknown=1"
+      return 4
+    fi
+
+    local page_output py_rc
+    page_output=$(python3 - "$body_file" "$page" "$cursor" "$meta_file" <<'PY'
 import json, sys
+
+body_path, page_no, request_cursor, meta_path = sys.argv[1:5]
+
+def meta(key, value):
+    with open(meta_path, "a", encoding="utf-8") as handle:
+        handle.write(f"{key}={value}\n")
+
+def emit(text=""):
+    print(text)
+
+blockers = 0
+unknown = 0
+count = 0
+has_more = False
+next_cursor = ""
+
+def fail(reason):
+    # 解析/结构/游标异常：停止后续翻页，汇总保持 scope_unknown=1。
+    emit(f"ERROR worker_orders_{reason}")
+    emit("SCOPE_WARNING Worker 订单分页响应异常或游标不合法，无法确认全量范围（fail-closed）")
+    meta("orders", str(count))
+    meta("blockers", str(blockers))
+    meta("unknown", "1")
+    meta("has_more", "0")
+    meta("next_cursor", "")
+    meta("fatal", "1")
+    sys.exit(0)
+
 try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    with open(body_path, encoding="utf-8") as handle:
+        data = json.load(handle)
 except Exception:
-    print("ERROR worker_orders_response_invalid")
-    print("blocker_count=0")
-    print("scope_unknown=1")
-    sys.exit(0)
-orders = data.get("orders") if isinstance(data, dict) else data
+    fail("invalid_json")
+
+if not isinstance(data, dict):
+    fail("envelope_not_object")
+orders = data.get("orders")
 if not isinstance(orders, list):
-    print("ERROR worker_orders_shape_unexpected")
-    print("blocker_count=0")
-    print("scope_unknown=1")
-    sys.exit(0)
+    fail("orders_not_array")
+if not isinstance(data.get("has_more"), bool):
+    fail("has_more_missing_or_invalid")
+has_more = data["has_more"]
+raw_cursor = data.get("next_cursor")
+if has_more:
+    if not isinstance(raw_cursor, str) or not raw_cursor:
+        fail("next_cursor_missing")
+    next_cursor = raw_cursor
+else:
+    # 末页不应再携带游标；出现非空游标属于自相矛盾的响应。
+    if raw_cursor not in (None, ""):
+        fail("next_cursor_present_when_no_more")
+    next_cursor = ""
+
 terminal = {"success", "failed"}
 known = terminal | {"pending", "processing", "checking", "pending_verification"}
-blockers = 0
-scope_unknown = 0
-for o in orders:
-    if not isinstance(o, dict):
-        scope_unknown = 1
-        print("SCOPE_WARNING worker order entry is not an object")
+for order in orders:
+    if not isinstance(order, dict):
+        unknown = 1
+        emit("SCOPE_WARNING worker order entry is not an object")
         continue
-    status = str(o.get("status", "") or "").lower()
-    no = o.get("order_no", "")
+    status = str(order.get("status", "") or "").lower()
+    order_no = order.get("order_no", "")
     if not status or status not in known:
-        scope_unknown = 1
-        print(f"SCOPE_WARNING worker order has missing/unknown status: order_no={no}")
+        unknown = 1
+        emit(f"SCOPE_WARNING worker order has missing/unknown status: order_no={order_no}")
     if status not in terminal:
         blockers += 1
-        print(f"BLOCKER worker_order no={no} status={status}")
-print(f"TABLE worker_orders total={len(orders)} nonterminal={blockers}")
-print(f"blocker_count={blockers}")
-print(f"scope_unknown={scope_unknown}")
+        emit(f"BLOCKER worker_order no={order_no} status={status}")
+
+count = len(orders)
+emit(f"PAGE worker_orders page={page_no} count={count} has_more={'1' if has_more else '0'}")
+meta("orders", str(count))
+meta("blockers", str(blockers))
+meta("unknown", str(unknown))
+meta("has_more", "1" if has_more else "0")
+meta("next_cursor", next_cursor)
+meta("fatal", "0")
 PY
-  rm -f "$body_file"
+)
+    py_rc=$?
+    rm -f "$body_file"
+
+    if [[ -n "$page_output" ]]; then
+      printf '%s\n' "$page_output"
+    fi
+
+    local m_orders m_blockers m_unknown m_has_more m_next m_fatal
+    m_orders=$(sed -n 's/^orders=//p' "$meta_file" | tail -1)
+    m_blockers=$(sed -n 's/^blockers=//p' "$meta_file" | tail -1)
+    m_unknown=$(sed -n 's/^unknown=//p' "$meta_file" | tail -1)
+    m_has_more=$(sed -n 's/^has_more=//p' "$meta_file" | tail -1)
+    m_next=$(sed -n 's/^next_cursor=//p' "$meta_file" | tail -1)
+    m_fatal=$(sed -n 's/^fatal=//p' "$meta_file" | tail -1)
+    rm -f "$meta_file"
+
+    total_orders=$((total_orders + ${m_orders:-0}))
+    total_blockers=$((total_blockers + ${m_blockers:-0}))
+    if [[ "${m_unknown:-1}" == "1" ]]; then unknown_any=1; fi
+
+    if [[ $py_rc -ne 0 || "${m_fatal:-1}" == "1" ]]; then
+      fatal=1
+      break
+    fi
+
+    if [[ "$m_has_more" != "1" ]]; then
+      natural_end=1
+      break
+    fi
+    if [[ -z "$m_next" ]]; then
+      err "Worker 订单分页声明 has_more 但缺少 next_cursor（第 ${page} 页），按范围未知处理。"
+      unknown_any=1
+      fatal=1
+      break
+    fi
+    # 重复游标/循环保护：当前页游标或历史游标再次出现时立即停止。
+    if [[ "$m_next" == "$cursor" ]] || [[ " $seen_cursors " == *" $m_next "* ]]; then
+      err "Worker 订单分页游标重复（疑似循环，第 ${page} 页），按范围未知处理。"
+      unknown_any=1
+      fatal=1
+      break
+    fi
+    seen_cursors="${seen_cursors} ${m_next}"
+    cursor="$m_next"
+  done
+
+  if [[ $natural_end -ne 1 && $fatal -ne 1 ]]; then
+    err "Worker 订单分页数超过安全上限 ${max_pages}，停止翻页并按范围未知处理。"
+    unknown_any=1
+    fatal=1
+  fi
+
+  echo "TABLE worker_orders pages=${page} total=${total_orders} nonterminal=${total_blockers}"
+  echo "blocker_count=$total_blockers"
+  # 仅当所有分页正常遍历结束、无异常、无未知状态时，首屏/全量结论才是 0。
+  if [[ $fatal -eq 0 && $unknown_any -eq 0 && $natural_end -eq 1 ]]; then
+    echo "scope_unknown=0"
+  else
+    echo "scope_unknown=1"
+  fi
+  return 0
 }
 
 # 从管理 URL 推导同源 Origin（scheme://host[:port]）。
@@ -670,9 +959,10 @@ validate_reset_inputs() {
 # 发起一次受控 reset。调用前必须已通过参数与阻塞闸。
 do_worker_reset() {
   local origin="$1"
-  local body_file resp_file code
-  body_file=$(mktemp)
-  resp_file=$(mktemp)
+  local body_file resp_file code curl_err_file
+  body_file=$(mktemp "$CLEANUP_TMPDIR/reset-body.XXXXXX")
+  resp_file=$(mktemp "$CLEANUP_TMPDIR/reset-resp.XXXXXX")
+  curl_err_file="${resp_file}.curl_err"
   # 用 Python 生成 JSON，避免 backup_id 中的引号/反斜杠破坏请求体；
   # 不打印请求体（其中不含密钥，但保持最小输出）。
   python3 - "$BACKUP_ID" >"$body_file" <<'PY'
@@ -696,14 +986,14 @@ PY
     -H "Origin: $origin" \
     -H 'Sec-Fetch-Site: same-origin' \
     "${auth_args[@]+"${auth_args[@]}"}" \
-    --data-binary "@$body_file" 2>"$resp_file.curl_err")
+    --data-binary "@$body_file" 2>"$curl_err_file")
   local curl_rc=$?
   set -e
   rm -f "$body_file"
 
   if [[ $curl_rc -ne 0 || "$code" == "000" ]]; then
-    err "reset 请求未能完成（curl rc=$curl_rc，HTTP $code）；请检查网络、Access 策略与 Worker 地址。"
-    rm -f "$resp_file" "$resp_file.curl_err"
+    err "reset 请求未能完成（curl rc=${curl_rc}，HTTP ${code}）；请检查网络、Access 策略与 Worker 地址。"
+    rm -f "$resp_file" "$curl_err_file"
     return 4
   fi
 
@@ -723,8 +1013,8 @@ except Exception:
     print("HTTP_ERROR")
 PY
 )
-    err "Worker reset 被拒绝（HTTP $code）：$detail"
-    rm -f "$resp_file" "$resp_file.curl_err"
+    err "Worker reset 被拒绝（HTTP ${code}）：${detail}"
+    rm -f "$resp_file" "$curl_err_file"
     return 4
   fi
 
@@ -741,7 +1031,7 @@ if isinstance(counts, dict):
 else:
     print("[cleanup] Worker reset 成功（响应未包含计数）。")
 PY
-  rm -f "$resp_file" "$resp_file.curl_err"
+  rm -f "$resp_file" "$curl_err_file"
   return 0
 }
 
@@ -770,16 +1060,21 @@ BLOCKER_COUNT=0
 # 没有完整本地扫描时，范围默认未知；只有 Python 明确输出 scope_unknown=0，
 # 或后续拿到完整且可解析的 Worker 远端订单清单，才能解除。
 SCOPE_UNKNOWN=1
+# card_secrets 表/关键关联列缺失属于 Go 侧卡密范围硬未知：Worker 订单
+# 分页无法替代卡密盘点，即使远端订单完整也不得放行 force reset。
+CARD_INCOMPLETE=0
 REMOTE_RAN=0
 REMOTE_UNKNOWN=1
 REPORT_FILE=""
 
 if [[ -n "$DB_PATH" ]]; then
-  REPORT_FILE=$(mktemp)
+  REPORT_FILE=$(mktemp "$CLEANUP_TMPDIR/report.XXXXXX")
   analyze_sqlite "$DB_PATH" | tee "$REPORT_FILE"
   BLOCKER_COUNT=$(sed -n 's/^blocker_count=\([0-9][0-9]*\)$/\1/p' "$REPORT_FILE" | tail -1)
   SCOPE_UNKNOWN=$(sed -n 's/^scope_unknown=\([01]\)$/\1/p' "$REPORT_FILE" | tail -1)
+  CARD_INCOMPLETE=$(sed -n 's/^card_scope_incomplete=\([01]\)$/\1/p' "$REPORT_FILE" | tail -1)
   BLOCKER_COUNT=${BLOCKER_COUNT:-0}
+  CARD_INCOMPLETE=${CARD_INCOMPLETE:-0}
   # 任何无法解析完整范围的本地扫描都保持 fail-closed（初始值为 1）。
   SCOPE_UNKNOWN=${SCOPE_UNKNOWN:-1}
   rm -f "$REPORT_FILE"
@@ -798,7 +1093,7 @@ if [[ -n "$ADMIN_URL" ]] && { [[ -z "$DB_PATH" ]] || [[ "$SCOPE_UNKNOWN" -eq 1 ]
 fi
 if [[ "$NEED_REMOTE" -eq 1 ]]; then
   if [[ -n "$ACCESS_JWT" || ( -n "$ACCESS_ID" && -n "$ACCESS_SECRET" ) ]]; then
-    REMOTE_FILE=$(mktemp)
+    REMOTE_FILE=$(mktemp "$CLEANUP_TMPDIR/remote.XXXXXX")
     if analyze_worker_orders "$ADMIN_URL" "$ACCESS_JWT" "$ACCESS_ID" "$ACCESS_SECRET" 2>&1 | tee "$REMOTE_FILE"; then
       remote_blockers=$(sed -n 's/^blocker_count=\([0-9][0-9]*\)$/\1/p' "$REMOTE_FILE" | tail -1)
       remote_unknown=$(sed -n 's/^scope_unknown=\([01]\)$/\1/p' "$REMOTE_FILE" | tail -1)
@@ -844,6 +1139,13 @@ if [[ -z "$ORIGIN" ]]; then
   ORIGIN=$(derive_origin "$ADMIN_URL") || die_usage "无法从 --worker-admin-url 推导 Origin，请用 --origin 显式指定。"
 fi
 
+if [[ "$CARD_INCOMPLETE" -eq 1 ]]; then
+  # card_secrets 表或状态/关联列缺失时，无法确认 MOCK001 占用/隔离卡密；
+  # 远端 Worker 订单分页只覆盖 Worker 订单，不能替代 Go 侧卡密盘点。
+  err "拒绝强制 reset：无法确认 MOCK001 卡密占用（card_secrets 表或 status/order_id/sku_id 关键列缺失）。"
+  err "请补齐只读数据库结构/列，或由人工核对占用与隔离卡密后再执行；不要在卡密范围未知时清空 Worker。"
+  exit 3
+fi
 if [[ "$BLOCKER_COUNT" -gt 0 ]]; then
   err "拒绝强制 reset：仍有 ${BLOCKER_COUNT} 个未完成的 MOCK001 前置（见上方 BLOCKER 行）。"
   err "请先让订单/支付/任务进入终态、释放或隔离占用卡密；不要在有在途测试单时清空 Worker。"

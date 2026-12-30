@@ -29,10 +29,13 @@ Worker 做端到端充值验收。**该通道默认关闭**；任何开启、重
 
 ### 0.2 生产允许的 Mock 场景以源码为准（Task 4 裁决）
 
-设计文档 §8.5 的场景清单是早期口径。**生产可放行的场景集合以
-`tools/merchant-mock/src/scenarios.ts` 中的 `PRODUCTION_ALLOWED_IDS` 为准**；危险场景集合以
+设计文档（只读历史稿）§8.1/§8.5 的场景数量与清单是早期口径，例如早期曾按
+“生产仅 14 个安全场景”描述；**生产可放行的场景集合以
+`tools/merchant-mock/src/scenarios.ts` 中的 `PRODUCTION_ALLOWED_IDS` 为准**，危险场景集合以
 `DANGEROUS_IDS` 为准，二者都由 Worker 启动/管理面强制校验，脚本
-`scripts/verify-gpt-test-channel-config.sh` 会解析同一份 TS 源码。
+`scripts/verify-gpt-test-channel-config.sh` 会解析同一份 TS 源码。下文数字仅为写作时点快照，
+与源码不一致时一律以源码为准（实现时为 19 个允许、12 个危险，见下）。
+JCS（JSON Canonicalization Scheme）等已经评审确认的设计项不随本次场景数量勘误而修改。
 
 当前源码（实现时核对）：
 
@@ -233,7 +236,10 @@ Cloudflare 边缘的 WAF 规则、Access 策略、Service Token 绑定或证书/
 
 `scripts/verify-gpt-test-channel-config.sh` 会检查：
 
-- YAML 依赖（`python3-yaml`）、配置文件与 fail-closed 条件；
+- YAML 解析优先使用 PyYAML；本机没有 PyYAML 时，脚本内置的纯标准库解析器仍可处理本项目
+  配置用到的缩进映射、块/行内序列、行内映射、引号、注释与 `|`/`>` 块标量。遇到不支持的
+  YAML 语法会以退出码 `2` 明确提示安装 `python3-yaml`（可用 `GPT_VERIFY_YAML_BACKEND=stdlib`
+  强制走内置解析器做兼容验证）；
 - **始终校验已提供的真实商户字段**：`merchant_base_url` 必须为 HTTPS、非回环且不能与
   Mock 地址同 host；`account_probe_base_url` 已提供时执行同样的协议/回环校验；
   真实密钥已提供时不打印其值。`mock_merchant_enabled=false` 时，空的真实地址/密钥不会被
@@ -245,8 +251,21 @@ Cloudflare 边缘的 WAF 规则、Access 策略、Service Token 绑定或证书/
 - 公开套餐、商品列表/详情、搜索中不得出现 `MOCK001`/`0.01`，`plan=mock001`
   不得混入真实档位且其价格必须为 `0.01`。搜索接口没有任何成功响应（HTTP 400/404、
   网络错误或业务错误信封）时，只输出人工核验警告，不会误报“搜索已验证无泄露”；
-- 支付渠道 `min_amount`、币种、回调协议；后台地址支持源站根或精确的 SPA 挂载路径
-  （默认 `/dj-admin`，也从 YAML `web.admin_path` 读取），脚本剥离该路径后请求
+- 支付渠道按 `page_size=100` + `pagination.total_page` 分页取全量，仅校验**启用中**渠道；
+  每个启用渠道必须满足：
+  - `fee_rate`、`fixed_fee` 均为 `0`（按 `Decimal` 比较；字段缺失、为空或无法解析都按
+    fail-closed 判失败，而不是当作 `0`）；
+  - `min_amount` 为 `0`（不限制）或不大于 `0.01`；
+  - 目标币种读取 **`config_json.target_currency`**；真实 `PaymentChannel` 结构没有顶层
+    `currency` 字段。该字段非空时必须为 `CNY`；未显式配置时不阻断，但输出人工确认警告，
+    脚本不会把“未配置”等同于“已验证为 CNY”；
+  - 回调地址读取 `config_json.notify_url`、`return_url`（适配器另使用 `success_url`），
+    必须是生产 HTTPS 地址，且主机不能是 `localhost`/`127.0.0.1`/`::1`/`0.0.0.0`。
+    报告只输出渠道名、字段名与主机名，不输出完整 URL 或商户密钥；
+  分页元数据非法、某页不是合法 JSON/数组、或无法确认是否取完时直接失败。
+- 后台地址支持源站根或精确的 SPA 挂载路径；Go 配置 `web.admin_path` 的真实默认值是
+  **`/admin`**（`internal/config/config.go` 与 `config/config.yml.example` 一致），
+  脚本未显式配置时也按 `/admin` 剥离；脚本随后请求
   `/api/v1/admin/payment-channels`；
 - 生产环境必须提供 Access JWT 或 Service Token；并输出 WAF/Access/Service Token/回调的
   **人工**核验清单。
@@ -260,25 +279,51 @@ Cloudflare 边缘的 WAF 规则、Access 策略、Service Token 绑定或证书/
 > 停用状态下仍核验 Worker 管理面，请显式传入 `--merchant-worker-url`/
 > `--worker-admin-url`（生产期望下仍需 Access 凭据）。
 
-生产示例（密钥通过环境/密钥文件注入，不要写进命令行历史或仓库）：
+生产示例（**首选环境变量或 `0600` 密钥文件**，不要把真实值写进命令行、shell history 或仓库）：
 
 ```bash
-python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
+# 密钥文件必须仅当前用户可读写（0600）；脚本会拒绝 group/other 可读的文件。
+install -m 600 /dev/stdin /run/secrets/cf-client-id <<'EOF'
+<SERVICE_TOKEN_CLIENT_ID>
+EOF
+install -m 600 /dev/stdin /run/secrets/cf-client-secret <<'EOF'
+<SERVICE_TOKEN_CLIENT_SECRET>
+EOF
 
+CF_ACCESS_CLIENT_ID_FILE=/run/secrets/cf-client-id \
+CF_ACCESS_CLIENT_SECRET_FILE=/run/secrets/cf-client-secret \
 bash scripts/verify-gpt-test-channel-config.sh \
   --config /path/to/config.yml \
   --shop-url 'https://<shop-domain>' \
   --merchant-worker-url 'https://<mock-worker-domain>' \
   --worker-admin-url 'https://<mock-worker-domain>' \
   --expected-worker-env production \
-  --access-client-id '<SERVICE_TOKEN_CLIENT_ID>' \
-  --access-client-secret '<SERVICE_TOKEN_CLIENT_SECRET>' \
-  --admin-url 'https://<shop-domain>/dj-admin' \
+  --admin-url 'https://<shop-domain>/admin' \
   --admin-token '<ADMIN_BEARER_TOKEN>'
 ```
 
+> 本版后台 Bearer Token 仅支持 `--admin-token` 直接传值，因此应仅用于本地临时排障或
+> 受控的临时环境；生产执行时优先通过环境/密钥管理与最小权限账号降低暴露面，并在结束后
+> 清理 shell history（`history -d` 或禁用历史）与进程列表痕迹（`ps`/`/proc` 可能短暂暴露
+> 命令行参数）。Access 凭据已支持上述 `0600` 文件与环境变量输入，不要用命令行值承载它们。
+
+### 4.1 Access 凭据输入方式与优先级
+
+`verify-gpt-test-channel-config.sh` 与清理脚本支持同一套输入渠道（变量名按脚本用途区分）：
+
+| 凭据 | 环境变量（值） | 环境变量指向的 0600 文件 | 命令行文件参数 | 命令行直接值 |
+| --- | --- | --- | --- | --- |
+| Cloudflare Client ID | `CF_ACCESS_CLIENT_ID` | `CF_ACCESS_CLIENT_ID_FILE` | `--access-client-id-file` | `--access-client-id` |
+| Cloudflare Client Secret | `CF_ACCESS_CLIENT_SECRET` | `CF_ACCESS_CLIENT_SECRET_FILE` | `--access-client-secret-file` | `--access-client-secret` |
+| Access JWT（仅清理脚本额外使用） | `GPT_VERIFY_ACCESS_JWT`（核验）/ `GPT_CLEANUP_ACCESS_JWT`（清理） | 对应 `*_FILE` | `--access-jwt-file` | `--access-jwt` |
+
+优先级（每层内直接值优先于文件）：**命令行直接值 → 命令行 `--*-file` → 环境变量值 →
+环境变量 `*_FILE`**。文件权限必须为 `0600`（`mode & 077 == 0`），否则脚本以参数错误
+（退出码 `2`）拒绝；读取时仅去除尾部换行。任何错误与正常输出都不会打印文件内容、JWT 或
+Secret（只可能出现文件路径、权限位、主机名等非敏感信息）。
+
 `--admin-url` 可传后台源站根，或 SPA 挂载路径；脚本读取 YAML 的 `web.admin_path`
-（未配置时默认 `/dj-admin`），仅在 URL path 精确等于该值（允许尾斜杠）时剥离，然后拼接
+（未配置时默认 `/admin`），仅在 URL path 精确等于该值（允许尾斜杠）时剥离，然后拼接
 `/api/v1/admin/payment-channels`。若后台实际挂载在其他路径（例如 `/custom-admin`），
 请同步修改 `web.admin_path` 后再传 `https://<shop-domain>/custom-admin`。URL 中禁止包含
 `user:password@host` 形式的用户信息；脚本只输出不含凭据的主机名或通用错误。
@@ -288,6 +333,15 @@ bash scripts/verify-gpt-test-channel-config.sh \
 
 脚本不打印密钥/token；CI 的 `installer` job 会对本脚本及其自测做 `bash -n`、
 `shellcheck -S warning` 并执行 `scripts/tests/verify-gpt-test-channel-config_test.sh`。
+`api` job 会执行
+`go test ./... -count=1 -coverpkg=./... -coverprofile=coverage.out`
+（`-coverpkg=./...` 必须保留：集成/e2e 经依赖调用覆盖到的 `internal/modules` 实现只有跨包
+插桩才会计入 profile），再由 `scripts/check-go-diff-coverage.py` 对 `internal/modules`
+下新增/改动的可执行生产 Go 行做 90% 差异覆盖率门禁（`*_test.go`、`internal/bootstrap/**`
+组合根与生成代码不计入；覆盖率路径会把 `github.com/<module>/...` 归一化为仓库相对路径）。
+本地在功能基线 `017f72e4`、当前工作区含并行 Go 修复的快照上测得
+**1063/1072 = 99.16%**；最终数值以控制者合并所有代理改动并在干净 CI 检出上复跑为准。
+`worker` job 以 `pnpm test:coverage` 运行前端/Worker 覆盖率门禁。
 
 ---
 
@@ -350,9 +404,18 @@ MOCK_CONTRACT_REQUIRED=1 \
 终态订单集合为 `completed/canceled/refunded/delivered`。关键表或阻塞判定列缺失时输出
 `NOT_FOUND`、`SCOPE_WARNING` 并将 `scope_unknown=1`，包括但不限于
 `orders.status`、`order_items.order_id`/SKU 快照列、`payments.order_id/status`、
-`card_secrets.status`、`gpt_recharge_tasks.status` 与订单关联列。退款记录是审计/结果数据，
+`gpt_recharge_tasks.status` 与订单关联列。退款记录是审计/结果数据，
 其表或 `order_id` 缺失仍会列示告警，但不会被当作“退款中”阻塞状态；退款进行中由
 `gpt_recharge_tasks` 体现。阻塞明细行以 `BLOCKER ` 开头，汇总使用小写 `blocker_count=`。
+
+**卡密盘点独立硬闸（`card_scope_incomplete=1`）**：当传入 `--db` 且实际扫描卡密时，若
+`card_secrets` 表不存在、缺少 `status` 列，或 `order_id` 与 `sku_id` 两个关联列同时缺失，
+脚本除输出 `scope_unknown=1` 外，还会输出 `card_scope_incomplete=1`。这是比普通“列缺失告警”
+更强的阻塞：Worker 远端订单分页只能证明 Worker 侧订单状态，无法替代 Go 业务库的卡密占用/
+隔离盘点，因此 `--force-reset-worker` 会在调用 reset 前以退出码 `3` 拒绝（即使远端订单已全部
+终态或自然分页穷尽），且不会发送 POST。仅当**完全未传 `--db` 的纯远端模式**才保留
+“Go 侧支付/退款/卡密/任务未核验”的显式警告语义（该模式不产生 `card_scope_incomplete`，
+但仍受 Worker 远端分页 fail-closed 约束）。
 
 ```bash
 bash scripts/cleanup-gpt-test-channel.sh \
@@ -367,19 +430,36 @@ bash scripts/cleanup-gpt-test-channel.sh --config /path/to/config.yml
 ### 6.2 强制 Worker reset（仅在前置全部终态后）
 
 Worker 管理面 `POST /__admin/api/reset` 会清空 Worker 的订单、CDK 占用、幂等记录、
-请求日志并把场景配置恢复为默认 `manual`；默认同时清空 `admin_actions`，除非传
-`keep_audit=true`。**该操作不触碰 Go 业务库中的已支付审计数据。**
+请求日志并把场景配置恢复为默认 `manual`；Worker 接口本身支持请求体 `keep_audit=true`
+保留 `admin_actions`（同时仅保留本次 reset 审计行）。**当前 `cleanup-gpt-test-channel.sh`
+不暴露 `keep_audit` 参数，固定按默认策略发送，即重置时清空历史 `admin_actions`**；若需要
+在脚本执行的强制 reset 中保留审计，应在操作前通过 Worker 导出/备份 `admin_actions`，或改用
+管理控制台勾选“保留历史 admin_actions”。**该操作不触碰 Go 业务库中的已支付审计数据。**
 
 强制 reset 必须同时具备：
 
 1. `--force-reset-worker` 显式开关；
 2. 非空且长度 ≤128 的 `--backup-id`（建议先完成 Worker 数据备份/导出并登记）；
-3. Access 凭据：`--access-jwt`，或成对的 `--access-client-id`/`--access-client-secret`；
+3. Access 凭据优先使用环境变量或 `0600` 密钥文件（详见第 4.1 节）：
+   `GPT_CLEANUP_ACCESS_JWT`/`GPT_CLEANUP_ACCESS_JWT_FILE`、
+   `CF_ACCESS_CLIENT_ID`/`CF_ACCESS_CLIENT_ID_FILE`、
+   `CF_ACCESS_CLIENT_SECRET`/`CF_ACCESS_CLIENT_SECRET_FILE`；
+   命令行 `--access-jwt`、`--access-jwt-file`、`--access-client-id`/`--access-client-id-file`、
+   `--access-client-secret`/`--access-client-secret-file` 仅用于受控临时排障。优先级为
+   CLI 直接值 → CLI 文件 → 环境变量值 → 环境变量文件；文件权限不是 `0600` 时以退出码 `2`
+   拒绝，错误信息只含路径/权限，不打印文件内容；
 4. `--worker-admin-url`；URL 只允许 `http(s)://host[:port]` 与可选业务前缀，禁止内嵌
    userinfo；`--origin` 若显式提供，必须是不带路径/查询/片段的纯来源；
-5. Worker 订单盘点没有未终态订单，且 Worker 响应结构完整、状态可识别。传入 `--db` 时，
-   还应确认本地 Go 订单、支付、卡密、充值任务等阻塞项均已终态，且关键表/列没有导致
-   `scope_unknown=1`；脚本在发请求前拦截，退出码 `3`，且不会调用 reset。
+5. Worker 订单盘点没有未终态订单，且 Worker 响应结构完整、状态可识别。脚本以固定
+   `limit=100` 与上一页 `next_cursor` 循环拉取**全部分页**：只有所有页都成功、JSON/形状/
+   游标类型合法、`has_more=false` 且 `next_cursor=null` 的自然穷尽，才会把远端订单范围标记为
+   已确认（`scope_unknown=0`）。**第一页成功不会把 `scope_unknown` 置为 `0`**；任意一页出现
+   网络/HTTP 非 200、JSON 解析失败、`orders` 非数组、`has_more` 非布尔、游标缺失/类型错误、
+   重复游标（疑似分页循环）或超过安全页数上限，都会置 `scope_unknown=1` 并停止翻页；
+   `--force-reset-worker` 在发请求前以退出码 `3` 拒绝（网络/参数错误分别为 `4`/`2`）。
+   传入 `--db` 时，还应确认本地 Go 订单、支付、卡密、充值任务等阻塞项均已终态，且关键表/列
+   没有导致 `scope_unknown=1` 或 `card_scope_incomplete=1`；脚本在发请求前拦截，退出码 `3`，
+   且不会调用 reset。
 
 脚本会自动携带同源 `Origin`（由管理 URL 推导，可用 `--origin` 覆盖）与
 `Sec-Fetch-Site: same-origin` 头；请求体固定为
@@ -388,14 +468,25 @@ Worker 管理面 `POST /__admin/api/reset` 会清空 Worker 的订单、CDK 占�
 检查对 Service Token 放行，但发送同源头不会有副作用）。
 
 ```bash
+# 推荐：0600 文件 + 环境变量；不要把 JWT/Secret 写进命令行历史。
+install -m 600 /dev/stdin /run/secrets/cf-id <<'EOF'
+<SERVICE_TOKEN_CLIENT_ID>
+EOF
+install -m 600 /dev/stdin /run/secrets/cf-secret <<'EOF'
+<SERVICE_TOKEN_CLIENT_SECRET>
+EOF
+
+CF_ACCESS_CLIENT_ID_FILE=/run/secrets/cf-id \
+CF_ACCESS_CLIENT_SECRET_FILE=/run/secrets/cf-secret \
 bash scripts/cleanup-gpt-test-channel.sh \
   --db /path/to/dujiao.db \
   --force-reset-worker \
   --worker-admin-url 'https://<mock-worker-domain>' \
-  --access-client-id '<SERVICE_TOKEN_CLIENT_ID>' \
-  --access-client-secret '<SERVICE_TOKEN_CLIENT_SECRET>' \
   --backup-id '<backup-YYYYMMDD-HHMM>'
 ```
+
+需要浏览器 JWT 时改用 `GPT_CLEANUP_ACCESS_JWT_FILE`（或 `--access-jwt-file`）；
+Service Token 与 JWT 二选一即可，二者同时提供时按脚本凭据优先级使用。
 
 未提供 `--db` 时，脚本会明确输出：
 
@@ -404,9 +495,14 @@ bash scripts/cleanup-gpt-test-channel.sh \
 此时远端 `GET /__admin/api/orders` 只能核对 **Worker 订单**。Worker reset 不删除 Go
 支付/退款/卡密/充值任务审计数据，因此控制器接受“Worker 订单范围完整且无阻塞”的
 Worker-only reset；但生产强制 reset 仍强烈建议显式传入 `--db`，完成 Go 侧前置盘点并保留
-本地报告。若 `--db` 指向的库缺少 `payments.status`、`card_secrets.status`、
-`gpt_recharge_tasks.status`/关联列、订单快照列等，脚本同样会标记 `scope_unknown=1`；
-除非完整 Worker 订单响应成功兜底，否则不得 POST reset。
+本地报告。
+
+若 `--db` 缺少 `payments.status`、`gpt_recharge_tasks.status`/关联列、订单快照列等，脚本会
+标记 `scope_unknown=1`；在**卡密盘点结构完整**的前提下，若 Worker 远端分页也自然穷尽且无
+阻塞，才可能由远端结果兜底。但 `card_secrets` 表缺失、缺 `status`，或 `order_id` 与 `sku_id`
+同时缺失属于**独立硬闸 `card_scope_incomplete=1`**：Worker 订单分页无法证明 Go 侧卡密是否
+仍被占用/隔离，即使远端清单完整也不得 POST reset，必须先补齐只读库结构或由 DBA/业务方确认
+卡密状态。
 
 没有本地数据库、本地扫描不完整，或远端响应无法证明范围时，只要提供了 Worker 管理 URL
 与 Access 凭据，脚本会尝试远端只读盘点：远端存在可识别的非终态订单时拒绝 reset；远端
@@ -414,9 +510,18 @@ Worker-only reset；但生产强制 reset 仍强烈建议显式传入 `--db`，�
 失败闭合处理，退出码 `3` 且**不发送 reset POST**：
 
 - 远端 JSON 无法解析；
-- `orders` 不是数组（例如 `{"orders":{}}`）；
+- `orders` 不是数组（例如 `{"orders":{}}`），或 `has_more` 不是布尔值；
 - 订单缺少 `status` 或状态不在 Worker 已知状态集合内；
+- 游标响应不符合契约：`has_more=true` 时 `next_cursor` 缺失/为空/类型错误，或末页仍返回
+  游标；请求参数 `limit` 必须为 `100`，游标通过 `cursor` 传递；
+- 出现重复游标（分页循环）、超过安全页数上限（默认 1000 页）；
 - 远端查询网络失败、HTTP 非 200，或未提供 Access 凭据导致无法完成远端盘点。
+
+Worker reset 接口的已知业务错误码（最终以 Worker 实现/错误码表为准）还包括：
+
+- `40910`：存在活跃冲突（例如仍有未终态订单或其他进行中的管理写操作），脚本按阻塞处理，
+  不得通过重复 force 参数绕过；
+- `40001`（HTTP 400）：缺少或非法 `backup_id`；应先补备份并提供长度 ≤128 的有效 ID。
 
 若本地与远端都无法确认范围（例如远端查询失败、返回结构异常，或未提供 Access 凭据），
 强制 reset 同样被拒绝（参数/网络错误分别为退出码 `2`/`4`，范围或阻塞安全闸为 `3`）。
@@ -436,6 +541,37 @@ Worker-only reset；但生产强制 reset 仍强烈建议显式传入 `--db`，�
    按生产数据保留策略处理，**不做物理删除**。
 2. 清理前再次运行 `cleanup` 盘点，确认没有在途单；需要重置 Worker 时执行第 6.2 节。
 3. 记录清理时间、备份 ID、操作人、reset 响应中的 `counts`，以及保留/删除范围。
+4. `cleanup` 与 `verify` 均在私有临时目录中处理响应/分页/报告，正常结束、参数错误、网络失败或
+   提前 `return` 都会经退出陷阱删除临时文件；密钥与完整支付渠道响应不长期落盘。
+
+### 6.4 管理审计、访问日志与 Worker 契约补充口径
+
+以下为本次安全/契约修复的验收口径。**字段名、保留条数与错误码以 Worker 最终实现/最终审计
+报告为准；若本节与最终代码不一致，以 `tools/merchant-mock/src` 的实现和错误码表为准。**
+
+- **已认证管理写操作审计**：成功的管理写操作与被业务规则拒绝的写操作都应写入
+  `admin_actions`；拒绝记录的 `result=rejected`，`after_json` 只保留结构化错误摘要
+  （例如 `code`、`validation_key` 等白名单字段），不得写入请求中的密钥、JWT、Cookie、
+  CDK 明文或完整敏感载荷。拒绝历史按有界策略保留（当前实现口径为每个动作最多保留最近
+  **100** 条），避免无限增长；需要更长合规留存时，应在 reset/清理前导出备份。
+- **操作人身份**：`admin_actions.actor` 使用设计规定的已认证身份——Access 场景为
+  Access 邮箱或 Service Token ID；系统自动执行的动作使用固定系统身份（如
+  `merchant-mock-worker`）。不要用浏览器账号替代机器令牌记录自动化清理。
+- **结构化访问日志**：Worker 访问日志不记录明文邮箱、JWT、Cookie、API Key 或 CDK；
+  调用方身份以 **HMAC 摘要哈希（`actor_hash`）** 关联，并记录 `request_id` 等请求追踪字段。
+  排障时用 `request_id` 关联边缘 Access 日志与 Worker 日志，而不是在应用日志里还原密钥。
+- **错误信封与非规范管理路径**：`/__admin/*`（包括未注册的子路径）同样必须经过 Access 鉴权与
+  管理错误信封处理；未知路由返回 `404`/错误码 `40404`，方法不允许返回 `405`/`40500`，
+  不应回退成普通前端 HTML 或泄露堆栈。
+- **Access JWT 有效期**：Access JWT 必须包含有限数值型 `exp`；缺失、非数值或已过期的令牌
+  按未认证处理。Service Token 则按边缘注入的 Client ID/Secret 与 `ADMIN_SERVICE_TOKEN_IDS`
+  绑定校验。
+- **状态版本与查询语义**：只有管理端实际改变 `step_index` 等推进状态的写操作才递增
+  `state_version`；商户侧订单/查询类只读请求不得因查询而推进状态版本。
+- **控制台分页**：管理控制台的分页游标属于单次页面会话内的游标栈，不跨浏览器刷新持久化；
+  刷新后从首页重新开始，避免把已失效或跨会话的 cursor 当成本次请求的有效分页状态。
+- **邮箱校验**：管理端邮箱按 `trim` 后的长度与格式校验，长度上限 **255** 字符；前后空白不
+  应改变身份匹配结果。
 
 ---
 

@@ -98,17 +98,22 @@ products = [{
         {"id": 4, "sku_code": "PRO5", "price": "658.00"},
     ],
 }]
+# 真实 internal/modules/payment/domain/channel.go 结构：
+# 无顶层 currency；fee_rate/fixed_fee/min_amount 为 money.Amount 字符串；
+# 目标币种与回调地址位于 config_json。
 channels = [{
     "id": 1, "name": "易支付支付宝", "is_active": True,
     "provider_type": "epay", "channel_type": "alipay",
-    "min_amount": "0.01", "currency": "CNY",
+    "min_amount": "0.01", "fee_rate": "0.00", "fixed_fee": "0.00",
     "config_json": {
+        "target_currency": "CNY",
         "notify_url": "https://shop.example.test/api/v1/payments/webhook/dujiaopay",
         "return_url": "https://shop.example.test/pay/return",
     },
 }]
 admin_env = "production"
 admin_status = 200
+paged_pages = None
 admin_body = {
     "environment": admin_env,
     "default_scenario": "manual",
@@ -152,6 +157,51 @@ elif case == "admin_403":
 elif case == "callback_loopback":
     channels[0]["config_json"]["notify_url"] = "http://127.0.0.1:8787/callback"
     channels_body = {"code": 0, "data": {"channels": channels}}
+elif case == "callback_public_http":
+    channels[0]["config_json"]["notify_url"] = "http://shop.example.test/callback"
+    channels_body = {"code": 0, "data": {"channels": channels}}
+elif case == "fee_nonzero":
+    channels[0]["fee_rate"] = "0.01"
+    channels_body = {"code": 0, "data": {"channels": channels}}
+elif case == "fixed_fee_nonzero":
+    channels[0]["fixed_fee"] = "0.02"
+    channels_body = {"code": 0, "data": {"channels": channels}}
+elif case == "fee_missing":
+    channels[0].pop("fee_rate", None)
+    channels[0].pop("fixed_fee", None)
+    channels_body = {"code": 0, "data": {"channels": channels}}
+elif case == "currency_usd":
+    channels[0]["config_json"]["target_currency"] = "USD"
+    channels_body = {"code": 0, "data": {"channels": channels}}
+elif case == "currency_missing":
+    channels[0]["config_json"].pop("target_currency", None)
+    channels_body = {"code": 0, "data": {"channels": channels}}
+elif case == "channels_paged_bad":
+    # 第 1 页合法；第 2 页出现非零费率，验证全量分页后仍能拒绝。
+    page1 = {"code": 0, "data": [dict(channels[0])],
+             "pagination": {"page": 1, "page_size": 100, "total": 2, "total_page": 2}}
+    bad = dict(channels[0])
+    bad["id"] = 2
+    bad["name"] = "第二页费率非零渠道"
+    bad["fee_rate"] = "0.05"
+    page2 = {"code": 0, "data": [bad],
+             "pagination": {"page": 2, "page_size": 100, "total": 2, "total_page": 2}}
+    channels_body = page1
+    paged_pages = [page1, page2]
+elif case == "channels_paged_ok":
+    page1 = {"code": 0, "data": [dict(channels[0])],
+             "pagination": {"page": 1, "page_size": 100, "total": 2, "total_page": 2}}
+    second = dict(channels[0])
+    second["id"] = 2
+    second["name"] = "第二页合法渠道"
+    page2 = {"code": 0, "data": [second],
+             "pagination": {"page": 2, "page_size": 100, "total": 2, "total_page": 2}}
+    channels_body = page1
+    paged_pages = [page1, page2]
+elif case == "channels_bad_total":
+    channels_body = {"code": 0, "data": [dict(channels[0])],
+                     "pagination": {"page": 1, "page_size": 100,
+                                    "total": 1, "total_page": "not-a-number"}}
 elif case == "search_error":
     # 搜索接口对每个常见参数都返回 HTTP 400 业务错误；不能被当成“搜索无结果”。
     pass
@@ -173,8 +223,23 @@ routes = [
     {"method": "GET", "path": "/api/v1/products/gpt-recharge",
      "status": 200, "body": detail_body},
     {"method": "GET", "path": "/api/v1/admin/payment-channels",
+     "query": {"page_size": ["100"]},
      "status": 200, "body": channels_body},
 ]
+
+if case in ("channels_paged_bad", "channels_paged_ok") and paged_pages:
+    # 分页用例：替换为带精确 page/page_size 查询的两页路由。
+    routes = [r for r in routes
+              if r["path"] != "/api/v1/admin/payment-channels"]
+    for page_no, page_body in enumerate(paged_pages, start=1):
+        routes.append({
+            "method": "GET",
+            "path": "/api/v1/admin/payment-channels",
+            "query": {"page": [str(page_no)], "page_size": ["100"]},
+            "status": 200,
+            "body": page_body,
+        })
+
 with open(out_path, "w", encoding="utf-8") as handle:
     json.dump({"routes": routes, "default": {"status": 404, "body": {"code": 40404}}},
               handle, ensure_ascii=False)
@@ -319,7 +384,7 @@ run_failure_case() {
     if grep -qiE "$needle" "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
       pass "$case 命中预期拒绝原因：$needle"
     else
-      fail "$case 未命中预期拒绝原因（$needle）；stderr 末尾：$(tail -n 10 "$dir/verify.err" | tr '\n' '|')"
+      fail "${case} 未命中预期拒绝原因（${needle}）；stderr 末尾：$(tail -n 10 "$dir/verify.err" | tr '\n' '|')"
     fi
   fi
 }
@@ -348,6 +413,14 @@ run_failure_case public_leak "" "公开商品列表.*MOCK001"
 run_failure_case plan_real_tiers "" "混入真实档位"
 run_failure_case search_leak "" "公开搜索"
 run_failure_case min_amount_high "" "min_amount"
+run_failure_case fee_nonzero "" "fee_rate"
+run_failure_case fixed_fee_nonzero "" "fixed_fee"
+run_failure_case fee_missing "" "fee_rate"
+run_failure_case currency_usd "" "target_currency"
+run_failure_case callback_loopback "" "HTTPS"
+run_failure_case callback_public_http "" "HTTPS"
+run_failure_case channels_paged_bad "" "fee_rate"
+run_failure_case channels_bad_total "" "total_page"
 run_failure_case worker_local "" "ENVIRONMENT=local"
 run_failure_case dangerous_listed "" "危险场景"
 run_failure_case admin_401 "" "HTTP 401"
@@ -618,6 +691,263 @@ if grep -q 'PASS: 公开搜索未返回' "$dir/verify.out" "$dir/verify.err" 2>/
   fail "业务错误响应不应输出搜索无泄露 PASS"
 else
   pass "业务错误响应未被误报为搜索验证通过"
+fi
+
+# 23. 支付渠道分页：两页均合法时必须取全；第二页坏费率必须在汇总后拒绝。
+dir="$TMP_ROOT/case-paged-ok"
+mkdir -p "$dir"
+write_config "$dir/config.yml" "secret-real-key-xyz" "secret-mock-key-abc"
+start_stub channels_paged_ok "$dir"
+common_args "$dir" >"$dir/args"
+rc=$(run_verify "$dir/config.yml" "$dir" $(cat "$dir/args"))
+stop_stub
+assert_pass "分页渠道两页均合法时通过" "$rc" "$dir/verify.err"
+# 请求日志为结构化 JSON（query 值为数组），不能用 page=2 文本匹配。
+if python3 - "$dir/requests.jsonl" <<'PY'
+import json, sys
+found = False
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        for line in handle:
+            try:
+                req = json.loads(line)
+            except Exception:
+                continue
+            if req.get("path") != "/api/v1/admin/payment-channels":
+                continue
+            query = req.get("query", {})
+            if "2" in query.get("page", []) and "100" in query.get("page_size", []):
+                found = True
+                break
+except FileNotFoundError:
+    pass
+sys.exit(0 if found else 1)
+PY
+then
+  pass "支付渠道按 page_size=100 翻到第 2 页"
+else
+  fail "未观察到 page=2/page_size=100 分页请求：$(tail -n 5 "$dir/requests.jsonl" 2>/dev/null)"
+fi
+if grep -q '2 个启用渠道' "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
+  pass "汇总校验了全部 2 个启用渠道"
+else
+  fail "分页汇总数量不正确：$(tail -n 15 "$dir/verify.out" "$dir/verify.err" 2>/dev/null | tr '\n' '|')"
+fi
+
+# 24. target_currency 缺失不是硬失败，但必须显式给出人工确认警告。
+dir="$TMP_ROOT/case-currency-missing"
+mkdir -p "$dir"
+write_config "$dir/config.yml" "secret-real-key-xyz" "secret-mock-key-abc"
+start_stub currency_missing "$dir"
+common_args "$dir" >"$dir/args"
+rc=$(run_verify "$dir/config.yml" "$dir" $(cat "$dir/args"))
+stop_stub
+assert_pass "未显式 target_currency 时不阻断，但给人工确认" "$rc" "$dir/verify.err"
+if grep -qi 'target_currency' "$dir/verify.out" "$dir/verify.err" 2>/dev/null && \
+   grep -qiE '人工|手动|manual' "$dir/verify.out" "$dir/verify.err" 2>/dev/null; then
+  pass "缺失币种给出明确人工确认提示"
+else
+  fail "缺少 target_currency 人工提示：$(tail -n 12 "$dir/verify.err" 2>/dev/null | tr '\n' '|')"
+fi
+
+# 25. 默认后台路径为 Go 的 web.admin_path 默认值 /admin：
+#     未配置 admin_path 且 URL 带 /admin 前缀时，API 仍从源站根拼接。
+dir="$TMP_ROOT/case-default-admin"
+mkdir -p "$dir"
+write_config "$dir/config.yml" "secret-real-key-xyz" "secret-mock-key-abc"
+sed -i.bak -e 's#^  admin_path:.*#  admin_path: ""#' "$dir/config.yml" && rm -f "$dir/config.yml.bak"
+start_stub normal "$dir"
+common_args "$dir" >"$dir/args"
+rc=$(run_verify "$dir/config.yml" "$dir" $(cat "$dir/args") \
+  --admin-url "${BASE}/admin")
+stop_stub
+assert_pass "未配置 admin_path 时默认 /admin 前缀可正确剥离" "$rc" "$dir/verify.err"
+if grep -q '"/api/v1/admin/payment-channels"' "$dir/requests.jsonl" 2>/dev/null; then
+  pass "默认 /admin 剥离后请求正确的支付 API"
+else
+  fail "默认路径拼接错误：$(grep -o '"path": "[^"]*payment[^"]*"' "$dir/requests.jsonl" 2>/dev/null | tail -3)"
+fi
+if grep -q '/admin/api/v1' "$dir/requests.jsonl" 2>/dev/null; then
+  fail "错误保留 /admin 前缀拼接 API"
+else
+  pass "未出现 /admin/api/v1 错误拼接"
+fi
+
+# 26. 凭据：环境变量、600 文件、非 600 拒绝、优先级、输出不泄密。
+# run_verify_auth <cfg> <dir> <env assignments...> -- <CLI args...>
+run_verify_auth() {
+  local cfg="$1" dir="$2"; shift 2
+  local envs=()
+  while [[ "$1" != "--" ]]; do
+    envs+=("$1"); shift
+  done
+  shift # 去掉 --
+  set +e
+  env "${envs[@]+"${envs[@]}"}" bash "$VERIFY_SCRIPT" --config "$cfg" \
+    --shop-url "$BASE" --merchant-worker-url "$BASE" --worker-admin-url "$BASE" \
+    --expected-worker-env production --admin-url "$BASE" \
+    --admin-token test-admin-bearer-token "$@" \
+    >"$dir/verify.out" 2>"$dir/verify.err"
+  local rc=$?
+  set -e
+  printf '%s' "$rc"
+}
+
+# 注意：不能用 d=$(auth_case_setup ...) 捕获返回值——start_stub 会在子 shell
+# 里设置全局 PORT/BASE/SERVER_PID，命令替换结束后父 shell 仍指向旧端口。
+AUTH_DIR=""
+auth_case_setup() {
+  local name="$1"
+  local d="$TMP_ROOT/$name"
+  AUTH_DIR="$d"
+  mkdir -p "$d"
+  write_config "$d/config.yml" "secret-real-key-xyz" "secret-mock-key-abc"
+  start_stub normal "$d"
+  printf '%s' "file-client-id-value" >"$d/cid.600"
+  printf '%s' "file-client-secret-value" >"$d/csec.600"
+  chmod 600 "$d/cid.600" "$d/csec.600"
+  printf '%s' "badperm-client-id-value" >"$d/cid.644"
+  chmod 644 "$d/cid.644"
+  printf '%s' "cli-client-id-value" >"$d/cid.cli"
+  chmod 600 "$d/cid.cli"
+  printf '%s' "cli-client-secret-value" >"$d/csec.cli"
+  chmod 600 "$d/csec.cli"
+}
+
+# 26a. 环境变量输入（无 CLI Access 参数）。
+auth_case_setup "auth-env"; d="$AUTH_DIR"
+rc=$(run_verify_auth "$d/config.yml" "$d" \
+  CF_ACCESS_CLIENT_ID=env-client-id-value \
+  CF_ACCESS_CLIENT_SECRET=env-client-secret-value --)
+assert_pass "环境变量提供 Access 凭据时通过" "$rc" "$d/verify.err"
+if grep -q 'env-client-id-value' "$d/requests.jsonl" 2>/dev/null; then
+  pass "环境变量 Client ID 被用于请求头"
+else
+  fail "未观察到环境变量 Client ID 请求头"
+fi
+if grep -qE 'env-client-secret-value|env-client-id-value' "$d/verify.out" "$d/verify.err" 2>/dev/null; then
+  fail "verify 输出泄露环境变量凭据"
+else
+  pass "verify 输出未包含环境变量凭据值"
+fi
+stop_stub
+
+# 26b. 600 权限文件输入（尾部换行被去除）。
+auth_case_setup "auth-file"; d="$AUTH_DIR"
+rc=$(run_verify_auth "$d/config.yml" "$d" -- \
+  --access-client-id-file "$d/cid.600" \
+  --access-client-secret-file "$d/csec.600")
+assert_pass "600 权限文件提供凭据时通过" "$rc" "$d/verify.err"
+if grep -q 'file-client-id-value' "$d/requests.jsonl" 2>/dev/null && \
+   ! grep -q $'file-client-id-value\r' "$d/requests.jsonl" 2>/dev/null; then
+  pass "600 文件凭据被读取且尾部换行已去除"
+else
+  fail "文件凭据读取/去换行异常：$(grep -o 'CF-Access[^,]*' "$d/requests.jsonl" | head -2)"
+fi
+if grep -qE 'file-client-secret-value|file-client-id-value' "$d/verify.out" "$d/verify.err" 2>/dev/null; then
+  fail "verify 输出泄露文件凭据"
+else
+  pass "verify 输出未包含文件凭据值"
+fi
+stop_stub
+
+# 26c. 非 600 权限文件必须拒绝，且不输出内容。
+auth_case_setup "auth-badperm"; d="$AUTH_DIR"
+rc=$(run_verify_auth "$d/config.yml" "$d" -- \
+  --access-client-id-file "$d/cid.644" \
+  --access-client-secret-file "$d/csec.600")
+if [[ "$rc" -eq 2 ]]; then
+  pass "非 600 凭据文件以参数错误退出 (rc=2)"
+else
+  fail "非 600 凭据文件应退出 2，实际 rc=${rc}；$(tail -n 8 "$d/verify.err")"
+fi
+if grep -qiE '600|权限' "$d/verify.err" 2>/dev/null; then
+  pass "明确提示权限要求与当前模式"
+else
+  fail "缺少权限错误说明：$(cat "$d/verify.err")"
+fi
+if grep -q 'badperm-client-id-value' "$d/verify.out" "$d/verify.err" 2>/dev/null; then
+  fail "权限错误输出泄露了凭据文件内容"
+else
+  pass "权限错误未泄露文件内容"
+fi
+stop_stub
+
+# 26d. 优先级：显式 CLI > 环境变量 > 文件；CLI ID 生效，环境 secret 兜底。
+auth_case_setup "auth-precedence"; d="$AUTH_DIR"
+rc=$(run_verify_auth "$d/config.yml" "$d" \
+  CF_ACCESS_CLIENT_ID=env-client-id-value \
+  CF_ACCESS_CLIENT_SECRET=env-client-secret-value -- \
+  --access-client-id-file "$d/cid.cli")
+assert_pass "CLI/环境/文件混合优先级场景通过" "$rc" "$d/verify.err"
+if grep -q 'cli-client-id-value' "$d/requests.jsonl" 2>/dev/null && \
+   ! grep -q 'env-client-id-value' "$d/requests.jsonl" 2>/dev/null; then
+  pass "显式 CLI Client ID 优先于环境变量"
+else
+  fail "CLI 优先级不正确；请求日志：$(grep -o 'CF-Access-Client-Id[^,]*' "$d/requests.jsonl" | head -2)"
+fi
+if grep -q 'env-client-secret-value' "$d/requests.jsonl" 2>/dev/null; then
+  pass "未提供 CLI secret 时使用环境变量 secret"
+else
+  fail "环境变量 secret 未生效"
+fi
+stop_stub
+
+# 26e. 环境变量指向 600 文件（*_FILE）。
+auth_case_setup "auth-env-file"; d="$AUTH_DIR"
+rc=$(run_verify_auth "$d/config.yml" "$d" \
+  CF_ACCESS_CLIENT_ID_FILE="$d/cid.600" \
+  CF_ACCESS_CLIENT_SECRET_FILE="$d/csec.600" --)
+assert_pass "环境变量 _FILE 输入凭据时通过" "$rc" "$d/verify.err"
+if grep -q 'file-client-id-value' "$d/requests.jsonl" 2>/dev/null; then
+  pass "CF_ACCESS_CLIENT_ID_FILE 被读取"
+else
+  fail "未观察到 _FILE 凭据请求头"
+fi
+if grep -qE 'file-client-secret-value|file-client-id-value' "$d/verify.out" "$d/verify.err" 2>/dev/null; then
+  fail "_FILE 模式输出泄露凭据"
+else
+  pass "_FILE 模式输出未包含凭据值"
+fi
+stop_stub
+
+# 27. 无 PyYAML 时：内置 stdlib 解析器可处理本夹具；不支持的语法明确要求安装。
+d="$TMP_ROOT/yaml-stdlib"
+mkdir -p "$d"
+write_config "$d/config.yml" "secret-real-key-xyz" "secret-mock-key-abc"
+start_stub normal "$d"
+common_args "$d" >"$d/args"
+rc=$(GPT_VERIFY_YAML_BACKEND=stdlib run_verify "$d/config.yml" "$d" $(cat "$d/args"))
+stop_stub
+assert_pass "强制 stdlib YAML 后端可解析完整夹具并通过" "$rc" "$d/verify.err"
+
+d="$TMP_ROOT/yaml-unsupported"
+mkdir -p "$d"
+write_config "$d/config.yml" "secret-real-key-xyz" "secret-mock-key-abc"
+printf '\tunsupported_tab_key: value\n' >>"$d/config.yml"
+set +e
+GPT_VERIFY_YAML_BACKEND=stdlib bash "$VERIFY_SCRIPT" --config "$d/config.yml" \
+  --shop-url "$BASE" >"$d/out" 2>"$d/err"
+rc_bad_yaml=$?
+set -e
+if [[ $rc_bad_yaml -eq 2 ]] && grep -qi 'PyYAML' "$d/err" 2>/dev/null; then
+  pass "不支持的 YAML 语法明确要求 PyYAML (rc=2)"
+else
+  fail "不支持语法未按预期报错 rc=${rc_bad_yaml}：$(cat "$d/err")"
+fi
+
+# 28. LANG=C 下失败分支的非 ASCII 变量拼接不得触发 unbound variable。
+d="$TMP_ROOT/c-locale-failure"
+mkdir -p "$d"
+write_config "$d/config.yml" "secret-real-key-xyz" "secret-mock-key-abc"
+start_stub fee_nonzero "$d"
+common_args "$d" >"$d/args"
+rc=$(LANG=C LC_ALL=C run_verify "$d/config.yml" "$d" $(cat "$d/args"))
+stop_stub
+if [[ "$rc" -ne 0 ]] && ! grep -qi 'unbound variable' "$d/verify.err" 2>/dev/null; then
+  pass "LANG=C 下支付失败用例正常报错且无 unbound variable"
+else
+  fail "LANG=C 下脚本异常 rc=${rc}：$(tail -n 12 "$d/verify.err" 2>/dev/null | tr '\n' '|')"
 fi
 
 echo
