@@ -16,6 +16,7 @@ export const HMAC_DOMAINS = {
   token: "mock:token:v1:",
   account: "mock:account:v1:",
   card: "mock:card:v1:",
+  adminActor: "mock:admin-actor:v1:",
 } as const;
 
 export const ORDER_TYPE_CARD_KEY = "card_key";
@@ -25,6 +26,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const MAX_CARD_KEY_LENGTH = 128;
 const MAX_IDEMPOTENCY_BYTES = 128;
 const MAX_ACCOUNT_ID_LENGTH = 255;
+const MAX_EMAIL_LENGTH = 255;
 
 const CDK_MARKER_RE =
   /^(PLUS|PRO5|PRO20|PRO50|MOCK001)-MOCK-([A-Z0-9_]+)-(\d+)$/;
@@ -385,13 +387,17 @@ export function validateCreateBody(
   }
 
   const emailRaw = user.email;
+  if (typeof emailRaw !== "string") {
+    return fail(422, 42200);
+  }
+  const normalizedEmail = emailRaw.trim();
   if (
-    typeof emailRaw !== "string" ||
-    emailRaw.trim().length === 0
+    normalizedEmail.length === 0 ||
+    normalizedEmail.length > MAX_EMAIL_LENGTH
   ) {
     return fail(422, 42200);
   }
-  const email = emailRaw.trim().toLowerCase();
+  const email = normalizedEmail.toLowerCase();
   if (!EMAIL_RE.test(email)) return fail(422, 42200);
 
   const accountRaw = account.id;
@@ -615,13 +621,15 @@ function normalizeVersionedValue(
 /**
  * Return `currentVersion + 1` when the patch changes a versioned key,
  * otherwise the unchanged version. `stepIndex` and `updatedAt` are ignored
- * even when present. This is the single rule shared by query advancement
- * (Task 3), the scenario evaluator (Task 4) and admin writes (Task 5).
+ * for merchant query advancement and scenario evaluation. Explicit admin
+ * step writes pass `stepChanged: true` so each optimistic-lock mutation is
+ * still a new version.
  */
 export function nextStateVersion(
   currentVersion: number,
   before: QueryStateFields,
   patch: QueryStatePatch,
+  options: { stepChanged?: boolean } = {},
 ): number {
   for (const key of VERSIONED_STATE_KEYS) {
     if (!Object.prototype.hasOwnProperty.call(patch, key)) continue;
@@ -629,6 +637,7 @@ export function nextStateVersion(
     const previous = normalizeVersionedValue(before[key]);
     if (next !== previous) return currentVersion + 1;
   }
+  if (options.stepChanged === true) return currentVersion + 1;
   return currentVersion;
 }
 

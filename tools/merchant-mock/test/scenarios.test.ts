@@ -642,7 +642,10 @@ describe("create scenario queue", () => {
     expect(audits[0]!.action).toBe("scenario_guard_rejected");
     expect(audits[0]!.actor).toBe("merchant-mock-worker");
     expect(audits[0]!.result).toBe("rejected");
-    expect(audits[0]!.before_json).not.toContain(cdk);
+    // Rejected audits intentionally store no request snapshot; the CDK is
+    // therefore absent rather than merely redacted inside a JSON string.
+    expect(audits[0]!.before_json).toBeNull();
+    expect(audits[0]!.after_json).not.toContain(cdk);
     expect(audits[0]!.after_json).not.toContain("create_rate_limited");
 
     const logs = await globalSql<Record<string, unknown>>(

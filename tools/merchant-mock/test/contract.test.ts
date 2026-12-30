@@ -1231,6 +1231,15 @@ describe("create order contract (Task 2)", () => {
     const cases: Array<[Record<string, unknown>, number]> = [
       [t2ValidBody({ token: { user: {} } }), 42200],
       [t2ValidBody({ token: { user: { email: "not-an-email" } } }), 42200],
+      [t2ValidBody({ token: { user: { email: "   " } } }), 42200],
+      [
+        t2ValidBody({
+          token: {
+            user: { email: `${"a".repeat(244)}@example.com` },
+          },
+        }),
+        42200,
+      ],
       [t2ValidBody({ token: { account: {} } }), 42200],
       [t2ValidBody({ orderType: "direct" }), 42200],
       [t2ValidBody({ orderType: undefined }), 42200],
@@ -1247,6 +1256,25 @@ describe("create order contract (Task 2)", () => {
       const envelope = await jsonBody(res);
       expect(envelope.code).toBe(code);
       expect(envelope.data).toBeNull();
+    }
+  });
+
+  it("accepts a 255-character email after trimming whitespace", () => {
+    const email = ` ${"a".repeat(243)}@example.com `;
+    expect(email.trim()).toHaveLength(255);
+    const result = validateCreateBody({
+      orderType: "card_key",
+      cardKey: "MOCK001-EMAIL-LENGTH",
+      token: {
+        user: { email },
+        account: { id: "acct-email-length" },
+        accessToken: t2Jwt(),
+        sessionToken: "sess-email-length",
+      },
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.value.email).toHaveLength(255);
     }
   });
 
@@ -1853,6 +1881,14 @@ describe("query order contract (Task 3)", () => {
     const envelope = await jsonBody(res);
     expect(envelope.code).toBe(0);
     expect(envelope.message).toBe("success");
+    const responseData = envelope.data as {
+      is_subscription_cancelled: unknown;
+      payment_confirmed: unknown;
+    };
+    expect(responseData.is_subscription_cancelled).toBe(1);
+    expect(typeof responseData.is_subscription_cancelled).toBe("number");
+    expect(responseData.payment_confirmed).toBe(true);
+    expect(typeof responseData.payment_confirmed).toBe("boolean");
     expect(envelope.data).toEqual({
       order_no: order.orderNo,
       order_type: "card_key",
@@ -1863,7 +1899,7 @@ describe("query order contract (Task 3)", () => {
       pay_link: null,
       payment_amount: "15.75",
       payment_currency: "USD",
-      is_subscription_cancelled: true,
+      is_subscription_cancelled: 1,
       retry_batch_no: order.orderNo,
       retry_attempt: 1,
       status: "success",
@@ -1878,6 +1914,16 @@ describe("query order contract (Task 3)", () => {
       // for a terminal order; only finished_at stays fixed.
       updated_at: expect.stringMatching(BEIJING_TIME_RE),
     });
+
+    await t3Transition(order.orderNo, {
+      is_subscription_cancelled: 0,
+    });
+    const cancelledZero = await t3Query({ order_no: order.orderNo });
+    const zeroData = (await jsonBody(cancelledZero)).data as {
+      is_subscription_cancelled: unknown;
+    };
+    expect(zeroData.is_subscription_cancelled).toBe(0);
+    expect(typeof zeroData.is_subscription_cancelled).toBe("number");
   });
 
   it("returns null payment_result for malformed JSON instead of failing the query", async () => {
@@ -2399,6 +2445,27 @@ describe("query contract pure helpers (Task 3)", () => {
     ).toBe(1);
     expect(
       nextStateVersion(2, before, { status: "pending" }),
+    ).toBe(2);
+
+    // Admin step writes are optimistic-lock mutations even when manual
+    // override was already set; merchant query step advancement remains
+    // read-only and does not pass this option.
+    expect(
+      nextStateVersion(1, { ...before, manualOverride: 1 }, {
+        stepIndex: 2,
+        updatedAt: "2026-09-27T04:06:00.000Z",
+      }),
+    ).toBe(1);
+    expect(
+      nextStateVersion(
+        1,
+        { ...before, manualOverride: 1 },
+        {
+          stepIndex: 2,
+          updatedAt: "2026-09-27T04:06:00.000Z",
+        },
+        { stepChanged: true },
+      ),
     ).toBe(2);
   });
 });

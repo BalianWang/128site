@@ -8,6 +8,8 @@ import {
   ADMIN_API_PREFIX,
   ADMIN_CONSOLE_PATH,
   adminErrorResponse,
+  hashAdminActor,
+  resolveAdminAttempt,
 } from "./admin-api";
 import { adminConsoleHeaders, renderAdminConsole } from "./admin-html";
 
@@ -45,6 +47,7 @@ export interface Env {
 
 interface RouteState {
   name: string;
+  actorHash?: string;
 }
 
 export function isValidRequestId(candidate: string | null): candidate is string {
@@ -191,6 +194,34 @@ function finalizeUpstream(response: Response, requestId: string): Response {
   });
 }
 
+async function recordAdminWorkerRejection(
+  env: Env,
+  input: {
+    requestId: string;
+    actor: string;
+    pathname: string;
+    method: string;
+    code: number;
+    validationKey: string | null;
+  },
+): Promise<void> {
+  if (input.method === "GET" || input.method === "HEAD") return;
+  const attempt = resolveAdminAttempt(input.pathname);
+  try {
+    await env.MERCHANT_MOCK.get(env.MERCHANT_MOCK.idFromName("global"))
+      .recordAdminRejection({
+        action: attempt.action,
+        actor: input.actor,
+        requestId: input.requestId,
+        orderNo: attempt.orderNo,
+        code: input.code,
+        validationKey: input.validationKey,
+      });
+  } catch {
+    // Audit failure must not change the deterministic client error.
+  }
+}
+
 async function handleRequest(
   request: Request,
   env: Env,
@@ -237,8 +268,11 @@ async function handleRequest(
   const isAdminApi =
     pathname === ADMIN_API_PREFIX ||
     pathname.startsWith(`${ADMIN_API_PREFIX}/`);
+  const isAdminNamespace =
+    pathname === ADMIN_CONSOLE_PATH ||
+    pathname.startsWith(`${ADMIN_CONSOLE_PATH}/`);
 
-  if (isConsole || isAdminApi) {
+  if (isAdminNamespace) {
     // Authentication runs before any admin handling, body parsing or DO
     // access. Local loopback bypass is the only dev exception.
     const auth = await authenticateAdmin(request, env);
@@ -251,6 +285,9 @@ async function handleRequest(
         requestId,
       );
     }
+
+    const actorHash = await hashAdminActor(env.HMAC_PEPPER, auth.actor);
+    route.actorHash = actorHash;
 
     if (isConsole) {
       route.name = "admin_console";
@@ -277,7 +314,7 @@ async function handleRequest(
       });
     }
 
-    route.name = "admin_api";
+    route.name = isAdminApi ? "admin_api" : "admin_unknown_route";
 
     if (request.method !== "GET" && request.method !== "HEAD") {
       if (!(await isWithinBodyLimit(request.clone()))) {
@@ -291,6 +328,17 @@ async function handleRequest(
 
       const writeGuard = checkAdminWriteSecurity(request, auth.kind);
       if (writeGuard) {
+        if (writeGuard.status === 400) {
+          await recordAdminWorkerRejection(env, {
+            requestId,
+            actor: auth.actor,
+            pathname,
+            method: request.method,
+            code: writeGuard.code,
+            validationKey:
+              writeGuard.code === 40001 ? "content_type" : null,
+          });
+        }
         return adminErrorResponse(
           writeGuard.status,
           writeGuard.code,
@@ -434,17 +482,18 @@ const worker = {
       status = 500;
       return errorResponse(500, 50001, MESSAGES.internal, requestId);
     } finally {
-      // Structured access log: exactly these five fields. No headers, bodies,
-      // tokens, emails, CDK, or upstream free text are logged.
-      console.log(
-        JSON.stringify({
-          event: "http_request",
-          request_id: requestId,
-          route: route.name,
-          status,
-          duration_ms: Math.round(performance.now() - startedAt),
-        }),
-      );
+      // Structured access log: the base fields are fixed. Authenticated admin
+      // requests additionally carry a domain-separated HMAC actor digest; no
+      // headers, bodies, tokens, emails, CDK, or upstream free text are logged.
+      const accessLog: Record<string, unknown> = {
+        event: "http_request",
+        request_id: requestId,
+        route: route.name,
+        status,
+        duration_ms: Math.round(performance.now() - startedAt),
+      };
+      if (route.actorHash) accessLog.actor_hash = route.actorHash;
+      console.log(JSON.stringify(accessLog));
     }
   },
 };

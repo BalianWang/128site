@@ -34,11 +34,15 @@ import {
   type ScenarioOrder,
 } from "./scenarios";
 import {
-  ADMIN_API_PREFIX,
+  ADMIN_ACTIONS,
+  ADMIN_CONSOLE_PATH,
   AdminHttpError,
   adminErrorResponse,
   adminJsonResponse,
   executeAdminCommand,
+  insertRejectedAdminAction,
+  resolveAdminAttempt,
+  type RejectedAdminActionInput,
 } from "./admin-api";
 
 export const SCHEMA_VERSION = 2;
@@ -107,7 +111,9 @@ function serializeQueryOrder(row: QueryOrderRow): Record<string, unknown> {
     pay_link: row.pay_link,
     payment_amount: row.payment_amount,
     payment_currency: row.payment_currency,
-    is_subscription_cancelled: Number(row.is_subscription_cancelled) === 1,
+    // The merchant contract uses 0/1 for cancellation. Only
+    // payment_confirmed is a boolean in the query response.
+    is_subscription_cancelled: Number(row.is_subscription_cancelled),
     retry_batch_no: row.retry_batch_no,
     retry_attempt: Number(row.retry_attempt),
     status: row.status,
@@ -270,6 +276,8 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
   )`,
+  `CREATE INDEX IF NOT EXISTS idx_admin_actions_result_id
+   ON admin_actions (result, id)`,
 ];
 
 export type PragmaColumn = {
@@ -1336,7 +1344,10 @@ export class MerchantMockDO extends DurableObject<Env> {
     // Admin commands own their audit transaction and response envelope, and
     // are intentionally excluded from the merchant request_logs summary.
     const requestPath = new URL(request.url).pathname;
-    if (requestPath.startsWith(ADMIN_API_PREFIX)) {
+    const isAdminSurface =
+      requestPath === ADMIN_CONSOLE_PATH ||
+      requestPath.startsWith(`${ADMIN_CONSOLE_PATH}/`);
+    if (isAdminSurface) {
       return this.handleAdmin(request);
     }
 
@@ -1421,6 +1432,9 @@ export class MerchantMockDO extends DurableObject<Env> {
   private async handleAdmin(request: Request): Promise<Response> {
     const actor = request.headers.get("x-admin-actor")?.trim();
     const requestId = request.headers.get("x-request-id") ?? "";
+    const url = new URL(request.url);
+    const method = request.method.toUpperCase();
+    const isWrite = method !== "GET" && method !== "HEAD";
 
     if (!actor) {
       return adminErrorResponse(
@@ -1431,8 +1445,11 @@ export class MerchantMockDO extends DurableObject<Env> {
       );
     }
 
+    // `actor` is the design-specified audit identity (Access email or
+    // Service Token ID). Structured Worker logs derive a separate HMAC hash.
+    const attempt = resolveAdminAttempt(url.pathname);
     let body: unknown = null;
-    if (request.method !== "GET" && request.method !== "HEAD") {
+    if (isWrite) {
       let text = "";
       try {
         text = await request.text();
@@ -1443,6 +1460,14 @@ export class MerchantMockDO extends DurableObject<Env> {
         try {
           body = JSON.parse(text);
         } catch {
+          await this.recordAdminRejection({
+            action: attempt.action,
+            actor,
+            requestId,
+            orderNo: attempt.orderNo,
+            code: 40001,
+            validationKey: "request_body",
+          });
           return adminErrorResponse(
             400,
             40001,
@@ -1453,11 +1478,10 @@ export class MerchantMockDO extends DurableObject<Env> {
       }
     }
 
-    const url = new URL(request.url);
     try {
       const data = this.ctx.storage.transactionSync(() =>
         executeAdminCommand(this.ctx.storage.sql, this.env, {
-          method: request.method.toUpperCase(),
+          method,
           pathname: url.pathname,
           query: url.searchParams,
           body,
@@ -1469,6 +1493,16 @@ export class MerchantMockDO extends DurableObject<Env> {
       return adminJsonResponse(200, data, requestId);
     } catch (error) {
       if (error instanceof AdminHttpError) {
+        if (isWrite && error.status >= 400 && error.status < 500) {
+          await this.recordAdminRejection({
+            action: error.auditAction ?? attempt.action,
+            actor,
+            requestId,
+            orderNo: error.orderNo ?? attempt.orderNo,
+            code: error.code,
+            validationKey: error.validationKey,
+          });
+        }
         return adminErrorResponse(
           error.status,
           error.code,
@@ -1485,6 +1519,27 @@ export class MerchantMockDO extends DurableObject<Env> {
     }
   }
 
+  /** `input.actor` is the verified Access email or Service Token ID. */
+  async recordAdminRejection(
+    input: RejectedAdminActionInput,
+  ): Promise<void> {
+    await this.ready;
+    try {
+      this.ctx.storage.transactionSync(() => {
+        insertRejectedAdminAction(this.ctx.storage.sql, input);
+      });
+    } catch {
+      // The client response is authoritative; audit storage failure must not
+      // turn a deterministic 4xx rejection into a 5xx.
+      console.error(
+        JSON.stringify({
+          event: "admin_rejection_audit_failed",
+          request_id: input.requestId,
+        }),
+      );
+    }
+  }
+
   /**
    * Worker-entry production guard audit. This is intentionally independent
    * from the request body: only fixed route/result metadata is stored.
@@ -1496,24 +1551,13 @@ export class MerchantMockDO extends DurableObject<Env> {
   }): void {
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      sql.exec(
-        `INSERT INTO admin_actions
-           (action, actor, request_id, order_no, before_json, after_json, result)
-         VALUES (?, ?, ?, NULL, ?, ?, 'rejected')`,
-        "scenario_guard_rejected",
-        "merchant-mock-worker",
-        input.requestId || null,
-        JSON.stringify({
-          route: input.routeName,
-          guard: "worker_entry",
-          environment: this.env.ENVIRONMENT ?? null,
-        }),
-        JSON.stringify({
-          http_status: 422,
-          code: 42200,
-          reason: input.reason,
-        }),
-      );
+      insertRejectedAdminAction(sql, {
+        action: ADMIN_ACTIONS.SCENARIO_GUARD_REJECTED,
+        actor: "merchant-mock-worker",
+        requestId: input.requestId,
+        code: 42200,
+        validationKey: "scenario_guard",
+      });
       sql.exec(
         `INSERT INTO request_logs
            (request_id, route_name, http_status, biz_code, duration_ms,
@@ -1537,23 +1581,16 @@ export class MerchantMockDO extends DurableObject<Env> {
       reason: string;
     },
   ): void {
-    sql.exec(
-      `INSERT INTO admin_actions
-         (action, actor, request_id, order_no, before_json, after_json, result)
-       VALUES (?, ?, ?, NULL, ?, ?, 'rejected')`,
-      "scenario_guard_rejected",
-      "merchant-mock-worker",
-      input.requestId || null,
-      JSON.stringify({
-        route: input.routeName,
-        guard: "durable_object",
-        environment: this.env.ENVIRONMENT ?? null,
-      }),
-      JSON.stringify({
-        http_status: 422,
-        code: 42200,
-        reason: input.reason,
-      }),
-    );
+    // `reason` is retained only as the request-log error category by callers;
+    // admin_actions stores the bounded, non-input rejection summary.
+    void input.routeName;
+    void input.reason;
+    insertRejectedAdminAction(sql, {
+      action: ADMIN_ACTIONS.SCENARIO_GUARD_REJECTED,
+      actor: "merchant-mock-worker",
+      requestId: input.requestId,
+      code: 42200,
+      validationKey: "scenario_guard",
+    });
   }
 }

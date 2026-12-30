@@ -40,6 +40,14 @@ export interface AdminAuthFailure {
 
 export type AdminAuthResult = AdminAuthSuccess | AdminAuthFailure;
 
+export function hasValidAccessExpClaim(
+  claims: Record<string, unknown>,
+): boolean {
+  return (
+    typeof claims.exp === "number" && Number.isFinite(claims.exp)
+  );
+}
+
 export interface AdminWriteSecurityFailure {
   status: number;
   code: number;
@@ -191,6 +199,15 @@ export async function authenticateAdmin(
   } catch {
     // Signature, issuer, audience, expiry and not-before failures all map to
     // the same fixed message. No token details are echoed.
+    return {
+      ok: false,
+      status: 401,
+      code: 40101,
+      message: MESSAGES.invalidToken,
+    };
+  }
+
+  if (!hasValidAccessExpClaim(claims)) {
     return {
       ok: false,
       status: 401,

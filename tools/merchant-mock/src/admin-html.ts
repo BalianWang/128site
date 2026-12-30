@@ -22,6 +22,66 @@ export interface AdminConsoleInput {
   environment: string;
 }
 
+export interface OrderCursorStack {
+  cursors: Array<string | null>;
+  index: number;
+}
+
+export function createOrderCursorStack(): OrderCursorStack {
+  return { cursors: [null], index: 0 };
+}
+
+export function advanceOrderCursorStack(
+  stack: OrderCursorStack,
+  nextCursor: string | null,
+): OrderCursorStack {
+  if (!nextCursor) return stack;
+  const cursors = [
+    ...stack.cursors.slice(0, stack.index + 1),
+    nextCursor,
+  ];
+  return { cursors, index: cursors.length - 1 };
+}
+
+export function previousOrderCursor(
+  stack: OrderCursorStack,
+): { stack: OrderCursorStack; cursor: string | null } | null {
+  if (stack.index <= 0) return null;
+  const index = stack.index - 1;
+  return {
+    // Drop the forward history when navigating backwards. A later "next"
+    // click refetches the same cursor and appends it again.
+    stack: {
+      cursors: stack.cursors.slice(0, index + 1),
+      index,
+    },
+    cursor: stack.cursors[index] ?? null,
+  };
+}
+
+export function buildVerificationActionBody(
+  paymentChoice: string,
+): {
+  action: "set_verification";
+  payment_confirmed?: boolean;
+} {
+  if (paymentChoice === "true") {
+    return { action: "set_verification", payment_confirmed: true };
+  }
+  if (paymentChoice === "false") {
+    return { action: "set_verification", payment_confirmed: false };
+  }
+  // "preserve" intentionally omits the field so the server retains the
+  // existing payment confirmation instead of forcing it to true.
+  return { action: "set_verification" };
+}
+
+export function isOptimisticLockConflict(error: {
+  code?: unknown;
+} | null | undefined): boolean {
+  return error?.code === 40901;
+}
+
 export function adminConsoleHeaders(nonce: string): Record<string, string> {
   const csp = [
     "default-src 'none'",
@@ -48,12 +108,20 @@ const CONSOLE_SCRIPT = `
 (function () {
   "use strict";
 
+  ${createOrderCursorStack.toString()}
+  ${advanceOrderCursorStack.toString()}
+  ${previousOrderCursor.toString()}
+  ${buildVerificationActionBody.toString()}
+  ${isOptimisticLockConflict.toString()}
+
   var apiBase = "/__admin/api";
   var state = {
     orderCursor: null,
     orderNextCursor: null,
     orderLimit: 20,
-    selectedOrder: null
+    orderPages: createOrderCursorStack(),
+    selectedOrder: null,
+    selectedVersion: null
   };
 
   function $(id) { return document.getElementById(id); }
@@ -94,6 +162,9 @@ const CONSOLE_SCRIPT = `
     var headers = { "Accept": "application/json" };
     if (opts.body !== undefined) {
       headers["Content-Type"] = "application/json";
+    }
+    if (Number.isInteger(opts.expectedVersion) && opts.expectedVersion >= 0) {
+      headers["If-Match"] = String(opts.expectedVersion);
     }
     var res = await fetch(apiBase + path, {
       method: opts.method || "GET",
@@ -169,7 +240,11 @@ const CONSOLE_SCRIPT = `
     ]);
   }
 
-  async function loadOrders(cursor) {
+  async function loadOrders(cursor, options) {
+    var opts = options || {};
+    if (opts.resetStack) {
+      state.orderPages = createOrderCursorStack();
+    }
     var body = $("orders-body");
     body.innerHTML = "";
     try {
@@ -182,7 +257,7 @@ const CONSOLE_SCRIPT = `
         body.appendChild(orderRow(order));
       });
       $("orders-next").disabled = !data.has_more;
-      $("orders-prev").disabled = !state.orderCursor;
+      $("orders-prev").disabled = state.orderPages.index <= 0;
       message($("orders-msg"), "共 " + data.orders.length + " 条（本页）", false);
     } catch (err) {
       message($("orders-msg"), err.message, true);
@@ -198,11 +273,13 @@ const CONSOLE_SCRIPT = `
 
   async function loadDetail(orderNo) {
     state.selectedOrder = orderNo;
+    state.selectedVersion = null;
     var panel = $("order-detail");
     panel.innerHTML = "";
     try {
       var data = await api("/orders/" + encodeURIComponent(orderNo));
       var o = data.order;
+      state.selectedVersion = Number(o.state_version);
       var head = el("div", { class: "detail-head" }, [
         el("h3", { text: "订单 " + o.order_no }),
         el("span", { class: "badge", text: o.status })
@@ -243,6 +320,16 @@ const CONSOLE_SCRIPT = `
       });
       panel.appendChild(actions);
 
+      var paymentChoice = el("select", { id: "verification-payment" }, [
+        el("option", { value: "preserve", text: "保持原支付确认状态" }),
+        el("option", { value: "true", text: "已支付" }),
+        el("option", { value: "false", text: "未支付" })
+      ]);
+      panel.appendChild(el("div", { class: "inline" }, [
+        el("label", { text: "核验时的支付状态：" }),
+        paymentChoice
+      ]));
+
       var stepInput = el("input", {
         type: "number", min: "0", step: "1", value: "0",
         id: "reset-step-input", placeholder: "目标 step"
@@ -263,17 +350,41 @@ const CONSOLE_SCRIPT = `
     }
   }
 
-  async function mutate(path, body, msgEl) {
+  async function mutate(path, body, msgEl, options) {
+    var opts = options || {};
+    var payload = body || {};
+    if (Number.isInteger(opts.expectedVersion) && opts.expectedVersion >= 0) {
+      payload.expected_version = opts.expectedVersion;
+    }
     try {
-      await api(path, { method: "POST", body: body || {} });
+      var data = await api(path, {
+        method: "POST",
+        body: payload,
+        expectedVersion: opts.expectedVersion
+      });
+      if (data && data.order && Number.isInteger(data.order.state_version)) {
+        state.selectedVersion = Number(data.order.state_version);
+      }
       message(msgEl, "操作成功", false);
-      if (state.selectedOrder) {
+      if (!opts.skipOrderRefresh && state.selectedOrder) {
         await loadDetail(state.selectedOrder);
         await loadOrders(state.orderCursor);
       }
-      await loadConfig();
+      if (!opts.skipConfigRefresh) await loadConfig();
     } catch (err) {
-      message(msgEl, err.message + (err.code ? "（" + err.code + "）" : ""), true);
+      if (isOptimisticLockConflict(err)) {
+        message(
+          msgEl,
+          "版本冲突（40901）：订单已被其他操作更新，正在刷新最新详情与列表；请基于新版本重新操作。",
+          true
+        );
+        if (!opts.skipOrderRefresh && state.selectedOrder) {
+          await loadDetail(state.selectedOrder);
+          await loadOrders(state.orderCursor);
+        }
+      } else {
+        message(msgEl, err.message + (err.code ? "（" + err.code + "）" : ""), true);
+      }
     }
   }
 
@@ -326,10 +437,18 @@ const CONSOLE_SCRIPT = `
     });
 
     $("orders-next").addEventListener("click", function () {
-      if (state.orderNextCursor) loadOrders(state.orderNextCursor);
+      if (!state.orderNextCursor) return;
+      state.orderPages = advanceOrderCursorStack(
+        state.orderPages,
+        state.orderNextCursor
+      );
+      loadOrders(state.orderNextCursor);
     });
     $("orders-prev").addEventListener("click", function () {
-      loadOrders(null);
+      var previous = previousOrderCursor(state.orderPages);
+      if (!previous) return;
+      state.orderPages = previous.stack;
+      loadOrders(previous.cursor);
     });
 
     $("order-detail").addEventListener("click", function (event) {
@@ -342,7 +461,12 @@ const CONSOLE_SCRIPT = `
       if (action === "advance") path += "/advance";
       else if (action === "success") { path += "/state"; body.action = "set_success"; }
       else if (action === "failed") { path += "/state"; body.action = "set_failed"; }
-      else if (action === "verification") { path += "/state"; body.action = "set_verification"; }
+      else if (action === "verification") {
+        path += "/state";
+        body = buildVerificationActionBody(
+          $("verification-payment").value
+        );
+      }
       else if (action === "resume") { path += "/unlock"; body.mode = "resume"; }
       else if (action === "reset_step") {
         path += "/unlock";
@@ -359,7 +483,9 @@ const CONSOLE_SCRIPT = `
         path = "/cdk-claims/" + encodeURIComponent(cdk.trim()) + "/release";
         body = {};
       }
-      mutate(path, body, $("detail-msg"));
+      mutate(path, body, $("detail-msg"), {
+        expectedVersion: state.selectedVersion
+      });
     });
 
     $("reset-form").addEventListener("submit", function (event) {
@@ -380,7 +506,15 @@ const CONSOLE_SCRIPT = `
         force: force,
         backup_id: backupId || undefined,
         keep_audit: $("reset-keep-audit").checked
-      }, $("reset-msg")).then(loadOrders).then(loadConfig);
+      }, $("reset-msg"), {
+        skipOrderRefresh: true,
+        skipConfigRefresh: true
+      }).then(function () {
+        state.selectedOrder = null;
+        state.selectedVersion = null;
+        $("order-detail").innerHTML = "";
+        return loadOrders(null, { resetStack: true });
+      }).then(loadConfig);
     });
 
     $("export-masked").addEventListener("click", function () {

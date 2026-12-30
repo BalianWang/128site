@@ -14,6 +14,7 @@
 
 import {
   formatBeijingTime,
+  HMAC_DOMAINS,
   maskEmail,
   nextStateVersion,
   parseJsonColumn,
@@ -22,6 +23,7 @@ import {
   type QueryStateFields,
   type QueueEntry,
 } from "./contract";
+import { hmacHex } from "./redact";
 import {
   PRODUCTION_ALLOWED_SCENARIOS,
   SCENARIO_REGISTRY,
@@ -44,7 +46,29 @@ export const ADMIN_ACTIONS = {
   CDK_RELEASE: "cdk_release",
   DATA_RESET: "data_reset",
   EXPORT_REVEAL: "export_reveal",
+  SCENARIO_GUARD_REJECTED: "scenario_guard_rejected",
+  UNKNOWN_ROUTE: "unknown_admin_route",
+  METHOD_NOT_ALLOWED: "admin_method_not_allowed",
 } as const;
+
+export const ADMIN_RESET_PRECONDITION_CONFLICT = 40910;
+export const ADMIN_REJECTED_AUDIT_LIMIT = 100;
+
+/**
+ * Stable pseudonymous actor identifier for structured Worker access logs.
+ * `admin_actions.actor` intentionally stores the verified design identity:
+ * Access email or Service Token ID, as specified by design §7.6.
+ */
+export async function hashAdminActor(
+  pepper: string,
+  actor: string,
+): Promise<string> {
+  return hmacHex(
+    pepper,
+    HMAC_DOMAINS.adminActor,
+    actor.trim(),
+  );
+}
 
 const DEFAULT_PAGE_LIMIT = 50;
 const MAX_PAGE_LIMIT = 100;
@@ -64,29 +88,55 @@ const MANUAL_FAILURE_REASON = "admin_manual_failure";
 export class AdminHttpError extends Error {
   readonly status: number;
   readonly code: number;
+  readonly validationKey: string | null;
+  auditAction?: string;
+  orderNo?: string | null;
 
-  constructor(status: number, code: number, message: string) {
+  constructor(
+    status: number,
+    code: number,
+    message: string,
+    validationKey: string | null = null,
+  ) {
     super(message);
     this.name = "AdminHttpError";
     this.status = status;
     this.code = code;
+    this.validationKey = validationKey;
   }
 }
 
-function badRequest(message = "请求参数无效"): AdminHttpError {
-  return new AdminHttpError(400, 40001, message);
+function badRequest(
+  message = "请求参数无效",
+  validationKey: string | null = null,
+): AdminHttpError {
+  return new AdminHttpError(400, 40001, message, validationKey);
 }
 
-function notFound(message = "请求的资源不存在"): AdminHttpError {
-  return new AdminHttpError(404, 40404, message);
+function notFound(
+  message = "请求的资源不存在",
+  validationKey: string | null = null,
+): AdminHttpError {
+  return new AdminHttpError(404, 40404, message, validationKey);
 }
 
-function conflict(code: number, message: string): AdminHttpError {
-  return new AdminHttpError(409, code, message);
+function conflict(
+  code: number,
+  message: string,
+  validationKey: string | null = null,
+): AdminHttpError {
+  return new AdminHttpError(409, code, message, validationKey);
 }
 
-function methodNotAllowed(): AdminHttpError {
-  return new AdminHttpError(405, 40500, "请求方法不被允许");
+function methodNotAllowed(
+  validationKey: string | null = "method",
+): AdminHttpError {
+  return new AdminHttpError(
+    405,
+    40500,
+    "请求方法不被允许",
+    validationKey,
+  );
 }
 
 export interface AdminCommand {
@@ -272,7 +322,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function objectBody(cmd: AdminCommand): Record<string, unknown> {
   if (!isPlainObject(cmd.body)) {
-    throw badRequest("请求体必须是 JSON 对象");
+    throw badRequest("请求体必须是 JSON 对象", "request_body");
   }
   return cmd.body;
 }
@@ -281,7 +331,10 @@ function parseLimit(raw: string | null): number {
   if (raw === null) return DEFAULT_PAGE_LIMIT;
   const value = Number(raw);
   if (!Number.isInteger(value) || value < 1 || value > MAX_PAGE_LIMIT) {
-    throw badRequest(`limit 必须是 1–${MAX_PAGE_LIMIT} 的整数`);
+    throw badRequest(
+      `limit 必须是 1–${MAX_PAGE_LIMIT} 的整数`,
+      "limit",
+    );
   }
   return value;
 }
@@ -303,7 +356,7 @@ function decodeCursor(cursor: string): string {
     if (!decoded) throw new Error("empty");
     return decoded;
   } catch {
-    throw badRequest("cursor 无效");
+    throw badRequest("cursor 无效", "cursor");
   }
 }
 
@@ -319,7 +372,7 @@ function encodeOrderCursor(row: AdminOrderRow): string {
 function decodeOrderCursor(cursor: string): OrderCursor {
   const decoded = decodeCursor(cursor);
   const separator = decoded.indexOf("\u0000");
-  if (separator <= 0) throw badRequest("cursor 无效");
+  if (separator <= 0) throw badRequest("cursor 无效", "cursor");
   return {
     created_at: decoded.slice(0, separator),
     order_no: decoded.slice(separator + 1),
@@ -332,10 +385,12 @@ function parseIfMatch(header: string | null): number | "*" | undefined {
   if (!value) return undefined;
   if (value === "*") return "*";
   if (value.includes(",")) {
-    throw badRequest("仅支持单个 If-Match 版本");
+    throw badRequest("仅支持单个 If-Match 版本", "if_match");
   }
   const match = /^\s*(?:W\/)?"?(\d+)"?\s*$/.exec(value);
-  if (!match) throw badRequest("If-Match 版本无效");
+  if (!match) {
+    throw badRequest("If-Match 版本无效", "if_match");
+  }
   return Number(match[1]);
 }
 
@@ -353,13 +408,21 @@ function resolveExpectedVersion(
 
   if (raw === undefined || raw === null || raw === "*") return;
   if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 0) {
-    throw badRequest("expected_version 必须是非负整数");
+    const error = badRequest(
+      "expected_version 必须是非负整数",
+      "expected_version",
+    );
+    error.orderNo = row.order_no;
+    throw error;
   }
   if (raw !== Number(row.state_version)) {
-    throw conflict(
+    const error = conflict(
       40901,
       "订单状态版本已变化，请刷新后使用最新版本重试",
+      "expected_version",
     );
+    error.orderNo = row.order_no;
+    throw error;
   }
 }
 
@@ -372,7 +435,7 @@ function findOrder(
     orderNo.length === 0 ||
     orderNo.length > 100
   ) {
-    throw badRequest("订单号无效");
+    throw badRequest("订单号无效", "order_no");
   }
   return sql
     .exec<AdminOrderRow>(
@@ -388,7 +451,7 @@ function requireOrder(
   orderNo: string,
 ): AdminOrderRow {
   const row = findOrder(sql, orderNo);
-  if (!row) throw notFound("订单不存在");
+  if (!row) throw notFound("订单不存在", "order_no");
   return row;
 }
 
@@ -446,10 +509,14 @@ function updateOrder(
     stepIndex: write.stepIndex,
     updatedAt: now,
   };
+  const stepChanged =
+    write.stepIndex !== undefined &&
+    Number(write.stepIndex) !== Number(before.step_index);
   const nextVersion = nextStateVersion(
     Number(before.state_version),
     versionedBefore(before),
     versionPatch,
+    { stepChanged },
   );
 
   const setClauses = ["updated_at = ?", "state_version = ?"];
@@ -490,9 +557,6 @@ interface AuditInput {
 }
 
 function insertAudit(sql: SqlStorage, audit: AuditInput): void {
-  // Controller ruling (design §7.6): admin_actions records successful state
-  // mutations. Rejected validation/not-found/conflict attempts throw before
-  // this insert and return the uniform error envelope without an audit row.
   sql.exec(
     `INSERT INTO admin_actions
        (action, actor, request_id, order_no, before_json, after_json, result)
@@ -507,12 +571,63 @@ function insertAudit(sql: SqlStorage, audit: AuditInput): void {
   );
 }
 
+export interface RejectedAdminActionInput {
+  action: string;
+  /** Verified Access email or Service Token ID per design §7.6. */
+  actor: string;
+  requestId: string;
+  orderNo?: string | null;
+  code: number;
+  validationKey?: string | null;
+}
+
+/**
+ * Record an authenticated write rejection. The summary deliberately contains
+ * only the stable error code and optional field key; request bodies, emails,
+ * CDK values, tokens and other identifiers are never copied here. Rejected
+ * rows are bounded to the newest {@link ADMIN_REJECTED_AUDIT_LIMIT} entries.
+ */
+export function insertRejectedAdminAction(
+  sql: SqlStorage,
+  audit: RejectedAdminActionInput,
+): void {
+  sql.exec(
+    `INSERT INTO admin_actions
+       (action, actor, request_id, order_no, before_json, after_json, result)
+     VALUES (?, ?, ?, ?, NULL, ?, 'rejected')`,
+    audit.action,
+    audit.actor,
+    audit.requestId || null,
+    audit.orderNo ?? null,
+    JSON.stringify({
+      code: audit.code,
+      validation_key: audit.validationKey ?? null,
+    }),
+  );
+
+  sql.exec(
+    `DELETE FROM admin_actions
+     WHERE result = 'rejected'
+       AND id NOT IN (
+         SELECT id
+         FROM admin_actions
+         WHERE result = 'rejected'
+         ORDER BY id DESC
+         LIMIT ?
+       )`,
+    ADMIN_REJECTED_AUDIT_LIMIT,
+  );
+}
+
 function validateScenarioChoice(
   env: Pick<Env, "ENVIRONMENT">,
   scenario: unknown,
   params: unknown,
 ): { scenario: string; params: Record<string, unknown> } {  if (typeof scenario !== "string" || scenario.trim().length === 0) {
-    throw badRequest("scenario 必须是非空字符串");
+    throw badRequest(
+      "scenario 必须是非空字符串",
+      "scenario",
+    );
   }
   try {
     const normalized = validateScenarioParams(scenario, params);
@@ -524,9 +639,10 @@ function validateScenarioChoice(
         403,
         40302,
         "当前环境不允许使用该场景",
+        "scenario",
       );
     }
-    throw badRequest("场景或参数无效");
+    throw badRequest("场景或参数无效", "scenario_or_params");
   }
 }
 
@@ -556,7 +672,10 @@ function countTable(
 function normalizePaymentConfirmed(value: unknown): 0 | 1 {
   if (value === true || value === 1) return 1;
   if (value === false || value === 0) return 0;
-  throw badRequest("payment_confirmed 仅支持 true/false/1/0");
+  throw badRequest(
+    "payment_confirmed 仅支持 true/false/1/0",
+    "payment_confirmed",
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -815,6 +934,8 @@ function handleOrderState(ctx: AdminContext, orderNo: string): unknown {
       finishedAt: before.finished_at ?? now,
       verificationState: "succeeded",
       verificationReason: VERIFICATION_SUCCEEDED_REASON,
+      // A successful transition cannot retain a prior failure reason.
+      failureReason: null,
     };
   } else if (action === "set_failed") {
     write = {
@@ -822,25 +943,35 @@ function handleOrderState(ctx: AdminContext, orderNo: string): unknown {
       paymentConfirmed: 0,
       finishedAt: before.finished_at ?? now,
       failureReason: MANUAL_FAILURE_REASON,
+      // Verification fields belong to the pending-verification state.
+      verificationState: null,
+      verificationReason: null,
     };
   } else if (action === "set_verification") {
-    // Omitting the field preserves the existing paid default. Explicit values
-    // are normalized strictly; false/0 are not treated as confirmed.
+    // Omitting the field preserves the current payment confirmation. Explicit
+    // values are normalized strictly; false/0 are not treated as confirmed.
     const paid =
       body.payment_confirmed === undefined
-        ? 1
+        ? Number(before.payment_confirmed) === 1
+          ? 1
+          : 0
         : normalizePaymentConfirmed(body.payment_confirmed);
     write = {
       status: "pending_verification",
-      paymentConfirmed: paid ? 1 : 0,
+      paymentConfirmed: paid,
       finishedAt: null,
       verificationState: "needs_attention",
       verificationReason: paid
         ? VERIFICATION_PAID_REASON
         : VERIFICATION_UNPAID_REASON,
+      // Re-entering verification clears a stale terminal failure reason.
+      failureReason: null,
     };
   } else {
-    throw badRequest("action 仅支持 set_success/set_failed/set_verification");
+    throw badRequest(
+      "action 仅支持 set_success/set_failed/set_verification",
+      "action",
+    );
   }
 
   // Every explicit admin state transition takes manual control of the order.
@@ -887,11 +1018,12 @@ function handleOrderUnlock(ctx: AdminContext, orderNo: string): unknown {
     ) {
       throw badRequest(
         `step 必须是 0–${MAX_STEP_INDEX} 的整数`,
+        "step",
       );
     }
     write.stepIndex = step;
   } else {
-    throw badRequest("mode 仅支持 resume/reset_to_step");
+    throw badRequest("mode 仅支持 resume/reset_to_step", "mode");
   }
 
   const after = updateOrder(sql, before, write, now);
@@ -911,7 +1043,7 @@ function handleOrderUnlock(ctx: AdminContext, orderNo: string): unknown {
 function handleCdkRelease(ctx: AdminContext, cardKey: string): unknown {
   const { sql, cmd, now } = ctx;
   if (!CDK_KEY_RE.test(cardKey)) {
-    throw badRequest("卡密格式无效");
+    throw badRequest("卡密格式无效", "card_key");
   }
 
   const claim = sql
@@ -925,7 +1057,20 @@ function handleCdkRelease(ctx: AdminContext, cardKey: string): unknown {
     )
     .toArray()[0];
 
-  if (!claim) throw notFound("没有可释放的 CDK 占用记录");
+  if (!claim) {
+    throw notFound("没有可释放的 CDK 占用记录", "card_key");
+  }
+
+  // Release is an order-detail action. An explicit order version must use
+  // the same optimistic-lock check as state/step writes; omitting it keeps
+  // machine callers and older console behavior compatible.
+  if (
+    typeof claim.order_no === "string" &&
+    claim.order_no.length > 0
+  ) {
+    const order = findOrder(sql, claim.order_no);
+    if (order) resolveExpectedVersion(cmd, order);
+  }
 
   sql.exec(
     `UPDATE cdk_claims
@@ -966,7 +1111,7 @@ function handleReset(ctx: AdminContext): unknown {
   const body = objectBody(cmd);
 
   if (body.confirm !== true) {
-    throw badRequest("reset 必须显式确认 confirm=true");
+    throw badRequest("reset 必须显式确认 confirm=true", "confirm");
   }
 
   const force = body.force === true;
@@ -974,6 +1119,13 @@ function handleReset(ctx: AdminContext): unknown {
     typeof body.backup_id === "string" ? body.backup_id.trim() : "";
   const hasBackup =
     backupId.length > 0 && backupId.length <= MAX_BACKUP_ID_LENGTH;
+
+  if (force && !hasBackup) {
+    throw badRequest(
+      "强制 reset 必须提供长度 1–128 的 backup_id",
+      "backup_id",
+    );
+  }
 
   const nonTerminalOrders = countTable(
     sql,
@@ -987,17 +1139,13 @@ function handleReset(ctx: AdminContext): unknown {
   );
 
   if (nonTerminalOrders > 0 || activeClaims > 0) {
-    if (!force || !hasBackup) {
+    if (!force) {
       throw conflict(
-        40902,
+        ADMIN_RESET_PRECONDITION_CONFLICT,
         "仍有未结束订单或活跃 CDK 占用；强制清理需要 force=true 与有效 backup_id",
+        "active_orders_or_claims",
       );
     }
-  } else if (force && !hasBackup) {
-    throw conflict(
-      40902,
-      "强制 reset 必须提供有效 backup_id",
-    );
   }
 
   const counts = {
@@ -1088,7 +1236,7 @@ function handleLogsList(ctx: AdminContext): unknown {
     const decoded = decodeCursor(cursorRaw);
     const id = Number(decoded);
     if (!Number.isInteger(id) || id <= 0) {
-      throw badRequest("cursor 无效");
+      throw badRequest("cursor 无效", "cursor");
     }
     cursorWhere = `WHERE id < ?`;
     params.push(id);
@@ -1132,7 +1280,10 @@ function handleExport(ctx: AdminContext): unknown {
     cmd.query.get("confirm") === "1";
 
   if (reveal && !confirmed) {
-    throw badRequest("明文导出需要显式二次确认 confirm=true");
+    throw badRequest(
+      "明文导出需要显式二次确认 confirm=true",
+      "confirm",
+    );
   }
 
   const orders = sql
@@ -1191,6 +1342,7 @@ function handleExport(ctx: AdminContext): unknown {
 
 interface RouteDefinition {
   method: string;
+  action: string;
   pattern: RegExp;
   handler: (ctx: AdminContext, match: RegExpMatchArray) => unknown;
 }
@@ -1198,61 +1350,73 @@ interface RouteDefinition {
 const ROUTES: readonly RouteDefinition[] = [
   {
     method: "GET",
+    action: "config_get",
     pattern: /^\/config$/,
     handler: handleConfigGet,
   },
   {
     method: "POST",
+    action: ADMIN_ACTIONS.CONFIG_DEFAULT,
     pattern: /^\/config\/default-scenario$/,
     handler: handleDefaultScenarioSet,
   },
   {
     method: "POST",
+    action: ADMIN_ACTIONS.CONFIG_QUEUE,
     pattern: /^\/config\/next-scenario$/,
     handler: handleNextScenarioSet,
   },
   {
     method: "GET",
+    action: "order_list",
     pattern: /^\/orders$/,
     handler: handleOrdersList,
   },
   {
     method: "GET",
+    action: "order_get",
     pattern: /^\/orders\/([^/]+)$/,
     handler: (ctx, match) => handleOrderDetail(ctx, match[1]!),
   },
   {
     method: "POST",
+    action: ADMIN_ACTIONS.ORDER_ADVANCE,
     pattern: /^\/orders\/([^/]+)\/advance$/,
     handler: (ctx, match) => handleOrderAdvance(ctx, match[1]!),
   },
   {
     method: "POST",
+    action: ADMIN_ACTIONS.ORDER_STATE,
     pattern: /^\/orders\/([^/]+)\/state$/,
     handler: (ctx, match) => handleOrderState(ctx, match[1]!),
   },
   {
     method: "POST",
+    action: ADMIN_ACTIONS.ORDER_UNLOCK,
     pattern: /^\/orders\/([^/]+)\/unlock$/,
     handler: (ctx, match) => handleOrderUnlock(ctx, match[1]!),
   },
   {
     method: "POST",
+    action: ADMIN_ACTIONS.CDK_RELEASE,
     pattern: /^\/cdk-claims\/([^/]+)\/release$/,
     handler: (ctx, match) => handleCdkRelease(ctx, match[1]!),
   },
   {
     method: "POST",
+    action: ADMIN_ACTIONS.DATA_RESET,
     pattern: /^\/reset$/,
     handler: handleReset,
   },
   {
     method: "GET",
+    action: "log_list",
     pattern: /^\/logs$/,
     handler: handleLogsList,
   },
   {
     method: "GET",
+    action: "data_export",
     pattern: /^\/export$/,
     handler: handleExport,
   },
@@ -1270,6 +1434,39 @@ function normalizePath(pathname: string): string {
   return path;
 }
 
+function safeDecodePathSegment(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function extractOrderNo(path: string): string | null {
+  const match = /^\/orders\/([^/]{1,100})(?:\/|$)/.exec(path);
+  if (!match) return null;
+  return safeDecodePathSegment(match[1]!);
+}
+
+export interface AdminAttempt {
+  action: string;
+  orderNo: string | null;
+}
+
+/**
+ * Resolve the stable attempted action and known order identifier from a
+ * request path. This is safe for malformed bodies and unknown routes because
+ * it uses only the URL path, never request input.
+ */
+export function resolveAdminAttempt(pathname: string): AdminAttempt {
+  const path = normalizePath(pathname);
+  const matched = ROUTES.find((route) => route.pattern.test(path));
+  return {
+    action: matched?.action ?? ADMIN_ACTIONS.UNKNOWN_ROUTE,
+    orderNo: extractOrderNo(path),
+  };
+}
+
 /**
  * Synchronous command execution. Must only be called inside the DO's
  * `transactionSync`; no async work (JWT/HMAC/network) happens here.
@@ -1280,17 +1477,29 @@ export function executeAdminCommand(
   cmd: AdminCommand,
 ): unknown {
   const path = normalizePath(cmd.pathname);
+  const attempt = resolveAdminAttempt(cmd.pathname);
 
-  const matchedPath = ROUTES.find((route) => route.pattern.test(path));
+  let matchedPath = ROUTES.find((route) => route.pattern.test(path));
   if (!matchedPath) {
-    throw notFound();
+    const error = notFound("管理接口不存在");
+    error.auditAction = attempt.action;
+    error.orderNo = attempt.orderNo;
+    throw error;
   }
   if (matchedPath.method !== cmd.method) {
-    throw methodNotAllowed();
+    const error = methodNotAllowed();
+    error.auditAction = ADMIN_ACTIONS.METHOD_NOT_ALLOWED;
+    error.orderNo = attempt.orderNo;
+    throw error;
   }
 
   const match = path.match(matchedPath.pattern);
-  if (!match) throw notFound();
+  if (!match) {
+    const error = notFound("管理接口不存在");
+    error.auditAction = matchedPath.action;
+    error.orderNo = attempt.orderNo;
+    throw error;
+  }
 
   const ctx: AdminContext = {
     sql,
@@ -1298,7 +1507,15 @@ export function executeAdminCommand(
     cmd,
     now: new Date().toISOString(),
   };
-  return matchedPath.handler(ctx, match);
+  try {
+    return matchedPath.handler(ctx, match);
+  } catch (error) {
+    if (error instanceof AdminHttpError) {
+      error.auditAction ??= matchedPath.action;
+      error.orderNo ??= attempt.orderNo;
+    }
+    throw error;
+  }
 }
 
 export function adminJsonResponse(

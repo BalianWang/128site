@@ -1,4 +1,12 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   createExecutionContext,
   env,
@@ -17,8 +25,24 @@ import {
   checkAdminWriteSecurity,
   isLocalAdminRequest,
 } from "../src/admin-auth";
-import { ADMIN_ACTIONS, maskCdk } from "../src/admin-api";
-import { escapeHtml, renderAdminConsole } from "../src/admin-html";
+import {
+  ADMIN_ACTIONS,
+  ADMIN_RESET_PRECONDITION_CONFLICT,
+  ADMIN_REJECTED_AUDIT_LIMIT,
+  maskCdk,
+} from "../src/admin-api";
+import { HMAC_DOMAINS } from "../src/contract";
+import { hmacHex } from "../src/redact";
+import {
+  buildVerificationActionBody,
+  createOrderCursorStack,
+  escapeHtml,
+  isOptimisticLockConflict,
+  previousOrderCursor,
+  renderAdminConsole,
+  advanceOrderCursorStack,
+} from "../src/admin-html";
+import { hasValidAccessExpClaim } from "../src/admin-auth";
 
 const API_KEY = env.MOCK_API_KEY;
 const DIRECT_PATH = "/api/v1/third-party/orders/direct";
@@ -29,6 +53,8 @@ const TEAM_DOMAIN = "team.example.com";
 const ISSUER = `https://${TEAM_DOMAIN}`;
 const POLICY_AUD = "mock-admin-audience";
 const ADMIN_EMAIL = "admin@example.com";
+const adminActorHash = (actor: string = ADMIN_EMAIL): Promise<string> =>
+  hmacHex(env.HMAC_PEPPER, HMAC_DOMAINS.adminActor, actor);
 const OTHER_EMAIL = "intruder@example.com";
 const SERVICE_ID = "svc-token-abc-123";
 const OTHER_SERVICE_ID = "svc-token-denied-999";
@@ -235,6 +261,7 @@ async function adminActionRows(orderNo?: string): Promise<
   Array<{
     action: string;
     actor: string;
+    request_id: string | null;
     order_no: string | null;
     before_json: string | null;
     after_json: string | null;
@@ -243,13 +270,13 @@ async function adminActionRows(orderNo?: string): Promise<
 > {
   if (orderNo) {
     return sql(
-      `SELECT action, actor, order_no, before_json, after_json, result
+      `SELECT action, actor, request_id, order_no, before_json, after_json, result
        FROM admin_actions WHERE order_no = ? ORDER BY id`,
       orderNo,
     );
   }
   return sql(
-    `SELECT action, actor, order_no, before_json, after_json, result
+    `SELECT action, actor, request_id, order_no, before_json, after_json, result
      FROM admin_actions ORDER BY id`,
   );
 }
@@ -469,6 +496,22 @@ describe("admin write guardrails", () => {
     });
     // Service token is CSRF-exempt; it reaches the DO and gets 404.
     expect(allowed.status).toBe(404);
+
+    const requestId = allowed.headers.get("x-request-id");
+    const serviceAudit = await sql<{
+      actor: string;
+      after_json: string | null;
+    }>(
+      `SELECT actor, after_json FROM admin_actions WHERE request_id = ?`,
+      requestId,
+    );
+    expect(serviceAudit).toHaveLength(1);
+    expect(serviceAudit[0]!.actor).toBe(SERVICE_ID);
+    expect(JSON.parse(serviceAudit[0]!.after_json!)).toEqual({
+      code: 40404,
+      validation_key: "order_no",
+    });
+    expect(serviceAudit[0]!.after_json).not.toContain(SERVICE_ID);
   });
 
   it("rejects a cross-site Sec-Fetch-Site request even with a same-looking Origin", async () => {
@@ -724,8 +767,24 @@ describe("order state machine", () => {
     expect(ok.json.order.state_version).toBe(1);
     expect(ok.json.order.step_index).toBe(1);
 
+    const second = await adminJson<{ order: {
+      state_version: number;
+      step_index: number;
+    } }>(`${ADMIN_API}/orders/${orderNo}/advance`, {
+      method: "POST",
+      jwt,
+      body: { expected_version: 1 },
+    });
+    expect(second.status).toBe(200);
+    expect(second.json.order.state_version).toBe(2);
+    expect(second.json.order.step_index).toBe(2);
+
     const rows = await adminActionRows(orderNo);
-    const advance = rows.find((r) => r.action === ADMIN_ACTIONS.ORDER_ADVANCE);
+    const advance = rows.find(
+      (r) =>
+        r.action === ADMIN_ACTIONS.ORDER_ADVANCE &&
+        r.result !== "rejected",
+    );
     expect(advance).toBeDefined();
     const beforeJson = JSON.parse(advance!.before_json!);
     const afterJson = JSON.parse(advance!.after_json!);
@@ -801,21 +860,121 @@ describe("order state machine", () => {
       ))[0]!.status,
     ).toBe("failed");
 
+    const rejectedRequestId = "audit-rejected-action-0001";
     const invalidAction = await adminJson(
       `${ADMIN_API}/orders/${orderNo}/state`,
-      { method: "POST", jwt, body: { action: "explode" } },
+      {
+        method: "POST",
+        jwt,
+        headers: { "x-request-id": rejectedRequestId },
+        body: { action: "explode" },
+      },
     );
     expect(invalidAction.status).toBe(400);
+    expect(adminError(invalidAction.json).code).toBe(40001);
 
     const audits = await adminActionRows(orderNo);
     expect(
       audits.filter((r) => r.action === ADMIN_ACTIONS.ORDER_STATE).length,
     ).toBeGreaterThanOrEqual(3);
     expect(audits.some((r) => r.result === "forced")).toBe(true);
+    const rejectedAudit = audits.find(
+      (r) => r.request_id === rejectedRequestId,
+    );
+    expect(rejectedAudit).toBeDefined();
+    expect(rejectedAudit?.action).toBe(ADMIN_ACTIONS.ORDER_STATE);
+    expect(rejectedAudit?.actor).toBe(ADMIN_EMAIL);
+    expect(rejectedAudit?.order_no).toBe(orderNo);
+    expect(rejectedAudit?.result).toBe("rejected");
+    expect(rejectedAudit?.before_json).toBeNull();
+    expect(JSON.parse(rejectedAudit!.after_json!)).toEqual({
+      code: 40001,
+      validation_key: "action",
+    });
     for (const audit of audits) {
-      expect(audit.before_json).not.toContain("buyer@example.com");
-      expect(audit.after_json).not.toContain("sess-t5-secret");
+      if (audit.before_json) {
+        expect(audit.before_json).not.toContain(ADMIN_EMAIL);
+        expect(audit.before_json).not.toContain("buyer@example.com");
+      }
+      if (audit.after_json) {
+        expect(audit.after_json).not.toContain(ADMIN_EMAIL);
+        expect(audit.after_json).not.toContain("sess-t5-secret");
+      }
     }
+  });
+
+  it("clears state fields that do not apply after explicit transitions", async () => {
+    const jwt = await signAccessJwt();
+    const { orderNo } = await createOrder();
+
+    const unpaidVerification = await adminJson(
+      `${ADMIN_API}/orders/${orderNo}/state`,
+      {
+        method: "POST",
+        jwt,
+        body: {
+          action: "set_verification",
+          payment_confirmed: false,
+        },
+      },
+    );
+    expect(unpaidVerification.status).toBe(200);
+    type StateRow = {
+      status: string;
+      payment_confirmed?: number;
+      verification_state?: string | null;
+      verification_reason?: string | null;
+      failure_reason?: string | null;
+    };
+    let row: StateRow = (
+      await sql<StateRow>(`SELECT * FROM orders WHERE order_no=?`, orderNo)
+    )[0]!;
+    expect(row).toMatchObject({
+      status: "pending_verification",
+      payment_confirmed: 0,
+      verification_state: "needs_attention",
+      failure_reason: null,
+    });
+
+    const failed = await adminJson(
+      `${ADMIN_API}/orders/${orderNo}/state`,
+      { method: "POST", jwt, body: { action: "set_failed" } },
+    );
+    expect(failed.status).toBe(200);
+    row = (
+      await sql<StateRow>(`SELECT * FROM orders WHERE order_no=?`, orderNo)
+    )[0]!;
+    expect(row.status).toBe("failed");
+    expect(row.verification_state).toBeNull();
+    expect(row.verification_reason).toBeNull();
+    expect(row.failure_reason).toBeTruthy();
+
+    const reopened = await adminJson(
+      `${ADMIN_API}/orders/${orderNo}/state`,
+      { method: "POST", jwt, body: { action: "set_verification" } },
+    );
+    expect(reopened.status).toBe(200);
+    row = (
+      await sql<StateRow>(`SELECT * FROM orders WHERE order_no=?`, orderNo)
+    )[0]!;
+    expect(row).toMatchObject({
+      status: "pending_verification",
+      payment_confirmed: 0,
+      verification_state: "needs_attention",
+      failure_reason: null,
+    });
+
+    const succeeded = await adminJson(
+      `${ADMIN_API}/orders/${orderNo}/state`,
+      { method: "POST", jwt, body: { action: "set_success" } },
+    );
+    expect(succeeded.status).toBe(200);
+    row = (
+      await sql<StateRow>(`SELECT * FROM orders WHERE order_no=?`, orderNo)
+    )[0]!;
+    expect(row.status).toBe("success");
+    expect(row.verification_state).toBe("succeeded");
+    expect(row.failure_reason).toBeNull();
   });
 
   it.each<[string, unknown, number | null, boolean]>([
@@ -825,7 +984,7 @@ describe("order state machine", () => {
     ["boolean true", true, 1, false],
     ["string false", "false", null, true],
     ["explicit null", null, null, true],
-    ["omitted", undefined, 1, false],
+    ["omitted preserves initial unpaid value", undefined, 0, false],
   ])(
     "normalizes payment_confirmed for %s without treating zero as truthy",
     async (_label, value, expectedPayment, shouldReject) => {
@@ -857,6 +1016,39 @@ describe("order state machine", () => {
       expect(row.payment_confirmed).toBe(expectedPayment);
     },
   );
+
+  it("preserves a previously confirmed payment when verification is omitted", async () => {
+    const jwt = await signAccessJwt();
+    const { orderNo } = await createOrder();
+
+    await adminCall(`${ADMIN_API}/orders/${orderNo}/state`, {
+      method: "POST",
+      jwt,
+      body: { action: "set_success" },
+    });
+    const reopen = await adminJson(
+      `${ADMIN_API}/orders/${orderNo}/state`,
+      {
+        method: "POST",
+        jwt,
+        body: { action: "set_verification" },
+      },
+    );
+    expect(reopen.status).toBe(200);
+
+    const row = (
+      await sql<{
+        payment_confirmed: number;
+        verification_reason: string;
+      }>(
+        `SELECT payment_confirmed, verification_reason
+         FROM orders WHERE order_no=?`,
+        orderNo,
+      )
+    )[0]!;
+    expect(row.payment_confirmed).toBe(1);
+    expect(row.verification_reason).toContain("支付已成功");
+  });
 
   it("unlocks with resume and reset_to_step, validating the step range", async () => {
     const jwt = await signAccessJwt();
@@ -921,7 +1113,9 @@ describe("order state machine", () => {
 
     const audits = await adminActionRows(orderNo);
     const unlocks = audits.filter(
-      (r) => r.action === ADMIN_ACTIONS.ORDER_UNLOCK,
+      (r) =>
+        r.action === ADMIN_ACTIONS.ORDER_UNLOCK &&
+        r.result !== "rejected",
     );
     expect(unlocks.length).toBe(2);
   });
@@ -1027,6 +1221,51 @@ describe("CDK release", () => {
     expect(again.status).toBe(404);
   });
 
+  it("rejects a stale release version without releasing the claim", async () => {
+    const jwt = await signAccessJwt();
+    const { cdk, orderNo } = await createOrder();
+
+    const stale = await adminJson(
+      `${ADMIN_API}/cdk-claims/${encodeURIComponent(cdk)}/release`,
+      {
+        method: "POST",
+        jwt,
+        body: { expected_version: 99 },
+      },
+    );
+    expect(stale.status).toBe(409);
+    expect(adminError(stale.json).code).toBe(40901);
+
+    const claim = (
+      await sql<{ released_at: string | null }>(
+        `SELECT released_at FROM cdk_claims WHERE card_key=?`,
+        cdk,
+      )
+    )[0]!;
+    expect(claim.released_at).toBeNull();
+
+    const current = await adminJson<{ released: boolean }>(
+      `${ADMIN_API}/cdk-claims/${encodeURIComponent(cdk)}/release`,
+      {
+        method: "POST",
+        jwt,
+        body: { expected_version: 0 },
+      },
+    );
+    expect(current.status).toBe(200);
+    expect(current.json.released).toBe(true);
+
+    const audits = await adminActionRows(orderNo);
+    expect(
+      audits.some(
+        (row) =>
+          row.action === ADMIN_ACTIONS.CDK_RELEASE &&
+          row.result === "rejected" &&
+          row.request_id !== null,
+      ),
+    ).toBe(true);
+  });
+
   it("validates the CDK path shape", async () => {
     const jwt = await signAccessJwt();
     const res = await adminJson(
@@ -1129,7 +1368,9 @@ describe("reset", () => {
       body: { confirm: true },
     });
     expect(blocked.status).toBe(409);
-    expect(adminError(blocked.json).code).toBe(40902);
+    expect(adminError(blocked.json).code).toBe(
+      ADMIN_RESET_PRECONDITION_CONFLICT,
+    );
     const counts = blocked.json as unknown as {
       error: { details?: { non_terminal_orders: number } };
     };
@@ -1147,7 +1388,8 @@ describe("reset", () => {
       jwt,
       body: { confirm: true, force: true },
     });
-    expect(forceWithoutBackup.status).toBe(409);
+    expect(forceWithoutBackup.status).toBe(400);
+    expect(adminError(forceWithoutBackup.json).code).toBe(40001);
 
     const backupId = `backup-t5-reset-${Date.now()}`;
     const reset = await adminJson<{
@@ -1459,8 +1701,8 @@ describe("admin API validation and routing edge cases", () => {
       jwt,
       body: { confirm: true, force: true },
     });
-    expect(forceNoBackup.status).toBe(409);
-    expect(adminError(forceNoBackup.json).code).toBe(40902);
+    expect(forceNoBackup.status).toBe(400);
+    expect(adminError(forceNoBackup.json).code).toBe(40001);
   });
 
   it("masks CDK values for every shape, including short and dashless keys", () => {
@@ -1550,5 +1792,343 @@ describe("admin authentication edge cases", () => {
     expect(
       checkAdminWriteSecurity(serviceCrossOrigin, "service"),
     ).toBeNull();
+  });
+});
+
+describe("audit rejection and admin edge contracts", () => {
+  it("writes safe rejected audits, caps old rejected rows, and never stores request secrets", async () => {
+    const jwt = await signAccessJwt();
+    const rejectedRequestId = "audit-rejected-secret-body-0001";
+    const { orderNo } = await createOrder();
+    await sql(`DELETE FROM admin_actions WHERE result = 'rejected'`);
+
+    const response = await adminJson(
+      `${ADMIN_API}/orders/${orderNo}/state`,
+      {
+        method: "POST",
+        jwt,
+        headers: { "x-request-id": rejectedRequestId },
+        body: {
+          action: "not-a-real-action",
+          email: "secret-buyer@example.com",
+          card_key: "SECRET-CDK-VALUE",
+          token: { accessToken: "secret-access-token" },
+        },
+      },
+    );
+
+    expect(response.status).toBe(400);
+    expect(adminError(response.json).code).toBe(40001);
+    const rows = await sql<{
+      action: string;
+      actor: string;
+      request_id: string | null;
+      order_no: string | null;
+      before_json: string | null;
+      after_json: string | null;
+      result: string | null;
+    }>(
+      `SELECT action, actor, request_id, order_no, before_json, after_json, result
+       FROM admin_actions WHERE request_id = ?`,
+      rejectedRequestId,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      action: ADMIN_ACTIONS.ORDER_STATE,
+      actor: ADMIN_EMAIL,
+      request_id: rejectedRequestId,
+      order_no: orderNo,
+      before_json: null,
+      result: "rejected",
+    });
+    expect(JSON.parse(rows[0]!.after_json!)).toEqual({
+      code: 40001,
+      validation_key: "action",
+    });
+    const auditSummary =
+      `${rows[0]!.before_json ?? ""}${rows[0]!.after_json ?? ""}`;
+    expect(auditSummary).not.toContain(ADMIN_EMAIL);
+    expect(auditSummary).not.toContain("secret-buyer@example.com");
+    expect(auditSummary).not.toContain("SECRET-CDK-VALUE");
+    expect(auditSummary).not.toContain("secret-access-token");
+
+    for (let i = 0; i < ADMIN_REJECTED_AUDIT_LIMIT + 2; i += 1) {
+      const id = `audit-cap-${i.toString().padStart(3, "0")}`;
+      const res = await adminCall(
+        `${ADMIN_API}/config/default-scenario`,
+        {
+          method: "POST",
+          jwt,
+          headers: { "x-request-id": id },
+          body: {},
+        },
+      );
+      expect(res.status).toBe(400);
+    }
+
+    const capRows = await sql<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM admin_actions WHERE result = 'rejected'`,
+    );
+    expect(Number(capRows[0]!.n)).toBe(ADMIN_REJECTED_AUDIT_LIMIT);
+  });
+
+  it("records 404 order rejections with known order_no and safe error metadata", async () => {
+    const jwt = await signAccessJwt();
+    const requestId = "audit-rejected-not-found-0001";
+    const orderNo = "00000000-0000-4000-8000-000000000002";
+
+    const res = await adminJson(
+      `${ADMIN_API}/orders/${orderNo}/advance`,
+      {
+        method: "POST",
+        jwt,
+        headers: { "x-request-id": requestId },
+        body: {},
+      },
+    );
+    expect(res.status).toBe(404);
+
+    const rows = await adminActionRows(orderNo);
+    const audit = rows.find((row) => row.request_id === requestId);
+    expect(audit).toBeDefined();
+    expect(audit).toMatchObject({
+      action: ADMIN_ACTIONS.ORDER_ADVANCE,
+      result: "rejected",
+      order_no: orderNo,
+    });
+    expect(JSON.parse(audit!.after_json!)).toEqual({
+      code: 40404,
+      validation_key: "order_no",
+    });
+  });
+
+  it("writes the unified scenario-guard action enum value", () => {
+    expect(ADMIN_ACTIONS.SCENARIO_GUARD_REJECTED).toBe(
+      "scenario_guard_rejected",
+    );
+  });
+
+  it("hashes authenticated admin actors in structured access logs", async () => {
+    const jwt = await signAccessJwt();
+    const requestId = "actor-hash-request-0001";
+    const logSpy = vi
+      .spyOn(console, "log")
+      .mockImplementation(() => undefined);
+
+    try {
+      const first = await adminCall(`${ADMIN_API}/config`, {
+        jwt,
+        headers: { "x-request-id": requestId },
+      });
+      expect(first.status).toBe(200);
+      const second = await adminCall(`${ADMIN_API}/config`, {
+        jwt,
+        headers: { "x-request-id": `${requestId}-2` },
+      });
+      expect(second.status).toBe(200);
+
+      const firstLog = JSON.parse(
+        String(logSpy.mock.calls.find((call) => {
+          const value = String(call[0]);
+          return value.includes(requestId) && !value.includes(`${requestId}-2`);
+        })?.[0] ?? ""),
+      ) as {
+        event: string;
+        request_id: string;
+        actor_hash?: string;
+      };
+      const secondLog = JSON.parse(
+        String(
+          logSpy.mock.calls.find((call) =>
+            String(call[0]).includes(`${requestId}-2`),
+          )?.[0] ?? "",
+        ),
+      ) as { actor_hash?: string };
+
+      expect(firstLog.event).toBe("http_request");
+      expect(firstLog.request_id).toBe(requestId);
+      expect(firstLog.actor_hash).toMatch(/^[0-9a-f]{64}$/);
+      expect(firstLog.actor_hash).toBe(secondLog.actor_hash);
+      expect(firstLog.actor_hash).toBe(
+        await hmacHex(
+          env.HMAC_PEPPER,
+          HMAC_DOMAINS.adminActor,
+          ADMIN_EMAIL,
+        ),
+      );
+      const allLogs = logSpy.mock.calls.map((call) => String(call[0])).join("\n");
+      expect(allLogs).not.toContain(ADMIN_EMAIL);
+      expect(allLogs).not.toContain(jwt);
+
+      const writeRequestId = `${requestId}-write`;
+      const rejectedWrite = await adminCall(
+        `${ADMIN_API}/config/default-scenario`,
+        {
+          method: "POST",
+          jwt,
+          headers: { "x-request-id": writeRequestId },
+          body: {},
+        },
+      );
+      expect(rejectedWrite.status).toBe(400);
+
+      const writeAudit = await sql<{ actor: string }>(
+        `SELECT actor FROM admin_actions WHERE request_id = ?`,
+        writeRequestId,
+      );
+      expect(writeAudit).toHaveLength(1);
+      expect(writeAudit[0]!.actor).toBe(ADMIN_EMAIL);
+
+      const writeLog = JSON.parse(
+        String(
+          logSpy.mock.calls.find((call) =>
+            String(call[0]).includes(writeRequestId),
+          )?.[0] ?? "",
+        ),
+      ) as { actor_hash?: string };
+      expect(writeLog.actor_hash).toBe(firstLog.actor_hash);
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
+  it("authenticates and envelopes every non-canonical /__admin path", async () => {
+    const jwt = await signAccessJwt();
+    const paths = [
+      "/__admin/unknown",
+      "/__admin/api/unknown/",
+      "/__admin/api/orders/",
+    ];
+
+    for (const path of paths) {
+      const unauthenticated = await adminJson(path, { method: "POST" });
+      expect(unauthenticated.status).toBe(401);
+      expect(adminError(unauthenticated.json).code).toBe(40101);
+
+      const method = path.endsWith("/orders/") ? "GET" : "POST";
+      const authenticated = await adminJson(path, {
+        method,
+        jwt,
+        ...(method === "GET" ? {} : { body: {} }),
+      });
+      expect([200, 400, 404]).toContain(authenticated.status);
+      const body = authenticated.json as {
+        error?: { code?: number; message?: string };
+        data?: unknown;
+        orders?: unknown;
+      };
+      if (authenticated.status >= 400) {
+        expect(body.error).toBeDefined();
+        expect(typeof body.error?.code).toBe("number");
+        expect(typeof body.error?.message).toBe("string");
+        expect(body.data).toBeUndefined();
+      } else {
+        expect(body.error).toBeUndefined();
+        expect(body.orders).toBeDefined();
+      }
+    }
+
+    const methodRequestId = "admin-method-not-allowed-0001";
+    const wrongMethod = await adminJson(`${ADMIN_API}/config`, {
+      method: "DELETE",
+      jwt,
+      headers: { "x-request-id": methodRequestId },
+    });
+    expect(wrongMethod.status).toBe(405);
+    expect(adminError(wrongMethod.json).code).toBe(40500);
+
+    const methodAudits = await sql<{
+      action: string;
+      after_json: string | null;
+      result: string | null;
+    }>(
+      `SELECT action, after_json, result
+       FROM admin_actions WHERE request_id = ?`,
+      methodRequestId,
+    );
+    expect(methodAudits).toHaveLength(1);
+    expect(methodAudits[0]).toMatchObject({
+      action: ADMIN_ACTIONS.METHOD_NOT_ALLOWED,
+      result: "rejected",
+    });
+    expect(JSON.parse(methodAudits[0]!.after_json!)).toEqual({
+      code: 40500,
+      validation_key: "method",
+    });
+  });
+
+  it("explicitly rejects an Access JWT without a finite exp claim", () => {
+    expect(hasValidAccessExpClaim({ exp: 1_700_000_000 })).toBe(true);
+    expect(hasValidAccessExpClaim({ exp: 0 })).toBe(true);
+    expect(hasValidAccessExpClaim({ exp: NaN })).toBe(false);
+    expect(hasValidAccessExpClaim({ exp: Infinity })).toBe(false);
+    expect(hasValidAccessExpClaim({ exp: "1700000000" })).toBe(false);
+    expect(hasValidAccessExpClaim({})).toBe(false);
+  });
+
+  it("rejects a missing exp claim through the authenticated worker", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const token = await new SignJWT({ email: ADMIN_EMAIL })
+      .setProtectedHeader({ alg: "RS256", kid: keyId })
+      .setIssuedAt(now)
+      .setIssuer(ISSUER)
+      .setAudience(POLICY_AUD)
+      .sign(privateKey);
+
+    const res = await adminJson(`${ADMIN_API}/config`, { jwt: token });
+    expect(res.status).toBe(401);
+    expect(adminError(res.json).code).toBe(40101);
+  });
+
+  it("provides cursor-stack and verification-payment UI helpers", () => {
+    const first = createOrderCursorStack();
+    const second = advanceOrderCursorStack(first, "cursor-page-2");
+    const third = advanceOrderCursorStack(second, "cursor-page-3");
+
+    expect(first).toEqual({ cursors: [null], index: 0 });
+    expect(second).toEqual({
+      cursors: [null, "cursor-page-2"],
+      index: 1,
+    });
+    expect(third.index).toBe(2);
+    expect(previousOrderCursor(third)).toEqual({
+      stack: second,
+      cursor: "cursor-page-2",
+    });
+    expect(previousOrderCursor(first)).toBeNull();
+
+    expect(buildVerificationActionBody("true")).toEqual({
+      action: "set_verification",
+      payment_confirmed: true,
+    });
+    expect(buildVerificationActionBody("false")).toEqual({
+      action: "set_verification",
+      payment_confirmed: false,
+    });
+    expect(buildVerificationActionBody("preserve")).toEqual({
+      action: "set_verification",
+    });
+    expect(isOptimisticLockConflict({ code: 40901 })).toBe(true);
+    expect(isOptimisticLockConflict({ code: 40902 })).toBe(false);
+  });
+
+  it("renders optimistic-lock, payment choice, conflict guidance and page history", () => {
+    const html = renderAdminConsole({
+      nonce: "audit-nonce",
+      actor: ADMIN_EMAIL,
+      environment: "local",
+    });
+
+    expect(html).toContain("expected_version");
+    expect(html).toContain("If-Match");
+    expect(html).toContain("40901");
+    expect(html).toContain("版本冲突");
+    expect(html).toContain("verification-payment");
+    expect(html).toContain("保持原支付确认状态");
+    expect(html).toContain("已支付");
+    expect(html).toContain("未支付");
+    expect(html).toContain("createOrderCursorStack");
+    expect(html).toContain("previousOrderCursor");
+    expect(html).toContain("orders-prev");
   });
 });
