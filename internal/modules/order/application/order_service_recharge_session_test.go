@@ -1,15 +1,18 @@
 package application
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
+	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	productgormstore "github.com/dujiao-next/internal/modules/catalog/product/store/gormstore"
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
+	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptdomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
@@ -546,4 +549,126 @@ func (q *fakeOrderTimeoutQueue) EnqueueTimeoutCancel(_ uint, _ time.Duration) er
 func (q *fakeOrderTimeoutQueue) EnqueueStatusEmail(_ uint, status string) error {
 	q.statusEmails = append(q.statusEmails, status)
 	return nil
+}
+
+func TestRechargeTestCandidateDefensiveBranches(t *testing.T) {
+	svc := &OrderService{}
+	if candidate, err := svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "not-a-number"}); err != nil || candidate {
+		t.Fatalf("invalid numeric SKU ID must fall through to transaction validation, candidate=%v err=%v", candidate, err)
+	}
+	if candidate, err := svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "123"}); err != nil || candidate {
+		t.Fatalf("missing product repository must not classify a numeric ID as test SKU, candidate=%v err=%v", candidate, err)
+	}
+
+	// 基础设施错误必须向上传播（fail-closed），不能被当成“非测试候选”。
+	svc.productSKURepo = failingRechargeSKURepo{err: errors.New("catalog unavailable")}
+	if candidate, err := svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "123"}); err == nil || candidate {
+		t.Fatalf("catalog lookup failure must fail closed, candidate=%v err=%v", candidate, err)
+	}
+
+	// 明确未找到（仓储归一化为 nil,nil）按非候选处理，交由事务内 SKU 校验。
+	svc.productSKURepo = failingRechargeSKURepo{sku: nil, err: nil}
+	if candidate, err := svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "123"}); err != nil || candidate {
+		t.Fatalf("not-found SKU must be a non-candidate without error, candidate=%v err=%v", candidate, err)
+	}
+
+	// 数值 ID 命中内部测试编码时识别为测试候选。
+	svc.productSKURepo = failingRechargeSKURepo{sku: &productdomain.ProductSKU{SKUCode: gptcontract.TestSKUCode}}
+	if candidate, err := svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKUID: "123"}); err != nil || !candidate {
+		t.Fatalf("numeric id resolving to MOCK001 must be a candidate, candidate=%v err=%v", candidate, err)
+	}
+
+	svc.productSKURepo = nil
+	svc.rechargeTestChannel = alternateCandidateChannel{}
+	if candidate, err := svc.isRechargeTestCandidate(gptapplication.CheckoutRequest{SKU: "custom-test-code"}); err != nil || !candidate {
+		t.Fatalf("channel metadata must be able to recognize an alternate test SKU encoding, candidate=%v err=%v", candidate, err)
+	}
+
+	var nilService *OrderService
+	nilService.SetRechargeTestChannel(nil)
+	nilService.SetRechargeTaskLookup(nil)
+
+	svc.rechargeTestChannel = nil
+	if err := svc.authorizeNewTestOrder(gptcontract.AccountIdentity{AccountID: "acct"}); !errors.Is(err, ErrRechargeSKUUnsupported) {
+		t.Fatalf("nil channel authorization err=%v, want ErrRechargeSKUUnsupported", err)
+	}
+	reasonCases := []struct {
+		err      error
+		fallback string
+		want     string
+	}{
+		{nil, "fallback_reason", "fallback_reason"},
+		{errors.New("unclassified"), "fallback_reason", "fallback_reason"},
+		{errors.New("unclassified"), "", "test_order_rejected"},
+		{rechargeReasonError{reason: " controlled_reason "}, "fallback", "controlled_reason"},
+		{gptcontract.ErrTestChannelUnavailable, "fallback", "channel_unavailable"},
+		{gptcontract.ErrTestAccountNotAllowed, "fallback", "account_not_allowed"},
+		{gptcontract.ErrTestDailyLimitExceeded, "fallback", "daily_limit_exceeded"},
+		{gptcontract.ErrTestOrderCountUnavailable, "fallback", "order_count_unavailable"},
+		{gptcontract.ErrTestAccountVerifyFailed, "fallback", "account_verify_failed"},
+		{gptcontract.ErrAccountCheckUnavailable, "fallback", "account_verify_failed"},
+	}
+	for _, tc := range reasonCases {
+		if got := testOrderRejectionReason(tc.err, tc.fallback); got != tc.want {
+			t.Fatalf("reason for %v: got %q want %q", tc.err, got, tc.want)
+		}
+	}
+
+	svc.rechargeTaskLookup = noopRechargeTaskLookup{}
+	_, _, err := svc.prepareRechargeTestCandidate(context.Background(), gptapplication.CheckoutRequest{
+		SiteID:     "site-1",
+		RequestKey: "request-key-1",
+	})
+	if !errors.Is(err, ErrRechargeSKUUnsupported) {
+		t.Fatalf("nil test channel err=%v", err)
+	}
+}
+
+type noopRechargeTaskLookup struct{}
+
+func (noopRechargeTaskLookup) GetTaskByRequestKey(string, string) (*gptdomain.Task, error) {
+	return nil, nil
+}
+
+type failingRechargeSKURepo struct {
+	productcontract.SKURepository
+	err error
+	sku *productdomain.ProductSKU
+}
+
+type alternateCandidateChannel struct {
+	gptcontract.RechargeTestChannel
+}
+
+func (alternateCandidateChannel) IsTestSKU(string) bool { return true }
+
+func (r failingRechargeSKURepo) GetByID(uint) (*productdomain.ProductSKU, error) {
+	return r.sku, r.err
+}
+
+type rechargeReasonError struct {
+	reason string
+}
+
+func (e rechargeReasonError) Error() string  { return "redacted upstream error" }
+func (e rechargeReasonError) Reason() string { return e.reason }
+
+// TestCreateRechargeOrderNumericSKULookupInfraErrorFailClosed 覆盖提交链路对
+// isRechargeTestCandidate 基础设施错误的 fail-closed 处理（order_service.go 调用方分支）：
+// 数值 SKU ID 解析时目录查询失败，不得回落真实充值/测试幂等预检，必须返回可重试的
+// 充值不可用错误且不产生订单。
+func TestCreateRechargeOrderNumericSKULookupInfraErrorFailClosed(t *testing.T) {
+	f := setupWBRechargeFixture(t, "numeric-sku-lookup-infra")
+	f.svc.productSKURepo = failingRechargeSKURepo{err: errors.New("catalog unavailable")}
+
+	req := f.checkout("", "req-numeric-infra", "buyer@example.com", "browser-num-infra", "")
+	req.SKUID = "1"
+
+	_, err := f.svc.CreateRechargeOrder(req)
+	if !errors.Is(err, ErrRechargeUnavailable) {
+		t.Fatalf("catalog infra error must fail closed with ErrRechargeUnavailable, got %v", err)
+	}
+	if n := f.countOrders(t); n != 0 {
+		t.Fatalf("no order may be created on lookup failure, got %d", n)
+	}
 }

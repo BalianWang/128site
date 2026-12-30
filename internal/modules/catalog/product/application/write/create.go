@@ -89,7 +89,7 @@ func (s *WriteService) Create(input CreateProductInput) (*productdomain.Product,
 			return nil, productcontract.ErrProductSKUInvalid
 		}
 		var normalizeErr error
-		normalizedSKUs, priceAmount, manualStockTotal, normalizeErr = s.normalizeProductSKUInputs(input.SKUs, fulfillmentType, nil)
+		normalizedSKUs, priceAmount, manualStockTotal, _, normalizeErr = s.normalizeProductSKUInputs(input.SKUs, fulfillmentType, nil)
 		if normalizeErr != nil {
 			return nil, normalizeErr
 		}

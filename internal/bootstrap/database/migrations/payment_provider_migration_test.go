@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/dujiao-next/internal/constants"
+	gptrechargecontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptrechargedomain "github.com/dujiao-next/internal/modules/gptrecharge/domain"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	paymentdomain "github.com/dujiao-next/internal/modules/payment/domain"
@@ -563,5 +564,118 @@ func TestEnsureGptRechargeBreakerSeedIsIdempotentAndDoesNotOverwrite(t *testing.
 	}
 	if streak, _ := after.ValueJSON["streak"].(map[string]any); streak["40022"].(float64) != 5 {
 		t.Fatalf("seed must not reset existing streak: %#v", after.ValueJSON)
+	}
+}
+
+// TestEnsureGptRechargeBreakerSeedSeedsIsolatedMockRow 验证 Task 10 的 mock 熔断行：
+// 新库同时种下真实与 mock 两行；存量真实行（含旧计数）在补行时不被覆盖；
+// mock 行已存在（含计数 / 熔断态）时同样 ON CONFLICT DO NOTHING，重复执行幂等。
+func TestEnsureGptRechargeBreakerSeedSeedsIsolatedMockRow(t *testing.T) {
+	db := setupPaymentProviderRenameTestDB(t)
+
+	// 存量真实熔断行：模拟旧库 backfill，open=false 但已有连续计数。
+	legacyReal := settingsstore.SettingRecord{
+		Key: constants.SettingKeyGptRechargeSubmitBreaker,
+		ValueJSON: jsonmap.JSON{
+			"open":      false,
+			"opened_at": "2026-12-01T00:00:00Z",
+			"streak": jsonmap.JSON{
+				gptrechargecontract.Signal40022:         0,
+				gptrechargecontract.Signal40012:         3,
+				gptrechargecontract.SignalUpstream5xx:   0,
+				gptrechargecontract.SignalThrottle42902: 0,
+			},
+		},
+	}
+	if err := db.Create(&legacyReal).Error; err != nil {
+		t.Fatalf("create legacy real breaker row: %v", err)
+	}
+
+	if err := ensureGptRechargeBreakerSeed(); err != nil {
+		t.Fatalf("first seed with backfilled real row: %v", err)
+	}
+
+	// mock 行必须存在且默认不熔断（测试通道故障不得停售真实套餐；独立计数）。
+	var mockRow settingsstore.SettingRecord
+	if err := db.Where("key = ?", constants.SettingKeyGptRechargeSubmitBreakerMock).First(&mockRow).Error; err != nil {
+		t.Fatalf("mock breaker row missing: %v", err)
+	}
+	if open, _ := mockRow.ValueJSON["open"].(bool); open {
+		t.Fatalf("mock breaker seed must start closed (open=false): %#v", mockRow.ValueJSON)
+	}
+	mockStreak, ok := mockRow.ValueJSON["streak"].(map[string]any)
+	if !ok || len(mockStreak) != 4 {
+		t.Fatalf("mock breaker streak must cover all four signals: %#v", mockRow.ValueJSON)
+	}
+	for signal, raw := range mockStreak {
+		if n, _ := raw.(float64); n != 0 {
+			t.Fatalf("mock streak[%s] must be zero, got %v", signal, raw)
+		}
+	}
+
+	// 存量真实行不得被补行迁移覆盖。
+	var realAfter settingsstore.SettingRecord
+	if err := db.Where("key = ?", constants.SettingKeyGptRechargeSubmitBreaker).First(&realAfter).Error; err != nil {
+		t.Fatalf("real breaker row missing after seed: %v", err)
+	}
+	if open, _ := realAfter.ValueJSON["open"].(bool); open {
+		t.Fatalf("backfilled real row must remain closed: %#v", realAfter.ValueJSON)
+	}
+	if streak, _ := realAfter.ValueJSON["streak"].(map[string]any); streak[gptrechargecontract.Signal40012].(float64) != 3 {
+		t.Fatalf("backfilled real 40012 streak must remain 3: %#v", realAfter.ValueJSON)
+	}
+
+	// 模拟 mock 行已被运行时写入（计数 / 点亮）；再次迁移不得重置。
+	mockRow.ValueJSON = jsonmap.JSON{
+		"open":      true,
+		"opened_at": "2026-12-20T00:00:00Z",
+		"streak": jsonmap.JSON{
+			gptrechargecontract.Signal40022:         0,
+			gptrechargecontract.Signal40012:         5,
+			gptrechargecontract.SignalUpstream5xx:   0,
+			gptrechargecontract.SignalThrottle42902: 2,
+		},
+	}
+	if err := db.Save(&mockRow).Error; err != nil {
+		t.Fatalf("update mock breaker row: %v", err)
+	}
+	if err := ensureGptRechargeBreakerSeed(); err != nil {
+		t.Fatalf("second seed must be idempotent: %v", err)
+	}
+	var mockPreserved settingsstore.SettingRecord
+	if err := db.Where("key = ?", constants.SettingKeyGptRechargeSubmitBreakerMock).First(&mockPreserved).Error; err != nil {
+		t.Fatalf("mock row missing after second seed: %v", err)
+	}
+	if open, _ := mockPreserved.ValueJSON["open"].(bool); !open {
+		t.Fatalf("existing open mock row must not be overwritten: %#v", mockPreserved.ValueJSON)
+	}
+	if streak, _ := mockPreserved.ValueJSON["streak"].(map[string]any); streak[gptrechargecontract.Signal40012].(float64) != 5 ||
+		streak[gptrechargecontract.SignalThrottle42902].(float64) != 2 {
+		t.Fatalf("existing mock streaks must be preserved: %#v", mockPreserved.ValueJSON)
+	}
+
+	// 全表恰好两行（real + mock），没有重复播种。
+	var count int64
+	if err := db.Model(&settingsstore.SettingRecord{}).
+		Where("key IN ?", []string{
+			constants.SettingKeyGptRechargeSubmitBreaker,
+			constants.SettingKeyGptRechargeSubmitBreakerMock,
+		}).Count(&count).Error; err != nil {
+		t.Fatalf("count breaker rows: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("want exactly 2 breaker rows, got %d", count)
+	}
+}
+
+// TestEnsureGptRechargeBreakerSeedWithoutDB 数据库句柄未初始化时必须返回错误，
+// 不能在 nil 句柄上继续播种（防御分支）。
+func TestEnsureGptRechargeBreakerSeedWithoutDB(t *testing.T) {
+	original := gormdb.DB
+	gormdb.DB = nil
+	t.Cleanup(func() { gormdb.DB = original })
+
+	if err := ensureGptRechargeBreakerSeed(); err == nil {
+		t.Fatal("expected error when database is not initialized")
 	}
 }

@@ -1057,28 +1057,49 @@ func ensureCategoryParentMigration() error {
 // 的熔断（opened_at 为 RFC3339 时间戳），便于运维在只读视图判断「默认停售」来源。
 const breakerSeedOpenedAt = "deploy_seed"
 
-// ensureGptRechargeBreakerSeed 一次性种下熔断默认停售行。新库 / 新部署在任何人工核实
-// 之前不得自动可售，故种子为 open=true；运行时 Open 只读、缺行不补默认态。
-// ON CONFLICT DO NOTHING 保证已存在的行（含存量库 open=false、已点亮熔断与恢复留痕）
-// 不被重复初始化覆盖。
+// ensureGptRechargeBreakerSeed 一次性种下熔断默认状态行。新库 / 新部署在任何人工核实
+// 之前不得自动可售，因此真实种子为 open=true；运行时 Open 只读、缺行不补默认态。
+//
+// Mock 通道使用独立键（Task 10）：测试单的连续故障不得写真实熔断，Mock 成功也不得
+// 清真实计数，因此 mock 行以 closed 初始态播种（它是测试通道自己的计数 / 审计行；
+// Mock 下单另有测试通道就绪与账号门禁，不依赖真实开售熔断）。
+//
+// 两行均 ON CONFLICT DO NOTHING：已存在的行（含存量库 open=false、已点亮熔断与恢复
+// 留痕，或已被运行时写入的 mock 计数）不被重复初始化覆盖；存量库升级时只补缺失的
+// mock 行，真实行保持原样。
 func ensureGptRechargeBreakerSeed() error {
 	if gormdb.DB == nil {
 		return errors.New("database is not initialized")
 	}
-	seed := settingsstore.SettingRecord{
-		Key: constants.SettingKeyGptRechargeSubmitBreaker,
-		ValueJSON: jsonmap.JSON{
-			"open":      true,
-			"opened_at": breakerSeedOpenedAt,
-			"streak": jsonmap.JSON{
-				gptrechargecontract.Signal40022:         0,
-				gptrechargecontract.Signal40012:         0,
-				gptrechargecontract.SignalUpstream5xx:   0,
-				gptrechargecontract.SignalThrottle42902: 0,
-			},
-		},
+	seeds := []settingsstore.SettingRecord{
+		breakerSeedRecord(constants.SettingKeyGptRechargeSubmitBreaker, true, breakerSeedOpenedAt),
+		breakerSeedRecord(constants.SettingKeyGptRechargeSubmitBreakerMock, false, ""),
 	}
-	return gormdb.DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&seed).Error
+	for i := range seeds {
+		if err := gormdb.DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&seeds[i]).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// breakerSeedRecord 构造一条熔断播种行；openedAt 为空时不写 opened_at 字段
+// （closed 初始态没有“部署点亮”时间）。
+func breakerSeedRecord(key string, open bool, openedAt string) settingsstore.SettingRecord {
+	streak := jsonmap.JSON{
+		gptrechargecontract.Signal40022:         0,
+		gptrechargecontract.Signal40012:         0,
+		gptrechargecontract.SignalUpstream5xx:   0,
+		gptrechargecontract.SignalThrottle42902: 0,
+	}
+	value := jsonmap.JSON{
+		"open":   open,
+		"streak": streak,
+	}
+	if openedAt != "" {
+		value["opened_at"] = openedAt
+	}
+	return settingsstore.SettingRecord{Key: key, ValueJSON: value}
 }
 
 // ensureRechargeSessionMaskedColumns 为 gpt_recharge_sessions 补齐不可逆展示列

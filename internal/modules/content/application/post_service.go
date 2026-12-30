@@ -206,9 +206,15 @@ func (s *PostService) GetRelatedProductIDs(ctx context.Context, postID uint) ([]
 	return s.relations.GetRelatedProductIDs(ctx, postID)
 }
 
-// ListRelatedProducts 获取文章关联商品列表。
+// ListRelatedProducts 获取文章关联商品列表（后台编辑/管理面使用，包含下架与测试 SKU）。
 func (s *PostService) ListRelatedProducts(ctx context.Context, postID uint) ([]contract.RelatedProduct, error) {
 	return s.relations.ListRelatedProducts(ctx, postID)
+}
+
+// ListPublicRelatedProducts 获取文章关联商品的公开卡片列表，过滤仅内部测试 SKU 活跃等
+// 不可公开售卖的商品。
+func (s *PostService) ListPublicRelatedProducts(ctx context.Context, postID uint) ([]contract.RelatedProduct, error) {
+	return s.relations.ListPublicRelatedProducts(ctx, postID)
 }
 
 // ListPostsForProduct 获取与商品关联的已发布博客列表。

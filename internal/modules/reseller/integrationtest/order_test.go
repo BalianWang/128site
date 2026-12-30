@@ -6,8 +6,10 @@ import (
 	"testing"
 	"time"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 
+	resellercontract "github.com/dujiao-next/internal/modules/reseller/contract"
 	resellergormstore "github.com/dujiao-next/internal/modules/reseller/infrastructure/gormstore"
 
 	resellerdomain "github.com/dujiao-next/internal/modules/reseller/domain"
@@ -427,5 +429,40 @@ func TestResellerOrderServiceRejectsInactiveProfile(t *testing.T) {
 	_, _, err := svc.ListUserOrders(profile.UserID, ResellerOrderListInput{Page: 1, PageSize: 20})
 	if !errors.Is(err, ErrResellerProfileInactive) {
 		t.Fatalf("expected ErrResellerProfileInactive, got %v", err)
+	}
+}
+
+func TestResellerOrderQueriesExcludeInternalTestSKU(t *testing.T) {
+	db := openResellerOrderServiceTestDB(t)
+	profile, order, _ := seedResellerOrderFixture(t, db, "mock-excluded-reseller-orders@example.test")
+	var item orderdomain.OrderItem
+	if err := db.Where("order_id = ?", order.ID).First(&item).Error; err != nil {
+		t.Fatalf("load order item failed: %v", err)
+	}
+	if err := db.Model(&orderdomain.OrderItem{}).
+		Where("id = ?", item.ID).
+		Update("sku_snapshot_json", jsonmap.JSON{"sku_code": gptcontract.TestSKUCode}).Error; err != nil {
+		t.Fatalf("mark order item as MOCK001 failed: %v", err)
+	}
+
+	svc := NewResellerOrderService(resellergormstore.New(db))
+	rows, total, err := svc.ListUserOrders(profile.UserID, ResellerOrderListInput{Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatalf("ListUserOrders failed: %v", err)
+	}
+	if total != 0 || len(rows) != 0 {
+		t.Fatalf("MOCK001 order must be excluded from reseller list, total=%d rows=%d", total, len(rows))
+	}
+
+	stats, err := svc.StatsUserOrders(profile.UserID, ResellerOrderListInput{Page: 1, PageSize: 20})
+	if err != nil {
+		t.Fatalf("StatsUserOrders failed: %v", err)
+	}
+	if stats.Total != 0 {
+		t.Fatalf("MOCK001 order must be excluded from reseller stats, total=%d", stats.Total)
+	}
+
+	if _, err := svc.GetUserOrderDetail(profile.UserID, order.OrderNo); !errors.Is(err, resellercontract.ErrOrderNotFound) {
+		t.Fatalf("MOCK001 order detail must be hidden as not found, got %v", err)
 	}
 }

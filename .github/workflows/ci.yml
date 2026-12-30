@@ -36,14 +36,21 @@ jobs:
           bash -n scripts/verify-deploy-state.sh
           bash -n scripts/backup-sqlite-daily.sh
           bash -n scripts/verify-acceptance-matrix.sh
+          bash -n scripts/verify-gpt-test-channel-config.sh
+          bash -n scripts/cleanup-gpt-test-channel.sh
           bash -n scripts/tests/dujiao-next-manager_test.sh
           bash -n scripts/tests/verify-deploy-state_test.sh
           bash -n scripts/tests/verify-acceptance-matrix_test.sh
+          bash -n scripts/tests/verify-gpt-test-channel-config_test.sh
+          bash -n scripts/tests/cleanup-gpt-test-channel_test.sh
           shellcheck -x -S warning scripts/dujiao-next-manager.sh scripts/verify-deploy-state.sh \
             scripts/backup-sqlite-daily.sh scripts/verify-acceptance-matrix.sh \
+            scripts/verify-gpt-test-channel-config.sh scripts/cleanup-gpt-test-channel.sh \
             scripts/tests/dujiao-next-manager_test.sh \
             scripts/tests/verify-deploy-state_test.sh \
-            scripts/tests/verify-acceptance-matrix_test.sh
+            scripts/tests/verify-acceptance-matrix_test.sh \
+            scripts/tests/verify-gpt-test-channel-config_test.sh \
+            scripts/tests/cleanup-gpt-test-channel_test.sh
 
       - name: Run installer tests
         run: sudo bash scripts/tests/dujiao-next-manager_test.sh
@@ -53,6 +60,12 @@ jobs:
 
       - name: Run acceptance matrix gate self-tests
         run: bash scripts/tests/verify-acceptance-matrix_test.sh
+
+      - name: Run GPT test-channel config verifier self-tests
+        run: bash scripts/tests/verify-gpt-test-channel-config_test.sh
+
+      - name: Run GPT test-channel cleanup self-tests
+        run: bash scripts/tests/cleanup-gpt-test-channel_test.sh
 
       - name: Check release archive includes installer
         run: |
@@ -73,6 +86,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        # 覆盖率门禁需要完整历史以计算 merge-base / 父提交基线。
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -82,6 +98,9 @@ jobs:
 
       - name: Download dependencies
         run: go mod download
+
+      - name: Coverage gate script self-tests
+        run: python3 scripts/tests/check_go_diff_coverage_test.py
 
       # 用 git ls-files 限定范围，避免 gofmt 递归遍历 frontend/*/node_modules
       - name: Check formatting
@@ -97,8 +116,17 @@ jobs:
       - name: Run vet
         run: go vet ./...
 
-      - name: Run tests
-        run: go test ./...
+      - name: Run tests with cross-package coverage
+        # -coverpkg=./... 把集成/e2e 经依赖调用覆盖到的 internal/modules 实现也计入；
+        # 否则只统计测试包自身，差异覆盖率会系统性偏低。
+        run: go test ./... -count=1 -coverpkg=./... -coverprofile=coverage.out
+
+      - name: Enforce changed Go production-line coverage
+        # 仅统计 internal/modules 下非测试、非组合根、非生成代码的新增/改动行；
+        # PR 使用 base SHA，push 到主分支且 merge-base==HEAD 时脚本回退 HEAD^。
+        env:
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/check-go-diff-coverage.py --coverage coverage.out
 
       - name: Build server
         run: go build ./cmd/server
@@ -154,12 +182,13 @@ jobs:
           (cd frontend/admin && pnpm install --frozen-lockfile)
           (cd frontend/user  && pnpm install --frozen-lockfile)
 
-      # release notes 的 sanitizer 是后台唯一一处 v-html，攻击向量必须每次 CI 都跑一遍
-      - name: Run admin frontend tests
-        run: (cd frontend/admin && pnpm run test)
+      # release notes 的 sanitizer 是后台唯一一处 v-html，攻击向量必须每次 CI 都跑一遍；
+      # test:coverage 同时执行测试并强制纯逻辑覆盖率门禁（见各项目 vite/vitest 配置）。
+      - name: Run admin frontend tests with coverage gate
+        run: (cd frontend/admin && pnpm run test:coverage)
 
-      - name: Run user frontend tests
-        run: (cd frontend/user && pnpm run test)
+      - name: Run user frontend tests with coverage gate
+        run: (cd frontend/user && pnpm run test:coverage)
 
       # 两个 build 脚本都以 `vue-tsc -b` 开头，因此这一步同时覆盖了类型检查
       - name: Build frontends
@@ -190,3 +219,117 @@ jobs:
           export JWT_SECRET="$(openssl rand -hex 32)"
           export USER_JWT_SECRET="$(openssl rand -hex 32)"
           ./server check-config -c config.yml.example
+
+  # 商户模拟 Worker 是独立的 Cloudflare Workers 子项目（tools/merchant-mock），
+  # 不依赖 Go 服务或前端构建；这里只验证它自身的测试、类型检查与打包。
+  worker:
+    name: Verify merchant mock Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.1'
+
+      - name: Install, test, typecheck and build merchant mock
+        run: |
+          (cd tools/merchant-mock && \
+            pnpm install --frozen-lockfile && \
+            pnpm test:coverage && \
+            pnpm typecheck && \
+            pnpm build)
+
+  # 真实契约测试：本地启动 Worker（wrangler dev），Go 侧用回环 HTTP 客户端
+  # 跑 TestMockContract。缺少 Worker 或密钥时该测试默认 skip，只有本 job 显式
+  # 设置 MOCK_CONTRACT_REQUIRED=1 才会在环境不满足时失败。
+  mock-contract:
+    name: Merchant mock contract tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download Go dependencies
+        run: go mod download
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.1'
+          cache: pnpm
+
+      - name: Install merchant mock dependencies
+        run: pnpm --dir tools/merchant-mock install --frozen-lockfile
+
+      - name: Start local Worker and run Go contract tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/merchant-mock
+
+          # 仅为本地契约测试写入测试值；.dev.vars 已被 .gitignore 忽略，不会提交。
+          cat > .dev.vars <<'EOF'
+          ENVIRONMENT=local
+          MOCK_API_KEY=test-mock-key
+          HMAC_PEPPER=test-pepper
+          EOF
+
+          WRANGLER_LOG="${RUNNER_TEMP:-/tmp}/wrangler-dev.log"
+          : > "$WRANGLER_LOG"
+          pnpm exec wrangler dev --ip 127.0.0.1 --port 8787 \
+            >"$WRANGLER_LOG" 2>&1 &
+          wrangler_pid=$!
+          cleanup() {
+            kill "$wrangler_pid" 2>/dev/null || true
+            wait "$wrangler_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          ready=0
+          for i in $(seq 1 60); do
+            if curl -fsS --max-time 2 http://127.0.0.1:8787/__health >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$wrangler_pid" 2>/dev/null; then
+              echo "::error::wrangler dev exited before becoming ready"
+              cat "$WRANGLER_LOG"
+              exit 1
+            fi
+            sleep 1
+          done
+          if [[ "$ready" -ne 1 ]]; then
+            echo "::error::Worker did not become healthy within 60s"
+            cat "$WRANGLER_LOG"
+            exit 1
+          fi
+
+          cd "$GITHUB_WORKSPACE"
+          MOCK_MERCHANT_URL=http://127.0.0.1:8787 \
+          MOCK_MERCHANT_API_KEY=test-mock-key \
+          MOCK_CONTRACT_REQUIRED=1 \
+            go test ./internal/modules/gptrecharge/infrastructure/merchant \
+              -run TestMockContract -count=1 -v

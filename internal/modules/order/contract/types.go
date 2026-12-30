@@ -12,10 +12,15 @@ type ListFilter struct {
 	OrderNo        string
 	GuestEmail     string
 	ProductKeyword string
-	CreatedFrom    *time.Time
-	CreatedTo      *time.Time
-	SortBy         string
-	SortOrder      string
+	// SKUCode 按订单项 SKU 快照精确筛选（含充值父/子单关联的子单）。
+	SKUCode string
+	// PlanType 按套餐归属码筛选（如 mock001）；应用层转换为 SKUCode，
+	// 未知 plan 不做模糊放行。
+	PlanType    string
+	CreatedFrom *time.Time
+	CreatedTo   *time.Time
+	SortBy      string
+	SortOrder   string
 }
 
 // TenantScope 表示前台订单查询的分销租户范围。

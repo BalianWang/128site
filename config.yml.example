@@ -214,3 +214,18 @@ gpt_recharge:
   card_secret_key_version: "v1"   # 内部卡密密文版本标签，随密文落库
   csrf_secret: ""              # 浏览器写入口 CSRF 令牌签名密钥（独立轮换；留空回落到 app.secret_key，生产建议独立生成 32 字节以上随机串）
   submit_allowed: false        # 是否允许提交账号变更（灰度开关）
+  # 账号订阅核验上游：缺省域名 https://chatgpt.com、超时 2s、默认启用；
+  # 仅显式 false/0/off 关闭（关闭后充值下单闸门按不可用处理，不是跳过核验）。
+  account_probe_base_url: "https://chatgpt.com"
+  account_probe_timeout: "2s"
+  account_probe_enabled: true
+  # 内部测试 SKU 与模拟商户通道：默认全部关闭，仅隔离的测试/验收环境显式开启。
+  # MOCK001 不进入公开目录、价格、库存聚合与真实商户履约；白名单为空、全局日限额为 0
+  # 或模拟商户凭据/契约版本缺失时，测试通道一律不就绪（fail-closed）。
+  test_sku_code: "MOCK001"                  # 固定内部测试套餐编码；改成其他值会使测试通道判定不可用
+  test_sku_allowed_account_ids: []         # 允许发起测试下单的账号 ID 白名单；例如 ["1001","1002"]，留空=拒绝所有测试单
+  test_sku_daily_order_limit: 0             # MOCK001 当日新建订单的全局总量上限（不按账号拆分）；0 或负数按 0 处理（拒绝全部）
+  mock_merchant_enabled: false             # 模拟商户总开关；默认关闭，关闭时不发起任何模拟外呼
+  mock_merchant_base_url: ""               # 模拟商户网关地址（HTTPS），如 https://mock-merchant.example.test
+  mock_merchant_api_key: ""                # 模拟商户对接 API Key；仅测试环境注入，勿提交真实密钥
+  mock_merchant_contract_version: ""       # 模拟商户受托授权契约版本；为空视为契约未提供、通道不就绪

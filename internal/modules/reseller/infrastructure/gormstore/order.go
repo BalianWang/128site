@@ -4,7 +4,9 @@ import (
 	"errors"
 	"strings"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
+	"github.com/dujiao-next/internal/persistence/gormutil"
 
 	resellercontract "github.com/dujiao-next/internal/modules/reseller/contract"
 
@@ -80,7 +82,51 @@ func applyResellerOrderSnapshotFilter(query *gorm.DB, filter resellercontract.Or
 	if filter.PaidTo != nil {
 		query = query.Where("orders.paid_at <= ?", *filter.PaidTo)
 	}
+	if filter.ExcludeInternalTestSKUs {
+		query = applyInternalTestSKUExclusion(query)
+	}
 	return query
+}
+
+// applyInternalTestSKUExclusion hides parent orders that contain an internal
+// MOCK001 order item. Split orders store item rows on child orders, so both the
+// current parent and its children are checked. The JSON predicate is
+// dialect-specific and mirrors the dashboard order-item snapshot filter.
+func applyInternalTestSKUExclusion(query *gorm.DB) *gorm.DB {
+	return query.Where(
+		internalTestSKUExclusionSQL(gormutil.DialectName(query)),
+		gormutil.NormalizedTextValue(gptcontract.TestSKUCode),
+	)
+}
+
+// internalTestSKUExclusionSQL 返回“父订单（含拆单后的子单）不含内部 MOCK001
+// 订单项”的 NOT EXISTS 谓词。SKU 快照 JSON 的提取方式随数据库方言变化，且对提取
+// 结果做 UPPER(TRIM()) 归一，与领域大小写/空白不敏感判定一致；抽成纯函数便于在不具备
+// MySQL/PostgreSQL 实例时做分支覆盖。
+func internalTestSKUExclusionSQL(dialect string) string {
+	extracted := "json_extract(oi.sku_snapshot_json, '$.sku_code')"
+	switch dialect {
+	case "mysql":
+		extracted = "JSON_UNQUOTE(JSON_EXTRACT(oi.sku_snapshot_json, '$.sku_code'))"
+	case "postgres", "postgresql":
+		extracted = "oi.sku_snapshot_json->>'sku_code'"
+	}
+	skuMatch := gormutil.NormalizedTextExpr(extracted) + " = ?"
+	return `NOT EXISTS (
+		SELECT 1
+		FROM order_items oi
+		WHERE oi.deleted_at IS NULL
+			AND (
+				oi.order_id = orders.id
+				OR oi.order_id IN (
+					SELECT child.id
+					FROM orders child
+					WHERE child.deleted_at IS NULL
+						AND child.parent_id = orders.id
+				)
+			)
+			AND ` + skuMatch + `
+	)`
 }
 
 // ListOrderSnapshotsByReseller 分页列出分销商订单快照并补齐订单展示数据。
@@ -157,14 +203,16 @@ func (r *Store) GetOrderSnapshotByResellerOrderNo(resellerID uint, orderNo strin
 		return nil, nil
 	}
 	var snapshot resellerdomain.OrderSnapshot
-	err := r.db.Model(&resellerdomain.OrderSnapshot{}).
+	query := r.db.Model(&resellerdomain.OrderSnapshot{}).
 		Joins("JOIN orders ON orders.id = reseller_order_snapshots.order_id AND orders.deleted_at IS NULL").
 		Select("reseller_order_snapshots.*").
 		Where("reseller_order_snapshots.deleted_at IS NULL").
 		Where("reseller_order_snapshots.reseller_id = ?", resellerID).
 		Where("orders.parent_id IS NULL").
 		Where("orders.reseller_id = reseller_order_snapshots.reseller_id").
-		Where("orders.order_no = ?", orderNo).
+		Where("orders.order_no = ?", orderNo)
+	query = applyInternalTestSKUExclusion(query)
+	err := query.
 		Preload("Order", "deleted_at IS NULL").
 		Preload("Order.Items", "deleted_at IS NULL").
 		Preload("Order.Children", "deleted_at IS NULL").

@@ -74,7 +74,7 @@ func TestGetProfitOverviewDeductsRefundRecords(t *testing.T) {
 		}
 	}
 
-	result, err := repo.GetProfitOverview(now.Add(-time.Hour), now.Add(time.Hour))
+	result, err := repo.GetProfitOverview(now.Add(-time.Hour), now.Add(time.Hour), false)
 	if err != nil {
 		t.Fatalf("get profit overview failed: %v", err)
 	}
@@ -145,7 +145,7 @@ func TestGetProfitTrendsDeductsRefundRecords(t *testing.T) {
 		}
 	}
 
-	rows, err := repo.GetProfitTrends(base.Add(-time.Hour), base.Add(48*time.Hour))
+	rows, err := repo.GetProfitTrends(base.Add(-time.Hour), base.Add(48*time.Hour), false)
 	if err != nil {
 		t.Fatalf("get profit trends failed: %v", err)
 	}
@@ -229,7 +229,7 @@ func TestProfitStatisticsDeductSuccessfulExternalPaymentFees(t *testing.T) {
 
 	startAt := base.Add(-time.Hour)
 	endAt := base.Add(24 * time.Hour)
-	overview, err := repo.GetProfitOverview(startAt, endAt)
+	overview, err := repo.GetProfitOverview(startAt, endAt, false)
 	if err != nil {
 		t.Fatalf("get profit overview failed: %v", err)
 	}
@@ -237,7 +237,7 @@ func TestProfitStatisticsDeductSuccessfulExternalPaymentFees(t *testing.T) {
 		t.Fatalf("unexpected profit overview: %+v", overview)
 	}
 
-	rows, err := repo.GetProfitTrends(startAt, endAt)
+	rows, err := repo.GetProfitTrends(startAt, endAt, false)
 	if err != nil {
 		t.Fatalf("get profit trends failed: %v", err)
 	}
@@ -285,7 +285,7 @@ func TestProfitStatisticsReverseReturnedPaymentFeeOnRefundDay(t *testing.T) {
 		t.Fatalf("create refund record failed: %v", err)
 	}
 
-	overview, err := repo.GetProfitOverview(base.Add(-time.Hour), refundAt.Add(time.Hour))
+	overview, err := repo.GetProfitOverview(base.Add(-time.Hour), refundAt.Add(time.Hour), false)
 	if err != nil {
 		t.Fatalf("get profit overview failed: %v", err)
 	}
@@ -293,7 +293,7 @@ func TestProfitStatisticsReverseReturnedPaymentFeeOnRefundDay(t *testing.T) {
 		t.Fatalf("net payment fee = %v, want 0", overview.PaymentFee)
 	}
 
-	rows, err := repo.GetProfitTrends(base.Add(-time.Hour), refundAt.Add(time.Hour))
+	rows, err := repo.GetProfitTrends(base.Add(-time.Hour), refundAt.Add(time.Hour), false)
 	if err != nil {
 		t.Fatalf("get profit trends failed: %v", err)
 	}
@@ -308,7 +308,7 @@ func TestProfitStatisticsReverseReturnedPaymentFeeOnRefundDay(t *testing.T) {
 		t.Fatalf("refund-day fee = %v, want -3", rowMap["2026-08-12"].PaymentFee)
 	}
 
-	refundOnly, err := repo.GetProfitOverview(refundAt.Add(-time.Hour), refundAt.Add(time.Hour))
+	refundOnly, err := repo.GetProfitOverview(refundAt.Add(-time.Hour), refundAt.Add(time.Hour), false)
 	if err != nil {
 		t.Fatalf("get refund-only overview failed: %v", err)
 	}
@@ -409,7 +409,7 @@ func TestGetProfitOverviewDeductsInWindowRefundForOutOfWindowOrder(t *testing.T)
 		t.Fatalf("create refund record failed: %v", err)
 	}
 
-	result, err := repo.GetProfitOverview(startAt, endAt)
+	result, err := repo.GetProfitOverview(startAt, endAt, false)
 	if err != nil {
 		t.Fatalf("get profit overview failed: %v", err)
 	}
@@ -517,7 +517,7 @@ func TestGetProfitTrendsIncludesRefundOnlyDayInWindow(t *testing.T) {
 		t.Fatalf("create refund record failed: %v", err)
 	}
 
-	rows, err := repo.GetProfitTrends(startAt, endAt)
+	rows, err := repo.GetProfitTrends(startAt, endAt, false)
 	if err != nil {
 		t.Fatalf("get profit trends failed: %v", err)
 	}
@@ -593,7 +593,7 @@ func TestProfitMetricsIncludeZeroCostRevenueAndCalculateRefundedCost(t *testing.
 
 	startAt := now.Add(-time.Hour)
 	endAt := now.Add(time.Hour)
-	overview, err := repo.GetProfitOverview(startAt, endAt)
+	overview, err := repo.GetProfitOverview(startAt, endAt, false)
 	if err != nil {
 		t.Fatalf("get profit overview failed: %v", err)
 	}
@@ -601,7 +601,7 @@ func TestProfitMetricsIncludeZeroCostRevenueAndCalculateRefundedCost(t *testing.
 		t.Fatalf("unexpected zero-cost refund overview: %+v", overview)
 	}
 
-	trends, err := repo.GetProfitTrends(startAt, endAt)
+	trends, err := repo.GetProfitTrends(startAt, endAt, false)
 	if err != nil {
 		t.Fatalf("get profit trends failed: %v", err)
 	}
@@ -665,7 +665,7 @@ func TestRefundedCostUsesParentOrderChildrenCostBasis(t *testing.T) {
 		t.Fatalf("create parent refund record failed: %v", err)
 	}
 
-	result, err := repo.GetProfitOverview(now.Add(-time.Hour), now.Add(time.Hour))
+	result, err := repo.GetProfitOverview(now.Add(-time.Hour), now.Add(time.Hour), false)
 	if err != nil {
 		t.Fatalf("get parent refund profit overview failed: %v", err)
 	}
@@ -692,21 +692,21 @@ func TestProfitStatisticsReverseRechargeFeeWithoutChangingRevenueOrProductCost(t
 	if err := db.Create(&records).Error; err != nil {
 		t.Fatal(err)
 	}
-	overview, err := repo.GetProfitOverview(base.Add(-time.Hour), refundAt.Add(time.Hour))
+	overview, err := repo.GetProfitOverview(base.Add(-time.Hour), refundAt.Add(time.Hour), false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if math.Abs(overview.PaymentFee-1.81) > 0.000001 || overview.TotalRevenue != 0 || overview.TotalCost != 0 || overview.RefundedCost != 0 {
 		t.Fatalf("recharge changed product profit: %+v", overview)
 	}
-	refundOnly, err := repo.GetProfitOverview(refundAt.Add(-time.Hour), refundAt.Add(time.Hour))
+	refundOnly, err := repo.GetProfitOverview(refundAt.Add(-time.Hour), refundAt.Add(time.Hour), false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if math.Abs(refundOnly.PaymentFee+1.20) > 0.000001 {
 		t.Fatalf("refund-day fee: %+v", refundOnly)
 	}
-	rows, err := repo.GetProfitTrends(base.Add(-time.Hour), refundAt.Add(time.Hour))
+	rows, err := repo.GetProfitTrends(base.Add(-time.Hour), refundAt.Add(time.Hour), false)
 	if err != nil {
 		t.Fatal(err)
 	}

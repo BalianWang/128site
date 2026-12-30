@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
@@ -342,6 +343,11 @@ func (s *Service) calculateCommission(order *orderdomain.Order, globalCommission
 	commissionRaw := decimal.Zero
 	for _, current := range targetOrders {
 		for _, item := range current.Items {
+			// 支付后佣金入口对内部测试 SKU 订单项逐项跳过（同一 SKU 快照判定）；
+			// 混合订单中的真实订单项仍按原比例与基数结算。
+			if isInternalTestCommissionItem(item) {
+				continue
+			}
 			product, ok := productMap[item.ProductID]
 			if !ok {
 				continue
@@ -376,6 +382,16 @@ func (s *Service) calculateCommission(order *orderdomain.Order, globalCommission
 		result.RatePercent = commissionRaw.Div(baseTotal).Mul(decimal.NewFromInt(100)).Round(2)
 	}
 	return result, nil
+}
+
+// isInternalTestCommissionItem 依据订单项 SKU 快照判断是否为内部测试套餐
+// （MOCK001）。快照缺失或编码非法时按真实订单处理，避免误杀佣金。
+func isInternalTestCommissionItem(item orderdomain.OrderItem) bool {
+	if item.SKUSnapshotJSON == nil {
+		return false
+	}
+	skuCode, _ := item.SKUSnapshotJSON["sku_code"].(string)
+	return gptcontract.IsInternalTestSKU(skuCode)
 }
 
 // loadAffiliateSKUMap 批量读取订单项引用的 SKU，用于解析 SKU 级返利比例。

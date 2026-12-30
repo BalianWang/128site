@@ -6,18 +6,25 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+
 	"github.com/dujiao-next/internal/constants"
+	categorydomain "github.com/dujiao-next/internal/modules/catalog/category/domain"
+	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 	contentapp "github.com/dujiao-next/internal/modules/content/application"
 	contentdomain "github.com/dujiao-next/internal/modules/content/domain"
 	"github.com/dujiao-next/internal/modules/content/infrastructure/gormstore"
 	contenttransport "github.com/dujiao-next/internal/modules/content/transport/http"
 	"github.com/dujiao-next/internal/platform/http/response"
 	"github.com/dujiao-next/internal/shared/jsonmap"
+	"github.com/dujiao-next/internal/shared/money"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
 
@@ -228,5 +235,224 @@ func TestPublicContentHandlersPreserveRepositoryErrorMapping(t *testing.T) {
 	}
 	if categories.StatusCode != response.CodeInternal {
 		t.Fatalf("category repository error should be observable as internal error, got %#v", categories)
+	}
+}
+
+// 文章关联商品卡读取 products.price_amount 规范价：即使存在 0.01 的内部测试 SKU，
+// 关联卡也只能展示真实档规范价，且响应中不得出现测试编码。
+func TestPublicPostRelatedProductCardDoesNotLeakInternalTestSKU(t *testing.T) {
+	handler, posts, _, _, db := setupPublicContentHandlerTest(t)
+	if err := db.AutoMigrate(
+		&categorydomain.Category{},
+		&productdomain.Product{},
+		&productdomain.ProductSKU{},
+	); err != nil {
+		t.Fatalf("migrate catalog tables: %v", err)
+	}
+
+	category := categorydomain.Category{
+		Slug:     "content-card-category",
+		NameJSON: jsonmap.JSON{"zh-CN": "content-card-category"},
+		IsActive: true,
+	}
+	if err := db.Create(&category).Error; err != nil {
+		t.Fatalf("create category: %v", err)
+	}
+	product := productdomain.Product{
+		CategoryID:      category.ID,
+		Slug:            "content-card-recharge",
+		TitleJSON:       jsonmap.JSON{"zh-CN": "充值商品"},
+		PriceAmount:     money.FromDecimal(decimal.RequireFromString("199.00")),
+		PurchaseType:    constants.ProductPurchaseGuest,
+		FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+		IsActive:        true,
+	}
+	if err := db.Create(&product).Error; err != nil {
+		t.Fatalf("create product: %v", err)
+	}
+	mockSKU := productdomain.ProductSKU{
+		ProductID:   product.ID,
+		SKUCode:     gptcontract.TestSKUCode,
+		PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")),
+		IsActive:    true,
+	}
+	if err := db.Create(&mockSKU).Error; err != nil {
+		t.Fatalf("create mock sku: %v", err)
+	}
+
+	published := true
+	post, err := posts.Create(context.Background(), contentapp.CreatePostInput{
+		Slug:        "post-with-recharge-card",
+		Type:        constants.PostTypeBlog,
+		TitleJSON:   jsonmap.JSON{"zh-CN": "带商品卡的文章"},
+		SummaryJSON: jsonmap.JSON{"zh-CN": "摘要"},
+		ContentJSON: jsonmap.JSON{"zh-CN": "正文"},
+		IsPublished: &published,
+		ProductIDs:  &[]uint{product.ID},
+	})
+	if err != nil {
+		t.Fatalf("create post with product link: %v", err)
+	}
+
+	router := publicContentTestRouter(handler)
+	recorder := requestPublicContent(t, router, "/api/v1/public/posts/"+post.Slug)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &raw); err != nil {
+		t.Fatalf("decode post detail: %v", err)
+	}
+	data, ok := raw["data"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing data object: %v", raw)
+	}
+	related, _ := data["related_products"].([]any)
+	if len(related) != 0 {
+		t.Fatalf("only internal test SKU active must hide the related card, got %#v", data["related_products"])
+	}
+
+	// 后台文章编辑回显仍走管理端查询（ListRelatedProducts），MOCK001 商品不应被过滤。
+	adminCards, err := posts.ListRelatedProducts(context.Background(), post.ID)
+	if err != nil {
+		t.Fatalf("admin related products failed: %v", err)
+	}
+	if len(adminCards) != 1 || adminCards[0].ID != product.ID {
+		t.Fatalf("admin related list must retain the product, got %#v err=%v", adminCards, err)
+	}
+}
+
+// 文章关联商品卡可见性矩阵：混合真实档+测试档时只展示真实规范价；无 SKU 行的 legacy
+// 商品仍展示；真实档停用、仅剩 MOCK001 时整卡隐藏。
+func TestPublicPostRelatedProductCardVisibilityMatrix(t *testing.T) {
+	cases := []struct {
+		name            string
+		mockCode        string
+		realActive      bool
+		includeReal     bool
+		includeMock     bool
+		includeSKURows  bool
+		wantCards       int
+		wantPriceSubstr string
+	}{
+		{name: "only_mock_active_hidden", includeSKURows: true, includeMock: true, realActive: false, wantCards: 0},
+		{name: "only_lowercase_mock_active_hidden", mockCode: "mock001", includeSKURows: true, includeMock: true, realActive: false, wantCards: 0},
+		{name: "only_whitespace_mock_active_hidden", mockCode: " Mock001 ", includeSKURows: true, includeMock: true, realActive: false, wantCards: 0},
+		{name: "real_and_mock_shows_real_price", includeSKURows: true, includeReal: true, realActive: true, includeMock: true, wantCards: 1, wantPriceSubstr: "199"},
+		{name: "real_and_lowercase_mock_shows_real_price", mockCode: "mock001", includeSKURows: true, includeReal: true, realActive: true, includeMock: true, wantCards: 1, wantPriceSubstr: "199"},
+		{name: "legacy_no_sku_rows_shows_product_price", includeSKURows: false, wantCards: 1, wantPriceSubstr: "199"},
+		{name: "real_disabled_with_mock_hidden", includeSKURows: true, includeReal: true, realActive: false, includeMock: true, wantCards: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, posts, _, _, db := setupPublicContentHandlerTest(t)
+			if err := db.AutoMigrate(
+				&categorydomain.Category{},
+				&productdomain.Product{},
+				&productdomain.ProductSKU{},
+			); err != nil {
+				t.Fatalf("migrate catalog tables: %v", err)
+			}
+
+			category := categorydomain.Category{
+				Slug:     "content-card-" + tc.name,
+				NameJSON: jsonmap.JSON{"zh-CN": tc.name},
+				IsActive: true,
+			}
+			if err := db.Create(&category).Error; err != nil {
+				t.Fatalf("create category: %v", err)
+			}
+			product := productdomain.Product{
+				CategoryID:      category.ID,
+				Slug:            "content-card-" + tc.name,
+				TitleJSON:       jsonmap.JSON{"zh-CN": "充值商品"},
+				PriceAmount:     money.FromDecimal(decimal.RequireFromString("199.00")),
+				PurchaseType:    constants.ProductPurchaseGuest,
+				FulfillmentType: constants.FulfillmentTypeGPTRecharge,
+				IsActive:        true,
+			}
+			if err := db.Create(&product).Error; err != nil {
+				t.Fatalf("create product: %v", err)
+			}
+			if tc.includeSKURows {
+				if tc.includeReal {
+					realSKU := productdomain.ProductSKU{
+						ProductID:   product.ID,
+						SKUCode:     "PLUS",
+						PriceAmount: money.FromDecimal(decimal.RequireFromString("199.00")),
+						IsActive:    tc.realActive,
+					}
+					if err := db.Create(&realSKU).Error; err != nil {
+						t.Fatalf("create real sku: %v", err)
+					}
+					// is_active 带 default:true，Create 传 false 会被 GORM 省略而落成 true，
+					// 停用场景必须显式 Update。
+					if !tc.realActive {
+						if err := db.Model(&productdomain.ProductSKU{}).
+							Where("id = ?", realSKU.ID).
+							Update("is_active", false).Error; err != nil {
+							t.Fatalf("deactivate real sku: %v", err)
+						}
+					}
+				}
+				if tc.includeMock {
+					mockCode := tc.mockCode
+					if strings.TrimSpace(mockCode) == "" {
+						mockCode = gptcontract.TestSKUCode
+					}
+					mockSKU := productdomain.ProductSKU{
+						ProductID:   product.ID,
+						SKUCode:     mockCode,
+						PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")),
+						IsActive:    true,
+					}
+					if err := db.Create(&mockSKU).Error; err != nil {
+						t.Fatalf("create mock sku: %v", err)
+					}
+				}
+			}
+
+			published := true
+			post, err := posts.Create(context.Background(), contentapp.CreatePostInput{
+				Slug:        "post-" + tc.name,
+				Type:        constants.PostTypeBlog,
+				TitleJSON:   jsonmap.JSON{"zh-CN": "带商品卡的文章"},
+				SummaryJSON: jsonmap.JSON{"zh-CN": "摘要"},
+				ContentJSON: jsonmap.JSON{"zh-CN": "正文"},
+				IsPublished: &published,
+				ProductIDs:  &[]uint{product.ID},
+			})
+			if err != nil {
+				t.Fatalf("create post: %v", err)
+			}
+
+			router := publicContentTestRouter(handler)
+			recorder := requestPublicContent(t, router, "/api/v1/public/posts/"+post.Slug)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+			}
+			var raw map[string]any
+			if err := json.Unmarshal(recorder.Body.Bytes(), &raw); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			data, _ := raw["data"].(map[string]any)
+			related, _ := data["related_products"].([]any)
+			if len(related) != tc.wantCards {
+				t.Fatalf("related cards=%d want %d body=%s", len(related), tc.wantCards, recorder.Body.String())
+			}
+			if tc.wantCards == 1 {
+				cardBytes, _ := json.Marshal(related[0])
+				cardJSON := string(cardBytes)
+				// 大小写/空白变体都不得泄漏内部编码或 0.01 测试价。
+				if strings.Contains(strings.ToUpper(cardJSON), gptcontract.TestSKUCode) || strings.Contains(cardJSON, "0.01") {
+					t.Fatalf("card leaked test SKU/price: %s", cardJSON)
+				}
+				if !strings.Contains(cardJSON, tc.wantPriceSubstr) {
+					t.Fatalf("card missing real price %q: %s", tc.wantPriceSubstr, cardJSON)
+				}
+			}
+		})
 	}
 }

@@ -1,0 +1,15 @@
+# Local development secrets for `wrangler dev --local`.
+# Copy this file to `.dev.vars` (git-ignored) and replace values.
+# `.dev.vars` overrides the non-secret `vars` in wrangler.jsonc.
+# In production, set real values with `wrangler secret put` instead of
+# committing them; empty or `local-test-only-*` values are rejected when
+# ENVIRONMENT=production.
+MOCK_API_KEY=change-me-to-a-long-random-local-key
+HMAC_PEPPER=change-me-to-a-long-random-local-pepper
+ENVIRONMENT=local
+
+# Cloudflare Access admin surface (Task 5); optional for local API tests.
+TEAM_DOMAIN=
+POLICY_AUD=
+ADMIN_EMAILS=
+ADMIN_SERVICE_TOKEN_IDS=

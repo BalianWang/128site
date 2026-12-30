@@ -4,7 +4,15 @@ config.yml
 db
 uploads
 *.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
 *.log
+# Go 差异覆盖率门禁产物（由 scripts/check-go-diff-coverage.py 读取）
+coverage.out
 .env
 .DS_Store
 node_modules/
@@ -14,10 +22,21 @@ dist/
 # 前端构建产物与依赖（frontend/{admin,user}）
 frontend/*/dist/
 frontend/*/node_modules/
+frontend/*/coverage/
 frontend/*/*.local
 
 # Fullstack 嵌入产物：由前端构建拷贝而来，不进 git 历史
 internal/web/dist/
+
+# 商户模拟 Worker（tools/merchant-mock）的依赖、本地密钥、覆盖率与运行产物
+.dev.vars
+tools/merchant-mock/node_modules/
+tools/merchant-mock/.wrangler/
+tools/merchant-mock/coverage/
+tools/merchant-mock/dist/
+tools/merchant-mock/*.sqlite
+tools/merchant-mock/*.sqlite3
+tools/merchant-mock/*.db
 
 # Agents 配置
 .agents/

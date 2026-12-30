@@ -58,7 +58,10 @@ type PollOptions struct {
 	// Sessions 会话凭据端口；仅用于查询结局后的兜底擦除。未注入时降级到
 	// Store.EraseSessionByOrderID（订单维度幂等擦除），与提交链路双路口径一致。
 	Sessions gptcontract.SessionCredentialSource
-	Now      func() time.Time
+	// Reader 订单快照读取端口，用于按 SKU 解析真实 / Mock 通道；未注入（测试或
+	// 异常装配）且 UUID 无 Mock 前缀时降级为 unknown 出口，不阻断只读轮询。
+	Reader gptcontract.OrderSnapshotReader
+	Now    func() time.Time
 }
 
 // PollService 按任务查询上游商户结果，并把可交付结果原子落账；不确定结果转人工复核。
@@ -69,6 +72,7 @@ type PollService struct {
 	gate     RechargeSlotGate
 	alerts   gptcontract.AlertSink
 	sessions gptcontract.SessionCredentialSource
+	reader   gptcontract.OrderSnapshotReader
 	now      func() time.Time
 }
 
@@ -87,6 +91,7 @@ func NewPollService(opts PollOptions) *PollService {
 		gate:     opts.Gate,
 		alerts:   opts.Alerts,
 		sessions: opts.Sessions,
+		reader:   opts.Reader,
 		now:      now,
 	}
 }
@@ -120,7 +125,14 @@ func (s *PollService) Poll(ctx context.Context, taskID uint, attempt uint64) err
 	if s.gate == nil {
 		return ErrPollNotReady
 	}
-	slot, err := s.gate.TakeMerchantSlot(ctx, pollEgress(task))
+	// 轮询不写熔断，但商户槽仍按通道隔离：Mock 前缀（即使快照失败）或 MOCK001 快照
+	// 走 mock 槽；读取端口缺失 / 快照失败且无前缀时归 unknown 槽。失败只告警并继续
+	// 只读查询（UUID 前缀仍可被路由识别），不改变在途状态。
+	channel, _, channelErr := resolveTaskChannel(s.reader, task.ParentOrderID, strings.TrimSpace(*task.UpstreamUUID))
+	if channelErr != nil {
+		s.alert(alertTaskChannelUnavailable, task, "channel=unknown;reason=order_snapshot_unavailable")
+	}
+	slot, err := s.gate.TakeMerchantSlot(ctx, merchantEgress(channel, task.MerchantID))
 	if err != nil || !slot {
 		_, _ = s.store.ScheduleNextAction(task.ID, task.Version, now.Add(queryInitialDelay), now)
 		return nil
@@ -619,7 +631,12 @@ func (s *PollService) Requery(ctx context.Context, taskID uint, attempt uint64) 
 	if s.gate == nil {
 		return gptcontract.RequeryConclusion{}, ErrPollNotReady
 	}
-	slot, err := s.gate.TakeMerchantSlot(ctx, pollEgress(task))
+	// 人工补查同样按通道选择槽位；迟到证据恢复出的 Mock 前缀 UUID 优先于快照。
+	channel, _, channelErr := resolveTaskChannel(s.reader, task.ParentOrderID, uuid)
+	if channelErr != nil {
+		s.alert(alertTaskChannelUnavailable, task, "channel=unknown;reason=order_snapshot_unavailable")
+	}
+	slot, err := s.gate.TakeMerchantSlot(ctx, merchantEgress(channel, task.MerchantID))
 	if err != nil || !slot {
 		return gptcontract.RequeryConclusion{}, ErrRequeryNotAllowed
 	}
@@ -788,14 +805,6 @@ func (s *PollService) markReview(task *gptdomain.Task, reason, evidenceRef strin
 	}
 	logManualReviewEntered(task.ID, task.AttemptNo, reason)
 	return nil
-}
-
-// pollEgress 按商户归集查询额度出口；未绑定商户时归默认出口。
-func pollEgress(task *gptdomain.Task) string {
-	if task.MerchantID != nil {
-		return fmt.Sprintf("merchant-%d", *task.MerchantID)
-	}
-	return "merchant-default"
 }
 
 // alert 上报异常；批级异常（无具体任务，如未请求的 UUID）以 id=0 / attempt=0 上报，

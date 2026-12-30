@@ -57,6 +57,9 @@ type PostProductRelationStore interface {
 	GetRelatedProductIDs(ctx context.Context, postID uint) ([]uint, error)
 	SetRelatedProductIDs(ctx context.Context, postID uint, productIDs []uint) error
 	ListRelatedProducts(ctx context.Context, postID uint) ([]RelatedProduct, error)
+	// ListPublicRelatedProducts 是文章详情面向买家的关联商品读取：仅返回上架且存在
+	// 公开可见 SKU（或无 SKU 行的 legacy 商品）的商品；内部测试 SKU 单独活跃时不展示。
+	ListPublicRelatedProducts(ctx context.Context, postID uint) ([]RelatedProduct, error)
 	ListPostsForProduct(ctx context.Context, productID uint, postType string, onlyPublished bool, limit int) ([]RelatedPost, error)
 }
 

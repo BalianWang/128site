@@ -17,7 +17,7 @@ import {
   GPT_RECHARGE_BIZ_TYPE,
   WALLET_RECHARGE_BIZ_TYPE,
 } from '../src/utils/rechargeStage.ts'
-import { createGptRechargeAPI, type RechargeHttp } from '../src/api/gptRecharge.ts'
+import { createGptRechargeAPI, type RechargeHttp, type RechargeHttpOptions } from '../src/api/gptRecharge.ts'
 import { useRechargeOrder } from '../src/composables/useRechargeOrder.ts'
 
 const srcRoot = fileURLToPath(new URL('../src', import.meta.url))
@@ -162,6 +162,8 @@ interface RecordedCall {
   credentials: string | undefined
   headers: Record<string, string>
   body: any
+  /** 透传给 http.get 的完整 options（断言 plan 已被剥离时用）。 */
+  options?: RechargeHttpOptions
 }
 
 interface FakeHttpOptions {
@@ -200,6 +202,7 @@ const makeFakeHttp = (opts: FakeHttpOptions = {}) => {
         credentials: options?.credentials,
         headers: options?.headers || {},
         body: undefined,
+        options,
       })
       if (opts.orderError && path.startsWith('/gpt-recharge/orders/')) {
         throw opts.orderError
@@ -305,6 +308,42 @@ test('API：套餐列表与浏览器凭证建立的方法/路径/凭据', async 
   ])
   assert.deepEqual(calls[1].body, {})
   assert.ok(calls.every((c) => c.credentials === 'same-origin'))
+})
+
+test('API：套餐目录的 plan 过滤编码进 query，且 plan 不会作为 http options 透传', async () => {
+  const { api, calls } = makeFakeHttp()
+  await api.plans({ plan: 'mock001', credentials: 'same-origin' })
+  const call = calls[0]
+  assert.equal(call.path, '/gpt-recharge/plans?plan=mock001')
+  assert.equal(call.credentials, 'same-origin')
+  assert.ok(call.options, '必须保留完整 options 以断言剥离结果')
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(call.options, 'plan'),
+    false,
+    'plan 只能出现在 URL query 上，不能再透传给 http.get',
+  )
+  assert.deepEqual(call.options, { credentials: 'same-origin' })
+})
+
+test('API：plan 含特殊字符时走 encodeURIComponent；空白/缺失 plan 不拼 query，其它选项保留', async () => {
+  const { api, calls } = makeFakeHttp()
+  await api.plans({ plan: 'a&b=c', credentials: 'same-origin' })
+  assert.equal(calls[0].path, '/gpt-recharge/plans?plan=a%26b%3Dc')
+
+  await api.plans({ plan: '   ', headers: { 'Cache-Control': 'no-store' } })
+  assert.equal(calls[1].path, '/gpt-recharge/plans', '纯空白 plan 视为无过滤条件')
+  assert.deepEqual(calls[1].options, { headers: { 'Cache-Control': 'no-store' } })
+  assert.equal(calls[1].credentials, undefined)
+  assert.equal(calls[1].headers['Cache-Control'], 'no-store')
+
+  await api.plans({ credentials: 'same-origin' })
+  assert.equal(calls[2].path, '/gpt-recharge/plans')
+  assert.deepEqual(calls[2].options, { credentials: 'same-origin' })
+
+  await api.plans()
+  assert.equal(calls[3].path, '/gpt-recharge/plans')
+  // 无参调用仍走原有 SAME_ORIGIN 缺省对象（credentials 同站），不是 undefined。
+  assert.deepEqual(calls[3].options, { credentials: 'same-origin' })
 })
 
 test('API：查单 / 找回码的方法与路径；均为空体', async () => {
@@ -965,6 +1004,182 @@ test('缺陷10：所有受保护写端点都带令牌（下单/支付/查单/找
   assert.equal(calls[calls.length - 1].headers['X-CSRF-Token'], undefined)
   await api.getOrder('R1')
   assert.equal(calls[calls.length - 1].headers['X-CSRF-Token'], undefined)
+})
+
+test('缺陷10：CSRF 令牌可写入本地存储，403 重建时清除旧令牌并写入新令牌', async () => {
+  const storage = new Map<string, string>()
+  const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const localStorageMock = {
+    getItem: (key: string) => (storage.has(key) ? storage.get(key)! : null),
+    setItem: (key: string, value: string) => storage.set(key, String(value)),
+    removeItem: (key: string) => storage.delete(key),
+  }
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: localStorageMock,
+    configurable: true,
+    writable: true,
+  })
+
+  try {
+    const forbidden = Object.assign(new Error('forbidden'), { status: 403 })
+    let browserSessions = 0
+    let payAttempts = 0
+    const http: RechargeHttp = {
+      async get() {
+        return { data: { data: {} } }
+      },
+      async post(path) {
+        if (path === '/gpt-recharge/browser') {
+          browserSessions += 1
+          return { data: { data: { csrf_token: `csrf-token-${browserSessions}` } } }
+        }
+        payAttempts += 1
+        if (payAttempts === 1) throw forbidden
+        return { data: { data: {} } }
+      },
+      async delete() {
+        return { data: { data: {} } }
+      },
+    }
+
+    const api = createGptRechargeAPI(http)
+    await api.pay('R1')
+
+    assert.equal(storage.get('gpt_recharge_csrf_token'), 'csrf-token-2')
+    assert.equal(browserSessions, 2)
+  } finally {
+    if (originalDescriptor) {
+      Object.defineProperty(globalThis, 'localStorage', originalDescriptor)
+    } else {
+      delete (globalThis as { localStorage?: Storage }).localStorage
+    }
+  }
+})
+
+test('缺陷10：localStorage 读取或写入失败时仍保留内存中的 CSRF 令牌', async () => {
+  const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const brokenStorage = {
+    getItem() {
+      throw new Error('storage denied')
+    },
+    setItem() {
+      throw new Error('storage denied')
+    },
+    removeItem() {
+      throw new Error('storage denied')
+    },
+  }
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: brokenStorage,
+    configurable: true,
+    writable: true,
+  })
+
+  try {
+    const http: RechargeHttp = {
+      async get() {
+        return { data: { data: {} } }
+      },
+      async post(path) {
+        if (path !== '/gpt-recharge/browser') throw new Error('unexpected write')
+        return { data: { data: { csrf_token: 'memory-only-token' } } }
+      },
+      async delete() {
+        return { data: { data: {} } }
+      },
+    }
+
+    const api = createGptRechargeAPI(http)
+    const token = await api.establishBrowser()
+    assert.equal(token, 'memory-only-token')
+  } finally {
+    if (originalDescriptor) {
+      Object.defineProperty(globalThis, 'localStorage', originalDescriptor)
+    } else {
+      delete (globalThis as { localStorage?: Storage }).localStorage
+    }
+  }
+})
+
+test('缺陷10：浏览器会话缺少 CSRF 令牌时明确失败，不把空令牌当作可用凭据', async () => {
+  const http: RechargeHttp = {
+    async get() {
+      return { data: { data: {} } }
+    },
+    async post(path) {
+      if (path === '/gpt-recharge/browser') return { data: { data: {} } }
+      throw new Error('unexpected write')
+    },
+    async delete() {
+      return { data: { data: {} } }
+    },
+  }
+
+  const api = createGptRechargeAPI(http)
+  await assert.rejects(
+    () => api.establishBrowser(),
+    /browser session response missing csrf_token/,
+  )
+})
+
+test('缺陷10：DELETE 写请求遇到 403 时同样重建会话并重试一次', async () => {
+  const forbidden = Object.assign(new Error('forbidden'), { status: 403 })
+  const calls: Array<{ method: string; path: string; token?: string }> = []
+  let browserSessions = 0
+  let deleteAttempts = 0
+
+  const http: RechargeHttp = {
+    async get() {
+      return { data: { data: {} } }
+    },
+    async post(path) {
+      if (path !== '/gpt-recharge/browser') throw new Error('unexpected POST')
+      browserSessions += 1
+      return { data: { data: { csrf_token: `delete-csrf-${browserSessions}` } } }
+    },
+    async delete(path, options) {
+      deleteAttempts += 1
+      calls.push({
+        method: 'DELETE',
+        path,
+        token: options?.headers?.['X-CSRF-Token'],
+      })
+      if (deleteAttempts === 1) throw forbidden
+      return { data: { data: {} } }
+    },
+  }
+
+  const api = createGptRechargeAPI(http)
+  await api.destroySession('sess-1')
+
+  assert.equal(deleteAttempts, 2)
+  assert.equal(browserSessions, 2)
+  assert.deepEqual(calls, [
+    { method: 'DELETE', path: '/gpt-recharge/sessions/sess-1', token: 'delete-csrf-1' },
+    { method: 'DELETE', path: '/gpt-recharge/sessions/sess-1', token: 'delete-csrf-2' },
+  ])
+})
+
+test('缺陷10：DELETE 遇到非 403 错误时直接抛出，不重建浏览器会话', async () => {
+  const failure = Object.assign(new Error('rate limited'), { status: 429 })
+  let browserSessions = 0
+  const http: RechargeHttp = {
+    async get() {
+      return { data: { data: {} } }
+    },
+    async post(path) {
+      if (path !== '/gpt-recharge/browser') throw new Error('unexpected POST')
+      browserSessions += 1
+      return { data: { data: { csrf_token: 'delete-csrf-1' } } }
+    },
+    async delete() {
+      throw failure
+    },
+  }
+
+  const api = createGptRechargeAPI(http)
+  await assert.rejects(() => api.destroySession('sess-1'), /rate limited/)
+  assert.equal(browserSessions, 1)
 })
 
 test('支付发起失败回落：?pay_failed=1 展示提示文案，不带参不展示；不自动重发支付', async () => {

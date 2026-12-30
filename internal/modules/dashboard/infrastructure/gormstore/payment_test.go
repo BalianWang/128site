@@ -106,7 +106,7 @@ func TestPaymentStatsExcludeWalletProvider(t *testing.T) {
 	startAt := now.Add(-time.Hour)
 	endAt := now.Add(time.Hour)
 
-	overview, err := repo.GetOverview(startAt, endAt)
+	overview, err := repo.GetOverview(startAt, endAt, false)
 	if err != nil {
 		t.Fatalf("get overview failed: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestPaymentStatsExcludeWalletProvider(t *testing.T) {
 		t.Fatalf("payments failed want 1 got %d", overview.PaymentsFailed)
 	}
 
-	trends, err := repo.GetPaymentTrends(startAt, endAt)
+	trends, err := repo.GetPaymentTrends(startAt, endAt, false)
 	if err != nil {
 		t.Fatalf("get payment trends failed: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestPaymentStatsExcludeWalletProvider(t *testing.T) {
 		t.Fatalf("trend paid amount want 120 got %.2f", point.GMVPaid)
 	}
 
-	topChannels, err := repo.GetTopChannels(startAt, endAt, 5)
+	topChannels, err := repo.GetTopChannels(startAt, endAt, 5, false)
 	if err != nil {
 		t.Fatalf("get top channels failed: %v", err)
 	}

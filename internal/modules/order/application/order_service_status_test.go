@@ -6,10 +6,12 @@ import (
 	"time"
 
 	fulfillmentdomain "github.com/dujiao-next/internal/modules/fulfillment/domain"
+	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	ordergormstore "github.com/dujiao-next/internal/modules/order/infrastructure/gormstore"
 
 	"github.com/dujiao-next/internal/constants"
+	"github.com/dujiao-next/internal/shared/jsonmap"
 	"github.com/dujiao-next/internal/shared/money"
 
 	"github.com/glebarez/sqlite"
@@ -431,5 +433,72 @@ func TestUpdateOrderStatusRejectsCancelingChildOrder(t *testing.T) {
 	svc := NewOrderService(OrderServiceOptions{OrderStore: ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes")})
 	if _, err := svc.UpdateOrderStatus(child.ID, constants.OrderStatusCanceled); err != ErrOrderStatusInvalid {
 		t.Fatalf("cancel child error = %v, want %v", err, ErrOrderStatusInvalid)
+	}
+}
+
+// 管理订单列表：plan_type 在应用层转换为 SKU 筛选；未知 plan 不静默放行。
+func TestListOrdersForAdminConvertsPlanType(t *testing.T) {
+	dsn := fmt.Sprintf("file:admin_plan_filter_%d?mode=memory&cache=shared", time.Now().UnixNano())
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open sqlite failed: %v", err)
+	}
+	if err := db.AutoMigrate(&orderdomain.Order{}, &orderdomain.OrderItem{}, &fulfillmentdomain.Fulfillment{}); err != nil {
+		t.Fatalf("auto migrate failed: %v", err)
+	}
+	now := time.Now().UTC()
+	paidAt := now
+	createOrder := func(no, sku string) {
+		order := &orderdomain.Order{
+			OrderNo:     no,
+			Status:      constants.OrderStatusPaid,
+			Currency:    "CNY",
+			TotalAmount: money.FromDecimal(decimal.NewFromInt(1)),
+			PaidAt:      &paidAt,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		if err := db.Create(order).Error; err != nil {
+			t.Fatalf("create order %s: %v", no, err)
+		}
+		item := &orderdomain.OrderItem{
+			OrderID:         order.ID,
+			TitleJSON:       jsonmap.JSON{"zh-CN": sku},
+			SKUSnapshotJSON: jsonmap.JSON{"sku_code": sku},
+			TotalPrice:      money.FromDecimal(decimal.NewFromInt(1)),
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+		if err := db.Create(item).Error; err != nil {
+			t.Fatalf("create item %s: %v", no, err)
+		}
+	}
+	createOrder("ADMIN-REAL-1", "PLUS")
+	createOrder("ADMIN-MOCK-1", "MOCK001")
+
+	svc := NewOrderService(OrderServiceOptions{OrderStore: ordergormstore.New(db, "test-guest-credential-secret-with-32-bytes")})
+
+	orders, total, err := svc.ListOrdersForAdmin(ordercontract.ListFilter{Page: 1, PageSize: 20, PlanType: " mock001 "})
+	if err != nil {
+		t.Fatalf("ListOrdersForAdmin plan_type: %v", err)
+	}
+	if total != 1 || len(orders) != 1 || orders[0].OrderNo != "ADMIN-MOCK-1" {
+		t.Fatalf("plan_type mock001 want only ADMIN-MOCK-1, total=%d orders=%+v", total, orders)
+	}
+
+	orders, total, err = svc.ListOrdersForAdmin(ordercontract.ListFilter{Page: 1, PageSize: 20, PlanType: "unknown-plan"})
+	if err != nil {
+		t.Fatalf("invalid plan must be empty match, not error: %v", err)
+	}
+	if total != 0 || len(orders) != 0 {
+		t.Fatalf("invalid plan want empty, total=%d orders=%+v", total, orders)
+	}
+
+	orders, total, err = svc.ListOrdersForAdmin(ordercontract.ListFilter{Page: 1, PageSize: 20, SKUCode: "PLUS"})
+	if err != nil {
+		t.Fatalf("ListOrdersForAdmin sku_code: %v", err)
+	}
+	if total != 1 || orders[0].OrderNo != "ADMIN-REAL-1" {
+		t.Fatalf("sku PLUS want ADMIN-REAL-1, total=%d orders=%+v", total, orders)
 	}
 }

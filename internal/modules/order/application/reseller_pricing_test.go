@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 
 	resellercontract "github.com/dujiao-next/internal/modules/reseller/contract"
@@ -644,5 +645,158 @@ func TestResellerPricingResolverDisplayHidesInvalidSKUWithoutFailing(t *testing.
 	}
 	if result.DisplaySKUID != 11 || !result.DisplayPrice.Decimal.Equal(decimal.NewFromInt(130)) {
 		t.Fatalf("expected display fall back to valid sku 11@130, got %+v", result)
+	}
+}
+
+func TestResellerPricingRejectsInternalTestSKUBeforeSnapshot(t *testing.T) {
+	repo := &resellerPricingRepoStub{profile: testResellerProfile()}
+	resolver := NewResellerPricingResolver(repo)
+	result := testOrderBuildResult(struct {
+		productID uint
+		skuID     uint
+		base      decimal.Decimal
+		cost      decimal.Decimal
+		quantity  int
+	}{productID: 1, skuID: 11, base: decimal.NewFromInt(100), cost: decimal.NewFromInt(50), quantity: 1})
+	result.Plans[0].SKU.SKUCode = " mock001 "
+	originalTotal := result.Plans[0].TotalAmount
+
+	ctx, err := resolver.ApplyToOrderBuildResult(testResellerTenant(), 123, result)
+	if !errors.Is(err, ErrResellerProductNotListed) {
+		t.Fatalf("expected ErrResellerProductNotListed for MOCK001, got %v", err)
+	}
+	if ctx != nil {
+		t.Fatalf("pricing context must not be returned for MOCK001: %+v", ctx)
+	}
+	if repo.profileQueries != 0 || repo.settingsQueries != 0 || repo.relatedQueries != 0 {
+		t.Fatalf("MOCK001 must be rejected before reseller pricing queries: profile=%d settings=%d related=%d",
+			repo.profileQueries, repo.settingsQueries, repo.relatedQueries)
+	}
+	if !result.Plans[0].TotalAmount.Equal(originalTotal) {
+		t.Fatalf("order build result must remain unpriced after rejection: got %s want %s",
+			result.Plans[0].TotalAmount, originalTotal)
+	}
+}
+
+func TestResellerDisplayPricesExcludeInternalTestSKUAsLowest(t *testing.T) {
+	repo := &resellerPricingRepoStub{
+		profile: testResellerProfile(),
+		settings: []resellerdomain.ProductSetting{
+			{ID: 1, ResellerID: 10, ProductID: 1, SKUID: 11, IsListed: true, PricingMode: resellerdomain.PricingModeFixedPrice, FixedPriceAmount: money.FromDecimal(decimal.NewFromInt(230))},
+		},
+	}
+	resolver := NewResellerPricingResolver(repo)
+	original := &productdomain.Product{
+		ID:          1,
+		PriceAmount: money.FromDecimal(decimal.NewFromInt(199)),
+		SKUs: []productdomain.ProductSKU{
+			{ID: 99, ProductID: 1, SKUCode: gptcontract.TestSKUCode, PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")), CostPriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")), IsActive: true},
+			{ID: 11, ProductID: 1, SKUCode: "PLUS", PriceAmount: money.FromDecimal(decimal.NewFromInt(199)), CostPriceAmount: money.FromDecimal(decimal.NewFromInt(100)), IsActive: true},
+		},
+	}
+	batch, err := resolver.LoadDisplayPricingBatch(testResellerTenant(), []productdomain.Product{*original})
+	if err != nil {
+		t.Fatalf("LoadDisplayPricingBatch failed: %v", err)
+	}
+	result, err := resolver.ResolveDisplayPrices(testResellerTenant(), original, batch)
+	if err != nil {
+		t.Fatalf("ResolveDisplayPrices failed: %v", err)
+	}
+	if !result.Visible || result.DisplaySKUID != 11 || !result.DisplayPrice.Decimal.Equal(decimal.NewFromInt(230)) {
+		t.Fatalf("test SKU must never become the reseller lowest/display price: %+v", result)
+	}
+	if _, ok := result.SKUPrices[99]; ok {
+		t.Fatalf("test SKU must not carry a reseller display price: %+v", result.SKUPrices)
+	}
+	if _, ok := result.HiddenSKUIDs[99]; ok {
+		// 测试 SKU 应被直接裁剪，而不是作为“分销隐藏”计入设置。
+		t.Fatalf("test SKU should be trimmed before pricing, not marked hidden: %+v", result.HiddenSKUIDs)
+	}
+	// 裁剪只作用于定价副本，不得改写调用方的商品聚合。
+	if len(original.SKUs) != 2 || original.SKUs[0].ID != 99 {
+		t.Fatalf("original product SKUs mutated: %+v", original.SKUs)
+	}
+}
+
+func TestResellerDisplayPricesTestOnlyActiveSKUIsInvisible(t *testing.T) {
+	repo := &resellerPricingRepoStub{profile: testResellerProfile()}
+	resolver := NewResellerPricingResolver(repo)
+	product := &productdomain.Product{
+		ID:          1,
+		PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")),
+		SKUs: []productdomain.ProductSKU{
+			{ID: 99, ProductID: 1, SKUCode: gptcontract.TestSKUCode, PriceAmount: money.FromDecimal(decimal.RequireFromString("0.01")), IsActive: true},
+		},
+	}
+	batch, err := resolver.LoadDisplayPricingBatch(testResellerTenant(), []productdomain.Product{*product})
+	if err != nil {
+		t.Fatalf("LoadDisplayPricingBatch failed: %v", err)
+	}
+	result, err := resolver.ResolveDisplayPrices(testResellerTenant(), product, batch)
+	if err != nil {
+		t.Fatalf("ResolveDisplayPrices should not error for a test-only product: %v", err)
+	}
+	if result == nil || result.Visible {
+		t.Fatalf("test-only active product must be invisible to reseller, got %+v", result)
+	}
+	if result.DisplaySKUID != 0 {
+		t.Fatalf("no display SKU expected, got %d", result.DisplaySKUID)
+	}
+}
+
+// 真实档全部停用、仅剩 MOCK001 时，公开预载集合为空。只要商品存在未删除 SKU 行
+// （HasUndeletedSKURows=true），分销展示就不得回落到商品级 canonical 价（如 0.01）。
+func TestResellerDisplayPricesManagedEmptyVisibleSKUsDoesNotFallBackToProductPrice(t *testing.T) {
+	repo := &resellerPricingRepoStub{profile: testResellerProfile()}
+	resolver := NewResellerPricingResolver(repo)
+	hasRows := true
+	product := &productdomain.Product{
+		ID:                  7,
+		PriceAmount:         money.FromDecimal(decimal.RequireFromString("199.00")),
+		HasUndeletedSKURows: &hasRows,
+		SKUs:                nil, // 公开预载：真实停用、MOCK 被过滤，故为空
+	}
+	batch, err := resolver.LoadDisplayPricingBatch(testResellerTenant(), []productdomain.Product{*product})
+	if err != nil {
+		t.Fatalf("LoadDisplayPricingBatch failed: %v", err)
+	}
+	result, err := resolver.ResolveDisplayPrices(testResellerTenant(), product, batch)
+	if err != nil {
+		t.Fatalf("ResolveDisplayPrices should degrade to invisible, got error: %v", err)
+	}
+	if result == nil || result.Visible {
+		t.Fatalf("managed product without visible SKU must be invisible, got %+v", result)
+	}
+	if result.DisplayPrice.Decimal.GreaterThan(decimal.Zero) {
+		t.Fatalf("must not expose a product-level fallback price, got %s", result.DisplayPrice.String())
+	}
+}
+
+// 无任何未删除 SKU 行的 legacy 单规格商品（HasUndeletedSKURows=false）仍允许使用
+// 商品级 canonical 价做分销定价。
+func TestResellerDisplayPricesLegacyNoSKURowsUsesProductPrice(t *testing.T) {
+	repo := &resellerPricingRepoStub{profile: testResellerProfile()}
+	resolver := NewResellerPricingResolver(repo)
+	noRows := false
+	product := &productdomain.Product{
+		ID:                  8,
+		PriceAmount:         money.FromDecimal(decimal.RequireFromString("199.00")),
+		HasUndeletedSKURows: &noRows,
+		SKUs:                nil,
+	}
+	batch, err := resolver.LoadDisplayPricingBatch(testResellerTenant(), []productdomain.Product{*product})
+	if err != nil {
+		t.Fatalf("LoadDisplayPricingBatch failed: %v", err)
+	}
+	result, err := resolver.ResolveDisplayPrices(testResellerTenant(), product, batch)
+	if err != nil {
+		t.Fatalf("ResolveDisplayPrices failed: %v", err)
+	}
+	if result == nil || !result.Visible {
+		t.Fatalf("legacy single-spec product should remain visible, got %+v", result)
+	}
+	// 默认分销加价 20%：199 * 1.2 = 238.80。
+	if !result.DisplayPrice.Decimal.Equal(decimal.RequireFromString("238.80")) {
+		t.Fatalf("legacy product-level reseller price mismatch, got %s", result.DisplayPrice.String())
 	}
 }

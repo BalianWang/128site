@@ -15,16 +15,18 @@ import (
 // Purpose 标识充值专用内部卡密；常量定义在 domain，应用层与基础设施共用。
 const Purpose = cardsecretdomain.PurposeRecharge
 
-// skuPrefixes 套餐标识到保留前缀的固定映射。
+// skuPrefixes 套餐标识到保留前缀的固定映射。MOCK001 是内部测试 SKU，
+// 与真实四档共用导入策略但前缀独立，不改变真实套餐的任何映射。
 var skuPrefixes = map[string]string{
-	"PLUS":  "PLUS-",
-	"PRO5":  "PRO5-",
-	"PRO20": "PRO20-",
-	"PRO50": "PRO50-",
+	"PLUS":    "PLUS-",
+	"PRO5":    "PRO5-",
+	"PRO20":   "PRO20-",
+	"PRO50":   "PRO50-",
+	"MOCK001": "MOCK001-",
 }
 
 // reservedPrefixes 普通入口必须拒绝的保留前缀。
-var reservedPrefixes = []string{"PLUS-", "PRO5-", "PRO20-", "PRO50-"}
+var reservedPrefixes = []string{"PLUS-", "PRO5-", "PRO20-", "PRO50-", "MOCK001-"}
 
 var (
 	ErrInvalidSecret      = errors.New("recharge secret invalid")

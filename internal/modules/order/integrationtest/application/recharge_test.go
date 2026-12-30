@@ -48,6 +48,7 @@ func setupRechargeCheckoutDB(t *testing.T) *gorm.DB {
 	if err := db.AutoMigrate(
 		&orderdomain.Order{},
 		&orderdomain.OrderItem{},
+		&orderdomain.OrderRefundRecord{},
 		&fulfillmentdomain.Fulfillment{},
 		&productdomain.Product{},
 		&productdomain.ProductSKU{},

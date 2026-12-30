@@ -6,6 +6,7 @@ import (
 	resellerdomain "github.com/dujiao-next/internal/modules/reseller/domain"
 
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 
 	"github.com/dujiao-next/internal/logger"
 	resellerapplication "github.com/dujiao-next/internal/modules/reseller/application"
@@ -42,6 +43,13 @@ func (r *ResellerPricingResolver) ApplyToOrderBuildResult(tenant resellercontrac
 	}
 	if r == nil || r.repo == nil || result == nil || tenant.ResellerID == nil {
 		return nil, ErrResellerProductNotListed
+	}
+	for _, plan := range result.Plans {
+		if plan.SKU != nil && gptcontract.IsInternalTestSKU(plan.SKU.SKUCode) {
+			// 内部 MOCK001 仅用于平台自营测试通道；在读取分销资料、定价规则或写入
+			// 定价快照前拒绝，避免分销商产生可售测试订单。
+			return nil, ErrResellerProductNotListed
+		}
 	}
 	profile, err := r.loadActiveProfile(*tenant.ResellerID)
 	if err != nil {
@@ -186,6 +194,34 @@ func (r *ResellerPricingResolver) ResolveDisplayPrices(tenant resellercontract.T
 	if product == nil || batch == nil || batch.Profile == nil {
 		return nil, ErrResellerProductNotListed
 	}
+
+	// 定价输入前裁剪内部测试 SKU：MOCK001 即使启用也不得参与分销价计算、成为最低价
+	// 或进入 SKU 价格映射。只裁剪定价副本，不修改调用方的商品聚合。
+	//
+	// 可见性以“是否存在未删除 SKU 行”为界：无 SKU 行的 legacy 单规格商品才允许使用
+	// 商品级 canonical 价；只要存在 SKU 行，就必须有公开可见的启用 SKU，否则整体不可见，
+	// 绝不能因为预载集合为空（如真实档全停用、仅剩 MOCK001）而错误回落商品级价。
+	visibleSKUs := make([]productdomain.ProductSKU, 0, len(product.SKUs))
+	for _, sku := range product.SKUs {
+		if gptcontract.IsPublicVisibleActiveSKU(sku.SKUCode, sku.IsActive) {
+			visibleSKUs = append(visibleSKUs, sku)
+		}
+	}
+	hasSKURows := product.HasUndeletedSKURows != nil && *product.HasUndeletedSKURows || len(product.SKUs) > 0
+	if len(visibleSKUs) == 0 && hasSKURows {
+		return &resellercontract.DisplayPriceResult{
+			Visible:      false,
+			ProductID:    product.ID,
+			SKUPrices:    map[uint]money.Amount{},
+			HiddenSKUIDs: map[uint]bool{},
+		}, nil
+	}
+	if len(visibleSKUs) > 0 {
+		productCopy := *product
+		productCopy.SKUs = visibleSKUs
+		product = &productCopy
+	}
+
 	productSettings, skuSettings := buildSettingIndexes(batch.SettingsByProduct[product.ID])
 	productSetting := productSettings[product.ID]
 	if productSetting != nil && !productSetting.IsListed {
@@ -199,7 +235,7 @@ func (r *ResellerPricingResolver) ResolveDisplayPrices(tenant resellercontract.T
 		HiddenSKUIDs: map[uint]bool{},
 	}
 	for _, sku := range product.SKUs {
-		if !sku.IsActive {
+		if !gptcontract.IsPublicVisibleActiveSKU(sku.SKUCode, sku.IsActive) {
 			continue
 		}
 		skuSetting := skuSettings[resellercontract.SettingKey{ProductID: product.ID, SKUID: sku.ID}]
@@ -232,6 +268,8 @@ func (r *ResellerPricingResolver) ResolveDisplayPrices(tenant resellercontract.T
 		}
 	}
 	if len(product.SKUs) == 0 {
+		// 能执行到这里，说明没有任何可见 SKU 的多规格商品已在函数开头返回；因此空集合
+		// 只可能是无未删除 SKU 行的 legacy 单规格商品，使用商品级 canonical 价。
 		price, _, err := resolveResellerUnitAmount(batch.Profile, productSetting, nil, product.PriceAmount.Decimal.Round(2))
 		if err != nil {
 			logger.Warnw("reseller_display_price_product_hidden",

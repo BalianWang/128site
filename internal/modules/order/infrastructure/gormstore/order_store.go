@@ -35,7 +35,10 @@ type Store struct {
 	paymentTxStore func(*gorm.DB) ordercontract.PaymentReader
 }
 
-var _ ordercontract.Store = (*Store)(nil)
+var (
+	_ ordercontract.Store           = (*Store)(nil)
+	_ gptcontract.DailyOrderCounter = (*Store)(nil)
+)
 
 const guestCredentialHashPrefix = "hmac-sha256:"
 
@@ -62,6 +65,65 @@ func (r *Store) WithPaymentTxStore(factory func(*gorm.DB) ordercontract.PaymentR
 	clone := *r
 	clone.paymentTxStore = factory
 	return &clone
+}
+
+// CountOrdersBySKUSince 按订单创建时间统计含指定 SKU 快照的去重订单数。
+// 充值父子单中商品行位于子单，JOIN 后用 DISTINCT 防止同一订单多条商品/重复快照被重复计数；
+// 不按订单状态过滤，因为配额口径是“当日新建订单”，取消/失败单仍占用创建配额。
+func (r *Store) CountOrdersBySKUSince(skuCode string, since time.Time) (int64, error) {
+	// 与订单快照写入/领域判定统一：JSON 内 SKU 编码按大写、去首尾空白比较，
+	// 历史小写或带空格快照（如 "mock001"、" MOCK001 "）也能计入测试档配额。
+	skuCode = gormutil.NormalizedTextValue(skuCode)
+	if skuCode == "" || since.IsZero() {
+		return 0, fmt.Errorf("order quota count requires sku_code and since")
+	}
+
+	var count int64
+	skuJSON := skuCodeJSONCondition(r.db.Dialector.Name(), "oi")
+	err := r.db.
+		Model(&orderdomain.Order{}).
+		Joins("JOIN order_items oi ON oi.order_id = orders.id AND oi.deleted_at IS NULL").
+		Where("orders.deleted_at IS NULL").
+		Where("orders.created_at >= ?", since).
+		Where(skuJSON, skuCode).
+		Select("COUNT(DISTINCT orders.id)").
+		Scan(&count).Error
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func skuCodeJSONCondition(dialect, itemAlias string) string {
+	column := itemAlias + ".sku_snapshot_json"
+	var extracted string
+	switch dialect {
+	case "postgres":
+		extracted = column + "::jsonb->>'sku_code'"
+	case "mysql":
+		extracted = "JSON_UNQUOTE(JSON_EXTRACT(" + column + ", '$.sku_code'))"
+	default:
+		extracted = "json_extract(" + column + ", '$.sku_code')"
+	}
+	// 快照编码可能来自历史写入或直写数据，统一归一后与绑定的大写编码比较。
+	return gormutil.NormalizedTextExpr(extracted) + " = ?"
+}
+
+// orderSKUExistsSQL 返回“订单（含充值父子单的子单）存在指定 SKU 快照”的
+// EXISTS 谓词。orderIDExpr 为外层订单 ID 表达式（如 orders.id）；SKU 编码通过
+// 占位符参数化传入，兼容 SQLite/Postgres。
+func orderSKUExistsSQL(dialect, orderIDExpr string) string {
+	skuMatch := skuCodeJSONCondition(dialect, "oi")
+	return fmt.Sprintf(
+		"EXISTS ("+
+			"SELECT 1 FROM order_items oi "+
+			"WHERE oi.deleted_at IS NULL AND ("+
+			"oi.order_id = %[1]s OR "+
+			"oi.order_id IN (SELECT child.id FROM orders child WHERE child.deleted_at IS NULL AND child.parent_id = %[1]s)"+
+			") AND %[2]s"+
+			")",
+		orderIDExpr, skuMatch,
+	)
 }
 
 func (r *Store) withChildren(query *gorm.DB) *gorm.DB {
@@ -560,6 +622,12 @@ func (r *Store) ListAdmin(filter ordercontract.ListFilter) ([]orderdomain.Order,
 				append(args1, args2...)...,
 			)
 		}
+	}
+	if skuCode := gormutil.NormalizedTextValue(filter.SKUCode); skuCode != "" {
+		// 与 ProductKeyword 一样覆盖父单自身订单项与充值子单订单项；
+		// 管理列表默认不按 SKU 排除测试单，仅在显式筛选时收窄。
+		// 编码与快照 JSON 归一比较（大写、去首尾空白），小写/带空格输入不漏单。
+		query = query.Where(orderSKUExistsSQL(r.db.Dialector.Name(), "orders.id"), skuCode)
 	}
 	if filter.CreatedFrom != nil {
 		query = query.Where("created_at >= ?", *filter.CreatedFrom)

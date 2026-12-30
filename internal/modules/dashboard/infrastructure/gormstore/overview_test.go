@@ -65,7 +65,7 @@ func TestGetOverviewUsesOrderCreationWindowForPaidGMV(t *testing.T) {
 		t.Fatalf("create deleted in-window order failed: %v", err)
 	}
 
-	overview, err := repo.GetOverview(now.Add(-time.Hour), now.Add(time.Hour))
+	overview, err := repo.GetOverview(now.Add(-time.Hour), now.Add(time.Hour), false)
 	if err != nil {
 		t.Fatalf("get overview failed: %v", err)
 	}

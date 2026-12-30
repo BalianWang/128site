@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 
 	"github.com/dujiao-next/internal/modules/content/contract"
 	"github.com/dujiao-next/internal/modules/content/domain"
@@ -172,13 +173,27 @@ func (s *PostStore) SetRelatedProductIDs(ctx context.Context, postID uint, produ
 }
 
 func (s *PostStore) ListRelatedProducts(ctx context.Context, postID uint) ([]contract.RelatedProduct, error) {
+	return s.listRelatedProducts(ctx, postID, false)
+}
+
+// ListPublicRelatedProducts 返回文章卡片面向买家的关联商品：仅上架、且不存在
+// “多规格但没有任何公开可见 SKU”的情况（内部测试 SKU 单独活跃时整卡隐藏）；
+// 无未删除 SKU 行的 legacy 单规格商品仍可展示。后台编辑回显继续使用 ListRelatedProducts。
+func (s *PostStore) ListPublicRelatedProducts(ctx context.Context, postID uint) ([]contract.RelatedProduct, error) {
+	return s.listRelatedProducts(ctx, postID, true)
+}
+
+func (s *PostStore) listRelatedProducts(ctx context.Context, postID uint, publicOnly bool) ([]contract.RelatedProduct, error) {
 	var products []productdomain.Product
-	err := withContext(s.db, ctx).
+	statement := withContext(s.db, ctx).
 		Joins("INNER JOIN post_products pp ON pp.product_id = products.id").
-		Where("pp.post_id = ? AND products.deleted_at IS NULL", postID).
-		Order("pp.sort ASC, pp.id ASC").
-		Find(&products).Error
-	if err != nil {
+		Where("pp.post_id = ? AND products.deleted_at IS NULL", postID)
+	if publicOnly {
+		statement = statement.Where("products.is_active = ?", true)
+		sellableClause, sellableArgs := gormutil.PublicSellableSKUClause(gptcontract.TestSKUCode)
+		statement = statement.Where(sellableClause, sellableArgs...)
+	}
+	if err := statement.Order("pp.sort ASC, pp.id ASC").Find(&products).Error; err != nil {
 		return nil, err
 	}
 	result := make([]contract.RelatedProduct, 0, len(products))

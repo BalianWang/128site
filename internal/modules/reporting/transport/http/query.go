@@ -22,11 +22,16 @@ func ParseQuery(c *gin.Context) (reportingdomain.Query, error) {
 	if err != nil {
 		return reportingdomain.Query{}, err
 	}
+	includeTestOrders, err := ginutil.ParseQueryBool(c, "include_test_orders")
+	if err != nil {
+		return reportingdomain.Query{}, err
+	}
 	return reportingdomain.Query{
-		Range:        strings.TrimSpace(c.DefaultQuery("range", "7d")),
-		From:         from,
-		To:           to,
-		Timezone:     strings.TrimSpace(c.Query("tz")),
-		ForceRefresh: forceRefresh,
+		Range:             strings.TrimSpace(c.DefaultQuery("range", "7d")),
+		From:              from,
+		To:                to,
+		Timezone:          strings.TrimSpace(c.Query("tz")),
+		ForceRefresh:      forceRefresh,
+		IncludeTestOrders: includeTestOrders,
 	}, nil
 }

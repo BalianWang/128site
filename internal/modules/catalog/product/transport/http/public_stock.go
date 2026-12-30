@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
 
@@ -43,7 +44,7 @@ func (h *PublicHandler) decorateProductStock(product *productdomain.Product, ite
 		hasUnlimitedSKU := false
 		skuRemaining := 0
 		for _, sku := range product.SKUs {
-			if !sku.IsActive {
+			if !gptcontract.IsPublicVisibleActiveSKU(sku.SKUCode, sku.IsActive) {
 				continue
 			}
 			hasActiveSKU = true
@@ -85,7 +86,7 @@ func (h *PublicHandler) decorateProductStock(product *productdomain.Product, ite
 	autoLocked := int64(0)
 	autoSold := int64(0)
 	for _, sku := range product.SKUs {
-		if !sku.IsActive {
+		if !gptcontract.IsPublicVisibleActiveSKU(sku.SKUCode, sku.IsActive) {
 			continue
 		}
 		autoAvailable += sku.AutoStockAvailable
@@ -142,6 +143,9 @@ func (h *PublicHandler) decorateUpstreamStock(product *productdomain.Product, it
 
 	for i := range item.Product.SKUs {
 		sku := &item.Product.SKUs[i]
+		if !gptcontract.IsPublicVisibleActiveSKU(sku.SKUCode, sku.IsActive) {
+			continue
+		}
 		sm, ok := skuMappingByLocal[sku.ID]
 		if !ok || !sm.UpstreamIsActive {
 			sku.UpstreamStock = 0

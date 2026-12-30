@@ -101,6 +101,7 @@ type AccountProbe interface {
 // Snapshot 失败不报错，CheckStatus=unavailable；EnsureRechargeable fail-closed。
 type AccountChecker interface {
 	Snapshot(ctx context.Context, tenantID, sessionRef, accessToken string) AccountSnapshot
+	VerifyRechargeable(ctx context.Context, tenantID, sessionRef, accessToken string) (AccountProfile, error)
 	EnsureRechargeable(ctx context.Context, tenantID, sessionRef, accessToken string) error
 }
 

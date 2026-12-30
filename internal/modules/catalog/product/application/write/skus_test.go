@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 
 	"github.com/dujiao-next/internal/constants"
 	productcontract "github.com/dujiao-next/internal/modules/catalog/product/contract"
@@ -459,5 +460,202 @@ func TestApplyProductSKUsUsesLockedReread(t *testing.T) {
 	}
 	if !repo.lockCalled {
 		t.Fatal("guard must prefer the locking reread for recharge products")
+	}
+}
+
+// TestNormalizeProductSKUInputsValidationBranches 覆盖标准化入参的既有校验分支。
+// 这些 return 因新增 hasVisibleActive 返回值而被改写，语义保持不变；同时确认
+// 校验失败时可见活跃标记为 false，不会误聚合出价格。
+func TestNormalizeProductSKUInputsValidationBranches(t *testing.T) {
+	service := NewWriteService(Options{})
+	active := true
+	inactive := false
+	negativeStock := -2
+	highRate := money.FromDecimal(decimal.NewFromInt(101))
+
+	validSKU := func() ProductSKUInput {
+		return ProductSKUInput{
+			SKUCode:         "DEFAULT",
+			PriceAmount:     decimal.NewFromInt(100),
+			CostPriceAmount: decimal.NewFromInt(50),
+			IsActive:        &active,
+		}
+	}
+
+	cases := []struct {
+		name      string
+		inputs    []ProductSKUInput
+		existing  map[uint]productdomain.ProductSKU
+		wantError error
+	}{
+		{
+			name:      "empty inputs rejected",
+			inputs:    nil,
+			wantError: productcontract.ErrProductSKUInvalid,
+		},
+		{
+			name: "blank sku code rejected",
+			inputs: []ProductSKUInput{func() ProductSKUInput {
+				sku := validSKU()
+				sku.SKUCode = "   "
+				return sku
+			}()},
+			wantError: productcontract.ErrProductSKUInvalid,
+		},
+		{
+			name: "duplicate sku code rejected",
+			inputs: []ProductSKUInput{
+				validSKU(),
+				validSKU(),
+			},
+			wantError: productcontract.ErrProductSKUInvalid,
+		},
+		{
+			name: "non-positive price rejected",
+			inputs: []ProductSKUInput{func() ProductSKUInput {
+				sku := validSKU()
+				sku.PriceAmount = decimal.Zero
+				return sku
+			}()},
+			wantError: productcontract.ErrProductPriceInvalid,
+		},
+		{
+			name: "negative cost rejected",
+			inputs: []ProductSKUInput{func() ProductSKUInput {
+				sku := validSKU()
+				sku.CostPriceAmount = decimal.NewFromInt(-1)
+				return sku
+			}()},
+			wantError: productcontract.ErrProductPriceInvalid,
+		},
+		{
+			name: "unknown existing sku id rejected",
+			inputs: []ProductSKUInput{func() ProductSKUInput {
+				sku := validSKU()
+				sku.ID = 99
+				return sku
+			}()},
+			existing:  map[uint]productdomain.ProductSKU{1: {ID: 1}},
+			wantError: productcontract.ErrProductSKUInvalid,
+		},
+		{
+			name: "invalid manual stock rejected",
+			inputs: []ProductSKUInput{func() ProductSKUInput {
+				sku := validSKU()
+				sku.ManualStockTotal = &negativeStock
+				return sku
+			}()},
+			wantError: productcontract.ErrManualStockInvalid,
+		},
+		{
+			name: "invalid affiliate rate rejected",
+			inputs: []ProductSKUInput{func() ProductSKUInput {
+				sku := validSKU()
+				sku.AffiliateRatePercent = &highRate
+				return sku
+			}()},
+			wantError: productcontract.ErrProductAffiliateRateInvalid,
+		},
+		{
+			name: "all inactive rejected by hasAnyActive guard",
+			inputs: []ProductSKUInput{func() ProductSKUInput {
+				sku := validSKU()
+				sku.IsActive = &inactive
+				return sku
+			}()},
+			wantError: productcontract.ErrProductSKUInvalid,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			normalized, price, manualStock, hasVisible, err := service.normalizeProductSKUInputs(
+				tc.inputs, constants.FulfillmentTypeManual, tc.existing,
+			)
+			if !errors.Is(err, tc.wantError) {
+				t.Fatalf("expected %v, got %v", tc.wantError, err)
+			}
+			if normalized != nil || !price.IsZero() || manualStock != 0 || hasVisible {
+				t.Fatalf("error result must be zero-valued, got normalized=%v price=%s stock=%d visible=%v",
+					normalized, price, manualStock, hasVisible)
+			}
+		})
+	}
+}
+
+// TestNormalizeProductSKUInputsCanonicalizesRechargeCode 覆盖 R2-I1 写入侧双保险：
+// 充值商品的 SKU 编码统一为大写 trim 的 canonical 形式；非充值商品仍只 trim、保留原大小写。
+// 小写/带空格的内部测试码在“更新已存在充值商品”场景同样被规范化（新建仍被业务规则拒绝）。
+func TestNormalizeProductSKUInputsCanonicalizesRechargeCode(t *testing.T) {
+	service := NewWriteService(Options{})
+	validInput := func(code string, id uint) ProductSKUInput {
+		return ProductSKUInput{
+			ID:               id,
+			SKUCode:          code,
+			PriceAmount:      decimal.NewFromInt(100),
+			CostPriceAmount:  decimal.NewFromInt(50),
+			ManualStockTotal: stockPtr(constants.ManualStockUnlimited),
+		}
+	}
+
+	rechargeCases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "lowercase real plan", raw: " pro5 ", want: "PRO5"},
+		{name: "already canonical", raw: "PRO5", want: "PRO5"},
+	}
+	for _, tc := range rechargeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, _, _, _, err := service.normalizeProductSKUInputs(
+				[]ProductSKUInput{validInput(tc.raw, 0)},
+				constants.FulfillmentTypeGPTRecharge,
+				nil,
+			)
+			if err != nil {
+				t.Fatalf("normalize recharge code failed: %v", err)
+			}
+			if len(rows) != 1 || rows[0].SKUCode != tc.want {
+				t.Fatalf("canonical code = %#v, want %q", rows, tc.want)
+			}
+		})
+	}
+
+	// 更新场景：已存在的 MOCK001 以小写/空格提交，落库编码归一为 MOCK001。
+	existing := map[uint]productdomain.ProductSKU{
+		1: {ID: 1, ProductID: 1001, SKUCode: gptcontract.TestSKUCode},
+	}
+	mockRows, _, _, _, err := service.normalizeProductSKUInputs(
+		[]ProductSKUInput{validInput(" mock001 ", 1)},
+		constants.FulfillmentTypeGPTRecharge,
+		existing,
+	)
+	if err != nil {
+		t.Fatalf("normalize existing mock code failed: %v", err)
+	}
+	if len(mockRows) != 1 || mockRows[0].SKUCode != gptcontract.TestSKUCode {
+		t.Fatalf("normalized mock = %#v, want %q", mockRows, gptcontract.TestSKUCode)
+	}
+
+	// 非充值商品保持原行为：仅去除首尾空白，不做大写转换。
+	manualRows, _, _, _, err := service.normalizeProductSKUInputs(
+		[]ProductSKUInput{validInput(" MyCustomSKU ", 0)},
+		constants.FulfillmentTypeManual,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("normalize manual code failed: %v", err)
+	}
+	if len(manualRows) != 1 || manualRows[0].SKUCode != "MyCustomSKU" {
+		t.Fatalf("manual code = %q, want trimmed original %q", manualRows[0].SKUCode, "MyCustomSKU")
+	}
+
+	// 领域判定本身大小写/空白不敏感，作为 SQL 归一与写入归一的语义基线。
+	if !gptcontract.IsInternalTestSKU(" mock001 ") {
+		t.Fatal("IsInternalTestSKU must recognize lowercase/whitespace code")
+	}
+	if gptcontract.IsPublicVisibleSKU(gptcontract.TestSKUCode) {
+		t.Fatal("MOCK001 must not be publicly visible")
 	}
 }

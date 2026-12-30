@@ -2477,3 +2477,361 @@ func TestSaleSwitchSettingsKeyIsDedicated(t *testing.T) {
 		t.Fatal("sale switch must not share the breaker key")
 	}
 }
+
+// task10KeyedBreakerStore 按 settings 键分别保存熔断行，并可按键注入写失败、
+// 记录实际发生 Mutate 的键顺序。
+type task10KeyedBreakerStore struct {
+	mu          sync.Mutex
+	rows        map[string]jsonmap.JSON
+	errFor      map[string]error
+	mutateKeys  []string
+	mutateCount map[string]int
+}
+
+func newTask10KeyedBreakerStore() *task10KeyedBreakerStore {
+	real := defaultBreakerState().toJSON()
+	mock := defaultBreakerState().toJSON()
+	// Mock 初始为关闭态；与迁移种子一致（opened_at 缺省）。
+	return &task10KeyedBreakerStore{
+		rows: map[string]jsonmap.JSON{
+			constants.SettingKeyGptRechargeSubmitBreaker:     real,
+			constants.SettingKeyGptRechargeSubmitBreakerMock: mock,
+		},
+		errFor:      map[string]error{},
+		mutateCount: map[string]int{},
+	}
+}
+
+func (s *task10KeyedBreakerStore) GetByKey(key string) (jsonmap.JSON, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row, ok := s.rows[key]
+	if !ok {
+		return nil, nil
+	}
+	return row, nil
+}
+
+func (s *task10KeyedBreakerStore) Mutate(key string, fn func(jsonmap.JSON, bool) (jsonmap.JSON, error)) (jsonmap.JSON, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mutateKeys = append(s.mutateKeys, key)
+	s.mutateCount[key]++
+	if err := s.errFor[key]; err != nil {
+		return nil, err
+	}
+	current, found := s.rows[key]
+	next, err := fn(current, found)
+	if err != nil {
+		return nil, err
+	}
+	s.rows[key] = next
+	return next, nil
+}
+
+func (s *task10KeyedBreakerStore) streak(t *testing.T, key, signal string) int {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw, ok := asAnyMap(s.rows[key]["streak"])
+	if !ok {
+		t.Fatalf("streak malformed for %s: %#v", key, s.rows[key])
+	}
+	n, err := asCount(raw[signal])
+	if err != nil {
+		t.Fatalf("signal %s count invalid for %s: %v", signal, key, err)
+	}
+	return n
+}
+
+func (s *task10KeyedBreakerStore) isOpen(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	open, _ := s.rows[key]["open"].(bool)
+	return open
+}
+
+func (s *task10KeyedBreakerStore) mutateCountFor(key string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mutateCount[key]
+}
+
+// TestBreakerMockConsecutiveFailuresIsolatedFromReal：Mock 连续 40012/42902
+// 只写 mock 行；达到阈值后 mock 点亮，真实行计数与 Open 完全不受影响。
+func TestBreakerMockConsecutiveFailuresIsolatedFromReal(t *testing.T) {
+	ctx := context.Background()
+	store := newTask10KeyedBreakerStore()
+	b := NewBreaker(store, nil, nil)
+
+	for i := 0; i < breakerStreakThreshold; i++ {
+		if err := b.TripFor(gptcontract.ChannelMock, gptcontract.Signal40012); err != nil {
+			t.Fatalf("mock 40012 trip %d: %v", i+1, err)
+		}
+	}
+	if !store.isOpen(constants.SettingKeyGptRechargeSubmitBreakerMock) {
+		t.Fatal("mock breaker must open at 40012 threshold")
+	}
+	if store.streak(t, constants.SettingKeyGptRechargeSubmitBreakerMock, gptcontract.Signal40012) != breakerStreakThreshold {
+		t.Fatal("mock 40012 streak mismatch")
+	}
+	if store.isOpen(constants.SettingKeyGptRechargeSubmitBreaker) {
+		t.Fatal("real breaker must stay closed when only mock fails")
+	}
+	if got := store.streak(t, constants.SettingKeyGptRechargeSubmitBreaker, gptcontract.Signal40012); got != 0 {
+		t.Fatalf("real 40012 streak must remain 0, got %d", got)
+	}
+	if err := b.Open(ctx); err != nil {
+		t.Fatalf("real Open must stay available despite mock open: %v", err)
+	}
+
+	// 42902 独立限流阈值（3 次）也只落在 mock。
+	for i := 0; i < breakerThrottleStreakThreshold; i++ {
+		if err := b.TripFor(gptcontract.ChannelMock, gptcontract.SignalThrottle42902); err != nil {
+			t.Fatalf("mock 42902 trip %d: %v", i+1, err)
+		}
+	}
+	if got := store.streak(t, constants.SettingKeyGptRechargeSubmitBreakerMock, gptcontract.SignalThrottle42902); got != breakerThrottleStreakThreshold {
+		t.Fatalf("mock 42902 streak=%d want %d", got, breakerThrottleStreakThreshold)
+	}
+	if got := store.streak(t, constants.SettingKeyGptRechargeSubmitBreaker, gptcontract.SignalThrottle42902); got != 0 {
+		t.Fatalf("real 42902 streak must remain 0, got %d", got)
+	}
+}
+
+// TestBreakerMockSuccessDoesNotClearRealStreak：Mock 受理成功只清 mock 计数，
+// 真实连续故障计数保持不变；单信号清零同样按通道。
+func TestBreakerMockSuccessDoesNotClearRealStreak(t *testing.T) {
+	store := newTask10KeyedBreakerStore()
+	b := NewBreaker(store, nil, nil)
+
+	// 真实侧累计 2 次 40012；mock 侧累计 3 次。
+	for i := 0; i < 2; i++ {
+		if err := b.TripFor(gptcontract.ChannelReal, gptcontract.Signal40012); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		if err := b.TripFor(gptcontract.ChannelMock, gptcontract.Signal40012); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := b.ClearAllStreaksFor(gptcontract.ChannelMock); err != nil {
+		t.Fatalf("clear mock all: %v", err)
+	}
+	if got := store.streak(t, constants.SettingKeyGptRechargeSubmitBreakerMock, gptcontract.Signal40012); got != 0 {
+		t.Fatalf("mock streak must be cleared, got %d", got)
+	}
+	if got := store.streak(t, constants.SettingKeyGptRechargeSubmitBreaker, gptcontract.Signal40012); got != 2 {
+		t.Fatalf("real streak must survive mock success clear, got %d", got)
+	}
+
+	// 单信号清零：只清指定通道的指定信号。
+	if err := b.ClearStreakFor(gptcontract.ChannelMock, gptcontract.SignalThrottle42902); err != nil {
+		t.Fatalf("clear mock throttle: %v", err)
+	}
+	// mock 40012 已由全量清零，这里重新制造一个不同信号并单独清。
+	if err := b.TripFor(gptcontract.ChannelMock, gptcontract.SignalUpstream5xx); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ClearStreakFor(gptcontract.ChannelMock, gptcontract.SignalUpstream5xx); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.streak(t, constants.SettingKeyGptRechargeSubmitBreakerMock, gptcontract.SignalUpstream5xx); got != 0 {
+		t.Fatalf("mock 5xx streak must be cleared by single-signal call, got %d", got)
+	}
+	if got := store.streak(t, constants.SettingKeyGptRechargeSubmitBreaker, gptcontract.Signal40012); got != 2 {
+		t.Fatalf("real streak must remain 2 after mock single clear, got %d", got)
+	}
+}
+
+// TestBreakerMockWriteFailureUncertainIsolated：mock 写失败只置 mock 的进程内
+// 不确定标记；real 的 Open/Status 不受影响。mock 后续成功写解除自己的标记。
+func TestBreakerMockWriteFailureUncertainIsolated(t *testing.T) {
+	ctx := context.Background()
+	store := newTask10KeyedBreakerStore()
+	store.errFor[constants.SettingKeyGptRechargeSubmitBreakerMock] = errors.New("mock db down")
+	b := NewBreaker(store, nil, nil)
+
+	if err := b.TripFor(gptcontract.ChannelMock, gptcontract.Signal40012); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("mock failed trip=%v want unavailable", err)
+	}
+	if !b.stateFor(gptcontract.ChannelMock).uncertain.Load() {
+		t.Fatal("mock uncertain flag must be set")
+	}
+	if b.stateFor(gptcontract.ChannelReal).uncertain.Load() {
+		t.Fatal("real uncertain flag must stay false")
+	}
+	if err := b.Open(ctx); err != nil {
+		t.Fatalf("real Open must not be blocked by mock write uncertainty: %v", err)
+	}
+	if _, err := b.Status(); err != nil {
+		t.Fatalf("real Status must remain available during mock uncertainty: %v", err)
+	}
+
+	// 真实写仍只命中 real 键。
+	if err := b.TripFor(gptcontract.ChannelReal, gptcontract.Signal40022); err != nil {
+		t.Fatalf("real trip during mock outage: %v", err)
+	}
+	if got := store.streak(t, constants.SettingKeyGptRechargeSubmitBreaker, gptcontract.Signal40022); got != 1 {
+		t.Fatalf("real 40022 streak=%d want 1", got)
+	}
+
+	// mock 恢复写：成功 Mutate 解除 mock 不确定，real 从未进入不确定态。
+	delete(store.errFor, constants.SettingKeyGptRechargeSubmitBreakerMock)
+	if err := b.ClearStreakFor(gptcontract.ChannelMock, gptcontract.Signal40012); err != nil {
+		t.Fatalf("mock recovery clear: %v", err)
+	}
+	if b.stateFor(gptcontract.ChannelMock).uncertain.Load() {
+		t.Fatal("mock uncertain must clear after a successful write")
+	}
+	if b.stateFor(gptcontract.ChannelReal).uncertain.Load() {
+		t.Fatal("real uncertain must never be set by mock recovery")
+	}
+}
+
+// TestBreakerRealFailureWritesOnlyReal：真实失败与历史兼容包装只写 real 键，
+// 从不触碰 mock 行。
+func TestBreakerRealFailureWritesOnlyReal(t *testing.T) {
+	store := newTask10KeyedBreakerStore()
+	b := NewBreaker(store, nil, nil)
+
+	if err := b.Trip(gptcontract.Signal40012); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ClearStreak(gptcontract.Signal40012); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ClearAllStreaks(); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.mutateCountFor(constants.SettingKeyGptRechargeSubmitBreaker); got != 3 {
+		t.Fatalf("real mutate count=%d want 3", got)
+	}
+	if got := store.mutateCountFor(constants.SettingKeyGptRechargeSubmitBreakerMock); got != 0 {
+		t.Fatalf("mock row must not be mutated by legacy real wrappers, got %d", got)
+	}
+	if got := store.streak(t, constants.SettingKeyGptRechargeSubmitBreaker, gptcontract.Signal40012); got != 0 {
+		t.Fatalf("real 40012 streak must be cleared, got %d", got)
+	}
+
+	// 显式 real 通道与空通道（兼容默认）都路由到真实键。
+	if err := b.TripFor(gptcontract.ChannelReal, gptcontract.SignalThrottle42902); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.TripFor("", gptcontract.SignalThrottle42902); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.mutateCountFor(constants.SettingKeyGptRechargeSubmitBreaker); got != 5 {
+		t.Fatalf("real mutate count=%d want 5", got)
+	}
+}
+
+// TestBreakerRecoverOnlyResetsReal：人工恢复仍只作用真实键；mock 计数不被
+// 真实恢复动作清零（mock 有自己的写路径与审计）。
+func TestBreakerRecoverOnlyResetsReal(t *testing.T) {
+	store := newTask10KeyedBreakerStore()
+	b := NewBreaker(store, nil, nil)
+	if err := b.TripFor(gptcontract.ChannelMock, gptcontract.Signal40012); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.TripFor(gptcontract.ChannelReal, gptcontract.Signal40012); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Recover(7, "test recovery"); err != nil {
+		t.Fatalf("recover: %v", err)
+	}
+	if store.isOpen(constants.SettingKeyGptRechargeSubmitBreaker) {
+		t.Fatal("real breaker must be closed after recover")
+	}
+	if got := store.streak(t, constants.SettingKeyGptRechargeSubmitBreaker, gptcontract.Signal40012); got != 0 {
+		t.Fatalf("real streak must reset, got %d", got)
+	}
+	if got := store.streak(t, constants.SettingKeyGptRechargeSubmitBreakerMock, gptcontract.Signal40012); got != 1 {
+		t.Fatalf("mock streak must survive real recovery, got %d", got)
+	}
+}
+
+// TestBreakerTripLogCarriesChannel：breaker_tripped 结构化日志必须带 channel
+// 固定字段，且不得包含上游自由文本（本用例信号本身是受控令牌）。
+func TestBreakerTripLogCarriesChannel(t *testing.T) {
+	core, logs := observer.New(zap.DebugLevel)
+	original := logger.L
+	logger.L = zap.New(core)
+	t.Cleanup(func() { logger.L = original })
+
+	store := newTask10KeyedBreakerStore()
+	b := NewBreaker(store, nil, nil)
+	for i := 0; i < breakerStreakThreshold; i++ {
+		_ = b.TripFor(gptcontract.ChannelMock, gptcontract.Signal40012)
+	}
+	entries := logs.FilterMessage(eventBreakerTripped).All()
+	if len(entries) == 0 {
+		t.Fatal("expected breaker_tripped log")
+	}
+	last := entries[len(entries)-1]
+	var channel string
+	for _, field := range last.Context {
+		if field.Key == "channel" {
+			channel = field.String
+		}
+	}
+	if channel != string(gptcontract.ChannelMock) {
+		t.Fatalf("breaker_tripped log must carry channel=mock, got %q", channel)
+	}
+}
+
+// TestBreakerClearAllUncertainResolvesOnSuccessfulWrite：先制造真实通道的
+// ClearAll 写失败（不确定），随后一次成功的 ClearAll 必须写入不确定留痕并解除标记，
+// 覆盖"失败后成功清理"的 apply+resolve 组合。
+func TestBreakerClearAllUncertainResolvesOnSuccessfulWrite(t *testing.T) {
+	store := newTask10KeyedBreakerStore()
+	b := NewBreaker(store, nil, time.Now)
+	store.errFor[constants.SettingKeyGptRechargeSubmitBreaker] = errors.New("write fail")
+	if err := b.ClearAllStreaksFor(gptcontract.ChannelReal); !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("failing clear-all=%v want unavailable", err)
+	}
+	if !b.stateFor(gptcontract.ChannelReal).uncertain.Load() {
+		t.Fatal("real uncertain must be set after failed clear-all")
+	}
+
+	delete(store.errFor, constants.SettingKeyGptRechargeSubmitBreaker)
+	if err := b.ClearAllStreaksFor(gptcontract.ChannelReal); err != nil {
+		t.Fatalf("successful clear-all after uncertainty: %v", err)
+	}
+	if b.stateFor(gptcontract.ChannelReal).uncertain.Load() {
+		t.Fatal("real uncertain must clear after a successful clear-all")
+	}
+}
+
+// TestBreakerRecoverMutateFailureMarksUncertain：人工恢复的写入失败必须置
+// real 不确定并返回不可用；mock 状态不参与。
+func TestBreakerRecoverMutateFailureMarksUncertain(t *testing.T) {
+	store := newTask10KeyedBreakerStore()
+	b := NewBreaker(store, nil, time.Now)
+	store.errFor[constants.SettingKeyGptRechargeSubmitBreaker] = errors.New("recover write fail")
+	_, err := b.Recover(7, "reason")
+	if !errors.Is(err, ErrSaleBreakerUnavailable) {
+		t.Fatalf("Recover=%v want ErrSaleBreakerUnavailable", err)
+	}
+	if !b.stateFor(gptcontract.ChannelReal).uncertain.Load() {
+		t.Fatal("recover write failure must mark real uncertain")
+	}
+	if b.stateFor(gptcontract.ChannelMock).uncertain.Load() {
+		t.Fatal("mock uncertain must stay false during real recover failure")
+	}
+}
+
+// TestChannelLabelUnknownPersistedKey：非 real/mock 的设置键归 unknown 日志令牌。
+func TestChannelLabelUnknownPersistedKey(t *testing.T) {
+	if got := channelLabel("some-legacy-or-unknown-key"); got != gptcontract.ChannelUnknown {
+		t.Fatalf("channelLabel=%q want unknown", got)
+	}
+	if got := channelLabel(breakerMockSettingsKey); got != gptcontract.ChannelMock {
+		t.Fatalf("mock label=%q", got)
+	}
+	if got := channelLabel(breakerSettingsKey); got != gptcontract.ChannelReal {
+		t.Fatalf("real label=%q", got)
+	}
+}

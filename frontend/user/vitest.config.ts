@@ -18,5 +18,20 @@ export default defineConfig({
     environment: 'happy-dom',
     include: ['tests-dom/**/*.test.ts'],
     restoreMocks: true,
+    coverage: {
+      provider: 'v8',
+      reporter: ['text', 'json-summary'],
+      reportsDirectory: 'coverage',
+      include: ['src/api/gptRecharge.ts', 'src/constants/plans.ts'],
+      // 纯逻辑测试由 Node test runner 执行；test:coverage 会按文件分别设置
+      // 90% 阈值。这里只生成 DOM 集成测试的补充覆盖率，避免把仅由 node:test
+      // 覆盖的分支误判为 DOM 套件未覆盖。
+      thresholds: {
+        lines: 0,
+        branches: 0,
+        functions: 0,
+        statements: 0,
+      },
+    },
   },
 })

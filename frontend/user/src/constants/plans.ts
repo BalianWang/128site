@@ -68,6 +68,47 @@ export const planSubscribeTarget = (planKey: PlanKey) => ({
   query: { plan: planKey },
 })
 
+/**
+ * 内部测试 SKU（Task 6 后端白名单、Task 8 仅在测试渠道就绪时下发）。
+ * 它不属于对外四档：PLAN_KEYS / PLAN_SKU_CODES 保持四档不变，
+ * planKeyOfSkuCode('MOCK001') 也必须是 null。仅由 ?plan=mock001 进入的
+ * 测试模式使用，首页/导航不提供静态入口。
+ */
+export const TEST_PLAN_KEY = 'mock001'
+export const TEST_SKU_CODE = 'MOCK001'
+
+/** 充值页目录模式：普通对外目录，或只含内部测试 SKU 的直连测试目录。 */
+export type RechargePlanMode = 'normal' | 'mock'
+
+/**
+ * 解析充值页 ?plan=：在四档 key 之外额外接受内部测试档 mock001
+ * （大小写不敏感、去空白、数组取首项）。其余无法识别的值返回 null，
+ * 与 parsePlanQuery 同样不猜档位。
+ */
+export const parseRechargePlanQuery = (
+  raw: unknown,
+): PlanKey | typeof TEST_PLAN_KEY | null => {
+  const value = Array.isArray(raw) ? raw[0] : raw
+  if (typeof value !== 'string') return null
+  const key = value.trim().toLowerCase()
+  if (key === TEST_PLAN_KEY) return TEST_PLAN_KEY
+  return (PLAN_KEYS as readonly string[]).includes(key) ? (key as PlanKey) : null
+}
+
+/**
+ * 目录请求参数按模式统一：
+ * - mock：带 `plan=mock001` 过滤，后端只回测试 SKU；
+ * - normal：不带 plan（与既有 SAME_ORIGIN 同站凭据语义完全一致）。
+ * 初始目录加载与支付前实时库存闸共用这一份，避免两处参数漂移。
+ */
+export const planRequestOptions = (mode: RechargePlanMode): {
+  plan?: typeof TEST_PLAN_KEY
+  credentials: 'same-origin'
+} =>
+  mode === 'mock'
+    ? { plan: TEST_PLAN_KEY, credentials: 'same-origin' }
+    : { credentials: 'same-origin' }
+
 /** 预选决策只看这三类字段：目录条目身份、是否可售、库存计数。 */
 export type PlanCatalogEntry = { sku_id: string; sku_code: string; saleable: boolean; available?: unknown }
 

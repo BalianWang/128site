@@ -82,7 +82,7 @@ func (s *publicPostQueriesStub) GetPublicBySlug(context.Context, string) (*conte
 	return nil, contentcontract.ErrNotFound
 }
 
-func (s *publicPostQueriesStub) ListRelatedProducts(context.Context, uint) ([]contentcontract.RelatedProduct, error) {
+func (s *publicPostQueriesStub) ListPublicRelatedProducts(context.Context, uint) ([]contentcontract.RelatedProduct, error) {
 	return nil, nil
 }
 

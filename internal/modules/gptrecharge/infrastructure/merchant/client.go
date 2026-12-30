@@ -43,12 +43,67 @@ const maxQueryBatch = 100
 
 // NewClient 校验配置并构造客户端；BaseURL 必须是 HTTPS、APIKey 不得为空，
 // 缺配置返回 ErrMerchantNotConfigured。注入的客户端也会被强制加上超时与禁跳转约束。
+//
+// 生产路径不允许明文 HTTP：即使是本机回环也必须走 newLoopbackClient 的显式测试构造。
 func NewClient(cfg Config) (*Client, error) {
-	base := strings.TrimSpace(cfg.BaseURL)
-	parsed, err := url.Parse(base)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || strings.TrimSpace(cfg.APIKey) == "" {
+	return newClient(cfg, false)
+}
+
+// newClient 是 NewClient 的内部构造实现。allowLoopbackHTTP=true 时，额外放行
+// http://127.0.0.1:<port> 与 http://localhost:<port> 形式的本机明文地址，
+// 仅供集成测试连接本地 Mock Worker；生产调用方始终传 false。
+// 超时、禁重定向、鉴权头、响应信封与错误分类在两条路径上完全一致。
+func newClient(cfg Config, allowLoopbackHTTP bool) (*Client, error) {
+	parsed, err := parseClientBaseURL(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if parsed.Scheme != "https" &&
+		!(allowLoopbackHTTP && isAllowedLoopbackHTTP(parsed)) {
 		return nil, gptcontract.ErrMerchantNotConfigured
 	}
+	return buildClient(parsed, cfg), nil
+}
+
+// parseClientBaseURL 校验并规范化 BaseURL，同时要求 APIKey 非空。
+func parseClientBaseURL(cfg Config) (*url.URL, error) {
+	base := strings.TrimSpace(cfg.BaseURL)
+	parsed, err := url.Parse(base)
+	if err != nil || parsed.Host == "" || strings.TrimSpace(cfg.APIKey) == "" {
+		return nil, gptcontract.ErrMerchantNotConfigured
+	}
+	return parsed, nil
+}
+
+// isAllowedLoopbackHTTP 精确判定测试用本机明文来源：
+// 仅 http 协议、主机名恰为 127.0.0.1 或 localhost、带显式端口、
+// 无 userinfo/query/fragment；路径只允许根或商户契约固定前缀 /api/v1
+// （客户端在该前缀后拼接 /third-party/orders/*）。其他路径前缀一律拒绝，
+// 避免测试构造器被当作任意路径的明文代理。
+func isAllowedLoopbackHTTP(u *url.URL) bool {
+	if u == nil || u.Scheme != "http" {
+		return false
+	}
+	host := u.Hostname()
+	if host != "127.0.0.1" && host != "localhost" {
+		return false
+	}
+	if u.Port() == "" {
+		return false
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	switch u.Path {
+	case "", "/", "/api/v1", "/api/v1/":
+		return true
+	default:
+		return false
+	}
+}
+
+// buildClient 应用超时、禁跳转并构造 Client；不做协议方案判断。
+func buildClient(parsed *url.URL, cfg Config) *Client {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = defaultMerchantTimeout
@@ -75,7 +130,7 @@ func NewClient(cfg Config) (*Client, error) {
 		apiKey:          strings.TrimSpace(cfg.APIKey),
 		contractVersion: strings.TrimSpace(cfg.ContractVersion),
 		http:            httpClient,
-	}, nil
+	}
 }
 
 // AuthorizationContractReady 上游是否已提供可核验的受托授权契约（缺陷 02）。

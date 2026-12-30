@@ -181,8 +181,20 @@ export function createGptRechargeAPI(http: RechargeHttp) {
     }
 
     return {
-        /** 启用套餐与可售标记；同时建立安全 Cookie。响应 data = { plans: RechargePlanItem[] }。 */
-        plans: (options?: RechargeHttpOptions) => http.get('/gpt-recharge/plans', options ?? SAME_ORIGIN),
+        /**
+         * 启用套餐与可售标记；同时建立安全 Cookie。响应 data = { plans: RechargePlanItem[] }。
+         * `plan` 是目录过滤参数（如内部测试档 `mock001`）：非空时编码进 query string，
+         * 并且不会作为 http options 透传给传输层（避免被当成未知请求字段）。
+         */
+        plans: (options?: RechargeHttpOptions & { plan?: string }) => {
+            const { plan, ...httpOptions } = options ?? {}
+            const trimmedPlan = typeof plan === 'string' ? plan.trim() : ''
+            const query = trimmedPlan ? `?plan=${encodeURIComponent(trimmedPlan)}` : ''
+            return http.get(
+                `/gpt-recharge/plans${query}`,
+                options === undefined ? SAME_ORIGIN : httpOptions,
+            )
+        },
 
         /**
          * 建立或复用浏览器安全凭证 Cookie，并缓存绑定的 CSRF 令牌。

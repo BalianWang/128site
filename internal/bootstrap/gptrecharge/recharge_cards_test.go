@@ -552,7 +552,7 @@ func TestRechargePlanCatalogMatchesActualSaleability(t *testing.T) {
 	currency := "CNY"
 	plansOf := func(t *testing.T, catalog *rechargePlanCatalog) []gpthttp.PlanItem {
 		t.Helper()
-		items, err := catalog.Plans(context.Background())
+		items, err := catalog.Plans(context.Background(), "")
 		if err != nil {
 			t.Fatalf("plans failed: %v", err)
 		}
@@ -665,7 +665,7 @@ func TestRechargePlanCatalogMatchesActualSaleability(t *testing.T) {
 	})
 
 	t.Run("missing_ports_or_product_hide_plans", func(t *testing.T) {
-		if items, err := (&rechargePlanCatalog{skus: fakePlanSKUs{}, productID: 7}).Plans(context.Background()); err != nil || len(items) != 0 {
+		if items, err := (&rechargePlanCatalog{skus: fakePlanSKUs{}, productID: 7}).Plans(context.Background(), ""); err != nil || len(items) != 0 {
 			t.Fatalf("missing inventory ports must hide plans, got %+v err=%v", items, err)
 		}
 		missing := newTestPlanCatalog(t, nil, []productdomain.ProductSKU{rechargeSKU(11, "PLUS", 199, true)},
@@ -683,7 +683,7 @@ func TestRechargePlanCatalogMatchesActualSaleability(t *testing.T) {
 			currency:  func() string { return currency },
 			productID: 7,
 		}
-		if _, err := catalog.Plans(context.Background()); err == nil {
+		if _, err := catalog.Plans(context.Background(), ""); err == nil {
 			t.Fatalf("stock read failure must surface instead of showing everything unsaleable")
 		}
 	})
@@ -737,7 +737,7 @@ func TestRechargePlanCatalogRequiresCollectableChannelAndCurrency(t *testing.T) 
 	currency := "CNY"
 	plansOf := func(t *testing.T, catalog *rechargePlanCatalog) []gpthttp.PlanItem {
 		t.Helper()
-		items, err := catalog.Plans(context.Background())
+		items, err := catalog.Plans(context.Background(), "")
 		if err != nil {
 			t.Fatalf("plans failed: %v", err)
 		}
@@ -809,5 +809,115 @@ func TestRechargeCardsQuarantinedReservationViaRealRepository(t *testing.T) {
 	}
 	if _, err := cards.ReservedRechargeCard(childID); !errors.Is(err, gptcontract.ErrReservedCardQuarantined) {
 		t.Fatalf("quarantined reservation from real store must report quarantined, got %v", err)
+	}
+}
+
+type stubCatalogTestPolicy struct {
+	ready     bool
+	include   bool
+	only      bool
+	lastQuery string
+}
+
+func (p *stubCatalogTestPolicy) Ready() bool { return p.ready }
+
+func (p *stubCatalogTestPolicy) CatalogFor(planQuery string) (bool, bool) {
+	p.lastQuery = planQuery
+	return p.include, p.only
+}
+
+func mockCatalogWithPolicy(t *testing.T, policy *stubCatalogTestPolicy) *rechargePlanCatalog {
+	t.Helper()
+	currency := "CNY"
+	catalog := newTestPlanCatalog(t, rechargeProduct(true),
+		[]productdomain.ProductSKU{
+			rechargeSKU(11, "PLUS", 199, true),
+			rechargeSKU(99, gptcontract.TestSKUCode, 0.01, true),
+		},
+		[]cardsecretcontract.RechargeStockCount{
+			availableCount(11, 2),
+			availableCount(99, 1),
+		}, &currency)
+	catalog.testPolicy = policy
+	return catalog
+}
+
+func TestRechargePlanCatalogDefaultAndRealQueriesExcludeTestSKU(t *testing.T) {
+	for _, query := range []string{"", "PLUS", "PRO50", "unknown"} {
+		t.Run("query="+query, func(t *testing.T) {
+			// 默认/真实档查询即使通道就绪也不混合测试 SKU（includeTest 恒为 false）。
+			catalog := mockCatalogWithPolicy(t, &stubCatalogTestPolicy{ready: true})
+			items, err := catalog.Plans(context.Background(), query)
+			if err != nil {
+				t.Fatalf("Plans failed: %v", err)
+			}
+			if len(items) != 1 || items[0].SKUCode != "PLUS" {
+				t.Fatalf("want only PLUS for query %q, got %+v", query, items)
+			}
+		})
+	}
+}
+
+func TestRechargePlanCatalogMockQueryReadyReturnsOnlyTestSKU(t *testing.T) {
+	policy := &stubCatalogTestPolicy{ready: true, only: true}
+	catalog := mockCatalogWithPolicy(t, policy)
+
+	items, err := catalog.Plans(context.Background(), " mock001 ")
+	if err != nil {
+		t.Fatalf("Plans failed: %v", err)
+	}
+	if policy.lastQuery != " mock001 " {
+		t.Fatalf("raw plan query must be forwarded to policy, got %q", policy.lastQuery)
+	}
+	if len(items) != 1 {
+		t.Fatalf("ready mock query must return only MOCK001, got %+v", items)
+	}
+	item := items[0]
+	if item.SKUCode != gptcontract.TestSKUCode || item.Price != "0.01" || !item.Saleable || item.Available != 1 {
+		t.Fatalf("unexpected mock plan item: %+v", item)
+	}
+}
+
+func TestRechargePlanCatalogMockQueryNotReadyReturnsEmpty(t *testing.T) {
+	// 通道未就绪：策略返回 (false,false)，显式 mock 查询必须空目录，
+	// 不能回落到真实四档（否则测试套餐会在未就绪时泄漏）。
+	policy := &stubCatalogTestPolicy{ready: false}
+	catalog := mockCatalogWithPolicy(t, policy)
+
+	items, err := catalog.Plans(context.Background(), gptcontract.TestPlanCode)
+	if err != nil {
+		t.Fatalf("Plans failed: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("not-ready mock query must be empty, got %+v", items)
+	}
+}
+
+func TestRechargePlanCatalogMockQueryUnsellableReturnsEmpty(t *testing.T) {
+	// 测试档在显式查询模式下同样必须通过库存/收款等硬条件；无可用卡时整体为空，
+	// 不保留“售罄置灰”条目（内部测试入口不向外暴露不可售规格）。
+	currency := "CNY"
+	catalog := newTestPlanCatalog(t, rechargeProduct(true),
+		[]productdomain.ProductSKU{rechargeSKU(99, gptcontract.TestSKUCode, 0.01, true)},
+		nil, &currency)
+	catalog.testPolicy = &stubCatalogTestPolicy{ready: true, only: true}
+
+	items, err := catalog.Plans(context.Background(), gptcontract.TestPlanCode)
+	if err != nil {
+		t.Fatalf("Plans failed: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("unsellable mock query must be empty, got %+v", items)
+	}
+
+	// 收款资格不满足时同样为空。
+	catalog = mockCatalogWithPolicy(t, &stubCatalogTestPolicy{ready: true, only: true})
+	catalog.collectable = func(decimal.Decimal) error { return errors.New("collect unavailable") }
+	items, err = catalog.Plans(context.Background(), gptcontract.TestPlanCode)
+	if err != nil {
+		t.Fatalf("collectable failure must be filtered, got err=%v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("uncollectable mock query must be empty, got %+v", items)
 	}
 }

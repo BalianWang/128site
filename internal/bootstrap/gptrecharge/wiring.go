@@ -23,11 +23,13 @@ import (
 	gptapplication "github.com/dujiao-next/internal/modules/gptrecharge/application"
 	gptaccountcheck "github.com/dujiao-next/internal/modules/gptrecharge/application/accountcheck"
 	gptcredential "github.com/dujiao-next/internal/modules/gptrecharge/application/credential"
+	gpttestchannel "github.com/dujiao-next/internal/modules/gptrecharge/application/testchannel"
 	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	gptaccountprobe "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/accountprobe"
 	gptgormstore "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/gormstore"
 	gptmerchant "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/merchant"
 	gptqueue "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/queueadapter"
+	gptrouting "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/routingmerchant"
 	gptversion "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/version"
 	gpthttp "github.com/dujiao-next/internal/modules/gptrecharge/transport/http"
 	orderapp "github.com/dujiao-next/internal/modules/order/application"
@@ -155,12 +157,22 @@ func Assemble(c *container.Container) error {
 		return fmt.Errorf("%w: order service required by account gate", errWiringConfigMissing)
 	}
 	c.OrderService.SetRechargeAccountChecker(accountGate)
+	// Mock 商户只在测试开关与网关配置齐备时构造；缺配置或非法 HTTPS 等构造失败
+	// 一律降级为 nil（由测试通道统一记录固定 reason），绝不阻断真实四档装配。
+	mockMerchant := buildMockMerchant(cfg)
+	testChannel := buildRechargeTestChannel(c, cfg, accountGate, alerts, mockMerchant)
+	c.OrderService.SetRechargeTestChannel(testChannel)
+	c.GptRechargeTestChannel = testChannel
+
+	// 真实/Mock 分流 Router 同时注入提交、轮询与补偿扫描；授权能力只委托真实客户端，
+	// Mock 就绪与否都不能放行真实销售闸门（设计 §4.4）。
+	router := gptrouting.New(merchantClient, mockMerchant, testChannel)
 
 	// 确认即投建单、受理即投查询：两条即时通道复用同一个协调器，省掉一次分钟级空档，
 	// 短授权窗口才赶得上（缺陷 38）。
 	submit := gptapplication.NewSubmitService(gptapplication.SubmitOptions{
 		Store:       store,
-		Merchant:    merchantClient,
+		Merchant:    router,
 		Gate:        coordinator,
 		Queue:       coordinator,
 		Cards:       cards,
@@ -174,11 +186,13 @@ func Assemble(c *container.Container) error {
 
 	poll := gptapplication.NewPollService(gptapplication.PollOptions{
 		Store:    store,
-		Merchant: merchantClient,
+		Merchant: router,
 		Cards:    cards,
 		Gate:     coordinator,
 		Alerts:   alerts,
 		Sessions: sessionSvc,
+		// 轮询按订单 SKU / Mock UUID 前缀选择通道专属商户槽；快照失败降级 unknown。
+		Reader: reader,
 	})
 
 	// 孤儿收款行回收：支付已标记成功但未产生归属收款行的记录（歧义恢复、回调丢失）
@@ -192,7 +206,7 @@ func Assemble(c *container.Container) error {
 		Store:          store,
 		Submitter:      submit,
 		Poller:         poll,
-		Merchant:       merchantClient,
+		Merchant:       router,
 		Coordinator:    coordinator,
 		Versions:       resolver,
 		Alerts:         alerts,
@@ -202,9 +216,13 @@ func Assemble(c *container.Container) error {
 		SaleDisabled:  !cfg.Enabled,
 		// 上游受托授权契约未提供时 AuthorizationContractReady() 恒 false，销售闸门据此停售；
 		// 与提交开关（coordinator.SubmissionAllowed）独立，任一不满足都停新售（缺陷 02）。
-		AuthCapability: merchantClient,
+		// Router 只把该判断委托给真实商户；Mock 客户端的契约状态不参与放行。
+		AuthCapability: router,
 		Breaker:        breaker,
 		SaleSwitch:     saleSwitch,
+		// 对账批次在构造前按通道分区：Mock UUID 前缀或 MOCK001 快照决定 real/mock，
+		// 同商户 / 版本 / 窗口的混合批会拆成独立槽位与上游查询。
+		Reader: reader,
 	})
 
 	refund := orderrefund.NewRechargeRefundService(orderrefund.RechargeRefundOptions{
@@ -235,6 +253,7 @@ func Assemble(c *container.Container) error {
 	}
 
 	c.GptRechargeStore = store
+	c.OrderService.SetRechargeTaskLookup(store)
 	c.GptRechargeCoordinator = coordinator
 	c.GptRechargeAccess = access
 	c.GptRechargeSession = sessionSvc
@@ -246,6 +265,63 @@ func Assemble(c *container.Container) error {
 	c.GptRechargeSaleSwitch = saleSwitch
 
 	return nil
+}
+
+// buildRechargeTestChannel 装配 MOCK001 测试通道。每日计数依赖订单 GORM 仓储的
+// 专属 SQL 实现；若当前订单仓储不满足计数端口，只把测试通道降级为关闭，不影响真实四档。
+// mockMerchant 为模拟商户客户端：缺失或构造失败时 MockClientReady=false，通道
+// Ready() 随之关闭；Router 仍可被构造，但 Mock 创建/查询会 fail-closed。
+func buildRechargeTestChannel(
+	c *container.Container,
+	cfg config.GptRechargeConfig,
+	verifier gptcontract.AccountVerifier,
+	alerts gptcontract.AlertSink,
+	mockMerchant gptcontract.Merchant,
+) gptcontract.RechargeTestChannel {
+	counter, ok := c.OrderStore.(gptcontract.DailyOrderCounter)
+	if !ok {
+		logger.Warnw("gpt_recharge_test_channels_unavailable",
+			"reason", "daily_order_counter_unavailable")
+		return gpttestchannel.NewDisabled()
+	}
+
+	channel := gpttestchannel.New(gpttestchannel.Options{
+		Config:          cfg,
+		MockClientReady: mockMerchant != nil,
+		Verifier:        verifier,
+		Counter:         counter,
+		Alerts:          alerts,
+	})
+	if !channel.Ready() {
+		// 只允许固定 reason 令牌；配置值、URL、密钥与上游自由文本一律不进日志。
+		logger.Warnw("gpt_recharge_test_channel_disabled",
+			"reason", "test_channel_not_ready")
+	}
+	return channel
+}
+
+// buildMockMerchant 按生产配置构造 MOCK001 模拟商户 HTTP 客户端。总开关关闭、
+// 网关/密钥/契约版本任一缺失，或 NewClient 校验失败（如非 HTTPS）时返回 nil。
+// 构造错误可能携带 URL 等配置细节，这里不记录原始 err；降级事实由测试通道统一以
+// 固定事件 gpt_recharge_test_channel_disabled 输出。本函数不发起网络调用。
+func buildMockMerchant(cfg config.GptRechargeConfig) gptcontract.Merchant {
+	if !cfg.MockMerchantEnabled {
+		return nil
+	}
+	if strings.TrimSpace(cfg.MockMerchantBaseURL) == "" ||
+		strings.TrimSpace(cfg.MockMerchantAPIKey) == "" ||
+		strings.TrimSpace(cfg.MockMerchantContractVersion) == "" {
+		return nil
+	}
+	client, err := gptmerchant.NewClient(gptmerchant.Config{
+		BaseURL:         cfg.MockMerchantBaseURL,
+		APIKey:          cfg.MockMerchantAPIKey,
+		ContractVersion: cfg.MockMerchantContractVersion,
+	})
+	if err != nil {
+		return nil
+	}
+	return client
 }
 
 // assemblyBlocker 汇总装配期必需的配置与能力；返回 nil 表示可以装配。
@@ -364,6 +440,8 @@ func New(c *container.Container) Handlers {
 			currency: func() string { return catalogCurrency(c.SettingService) },
 			// 目录可售与下单、发起支付共用支付服务的收款资格判定（缺陷 N20）。
 			collectable: c.GptRechargeService.RechargeCollectable,
+			// 与订单服务共用同一个 MOCK001 测试通道策略（Task 7）。
+			testPolicy: c.GptRechargeTestChannel,
 		}
 		storefront = gpthttp.NewStorefrontHandler(
 			accessHandler,
@@ -530,12 +608,29 @@ type rechargePlanCatalog struct {
 	stock     cardsecretcontract.RechargeStockReader
 	currency  func() string
 	productID uint
+	// testPolicy 是 MOCK001 内部测试通道策略（与订单服务同一实例）。未注入或未就绪时，
+	// 任何查询都不会返回测试档；显式查询测试套餐但未放行时返回空目录（不回落真实四档）。
+	testPolicy rechargeTestPlanPolicy
 	// collectable 判定"这个金额按当前支付渠道现在收得到钱"，与下单、发起支付共用
 	// 支付服务的同一实现（缺陷 N20）。缺失时按不可售处理，不猜。
 	collectable func(amount decimal.Decimal) error
 }
 
-func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, error) {
+// rechargeTestPlanPolicy 是套餐目录对测试通道的最小依赖，由
+// gptcontract.RechargeTestChannel 满足。
+type rechargeTestPlanPolicy interface {
+	Ready() bool
+	CatalogFor(planQuery string) (includeTest, onlyTest bool)
+}
+
+// isExplicitTestPlanQuery 判断原始 plan 查询是否明确指向内部测试套餐
+// （支持套餐码 mock001 或 SKU 码 MOCK001，大小写/空格由 Normalize 口径处理）。
+func isExplicitTestPlanQuery(planQuery string) bool {
+	code, ok := gptcontract.SKUCodeForPlan(strings.TrimSpace(planQuery))
+	return ok && gptcontract.IsInternalTestSKU(code)
+}
+
+func (r *rechargePlanCatalog) Plans(_ context.Context, planQuery string) ([]gpthttp.PlanItem, error) {
 	if r == nil || r.productID == 0 || r.skus == nil {
 		return nil, nil
 	}
@@ -551,6 +646,19 @@ func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, erro
 	if !product.IsActive || strings.TrimSpace(product.FulfillmentType) != constants.FulfillmentTypeGPTRecharge {
 		return nil, nil
 	}
+
+	// 测试档查询策略：默认目录（空/非法 plan）永远排除 MOCK001；只有通道就绪且
+	// CatalogFor 放行时才允许包含测试档。显式查询 mock001 但未就绪/未放行时直接空目录，
+	// 不能回落成真实四档，避免内部入口在关闭状态下泄漏真实套餐目录。
+	ready := r.testPolicy != nil && r.testPolicy.Ready()
+	includeTest, onlyTest := false, false
+	if ready {
+		includeTest, onlyTest = r.testPolicy.CatalogFor(planQuery)
+	}
+	if isExplicitTestPlanQuery(planQuery) && !onlyTest {
+		return nil, nil
+	}
+
 	list, err := r.skus.ListByProduct(r.productID, true)
 	if err != nil {
 		return nil, err
@@ -578,6 +686,16 @@ func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, erro
 		if !ok {
 			continue
 		}
+		isTestSKU := gptcontract.IsInternalTestSKU(code)
+		if onlyTest {
+			// 显式测试查询：目录只允许出现 MOCK001。
+			if !isTestSKU {
+				continue
+			}
+		} else if isTestSKU && !includeTest {
+			// 默认/真实档查询以及未放行的测试查询：MOCK001 绝不混入公开目录。
+			continue
+		}
 		price := sku.PriceAmount.Decimal.Round(2)
 		// 非库存条件：SKU 启用、正价、站点币种 CNY、当前渠道确实收得到钱。这些不满足的套餐
 		// 不进目录；库存为 0 不再剔除条目——售罄档照常返回，只把 Saleable 置 false，
@@ -587,6 +705,10 @@ func (r *rechargePlanCatalog) Plans(_ context.Context) ([]gpthttp.PlanItem, erro
 			continue
 		}
 		stock := available[sku.ID]
+		// 真实售罄档保留并置灰；内部测试档是显式查询入口，无可用卡时按“不可售即空”处理。
+		if onlyTest && stock <= 0 {
+			continue
+		}
 		items = append(items, gpthttp.PlanItem{
 			SKUID:     sku.ID,
 			SKUCode:   code,

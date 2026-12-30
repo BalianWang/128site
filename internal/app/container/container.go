@@ -95,6 +95,7 @@ import (
 type GptRechargeAccountGate interface {
 	gptcontract.SessionAccountChecker
 	gptcontract.SessionAccountSnapshotter
+	gptcontract.AccountVerifier
 }
 
 type Container struct {
@@ -147,47 +148,50 @@ type Container struct {
 	UserProductPriceRepo   *memberlevelgormstore.UserPriceStore
 
 	// Services
-	AuthzService                  *authz.Service
-	AuthService                   *adminauthapp.Service
-	TOTPService                   *admintotpapp.Service
-	UserTOTPService               *usertotpapp.Service
-	UserAuthService               *userauthapp.Service
-	InviteCodeService             *invitecodeapp.Service
-	TelegramAuthService           *telegramauthapp.Service
-	GoogleAuthService             *googleauthapp.Service
-	EmailSender                   *notificationsmtp.Service
-	EmailBrandResolver            mailbrand.Resolver
-	CaptchaService                *captchaapp.Service
-	UploadService                 *uploadapp.Service
-	ProductReadService            *productapplication.Service
-	ProductAdminService           *productadmin.AdminService
-	ProductWriteService           *productwrite.WriteService
-	ContentPostService            *contentapp.PostService
-	ContentPostCategoryService    *contentapp.PostCategoryService
-	ContentBannerService          *contentapp.BannerService
-	ContentMediaService           *contentapp.MediaService
-	CategoryService               *categoryapp.Service
-	SettingService                *settingsapp.Service
-	SitemapService                *sitemapapp.Service
-	CartService                   *cartapp.Service
-	WalletService                 *walletapp.Service
-	OrderRefundService            *orderrefund.Service
-	OrderService                  *orderapp.OrderService
-	FulfillmentService            *fulfillmentapp.Service
-	CouponAdminService            *couponapp.AdminService
-	PromotionAdminService         *promotionapp.AdminService
-	PaymentService                *paymentapp.PaymentService
-	GptRechargeService            *gptrechargeapp.Service
-	GptRechargeStore              gptcontract.Store
-	GptRechargeCoordinator        gptcontract.RechargeCoordinator
-	GptRechargeAccess             *gptapplication.Service
-	GptRechargeSession            *gptcredential.Service
-	GptRechargeSubmit             *gptapplication.SubmitService
-	GptRechargePoll               *gptapplication.PollService
-	GptRechargeReconcile          *gptapplication.ReconcileService
-	GptRechargeBreaker            *gptapplication.Breaker
-	GptRechargeSaleSwitch         *gptapplication.SaleSwitch
-	GptRechargeAccountGate        GptRechargeAccountGate
+	AuthzService               *authz.Service
+	AuthService                *adminauthapp.Service
+	TOTPService                *admintotpapp.Service
+	UserTOTPService            *usertotpapp.Service
+	UserAuthService            *userauthapp.Service
+	InviteCodeService          *invitecodeapp.Service
+	TelegramAuthService        *telegramauthapp.Service
+	GoogleAuthService          *googleauthapp.Service
+	EmailSender                *notificationsmtp.Service
+	EmailBrandResolver         mailbrand.Resolver
+	CaptchaService             *captchaapp.Service
+	UploadService              *uploadapp.Service
+	ProductReadService         *productapplication.Service
+	ProductAdminService        *productadmin.AdminService
+	ProductWriteService        *productwrite.WriteService
+	ContentPostService         *contentapp.PostService
+	ContentPostCategoryService *contentapp.PostCategoryService
+	ContentBannerService       *contentapp.BannerService
+	ContentMediaService        *contentapp.MediaService
+	CategoryService            *categoryapp.Service
+	SettingService             *settingsapp.Service
+	SitemapService             *sitemapapp.Service
+	CartService                *cartapp.Service
+	WalletService              *walletapp.Service
+	OrderRefundService         *orderrefund.Service
+	OrderService               *orderapp.OrderService
+	FulfillmentService         *fulfillmentapp.Service
+	CouponAdminService         *couponapp.AdminService
+	PromotionAdminService      *promotionapp.AdminService
+	PaymentService             *paymentapp.PaymentService
+	GptRechargeService         *gptrechargeapp.Service
+	GptRechargeStore           gptcontract.Store
+	GptRechargeCoordinator     gptcontract.RechargeCoordinator
+	GptRechargeAccess          *gptapplication.Service
+	GptRechargeSession         *gptcredential.Service
+	GptRechargeSubmit          *gptapplication.SubmitService
+	GptRechargePoll            *gptapplication.PollService
+	GptRechargeReconcile       *gptapplication.ReconcileService
+	GptRechargeBreaker         *gptapplication.Breaker
+	GptRechargeSaleSwitch      *gptapplication.SaleSwitch
+	GptRechargeAccountGate     GptRechargeAccountGate
+	// GptRechargeTestChannel 是 MOCK001 内部测试通道策略。订单服务与公开套餐目录
+	// 必须共用同一装配实例（Ready/CatalogFor 口径一致）。
+	GptRechargeTestChannel        gptcontract.RechargeTestChannel
 	GptRechargeRefund             *orderrefund.RechargeRefundService
 	CardSecretService             *cardsecretapp.Service
 	GiftCardService               *giftcardapp.Service

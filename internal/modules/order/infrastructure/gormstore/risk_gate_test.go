@@ -146,3 +146,218 @@ func TestRiskGateSerializesConcurrentGuestQuotaChecks(t *testing.T) {
 }
 
 var errQuotaReached = errors.New("quota reached")
+
+func TestCountOrdersBySKUSinceUsesOrderCreatedAtAndDistinctOrder(t *testing.T) {
+	db := setupRiskGateDB(t)
+	store := New(db, "risk-gate-test-secret")
+	// 2026-12-29 00:00:00 UTC+8 == 2026-12-28 16:00:00 UTC。
+	since := time.Date(2026, 12, 28, 16, 0, 0, 0, time.UTC)
+	createSKUCountFamily(t, db, "old", since.Add(-time.Second), nil, "MOCK001")
+	createSKUCountFamily(t, db, "boundary", since, nil, "MOCK001")
+	laterParent := createSKUCountOrder(t, db, "later-parent", since.Add(time.Hour), nil)
+	createSKUCountOrder(t, db, "later-child", since.Add(time.Hour+time.Minute), &laterParent.ID)
+	createSKUCountItem(t, db, laterParent.ID, "MOCK001", since.Add(time.Hour+time.Minute))
+	createSKUCountItem(t, db, laterParent.ID, "MOCK001", since.Add(time.Hour+time.Minute))
+	createSKUCountFamily(t, db, "real", since.Add(30*time.Minute), nil, "PLUS")
+
+	got, err := store.CountOrdersBySKUSince("MOCK001", since)
+	if err != nil {
+		t.Fatalf("CountOrdersBySKUSince failed: %v", err)
+	}
+	if got != 2 {
+		t.Fatalf("count = %d, want boundary order and later order with duplicate items (old/real excluded)", got)
+	}
+
+	allDay, err := store.CountOrdersBySKUSince("MOCK001", since.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatalf("count all day failed: %v", err)
+	}
+	if allDay != 3 {
+		t.Fatalf("all-day count = %d, want old+boundary+later", allDay)
+	}
+
+	realCount, err := store.CountOrdersBySKUSince("PLUS", since)
+	if err != nil {
+		t.Fatalf("count real sku failed: %v", err)
+	}
+	if realCount != 1 {
+		t.Fatalf("real SKU count = %d, want 1", realCount)
+	}
+}
+
+func TestCountOrdersBySKUSinceCountsEveryStatusIncludingCanceledAndRefunded(t *testing.T) {
+	db := setupRiskGateDB(t)
+	store := New(db, "risk-gate-test-secret")
+	since := time.Date(2026, 12, 28, 16, 0, 0, 0, time.UTC)
+
+	// 配额口径是“当日新建订单”，不按状态过滤：待支付、履约中、已完成、已取消（含支付
+	// 失败/超时/风控关闭，这些结果在状态机上归为 canceled）、部分退款与全额退款都占用配额。
+	statuses := []string{
+		constants.OrderStatusPendingPayment,
+		constants.OrderStatusPaid,
+		constants.OrderStatusFulfilling,
+		constants.OrderStatusPartiallyDelivered,
+		constants.OrderStatusDelivered,
+		constants.OrderStatusCompleted,
+		constants.OrderStatusCanceled,
+		constants.OrderStatusPartiallyRefunded,
+		constants.OrderStatusRefunded,
+	}
+	for index, status := range statuses {
+		createdAt := since.Add(time.Duration(index+1) * time.Minute)
+		order := orderdomain.Order{
+			OrderNo:   fmt.Sprintf("status-%s", status),
+			Status:    status,
+			Currency:  "CNY",
+			BizType:   "gpt_recharge",
+			CreatedAt: createdAt,
+			UpdatedAt: createdAt,
+		}
+		if err := db.Create(&order).Error; err != nil {
+			t.Fatalf("create order %s: %v", status, err)
+		}
+		createSKUCountItem(t, db, order.ID, "MOCK001", createdAt)
+	}
+
+	// 软删除订单（及其商品行）不参与统计。
+	deletedAt := since.Add(20 * time.Minute)
+	deleted := orderdomain.Order{
+		OrderNo:   "status-deleted",
+		Status:    constants.OrderStatusCanceled,
+		Currency:  "CNY",
+		BizType:   "gpt_recharge",
+		CreatedAt: deletedAt,
+		UpdatedAt: deletedAt,
+	}
+	if err := db.Create(&deleted).Error; err != nil {
+		t.Fatalf("create deleted order: %v", err)
+	}
+	createSKUCountItem(t, db, deleted.ID, "MOCK001", deletedAt)
+	if err := db.Exec("UPDATE orders SET deleted_at = ? WHERE id = ?", deletedAt, deleted.ID).Error; err != nil {
+		t.Fatalf("soft delete order: %v", err)
+	}
+
+	got, err := store.CountOrdersBySKUSince("MOCK001", since)
+	if err != nil {
+		t.Fatalf("CountOrdersBySKUSince failed: %v", err)
+	}
+	if want := int64(len(statuses)); got != want {
+		t.Fatalf("count=%d, want %d (all non-deleted statuses, including canceled/refunded)", got, want)
+	}
+}
+
+func TestCountOrdersBySKUSinceRejectsInvalidArgumentsAndClosedDB(t *testing.T) {
+	db := setupRiskGateDB(t)
+	store := New(db, "risk-gate-test-secret")
+	if count, err := store.CountOrdersBySKUSince("", time.Now()); err == nil || count != 0 {
+		t.Fatalf("empty sku: count=%d err=%v", count, err)
+	}
+	if count, err := store.CountOrdersBySKUSince("MOCK001", time.Time{}); err == nil || count != 0 {
+		t.Fatalf("zero since: count=%d err=%v", count, err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sqlDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CountOrdersBySKUSince("MOCK001", time.Now()); err == nil {
+		t.Fatal("closed database must return a query error")
+	}
+}
+
+func TestSKUCodeJSONConditionSupportsSQLiteAndPostgres(t *testing.T) {
+	sqlite := skuCodeJSONCondition("sqlite", "oi")
+	wantSQLite := "UPPER(TRIM(json_extract(oi.sku_snapshot_json, '$.sku_code'))) = ?"
+	if sqlite != wantSQLite {
+		t.Fatalf("sqlite expression = %q, want %q", sqlite, wantSQLite)
+	}
+	postgres := skuCodeJSONCondition("postgres", "oi")
+	wantPostgres := "UPPER(TRIM(oi.sku_snapshot_json::jsonb->>'sku_code')) = ?"
+	if postgres != wantPostgres {
+		t.Fatalf("postgres expression = %q, want %q", postgres, wantPostgres)
+	}
+	mysql := skuCodeJSONCondition("mysql", "oi")
+	wantMySQL := "UPPER(TRIM(JSON_UNQUOTE(JSON_EXTRACT(oi.sku_snapshot_json, '$.sku_code')))) = ?"
+	if mysql != wantMySQL {
+		t.Fatalf("mysql expression = %q, want %q", mysql, wantMySQL)
+	}
+}
+
+func createSKUCountFamily(t *testing.T, db *gorm.DB, label string, createdAt time.Time, parentID *uint, skuCode string) {
+	t.Helper()
+	parent := createSKUCountOrder(t, db, label+"-parent", createdAt, parentID)
+	child := createSKUCountOrder(t, db, label+"-child", createdAt, &parent.ID)
+	createSKUCountItem(t, db, child.ID, skuCode, createdAt)
+}
+
+func createSKUCountOrder(t *testing.T, db *gorm.DB, orderNo string, createdAt time.Time, parentID *uint) orderdomain.Order {
+	t.Helper()
+	order := orderdomain.Order{
+		OrderNo:   orderNo,
+		ParentID:  parentID,
+		Status:    constants.OrderStatusPendingPayment,
+		Currency:  "CNY",
+		BizType:   "gpt_recharge",
+		CreatedAt: createdAt,
+		UpdatedAt: createdAt,
+	}
+	if err := db.Create(&order).Error; err != nil {
+		t.Fatalf("create order %s: %v", orderNo, err)
+	}
+	return order
+}
+
+func createSKUCountItem(t *testing.T, db *gorm.DB, orderID uint, skuCode string, createdAt time.Time) {
+	t.Helper()
+	item := orderdomain.OrderItem{
+		OrderID:         orderID,
+		ProductID:       1,
+		SKUID:           1,
+		TitleJSON:       jsonmap.JSON{"zh-CN": "充值套餐"},
+		SKUSnapshotJSON: jsonmap.JSON{"sku_code": skuCode},
+		FulfillmentType: "gpt_recharge",
+		CreatedAt:       createdAt,
+		UpdatedAt:       createdAt,
+	}
+	if err := db.Create(&item).Error; err != nil {
+		t.Fatalf("create item for order %d: %v", orderID, err)
+	}
+}
+
+// TestCountOrdersBySKUSinceNormalizesSnapshotAndArgument 覆盖 R2-I1：订单快照中的
+// 测试编码若为小写或带首尾空格（历史/直写数据），按大写 trim 后的 MOCK001 统计仍应命中；
+// 传入小写/空格的查询参数同样归一，真实套餐不应被误计入。
+func TestCountOrdersBySKUSinceNormalizesSnapshotAndArgument(t *testing.T) {
+	db := setupRiskGateDB(t)
+	store := New(db, "risk-gate-test-secret")
+	since := time.Date(2026, 12, 28, 16, 0, 0, 0, time.UTC)
+
+	createSKUCountFamily(t, db, "lowercase-mock", since, nil, "mock001")
+	createSKUCountFamily(t, db, "spaced-mock", since, nil, " Mock001 ")
+
+	got, err := store.CountOrdersBySKUSince("MOCK001", since)
+	if err != nil {
+		t.Fatalf("count canonical MOCK001 failed: %v", err)
+	}
+	if got != 2 {
+		t.Fatalf("canonical count = %d, want 2 (lowercase/whitespace snapshots)", got)
+	}
+
+	gotVariant, err := store.CountOrdersBySKUSince(" mock001 ", since)
+	if err != nil {
+		t.Fatalf("count variant argument failed: %v", err)
+	}
+	if gotVariant != 2 {
+		t.Fatalf("normalized argument count = %d, want 2", gotVariant)
+	}
+
+	real, err := store.CountOrdersBySKUSince("PLUS", since)
+	if err != nil {
+		t.Fatalf("real sku count failed: %v", err)
+	}
+	if real != 0 {
+		t.Fatalf("real PLUS count = %d, want 0", real)
+	}
+}

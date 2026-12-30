@@ -21,6 +21,7 @@ type DisabledGate struct {
 var (
 	_ gptcontract.SessionAccountChecker     = (*DisabledGate)(nil)
 	_ gptcontract.SessionAccountSnapshotter = (*DisabledGate)(nil)
+	_ gptcontract.AccountVerifier           = (*DisabledGate)(nil)
 )
 
 // NewDisabledGate 构造拒售闸门。
@@ -31,6 +32,11 @@ func NewDisabledGate() *DisabledGate {
 // EnsureSessionRechargeable 恒拒：核验关闭期间不存在任何"可以充值"的账号。
 func (g *DisabledGate) EnsureSessionRechargeable(context.Context, string, string, string) error {
 	return gptcontract.ErrAccountCheckUnavailable
+}
+
+// VerifySessionRechargeable 与下单闸门保持同一 fail-closed 结论，且不返回身份。
+func (g *DisabledGate) VerifySessionRechargeable(context.Context, string, string, string) (gptcontract.AccountIdentity, error) {
+	return gptcontract.AccountIdentity{}, gptcontract.ErrAccountCheckUnavailable
 }
 
 // SnapshotBySession 返回与探测失败一致的不可用视图，让提交回执仍能告诉买家

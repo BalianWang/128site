@@ -40,18 +40,24 @@ func profitOrderStatuses() []string {
 
 // getRefundAdjustments 按退款发生日计算退款金额与同比例冲回的成本。
 // 父订单本身没有订单项，因此其成本基数包含自身及直接子订单的订单项成本。
-func (r *Store) getRefundAdjustments(startAt, endAt time.Time) ([]refundAdjustmentRow, error) {
+// includeTestOrders=false 时，退款记录关联订单（含父子单）为测试 SKU 单的整笔退款不参与统计。
+func (r *Store) getRefundAdjustments(startAt, endAt time.Time, includeTestOrders bool) ([]refundAdjustmentRow, error) {
 	refundDayExpr := dateGroupExpr(r.db, "order_refund_records.created_at", startAt.Location(), startAt)
 	refundRows := make([]refundAggregateRow, 0)
 	timeWhere, timeArgs := timeRangeQuery(r.db, "order_refund_records.created_at", startAt, endAt)
-	if err := r.db.Model(&orderdomain.OrderRefundRecord{}).
+	refundQuery := r.db.Model(&orderdomain.OrderRefundRecord{}).
 		Select(fmt.Sprintf(`
 			%s as day,
 			order_refund_records.order_id as order_id,
 			COALESCE(SUM(order_refund_records.amount), 0) as refund_amount,
 			COALESCE(SUM(order_refund_records.payment_fee_refunded_amount), 0) as payment_fee_refunded
 		`, refundDayExpr)).
-		Where("order_refund_records.deleted_at IS NULL AND "+timeWhere, timeArgs...).
+		Where("order_refund_records.deleted_at IS NULL AND "+timeWhere, timeArgs...)
+	if !includeTestOrders {
+		excludeSQL, excludeArgs := excludeInternalTestOrders(r.db, "order_refund_records.order_id")
+		refundQuery = refundQuery.Where(excludeSQL, excludeArgs...)
+	}
+	if err := refundQuery.
 		Group(fmt.Sprintf("%s, order_refund_records.order_id", refundDayExpr)).
 		Scan(&refundRows).Error; err != nil {
 		return nil, err
@@ -134,34 +140,45 @@ func (r *Store) getRefundAdjustments(startAt, endAt time.Time) ([]refundAdjustme
 }
 
 // getRechargeFeeRefunds 按退款发生日汇总充值退回的渠道手续费，不调整商品销售收入和商品成本。
-func (r *Store) getRechargeFeeRefunds(startAt, endAt time.Time) ([]rechargeFeeRefundRow, error) {
+// 测试订单对应的充值手续费退回通过 recharge_order_id 关联排除。
+func (r *Store) getRechargeFeeRefunds(startAt, endAt time.Time, includeTestOrders bool) ([]rechargeFeeRefundRow, error) {
 	dayExpr := dateGroupExpr(r.db, "wallet_transactions.created_at", startAt.Location(), startAt)
 	timeWhere, timeArgs := timeRangeQuery(r.db, "wallet_transactions.created_at", startAt, endAt)
 	rows := make([]rechargeFeeRefundRow, 0)
-	err := r.db.Table("wallet_transactions").
+	query := r.db.Table("wallet_transactions").
 		Select(fmt.Sprintf("%s as day, COALESCE(SUM(payment_fee_refunded_amount), 0) as payment_fee_refunded", dayExpr)).
 		Where("deleted_at IS NULL AND recharge_order_id IS NOT NULL AND type = ? AND payment_fee_refunded = ?", constants.WalletTxnTypeAdminRefund, true).
-		Where(timeWhere, timeArgs...).Group(dayExpr).Scan(&rows).Error
+		Where(timeWhere, timeArgs...)
+	if !includeTestOrders {
+		excludeSQL, excludeArgs := excludeInternalTestOrders(r.db, "wallet_transactions.recharge_order_id")
+		query = query.Where(excludeSQL, excludeArgs...)
+	}
+	err := query.Group(dayExpr).Scan(&rows).Error
 	return rows, err
 }
 
-// GetProfitOverview 获取利润总览统计
-func (r *Store) GetProfitOverview(startAt, endAt time.Time) (dashboard.ProfitOverviewRow, error) {
+// GetProfitOverview 获取利润总览统计。includeTestOrders=false 时排除测试订单的
+// 收入、成本、退款、手续费及充值手续费退回。
+func (r *Store) GetProfitOverview(startAt, endAt time.Time, includeTestOrders bool) (dashboard.ProfitOverviewRow, error) {
 	result := dashboard.ProfitOverviewRow{}
 	timeWhere, timeArgs := timeRangeQuery(r.db, "orders.created_at", startAt, endAt)
 	args := append(timeArgs, profitOrderStatuses())
-	if err := r.db.Model(&orderdomain.OrderItem{}).
+	revenueQuery := r.db.Model(&orderdomain.OrderItem{}).
 		Select(`
 			COALESCE(SUM(order_items.total_price - order_items.coupon_discount), 0) as total_revenue,
 			COALESCE(SUM(order_items.cost_price * order_items.quantity), 0) as total_cost
 		`).
 		Joins("JOIN orders ON orders.id = order_items.order_id").
-		Where("order_items.deleted_at IS NULL AND orders.deleted_at IS NULL AND "+timeWhere+" AND orders.status IN ?", args...).
-		Scan(&result).Error; err != nil {
+		Where("order_items.deleted_at IS NULL AND orders.deleted_at IS NULL AND "+timeWhere+" AND orders.status IN ?", args...)
+	if !includeTestOrders {
+		excludeSQL, excludeArgs := excludeInternalTestOrders(r.db, "orders.id")
+		revenueQuery = revenueQuery.Where(excludeSQL, excludeArgs...)
+	}
+	if err := revenueQuery.Scan(&result).Error; err != nil {
 		return result, err
 	}
 
-	refundAdjustments, err := r.getRefundAdjustments(startAt, endAt)
+	refundAdjustments, err := r.getRefundAdjustments(startAt, endAt, includeTestOrders)
 	if err != nil {
 		return result, err
 	}
@@ -173,13 +190,17 @@ func (r *Store) GetProfitOverview(startAt, endAt time.Time) (dashboard.ProfitOve
 	}
 	paymentTimeWhere, paymentTimeArgs := timeRangeQuery(r.db, "created_at", startAt, endAt)
 	paymentArgs := append(paymentTimeArgs, constants.PaymentStatusSuccess, constants.PaymentProviderWallet, constants.PaymentFeePolicyMerchantAbsorbed)
-	if err := r.db.Model(&paymentdomain.Payment{}).
+	paymentFeeQuery := r.db.Model(&paymentdomain.Payment{}).
 		Select("COALESCE(SUM(fee_amount), 0)").
-		Where("deleted_at IS NULL AND "+paymentTimeWhere+" AND status = ? AND provider_type <> ? AND fee_policy = ?", paymentArgs...).
-		Scan(&result.PaymentFee).Error; err != nil {
+		Where("payments.deleted_at IS NULL AND "+paymentTimeWhere+" AND status = ? AND provider_type <> ? AND fee_policy = ?", paymentArgs...)
+	if !includeTestOrders {
+		excludeSQL, excludeArgs := excludeInternalTestOrders(r.db, "payments.order_id")
+		paymentFeeQuery = paymentFeeQuery.Where(excludeSQL, excludeArgs...)
+	}
+	if err := paymentFeeQuery.Scan(&result.PaymentFee).Error; err != nil {
 		return result, err
 	}
-	rechargeFees, err := r.getRechargeFeeRefunds(startAt, endAt)
+	rechargeFees, err := r.getRechargeFeeRefunds(startAt, endAt, includeTestOrders)
 	if err != nil {
 		return result, err
 	}
@@ -190,26 +211,32 @@ func (r *Store) GetProfitOverview(startAt, endAt time.Time) (dashboard.ProfitOve
 	return result, nil
 }
 
-// GetProfitTrends 获取利润趋势
-func (r *Store) GetProfitTrends(startAt, endAt time.Time) ([]dashboard.ProfitTrendRow, error) {
+// GetProfitTrends 获取利润趋势。includeTestOrders=false 时排除测试订单相关的
+// 收入、成本、退款与手续费。
+func (r *Store) GetProfitTrends(startAt, endAt time.Time, includeTestOrders bool) ([]dashboard.ProfitTrendRow, error) {
 	orderDayExpr := dateGroupExpr(r.db, "orders.created_at", startAt.Location(), startAt)
 
 	rows := make([]dashboard.ProfitTrendRow, 0)
 	timeWhere, timeArgs := timeRangeQuery(r.db, "orders.created_at", startAt, endAt)
 	args := append(timeArgs, profitOrderStatuses())
-	if err := r.db.Model(&orderdomain.OrderItem{}).Select(fmt.Sprintf(`
+	revenueQuery := r.db.Model(&orderdomain.OrderItem{}).Select(fmt.Sprintf(`
 		%s as day,
 		COALESCE(SUM(order_items.total_price - order_items.coupon_discount), 0) as revenue,
 		COALESCE(SUM(order_items.cost_price * order_items.quantity), 0) as cost
 	`, orderDayExpr)).
 		Joins("JOIN orders ON orders.id = order_items.order_id").
-		Where("order_items.deleted_at IS NULL AND orders.deleted_at IS NULL AND "+timeWhere+" AND orders.status IN ?", args...).
+		Where("order_items.deleted_at IS NULL AND orders.deleted_at IS NULL AND "+timeWhere+" AND orders.status IN ?", args...)
+	if !includeTestOrders {
+		excludeSQL, excludeArgs := excludeInternalTestOrders(r.db, "orders.id")
+		revenueQuery = revenueQuery.Where(excludeSQL, excludeArgs...)
+	}
+	if err := revenueQuery.
 		Group(orderDayExpr).
 		Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 
-	refundRows, err := r.getRefundAdjustments(startAt, endAt)
+	refundRows, err := r.getRefundAdjustments(startAt, endAt, includeTestOrders)
 	if err != nil {
 		return nil, err
 	}
@@ -222,12 +249,17 @@ func (r *Store) GetProfitTrends(startAt, endAt time.Time) ([]dashboard.ProfitTre
 	paymentFeeDayExpr := dateGroupExpr(r.db, "payments.created_at", startAt.Location(), startAt)
 	paymentTimeWhere, paymentTimeArgs := timeRangeQuery(r.db, "created_at", startAt, endAt)
 	paymentArgs := append(paymentTimeArgs, constants.PaymentStatusSuccess, constants.PaymentProviderWallet, constants.PaymentFeePolicyMerchantAbsorbed)
-	if err := r.db.Model(&paymentdomain.Payment{}).
+	paymentFeeQuery := r.db.Model(&paymentdomain.Payment{}).
 		Select(fmt.Sprintf(`
 			%s as day,
 			COALESCE(SUM(fee_amount), 0) as payment_fee
 		`, paymentFeeDayExpr)).
-		Where("deleted_at IS NULL AND "+paymentTimeWhere+" AND status = ? AND provider_type <> ? AND fee_policy = ?", paymentArgs...).
+		Where("payments.deleted_at IS NULL AND "+paymentTimeWhere+" AND status = ? AND provider_type <> ? AND fee_policy = ?", paymentArgs...)
+	if !includeTestOrders {
+		excludeSQL, excludeArgs := excludeInternalTestOrders(r.db, "payments.order_id")
+		paymentFeeQuery = paymentFeeQuery.Where(excludeSQL, excludeArgs...)
+	}
+	if err := paymentFeeQuery.
 		Group(paymentFeeDayExpr).
 		Scan(&paymentFeeRows).Error; err != nil {
 		return nil, err
@@ -249,7 +281,7 @@ func (r *Store) GetProfitTrends(startAt, endAt time.Time) ([]dashboard.ProfitTre
 		row.PaymentFee -= refundRow.PaymentFeeRefunded
 		byDay[day] = row
 	}
-	rechargeFees, err := r.getRechargeFeeRefunds(startAt, endAt)
+	rechargeFees, err := r.getRechargeFeeRefunds(startAt, endAt, includeTestOrders)
 	if err != nil {
 		return nil, err
 	}

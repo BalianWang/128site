@@ -3,13 +3,19 @@ package gptrecharge
 import (
 	"context"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/dujiao-next/internal/app/container"
 	"github.com/dujiao-next/internal/config"
 	"github.com/dujiao-next/internal/constants"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+	gptmerchant "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/merchant"
+	gptrouting "github.com/dujiao-next/internal/modules/gptrecharge/infrastructure/routingmerchant"
 	orderapp "github.com/dujiao-next/internal/modules/order/application"
+	ordercontract "github.com/dujiao-next/internal/modules/order/contract"
+	ordergormstore "github.com/dujiao-next/internal/modules/order/infrastructure/gormstore"
 	rechargepaymentapp "github.com/dujiao-next/internal/modules/payment/application/gptrecharge"
 	paymentcontract "github.com/dujiao-next/internal/modules/payment/contract"
 	"github.com/dujiao-next/internal/modules/payment/infrastructure/gateway/provider"
@@ -193,4 +199,188 @@ func TestWiringAccountGateAlwaysInjected(t *testing.T) {
 	require.Greater(t, injectAt, assembleAt, "注入语句必须在两分支汇合之后")
 	between := src[assembleAt:injectAt]
 	require.Contains(t, between, "} else {", "真核验与拒售闸门应是同一处 if/else 的两个分支")
+}
+
+type unsupportedDailyCounterOrderStore struct {
+	ordercontract.Store
+}
+
+func TestBuildRechargeTestChannelFallsBackWhenCounterUnsupported(t *testing.T) {
+	c := &container.Container{OrderStore: unsupportedDailyCounterOrderStore{}}
+	channel := buildRechargeTestChannel(c, config.GptRechargeConfig{}, nil, nil, nil)
+	require.NotNil(t, channel)
+	require.False(t, channel.Ready())
+}
+
+func TestBuildRechargeTestChannelAssemblesCounterAndConfig(t *testing.T) {
+	c := &container.Container{
+		OrderStore: ordergormstore.New(nil, "test-guest-credential-secret-with-32-bytes"),
+	}
+	channel := buildRechargeTestChannel(c, config.GptRechargeConfig{}, nil, nil, nil)
+	require.NotNil(t, channel)
+	require.True(t, channel.IsTestSKU(gptcontract.TestSKUCode))
+	require.False(t, channel.Ready(), "mock 客户端未装配时测试通道不得就绪")
+}
+
+// mockReadyConfig 构造一份满足 TestChannelConfigReady 全部条件的测试配置，
+// 并启用模拟商户开关。
+func mockReadyConfig() config.GptRechargeConfig {
+	cfg := completeRechargeConfig()
+	cfg.MockMerchantEnabled = true
+	cfg.MockMerchantBaseURL = "https://mock-merchant.example.com"
+	cfg.MockMerchantAPIKey = "mock-api-key"
+	cfg.MockMerchantContractVersion = "v1"
+	cfg.TestSKUCode = gptcontract.TestSKUCode
+	cfg.TestSKUAllowedAccountIDs = []string{"account-whitelisted"}
+	return cfg
+}
+
+func TestBuildMockMerchantDegradesToNil(t *testing.T) {
+	t.Run("switch disabled", func(t *testing.T) {
+		cfg := mockReadyConfig()
+		cfg.MockMerchantEnabled = false
+		require.Nil(t, buildMockMerchant(cfg))
+	})
+
+	t.Run("missing required fields", func(t *testing.T) {
+		for _, mutate := range map[string]func(*config.GptRechargeConfig){
+			"empty base url": func(c *config.GptRechargeConfig) { c.MockMerchantBaseURL = "  " },
+			"empty api key":  func(c *config.GptRechargeConfig) { c.MockMerchantAPIKey = "" },
+			"empty version":  func(c *config.GptRechargeConfig) { c.MockMerchantContractVersion = "" },
+		} {
+			cfg := mockReadyConfig()
+			mutate(&cfg)
+			require.Nil(t, buildMockMerchant(cfg), "缺配置时不得构造 mock 客户端")
+		}
+	})
+
+	t.Run("non https url rejected without network", func(t *testing.T) {
+		cfg := mockReadyConfig()
+		cfg.MockMerchantBaseURL = "http://mock-merchant.example.com"
+		require.Nil(t, buildMockMerchant(cfg), "生产装配只允许 HTTPS mock 网关")
+	})
+
+	t.Run("valid https constructs client", func(t *testing.T) {
+		cfg := mockReadyConfig()
+		client := buildMockMerchant(cfg)
+		require.NotNil(t, client)
+		_, ok := client.(*gptmerchant.Client)
+		require.True(t, ok, "必须返回真实 HTTP 商户客户端类型")
+	})
+}
+
+func TestBuildRechargeTestChannelReadyWithMockClient(t *testing.T) {
+	c := &container.Container{
+		OrderStore: ordergormstore.New(nil, "test-guest-credential-secret-with-32-bytes"),
+	}
+	cfg := mockReadyConfig()
+	mock := buildMockMerchant(cfg)
+	require.NotNil(t, mock)
+
+	channel := buildRechargeTestChannel(c, cfg, nil, nil, mock)
+	require.True(t, channel.Ready(), "配置完整且 mock 客户端就绪时通道必须 Ready")
+	require.True(t, channel.AuthorizeMockCreate("account-whitelisted") == nil)
+	require.ErrorIs(t, channel.AuthorizeMockCreate("other-account"),
+		gptcontract.ErrTestAccountNotAllowed)
+}
+
+// TestMockConfigFailureDisablesTestOnly 守住"测试配置缺失只影响 MOCK 通道"的边界：
+// 真实商户装配与契约能力判定不受 mock 降级影响，也不触发装配阻断。
+func TestMockConfigFailureDisablesTestOnlyAndRealUnaffected(t *testing.T) {
+	cfg := completeRechargeConfig()
+	cfg.MerchantContractVersion = "v1"
+	// mock 开关关闭且无任何 mock 配置。
+	mock := buildMockMerchant(cfg)
+	require.Nil(t, mock)
+
+	real, err := gptmerchant.NewClient(gptmerchant.Config{
+		BaseURL:         cfg.MerchantBaseURL,
+		APIKey:          cfg.MerchantAPIKey,
+		ContractVersion: cfg.MerchantContractVersion,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, real)
+	require.True(t, real.AuthorizationContractReady(),
+		"真实契约版本存在时授权能力必须保持就绪，不得被 mock 缺失连带关闭")
+
+	c := &container.Container{
+		OrderStore: ordergormstore.New(nil, "test-guest-credential-secret-with-32-bytes"),
+	}
+	channel := buildRechargeTestChannel(c, cfg, nil, nil, mock)
+	require.False(t, channel.Ready())
+
+	// 真实四档路由仍可由 Router 构造；mock 为 nil 只在 MOCK 单查询/创建时报错。
+	router := gptrouting.New(real, mock, channel)
+	require.NotNil(t, router)
+	require.True(t, router.AuthorizationContractReady())
+}
+
+// TestWiringRouterBound 结构守卫：Router 必须注入 Submit/Poll/Reconcile，
+// 授权能力注入 Reconcile 销售闸门；测试通道单例同时供给订单服务、目录与 Router。
+// mock 构造失败只降级为 nil + 受控日志，真实客户端失败仍必须中断装配。
+func TestWiringRouterBound(t *testing.T) {
+	raw, err := os.ReadFile("wiring.go")
+	require.NoError(t, err)
+	src := string(raw)
+
+	require.Contains(t, src, "gptrouting.New(",
+		"装配期必须构造 routingmerchant.Router")
+	merchantInjects := len(regexp.MustCompile(`Merchant:\s+router,`).FindAllString(src, -1))
+	require.Equal(t, 3, merchantInjects,
+		"Submit/Poll/Reconcile 三处商户端口都必须注入 Router")
+	require.Regexp(t, `AuthCapability:\s+router,`, src,
+		"销售闸门授权能力必须由 Router 委托真实客户端")
+	require.Contains(t, src, "mockMerchant := buildMockMerchant(cfg)",
+		"mock 客户端由独立降级构造函数产出")
+	require.Contains(t, src, "gpt_recharge_test_channel_disabled",
+		"测试通道降级必须使用固定结构化事件")
+	require.Contains(t, src, "c.OrderService.SetRechargeTestChannel(testChannel)",
+		"订单服务必须复用同一个测试通道实例")
+	require.Contains(t, src, "testPolicy: c.GptRechargeTestChannel",
+		"公开目录必须复用同一个测试通道实例")
+
+	// 真实客户端装配失败保持启动期阻断；mock 构造函数内部吞掉错误，装配不因此 return。
+	require.Contains(t, src, "errWiringMerchant",
+		"真实商户未配置/非法仍必须是装配错误")
+	realErrAt := strings.Index(src, `return fmt.Errorf("%w: %v", errWiringMerchant, err)`)
+	require.GreaterOrEqual(t, realErrAt, 0)
+	mockBuildAt := strings.Index(src, "mockMerchant := buildMockMerchant(cfg)")
+	require.GreaterOrEqual(t, mockBuildAt, 0)
+	require.Greater(t, mockBuildAt, realErrAt,
+		"真实客户端错误处理先于 mock 降级构造：真实缺失必须阻断装配")
+}
+
+// TestWiringChannelReaderInjectedIntoAllTaskServices 验证 Task 10：提交、轮询、
+// 对账三个编排服务都拿到同一个订单快照读取端口；缺失注入时测试侧才允许降级 unknown。
+func TestWiringChannelReaderInjectedIntoAllTaskServices(t *testing.T) {
+	raw, err := os.ReadFile("wiring.go")
+	require.NoError(t, err)
+	src := string(raw)
+
+	submitStart := strings.Index(src, "application.NewSubmitService(")
+	pollStart := strings.Index(src, "application.NewPollService(")
+	reconcileStart := strings.Index(src, "application.NewReconcileService(")
+	afterReconcile := strings.Index(src, "orderrefund.NewRechargeRefundService(")
+	require.GreaterOrEqual(t, submitStart, 0)
+	require.GreaterOrEqual(t, pollStart, 0)
+	require.GreaterOrEqual(t, reconcileStart, 0)
+	require.Greater(t, afterReconcile, reconcileStart)
+
+	submitBlock := src[submitStart:pollStart]
+	pollBlock := src[pollStart:reconcileStart]
+	reconcileBlock := src[reconcileStart:afterReconcile]
+
+	for name, block := range map[string]string{
+		"submit":    submitBlock,
+		"poll":      pollBlock,
+		"reconcile": reconcileBlock,
+	} {
+		// 折叠 gofmt 对齐空格后匹配赋值，避免被字段列宽影响。
+		compact := strings.Join(strings.Fields(block), " ")
+		require.Contains(t, compact, "Reader: reader",
+			"%s options must inject the order snapshot reader for channel resolution", name)
+	}
+
+	// 通道分区 egress 键的具体格式由 application 层单测覆盖；装配层只负责把同一个
+	// 订单快照读取端口注入三个任务编排服务，避免 nil Reader 在生产装配中静默降级。
 }

@@ -27,6 +27,10 @@ func (s *WriteService) Update(id string, input CreateProductInput) (*productdoma
 	if product == nil {
 		return nil, productcontract.ErrNotFound
 	}
+	// 规范价仅在存在公开可见活跃 SKU 时由聚合结果覆盖；若只剩内部测试档或全部停用，
+	// 保留加载时的原规范价，避免把测试档 0.01 或零值写入商品主表。
+	originalCanonicalPrice := product.PriceAmount
+	originalCanonicalCostPrice := product.CostPriceAmount
 	if err := productdomain.ValidateCategoryAssignment(s.categories, input.CategoryID, product.CategoryID, productcontract.ErrProductCategoryInvalid); err != nil {
 		return nil, err
 	}
@@ -125,6 +129,7 @@ func (s *WriteService) Update(id string, input CreateProductInput) (*productdoma
 	}
 
 	var normalizedSKUs []normalizedProductSKU
+	var hasVisibleActive bool
 	if len(input.SKUs) > 0 {
 		if s.skus == nil {
 			return nil, productcontract.ErrProductSKUInvalid
@@ -138,14 +143,24 @@ func (s *WriteService) Update(id string, input CreateProductInput) (*productdoma
 			existingSKUMap[sku.ID] = sku
 		}
 		var normalizeErr error
-		normalizedSKUs, priceAmount, manualStockTotal, normalizeErr = s.normalizeProductSKUInputs(input.SKUs, fulfillmentType, existingSKUMap)
+		normalizedSKUs, priceAmount, manualStockTotal, hasVisibleActive, normalizeErr = s.normalizeProductSKUInputs(input.SKUs, fulfillmentType, existingSKUMap)
 		if normalizeErr != nil {
 			return nil, normalizeErr
 		}
 	}
 
-	product.PriceAmount = money.FromDecimal(priceAmount)
-	if len(normalizedSKUs) > 0 {
+	if len(normalizedSKUs) > 0 && !hasVisibleActive {
+		// 没有任何公开可见活跃 SKU（例如真实档全部停用、仅保留内部测试档）：
+		// 保留原规范价，不能用测试档价格或聚合零值覆盖。
+		product.PriceAmount = originalCanonicalPrice
+	} else {
+		product.PriceAmount = money.FromDecimal(priceAmount)
+	}
+	if len(normalizedSKUs) > 0 && !hasVisibleActive {
+		// 没有面向公众的活跃 SKU（例如真实档全部停用、仅保留内部测试档）时，成本与规范价
+		// 一样沿用上一次保存的商品级聚合值，避免内部测试档使成本被清零。
+		product.CostPriceAmount = originalCanonicalCostPrice
+	} else if len(normalizedSKUs) > 0 {
 		product.CostPriceAmount = money.FromDecimal(minActiveCostPrice(normalizedSKUs))
 	} else {
 		product.CostPriceAmount = money.FromDecimal(input.CostPriceAmount.Round(2))

@@ -11,7 +11,7 @@ import (
 )
 
 // GetOrderTrends 获取订单趋势
-func (r *Store) GetOrderTrends(startAt, endAt time.Time) ([]dashboard.OrderTrendRow, error) {
+func (r *Store) GetOrderTrends(startAt, endAt time.Time, includeTestOrders bool) ([]dashboard.OrderTrendRow, error) {
 	dayExpr := dateGroupExpr(r.db, "created_at", startAt.Location(), startAt)
 	paidIn := quotedStatusList(paidOrderStatuses())
 
@@ -23,9 +23,14 @@ func (r *Store) GetOrderTrends(startAt, endAt time.Time) ([]dashboard.OrderTrend
 	`, dayExpr, paidIn)
 
 	timeWhere, timeArgs := timeRangeQuery(r.db, "created_at", startAt, endAt)
-	if err := r.db.Model(&orderdomain.Order{}).
+	query := r.db.Model(&orderdomain.Order{}).
 		Select(selectSQL).
-		Where("deleted_at IS NULL AND parent_id IS NULL AND "+timeWhere, timeArgs...).
+		Where("deleted_at IS NULL AND parent_id IS NULL AND "+timeWhere, timeArgs...)
+	if !includeTestOrders {
+		excludeSQL, excludeArgs := excludeInternalTestOrders(r.db, "orders.id")
+		query = query.Where(excludeSQL, excludeArgs...)
+	}
+	if err := query.
 		Group(dayExpr).
 		Order("day ASC").
 		Scan(&rows).Error; err != nil {
@@ -35,7 +40,7 @@ func (r *Store) GetOrderTrends(startAt, endAt time.Time) ([]dashboard.OrderTrend
 }
 
 // GetPaymentTrends 获取支付趋势
-func (r *Store) GetPaymentTrends(startAt, endAt time.Time) ([]dashboard.PaymentTrendRow, error) {
+func (r *Store) GetPaymentTrends(startAt, endAt time.Time, includeTestOrders bool) ([]dashboard.PaymentTrendRow, error) {
 	dayExpr := dateGroupExpr(r.db, "created_at", startAt.Location(), startAt)
 
 	rows := make([]dashboard.PaymentTrendRow, 0)
@@ -46,7 +51,7 @@ func (r *Store) GetPaymentTrends(startAt, endAt time.Time) ([]dashboard.PaymentT
 		COALESCE(SUM(CASE WHEN status = '%s' THEN amount ELSE 0 END), 0) as gmv_paid
 	`, dayExpr, constants.PaymentStatusSuccess, constants.PaymentStatusFailed, constants.PaymentStatusSuccess)
 
-	if err := onlinePaymentBase(r.db, startAt, endAt).
+	if err := onlinePaymentBase(r.db, startAt, endAt, includeTestOrders).
 		Select(selectSQL).
 		Group(dayExpr).
 		Order("day ASC").

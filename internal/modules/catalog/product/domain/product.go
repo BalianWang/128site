@@ -46,6 +46,12 @@ type Product struct {
 	UpdatedAt            time.Time           `json:"updated_at"`                                                          // 更新时间
 	DeletedAt            *time.Time          `gorm:"index" json:"-"`                                                      // 软删除时间
 
+	// HasUndeletedSKURows 是公开读聚合使用的只读标记：该商品是否存在任意未删除 SKU 行
+	// （含停用与内部测试 SKU）。nil 表示本次读取未加载 SKU 行存在性；false 表示没有任何
+	// 未删除 SKU 行，即 legacy 单规格商品，可回落到商品级 canonical 价格；true 表示多规格
+	// 商品，此时若没有公开可见的启用 SKU，必须隐藏，不得回落商品级价。
+	HasUndeletedSKURows *bool `gorm:"-" json:"-"`
+
 	// 关联
 	Category categorydomain.Category `gorm:"foreignKey:CategoryID" json:"category,omitempty"` // 分类信息
 	SKUs     []ProductSKU            `gorm:"foreignKey:ProductID" json:"skus,omitempty"`      // SKU 列表

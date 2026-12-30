@@ -2,6 +2,7 @@ package gormstore
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,8 +16,11 @@ import (
 
 	userdomain "github.com/dujiao-next/internal/modules/identity/user/domain"
 
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
+
 	"github.com/dujiao-next/internal/constants"
 	admindomain "github.com/dujiao-next/internal/modules/identity/admin/domain"
+	"github.com/dujiao-next/internal/shared/jsonmap"
 	"github.com/dujiao-next/internal/shared/money"
 	"github.com/glebarez/sqlite"
 	"github.com/shopspring/decimal"
@@ -414,5 +418,147 @@ func TestResellerAccountingRepositoryListAdminWithdrawRequestsFiltersAndPreloads
 	}
 	if got[0].Processor == nil || got[0].Processor.Username != "reviewer" {
 		t.Fatalf("expected processor preload, got %+v", got[0].Processor)
+	}
+}
+
+// TestApplyInternalTestSKUExclusionHidesOrdersContainingMockSKU 覆盖分销订单查询的
+// 内部测试 SKU 排除谓词：含 MOCK001 快照订单项的父订单被隐藏，普通真实 SKU 订单保留。
+func TestApplyInternalTestSKUExclusionHidesOrdersContainingMockSKU(t *testing.T) {
+	db := openResellerAccountingRepoTestDB(t)
+	if err := db.AutoMigrate(&orderdomain.OrderItem{}); err != nil {
+		t.Fatalf("migrate order_items failed: %v", err)
+	}
+
+	normal := seedResellerAccountingOrder(t, db, "RESELLER-NORMAL-ORDER")
+	mock := seedResellerAccountingOrder(t, db, "RESELLER-MOCK-ORDER")
+
+	createItem := func(orderID uint, skuCode string) {
+		t.Helper()
+		item := &orderdomain.OrderItem{
+			OrderID:         orderID,
+			ProductID:       1,
+			TitleJSON:       jsonmap.JSON{"zh-CN": "测试商品"},
+			SKUSnapshotJSON: jsonmap.JSON{"sku_code": skuCode},
+			Quantity:        1,
+			FulfillmentType: constants.FulfillmentTypeManual,
+		}
+		if err := db.Create(item).Error; err != nil {
+			t.Fatalf("create order item for %s failed: %v", skuCode, err)
+		}
+	}
+	createItem(normal.ID, "REAL-SKU")
+	createItem(mock.ID, gptcontract.TestSKUCode)
+
+	var allOrders []orderdomain.Order
+	if err := db.Model(&orderdomain.Order{}).
+		Where("id IN ?", []uint{normal.ID, mock.ID}).
+		Find(&allOrders).Error; err != nil {
+		t.Fatalf("baseline order query failed: %v", err)
+	}
+	if len(allOrders) != 2 {
+		t.Fatalf("expected both orders without exclusion, got %d", len(allOrders))
+	}
+
+	var visible []orderdomain.Order
+	query := applyInternalTestSKUExclusion(
+		db.Model(&orderdomain.Order{}).Where("id IN ?", []uint{normal.ID, mock.ID}),
+	)
+	if err := query.Find(&visible).Error; err != nil {
+		t.Fatalf("excluded order query failed: %v", err)
+	}
+	if len(visible) != 1 || visible[0].ID != normal.ID {
+		t.Fatalf("only the real-SKU parent order should remain, got %+v", visible)
+	}
+}
+
+// TestInternalTestSKUExclusionSQLDialects 覆盖 SKU 快照 JSON 提取在
+// SQLite/MySQL/PostgreSQL 下的方言分支，并保证占位符数量与父子单关联结构不变。
+func TestInternalTestSKUExclusionSQLDialects(t *testing.T) {
+	cases := []struct {
+		name    string
+		dialect string
+		want    string
+	}{
+		{
+			name:    "sqlite_default",
+			dialect: "sqlite",
+			want:    "UPPER(TRIM(json_extract(oi.sku_snapshot_json, '$.sku_code'))) = ?",
+		},
+		{
+			name:    "mysql",
+			dialect: "mysql",
+			want:    "UPPER(TRIM(JSON_UNQUOTE(JSON_EXTRACT(oi.sku_snapshot_json, '$.sku_code')))) = ?",
+		},
+		{
+			name:    "postgres",
+			dialect: "postgres",
+			want:    "UPPER(TRIM(oi.sku_snapshot_json->>'sku_code')) = ?",
+		},
+		{
+			name:    "postgresql_alias",
+			dialect: "postgresql",
+			want:    "UPPER(TRIM(oi.sku_snapshot_json->>'sku_code')) = ?",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sqlText := internalTestSKUExclusionSQL(tc.dialect)
+			if !strings.Contains(sqlText, "NOT EXISTS") {
+				t.Fatalf("missing NOT EXISTS predicate: %s", sqlText)
+			}
+			if !strings.Contains(sqlText, tc.want) {
+				t.Fatalf("dialect %s missing JSON expression %q in: %s", tc.dialect, tc.want, sqlText)
+			}
+			if !strings.Contains(sqlText, "child.parent_id = orders.id") {
+				t.Fatalf("missing parent/child split-order correlation: %s", sqlText)
+			}
+			if count := strings.Count(sqlText, "?"); count != 1 {
+				t.Fatalf("expected exactly one bound placeholder, got %d in: %s", count, sqlText)
+			}
+		})
+	}
+}
+
+// TestApplyInternalTestSKUExclusionNormalizesSnapshotCode 覆盖 R2-I1：订单快照里的
+// 内部测试编码为小写或带首尾空格时，分销订单排除谓词仍能命中（UPPER(TRIM()) 归一）。
+func TestApplyInternalTestSKUExclusionNormalizesSnapshotCode(t *testing.T) {
+	db := openResellerAccountingRepoTestDB(t)
+	if err := db.AutoMigrate(&orderdomain.OrderItem{}); err != nil {
+		t.Fatalf("migrate order_items failed: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		skuCode string
+	}{
+		{name: "lowercase", skuCode: "mock001"},
+		{name: "whitespace", skuCode: " Mock001 "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			order := seedResellerAccountingOrder(t, db, "RESELLER-NORM-"+tc.name)
+			item := &orderdomain.OrderItem{
+				OrderID:         order.ID,
+				ProductID:       1,
+				TitleJSON:       jsonmap.JSON{"zh-CN": "测试商品"},
+				SKUSnapshotJSON: jsonmap.JSON{"sku_code": tc.skuCode},
+				Quantity:        1,
+				FulfillmentType: constants.FulfillmentTypeManual,
+			}
+			if err := db.Create(item).Error; err != nil {
+				t.Fatalf("create order item: %v", err)
+			}
+
+			var visible []orderdomain.Order
+			err := applyInternalTestSKUExclusion(
+				db.Model(&orderdomain.Order{}).Where("id = ?", order.ID),
+			).Find(&visible).Error
+			if err != nil {
+				t.Fatalf("excluded query failed: %v", err)
+			}
+			if len(visible) != 0 {
+				t.Fatalf("variant snapshot %q must be excluded, got %d orders", tc.skuCode, len(visible))
+			}
+		})
 	}
 }

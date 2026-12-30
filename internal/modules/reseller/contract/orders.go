@@ -74,17 +74,18 @@ type OrderStats struct {
 
 // OrderSnapshotListFilter 分销订单快照持久化过滤条件。
 type OrderSnapshotListFilter struct {
-	Page        int
-	PageSize    int
-	ResellerID  uint
-	Status      string
-	OrderNo     string
-	Domain      string
-	Currency    string
-	CreatedFrom *time.Time
-	CreatedTo   *time.Time
-	PaidFrom    *time.Time
-	PaidTo      *time.Time
+	Page                    int
+	PageSize                int
+	ResellerID              uint
+	Status                  string
+	OrderNo                 string
+	Domain                  string
+	Currency                string
+	CreatedFrom             *time.Time
+	CreatedTo               *time.Time
+	PaidFrom                *time.Time
+	PaidTo                  *time.Time
+	ExcludeInternalTestSKUs bool
 }
 
 // OrderSnapshotRow 聚合订单快照、订单展示字段、商品行和账务流水。

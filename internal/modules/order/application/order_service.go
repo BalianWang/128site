@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -66,6 +67,8 @@ type OrderService struct {
 	rechargeCollectability  RechargeCollectability
 	rechargeSessionEraser   gptcontract.SessionEraser
 	rechargeAccountChecker  gptcontract.SessionAccountChecker
+	rechargeTestChannel     gptcontract.RechargeTestChannel
+	rechargeTaskLookup      gptcontract.RechargeTaskLookup
 }
 
 type OrderMemberLevelService interface {
@@ -195,6 +198,23 @@ func (s *OrderService) SetRechargeAccountChecker(checker gptcontract.SessionAcco
 		return
 	}
 	s.rechargeAccountChecker = checker
+}
+
+// SetRechargeTestChannel 注入 MOCK001 测试通道的账号、白名单与配额策略。
+// 未装配时测试 SKU 新单 fail-closed；真实四档不经过该通道。
+func (s *OrderService) SetRechargeTestChannel(channel gptcontract.RechargeTestChannel) {
+	if s == nil {
+		return
+	}
+	s.rechargeTestChannel = channel
+}
+
+// SetRechargeTaskLookup 注入下单前的只读幂等预检端口；事务内仍以任务行锁和回放为准。
+func (s *OrderService) SetRechargeTaskLookup(lookup gptcontract.RechargeTaskLookup) {
+	if s == nil {
+		return
+	}
+	s.rechargeTaskLookup = lookup
 }
 
 // RechargeProductID 返回装配注入的充值专用商品 ID；0 表示未配置。
@@ -448,15 +468,29 @@ func (s *OrderService) createRechargeOrder(input gptcontract.CheckoutInput, supe
 		return nil, ErrRechargeUnavailable
 	}
 
-	// 账号订阅闸门：只允许给"当前没有生效订阅"的账号充值。核验不可用一律 fail-closed ——
-	// 放行会让买家为已有订阅的账号再付一次款，上游重复下单、钱却退不回来（重复扣款）。
-	// 闸门必须在事务外：核验要走网络 I/O，事务只持有唯一连接，事务内不访问外部上游。
-	// 缺 session_ref 的请求仍由事务内既有校验拒绝，这里不抢先归类。
-	// 60s 内存缓存让同一次点击的重试拿到同一结论；闸门在事务前，无法先看幂等回放，
-	// 重复提交以缓存结论为准（缓存口径与单进程边界见 accountcheck 用例注释）。
-	if s.rechargeAccountChecker != nil && req.SessionRef != "" {
+	// 测试 SKU 先做只读幂等预检：若请求键已有任务，事务内回放仍拥有最终裁决权，
+	// 且关闭/白名单/配额/探测故障都不能阻止合法重试。未命中时才在事务外完成账号核验、
+	// 配额预检；事务内只允许纯内存授权。
+	testCandidate := false
+	var testIdentity gptcontract.AccountIdentity
+	ctx := context.Background()
+	isTestCandidate, candidateLookupErr := s.isRechargeTestCandidate(req)
+	if candidateLookupErr != nil {
+		// 无法判定数值 SKU 是否为测试档时 fail-closed：不做幂等预检/账号探测，
+		// 也不回落真实充值链路，避免测试单误入真实上游。
+		logger.Warnw("recharge_test_candidate_lookup_failed", "error", candidateLookupErr)
+		return nil, ErrRechargeUnavailable
+	}
+	if isTestCandidate {
+		testCandidate, testIdentity, err = s.prepareRechargeTestCandidate(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+	} else if s.rechargeAccountChecker != nil && req.SessionRef != "" {
+		// 真实四档保持原有账号订阅闸门。核验不可用一律 fail-closed；闸门必须在事务外，
+		// 因为核验要走网络 I/O，事务只持有唯一连接，事务内不访问外部上游。
 		if err := s.rechargeAccountChecker.EnsureSessionRechargeable(
-			context.Background(), req.SiteID, req.BrowserDigest, req.SessionRef); err != nil {
+			ctx, req.SiteID, req.BrowserDigest, req.SessionRef); err != nil {
 			return nil, err
 		}
 	}
@@ -550,6 +584,14 @@ func (s *OrderService) createRechargeOrder(input gptcontract.CheckoutInput, supe
 				return nil
 			}
 			return ErrRechargeCheckoutInvalid
+		}
+
+		// 2a-b) 新测试单的最终纯内存授权必须在取消旧单、建单、占卡之前；事务外配额与
+		// 账号核验不能替代这里的并发一致性裁决。幂等回放命中已在上面返回，不会执行。
+		if testCandidate || gptcontract.IsInternalTestSKU(skuCode) {
+			if err := s.authorizeNewTestOrder(testIdentity); err != nil {
+				return err
+			}
 		}
 
 		// 2b) 新单路径：必须携带会话引用。回放命中已在上一步返回原单、不校验会话；
@@ -827,6 +869,119 @@ func (s *OrderService) createRechargeOrder(input gptcontract.CheckoutInput, supe
 		}
 	}
 	return s.orderStore.GetByID(parent.ID)
+}
+
+// isRechargeTestCandidate 判断本次请求是否走 MOCK 测试通道。SKU 编码与数值 SKU ID
+// 是两个等价入口；编码无法解析、ID 为 0、目录未配置或 SKU 不存在（ErrRecordNotFound）
+// 时按“非测试候选”处理，让事务内既有 SKU 解析与校验给出确定结果。
+//
+// 但目录查询的基础设施错误（连接失败、复制延迟等）不能当作“SKU 不存在”而静默放行：
+// 否则测试单可能跳过只读幂等预检、误触真实账号探测。此时返回错误，由调用方 fail-closed。
+func (s *OrderService) isRechargeTestCandidate(req gptapplication.CheckoutRequest) (bool, error) {
+	if gptcontract.IsInternalTestSKU(req.SKU) {
+		return true, nil
+	}
+	if s.rechargeTestChannel != nil && s.rechargeTestChannel.IsTestSKU(req.SKU) {
+		return true, nil
+	}
+	if req.SKUID == "" {
+		return false, nil
+	}
+	id, err := strconv.ParseUint(strings.TrimSpace(req.SKUID), 10, 64)
+	if err != nil || id == 0 || s.productSKURepo == nil {
+		return false, nil
+	}
+	sku, err := s.productSKURepo.GetByID(uint(id))
+	if err != nil {
+		// 仓储适配器已把“未找到”归一化为 (nil, nil)；因此此处任何非空 error 都属于
+		// 基础设施故障（连接/复制延迟等），不能当作“SKU 不存在”而静默放行。
+		return false, err
+	}
+	if sku == nil {
+		// 明确不存在：交给事务内的 SKU 校验返回业务错误，而非基础设施故障。
+		return false, nil
+	}
+	return gptcontract.IsInternalTestSKU(sku.SKUCode), nil
+}
+
+// prepareRechargeTestCandidate 执行测试单事务外的只读幂等预检、账号核验和配额预检。
+// 外部幂等任务存在时不做网络核验/配额预检；最终回放仍由事务内 verifyRechargeReplay
+// 裁决，因此通道关闭、白名单为空、探测失败或配额超限都不能影响合法重试。
+func (s *OrderService) prepareRechargeTestCandidate(ctx context.Context, req gptapplication.CheckoutRequest) (bool, gptcontract.AccountIdentity, error) {
+	if s.rechargeTaskLookup == nil {
+		return true, gptcontract.AccountIdentity{}, rejectTestOrder(nil, "idempotency_lookup_unavailable")
+	}
+	existingTask, err := s.rechargeTaskLookup.GetTaskByRequestKey(req.SiteID, req.RequestKey)
+	if err != nil {
+		// 不把存储错误原文写入结构化日志或返回文本；请求键不属于本日志的受控字段。
+		return true, gptcontract.AccountIdentity{}, rejectTestOrder(nil, "idempotency_lookup_unavailable")
+	}
+	if existingTask != nil {
+		return true, gptcontract.AccountIdentity{}, nil
+	}
+
+	if s.rechargeTestChannel == nil {
+		return true, gptcontract.AccountIdentity{}, rejectTestOrder(nil, "test_channel_unavailable")
+	}
+	identity, err := s.rechargeTestChannel.VerifyAccount(
+		ctx, req.SiteID, req.BrowserDigest, req.SessionRef,
+	)
+	if err != nil {
+		return true, gptcontract.AccountIdentity{}, rejectTestOrder(err, "account_verify_failed")
+	}
+	if err := s.rechargeTestChannel.AllowCreate(identity); err != nil {
+		return true, identity, rejectTestOrder(err, "test_order_not_allowed")
+	}
+	return true, identity, nil
+}
+
+// authorizeNewTestOrder 是事务内唯一允许的测试单授权：不得访问网络、配额计数或其他
+// 事务外资源。幂等回放命中时不会调用本方法。
+func (s *OrderService) authorizeNewTestOrder(identity gptcontract.AccountIdentity) error {
+	if s.rechargeTestChannel == nil {
+		return rejectTestOrder(nil, "test_channel_unavailable")
+	}
+	if err := s.rechargeTestChannel.AuthorizeCreate(identity); err != nil {
+		return rejectTestOrder(err, "test_order_not_allowed")
+	}
+	return nil
+}
+
+// rejectTestOrder 只记录受控 reason 与尚未生成的 order_id；账号、邮箱、会话、令牌、
+// 请求键、CDK 与上游自由文本均不得进入日志。错误包装保留固定哨兵与受控错误链。
+func rejectTestOrder(cause error, fallbackReason string) error {
+	reason := testOrderRejectionReason(cause, fallbackReason)
+	logger.Warnw("test_order_rejected", "reason", reason, "order_id", uint(0))
+	if cause == nil {
+		return ErrRechargeSKUUnsupported
+	}
+	return fmt.Errorf("%w: %w", ErrRechargeSKUUnsupported, cause)
+}
+
+func testOrderRejectionReason(err error, fallback string) string {
+	var reasoner interface{ Reason() string }
+	if errors.As(err, &reasoner) {
+		if reason := strings.TrimSpace(reasoner.Reason()); reason != "" {
+			return reason
+		}
+	}
+	switch {
+	case errors.Is(err, gptcontract.ErrTestChannelUnavailable):
+		return "channel_unavailable"
+	case errors.Is(err, gptcontract.ErrTestAccountNotAllowed):
+		return "account_not_allowed"
+	case errors.Is(err, gptcontract.ErrTestDailyLimitExceeded):
+		return "daily_limit_exceeded"
+	case errors.Is(err, gptcontract.ErrTestOrderCountUnavailable):
+		return "order_count_unavailable"
+	case errors.Is(err, gptcontract.ErrTestAccountVerifyFailed), errors.Is(err, gptcontract.ErrAccountCheckUnavailable):
+		return "account_verify_failed"
+	default:
+		if fallback != "" {
+			return fallback
+		}
+		return "test_order_rejected"
+	}
 }
 
 // prepareSupersededRechargeOrders 找出同一联系方式下尚未支付的旧充值订单，核实旧单

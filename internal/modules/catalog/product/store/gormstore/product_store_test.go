@@ -3,11 +3,13 @@ package gormstore
 import (
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	cardsecretdomain "github.com/dujiao-next/internal/modules/cardsecret/domain"
 	mappingdomain "github.com/dujiao-next/internal/modules/catalog/mapping/domain"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 
 	siteconnectiondomain "github.com/dujiao-next/internal/modules/siteconnection/domain"
 
@@ -309,6 +311,71 @@ func TestProductStorePreloadsOnlyVisibleSKUs(t *testing.T) {
 	}
 	if got == nil || len(got.SKUs) != 1 || got.SKUs[0].ID != visible.ID {
 		t.Fatalf("expected only visible sku %d, got %#v", visible.ID, got)
+	}
+}
+
+func TestProductStorePublicListSearchAndSlugExcludeTestSKU(t *testing.T) {
+	repo, db := setupProductStoreTest(t)
+	product := createManualProduct(t, repo, "mock-search-product", 1, 0, 0)
+	createManualSKU(t, db, product.ID, "PLUS", 199, 0, 0, true)
+	createManualSKU(t, db, product.ID, gptcontract.TestSKUCode, 1, 0, 0, true)
+
+	containsCode := func(skus []productdomain.ProductSKU, code string) bool {
+		for _, sku := range skus {
+			if sku.SKUCode == code {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 公开列表的活跃 SKU 预载排除内部测试编码，但真实档保留。
+	rows, total, err := repo.List(productcontract.ListFilter{OnlyActive: true, Page: 1, PageSize: 20})
+	if err != nil || total != 1 || len(rows) != 1 {
+		t.Fatalf("public list failed: total=%d rows=%d err=%v", total, len(rows), err)
+	}
+	if containsCode(rows[0].SKUs, gptcontract.TestSKUCode) {
+		t.Fatalf("public list preload leaked test SKU: %+v", rows[0].SKUs)
+	}
+	if !containsCode(rows[0].SKUs, "PLUS") {
+		t.Fatalf("real PLUS sku must remain in public preload: %+v", rows[0].SKUs)
+	}
+
+	// 按测试编码搜索：EXISTS 条件排除 MOCK001，商品标题/其它字段也不匹配。
+	mockRows, mockTotal, err := repo.List(productcontract.ListFilter{
+		OnlyActive: true, Search: gptcontract.TestSKUCode, Page: 1, PageSize: 20,
+	})
+	if err != nil || mockTotal != 0 || len(mockRows) != 0 {
+		t.Fatalf("search MOCK001 must not match, total=%d rows=%d err=%v", mockTotal, len(mockRows), err)
+	}
+
+	// 按真实编码搜索仍可命中（参数化排除条件不影响真实 SKU 的 LIKE）。
+	plusRows, plusTotal, err := repo.List(productcontract.ListFilter{
+		OnlyActive: true, Search: "PLUS", Page: 1, PageSize: 20,
+	})
+	if err != nil || plusTotal != 1 || len(plusRows) != 1 || plusRows[0].ID != product.ID {
+		t.Fatalf("search PLUS must still match, total=%d rows=%+v err=%v", plusTotal, plusRows, err)
+	}
+
+	// 公开详情同样排除测试 SKU。
+	detail, err := repo.GetBySlug("mock-search-product", true)
+	if err != nil || detail == nil {
+		t.Fatalf("public detail failed: %v", err)
+	}
+	if containsCode(detail.SKUs, gptcontract.TestSKUCode) {
+		t.Fatalf("public detail leaked test SKU: %+v", detail.SKUs)
+	}
+	if !containsCode(detail.SKUs, "PLUS") {
+		t.Fatalf("public detail must keep PLUS: %+v", detail.SKUs)
+	}
+
+	// 后台全量读取不受影响（写入/管理路径仍保留 MOCK001）。
+	admin, err := repo.GetAdminByID(strconv.FormatUint(uint64(product.ID), 10))
+	if err != nil || admin == nil {
+		t.Fatalf("admin detail failed: %v", err)
+	}
+	if !containsCode(admin.SKUs, gptcontract.TestSKUCode) {
+		t.Fatalf("admin detail must retain MOCK001: %+v", admin.SKUs)
 	}
 }
 
@@ -784,4 +851,100 @@ func TestProductRepositoryListUpdatedAfterNormalizesCursorTimezone(t *testing.T)
 		}
 	}
 	t.Fatalf("product updated after a non-UTC cursor must be included, cursor=%q rows=%d", cursorStr, len(rows))
+}
+
+// TestProductStoreSKURowPresenceFailureIsFailClosed 验证 SKU 行存在性计数查询发生
+// 基础设施错误时，populateSKURowPresence 原样返回错误；公开 List/GetBySlug 只做
+// 透传，不会把“未知存在性”误当成 legacy 单规格商品继续回落商品级价格（C1 fail-closed）。
+func TestProductStoreSKURowPresenceFailureIsFailClosed(t *testing.T) {
+	repo, db := setupProductStoreTest(t)
+	product := createManualProduct(t, repo, "sku-presence-db-fail", 1, 0, 0)
+
+	// 删除 SKU 表，使存在性分组计数必然失败（产品主表仍在）。
+	if err := db.Migrator().DropTable(&productdomain.ProductSKU{}); err != nil {
+		t.Fatalf("drop product_skus table failed: %v", err)
+	}
+
+	err := repo.populateSKURowPresence([]productdomain.Product{{ID: product.ID}})
+	if err == nil {
+		t.Fatal("populateSKURowPresence must return the underlying infrastructure error")
+	}
+}
+
+// TestPublicVisibilityNormalizesInternalSKUCodeVariants 覆盖 R2-I1：历史或直写的
+// 小写/带空格内部测试编码（mock001、" Mock001 "）在真实档停用、仅测试档启用时，
+// 公开列表/详情/标题/数字 id/SKU 搜索均不可见；SKU 行存在性标记仍为 true。
+func TestPublicVisibilityNormalizesInternalSKUCodeVariants(t *testing.T) {
+	variants := []string{"mock001", " Mock001 "}
+	for idx, internalCode := range variants {
+		t.Run(fmt.Sprintf("variant-%d", idx), func(t *testing.T) {
+			repo, db := setupProductStoreTest(t)
+			slug := fmt.Sprintf("normalized-mock-only-%d", idx)
+			product := createManualProduct(t, repo, slug, 1, 0, 0)
+			// 真实规格存在但停用；测试规格使用非规范编码且启用。
+			createManualSKU(t, db, product.ID, "PLUS", 199, 0, 0, false)
+			createManualSKU(t, db, product.ID, internalCode, 1, 0, 0, true)
+
+			rows, total, err := repo.List(productcontract.ListFilter{OnlyActive: true, Page: 1, PageSize: 20})
+			if err != nil || total != 0 || len(rows) != 0 {
+				t.Fatalf("mock-only variant %q must be hidden from list: total=%d rows=%d err=%v", internalCode, total, len(rows), err)
+			}
+
+			detail, err := repo.GetBySlug(slug, true)
+			if err != nil || detail != nil {
+				t.Fatalf("mock-only variant %q must be hidden from slug detail: detail=%v err=%v", internalCode, detail, err)
+			}
+
+			for _, search := range []string{
+				"手动",
+				slug,
+				strconv.FormatUint(uint64(product.ID), 10),
+				internalCode,
+				"mock001",
+			} {
+				_, searchTotal, searchErr := repo.List(productcontract.ListFilter{
+					OnlyActive: true, Search: search, Page: 1, PageSize: 20,
+				})
+				if searchErr != nil || searchTotal != 0 {
+					t.Fatalf("search %q for variant %q must return 0, got total=%d err=%v", search, internalCode, searchTotal, searchErr)
+				}
+			}
+
+			// 后台仍可见（管理语义不附加公开过滤）。HasUndeletedSKURows 仅在公开列表/详情
+			// 填充；mock-only 商品已在公开 SQL 层整体排除，无需也无法经公开聚合观察该标记。
+			admin, err := repo.GetAdminByID(strconv.FormatUint(uint64(product.ID), 10))
+			if err != nil || admin == nil {
+				t.Fatalf("admin detail must remain visible: %v", err)
+			}
+			var undeletedSKUCount int64
+			if err := db.Model(&productdomain.ProductSKU{}).
+				Where("product_id = ? AND deleted_at IS NULL", product.ID).
+				Count(&undeletedSKUCount).Error; err != nil {
+				t.Fatalf("count undeleted sku rows: %v", err)
+			}
+			if undeletedSKUCount != 2 {
+				t.Fatalf("raw variant must persist both sku rows, got %d", undeletedSKUCount)
+			}
+		})
+	}
+
+	// 混合场景：真实档活跃 + 小写/空格内部档，商品可见但公开预载不得包含测试编码或测试价。
+	repo, db := setupProductStoreTest(t)
+	product := createManualProduct(t, repo, "normalized-mixed", 1, 0, 0)
+	createManualSKU(t, db, product.ID, "PLUS", 199, 0, 0, true)
+	createManualSKU(t, db, product.ID, " mock001 ", 1, 0, 0, true)
+
+	rows, total, err := repo.List(productcontract.ListFilter{OnlyActive: true, Page: 1, PageSize: 20})
+	if err != nil || total != 1 || len(rows) != 1 {
+		t.Fatalf("mixed product must be visible: total=%d rows=%d err=%v", total, len(rows), err)
+	}
+	for _, sku := range rows[0].SKUs {
+		normalized := strings.ToUpper(strings.TrimSpace(sku.SKUCode))
+		if normalized == gptcontract.TestSKUCode {
+			t.Fatalf("public preload leaked normalized test SKU: %+v", sku)
+		}
+	}
+	if len(rows[0].SKUs) != 1 || rows[0].SKUs[0].SKUCode != "PLUS" {
+		t.Fatalf("expected only PLUS public preload, got %+v", rows[0].SKUs)
+	}
 }

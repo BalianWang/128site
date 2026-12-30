@@ -8,6 +8,7 @@ import (
 	affiliatedomain "github.com/dujiao-next/internal/modules/affiliate/domain"
 	affiliategormstore "github.com/dujiao-next/internal/modules/affiliate/infrastructure/gormstore"
 	productdomain "github.com/dujiao-next/internal/modules/catalog/product/domain"
+	gptcontract "github.com/dujiao-next/internal/modules/gptrecharge/contract"
 	userstore "github.com/dujiao-next/internal/modules/identity/user/infrastructure/gormstore"
 	orderdomain "github.com/dujiao-next/internal/modules/order/domain"
 	settingsapp "github.com/dujiao-next/internal/modules/settings/application"
@@ -15,6 +16,7 @@ import (
 	"github.com/dujiao-next/internal/testkit/memorysettings"
 
 	"github.com/dujiao-next/internal/constants"
+	"github.com/dujiao-next/internal/shared/jsonmap"
 	"github.com/dujiao-next/internal/shared/money"
 	"github.com/shopspring/decimal"
 )
@@ -139,6 +141,36 @@ func TestHandleOrderPaidResolvesPerItemAffiliateRate(t *testing.T) {
 			products:   []productdomain.Product{{ID: 1, AffiliateRatePercent: ratePtr("10")}},
 			items:      []orderdomain.OrderItem{{ProductID: 1, TotalPrice: amountOf("9.99")}},
 			wantBase:   "9.99", wantAmount: "1.00", wantRate: "10.00",
+		},
+		{
+			// 混合真实 + 内部测试 SKU 订单项：测试项不参与佣金基数与加权比例，
+			// 真实项仍按原比例结算。
+			name:       "mixed real and internal test item only commissions real item",
+			globalRate: 10,
+			products:   []productdomain.Product{{ID: 1}},
+			items: []orderdomain.OrderItem{
+				{ProductID: 1, TotalPrice: amountOf("100")},
+				{
+					ProductID:       1,
+					TotalPrice:      amountOf("999"),
+					SKUSnapshotJSON: jsonmap.JSON{"sku_code": gptcontract.TestSKUCode},
+				},
+			},
+			wantBase: "100.00", wantAmount: "10.00", wantRate: "10.00",
+		},
+		{
+			// 纯内部测试订单（含大小写/空白归一化）不产生佣金。
+			name:       "pure internal test order creates no commission",
+			globalRate: 10,
+			products:   []productdomain.Product{{ID: 1}},
+			items: []orderdomain.OrderItem{
+				{
+					ProductID:       1,
+					TotalPrice:      amountOf("999"),
+					SKUSnapshotJSON: jsonmap.JSON{"sku_code": " mock001 "},
+				},
+			},
+			wantNone: true,
 		},
 	}
 

@@ -10,6 +10,13 @@ uploads/
 logs/
 config.yml
 *.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+coverage.out
 *.log
 
 # 构建产物：前端 dist 由镜像内的 frontend 阶段重新生成，
@@ -18,3 +25,6 @@ dist/
 frontend/*/dist/
 frontend/*/node_modules/
 internal/web/dist/
+
+# 商户模拟 Worker 是独立的 Node/Cloudflare 子项目，Go 镜像不需要其源码与依赖
+tools/

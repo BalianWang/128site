@@ -130,6 +130,9 @@ func (s *postStoreStub) SetRelatedProductIDs(context.Context, uint, []uint) erro
 func (s *postStoreStub) ListRelatedProducts(context.Context, uint) ([]contract.RelatedProduct, error) {
 	return nil, nil
 }
+func (s *postStoreStub) ListPublicRelatedProducts(context.Context, uint) ([]contract.RelatedProduct, error) {
+	return nil, nil
+}
 func (s *postStoreStub) ListPostsForProduct(context.Context, uint, string, bool, int) ([]contract.RelatedPost, error) {
 	return nil, nil
 }
